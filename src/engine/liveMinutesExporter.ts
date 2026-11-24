@@ -1,4 +1,5 @@
 import { LiveScenario, LiveSessionSnapshot } from '../types/liveSession';
+import { summarizeLiveEditStats } from './liveEditAssistant';
 
 export function formatLiveMmSs(ms: number): string {
   const totalSec = Math.max(0, Math.floor(ms / 1000));
@@ -53,6 +54,26 @@ export function buildLiveSessionMarkdown(snap: LiveSessionSnapshot): string {
   if (snap.wavPath) {
     lines.push(`- **录音文件**：\`${snap.wavPath}\``);
   }
+  if (snap.trackFiles && snap.trackFiles.length > 0) {
+    lines.push('- **独立分轨文件**：');
+    for (const tf of snap.trackFiles) {
+      const ext = tf.format || tf.fileName.split('.').pop()?.toLowerCase();
+      const fmtDesc =
+        ext === 'm4a'
+          ? `M4A${tf.bitrateKbps ? ` ${tf.bitrateKbps}kbps` : ''}`
+          : ext === 'mp3'
+            ? `MP3${tf.bitrateKbps ? ` ${tf.bitrateKbps}kbps` : ''}`
+            : `${tf.bitDepth}-bit WAV`;
+      lines.push(
+        `  - ${tf.speakerName}（${tf.channelLabel} · ${Math.round(tf.sampleRate / 1000)}kHz ${fmtDesc}）：\`${tf.filePath}\``
+      );
+    }
+  } else if (snap.trackWavPaths && Object.keys(snap.trackWavPaths).length > 0) {
+    lines.push('- **独立分轨文件**：');
+    for (const [ch, p] of Object.entries(snap.trackWavPaths)) {
+      lines.push(`  - 通道 ${Number(ch) + 1}：\`${p}\``);
+    }
+  }
   lines.push('');
 
   // 2. 全场总结
@@ -60,13 +81,19 @@ export function buildLiveSessionMarkdown(snap: LiveSessionSnapshot): string {
     lines.push('## 全场总结', '', snap.finalSummary.overview, '');
   }
 
+  const formatProfileSpeakerTag = (speakerId?: string) => {
+    if (snap.speakers.length <= 1 || !speakerId) return '';
+    const spkName = speakerNameMap.get(speakerId);
+    return spkName ? `【${spkName}】` : '';
+  };
+
   // 3. 对方画像 / 讲者与内容提炼
   const isListen = snap.scenario === 'listen';
   lines.push(isListen ? '## 讲者与核心内容提炼' : '## 对方画像', '');
   lines.push(isListen ? '### 讲者与主题背景' : '### 背景');
   if (snap.profile.background.length > 0) {
     for (const item of snap.profile.background) {
-      lines.push(`- [${formatLiveMmSs(item.evidenceMs)}] ${item.text}`);
+      lines.push(`- [${formatLiveMmSs(item.evidenceMs)}] ${formatProfileSpeakerTag(item.speakerId)}${item.text}`);
     }
   } else {
     lines.push('- 暂无');
@@ -76,7 +103,7 @@ export function buildLiveSessionMarkdown(snap: LiveSessionSnapshot): string {
   lines.push('### 故事与案例');
   if (snap.profile.stories.length > 0) {
     for (const item of snap.profile.stories) {
-      lines.push(`- [${formatLiveMmSs(item.evidenceMs)}] **${item.title}**：${item.gist}`);
+      lines.push(`- [${formatLiveMmSs(item.evidenceMs)}] ${formatProfileSpeakerTag(item.speakerId)}**${item.title}**：${item.gist}`);
     }
   } else {
     lines.push('- 暂无');
@@ -87,7 +114,7 @@ export function buildLiveSessionMarkdown(snap: LiveSessionSnapshot): string {
   if (snap.profile.viewpoints.length > 0) {
     for (const item of snap.profile.viewpoints) {
       const sup = item.support ? `（依据：${item.support}）` : '';
-      lines.push(`- [${formatLiveMmSs(item.evidenceMs)}] ${item.claim}${sup}`);
+      lines.push(`- [${formatLiveMmSs(item.evidenceMs)}] ${formatProfileSpeakerTag(item.speakerId)}${item.claim}${sup}`);
     }
   } else {
     lines.push('- 暂无');
@@ -215,6 +242,45 @@ export function buildLiveSessionMarkdown(snap: LiveSessionSnapshot): string {
     lines.push('- 暂无');
   }
   lines.push('');
+
+  // 8.5 手动标注金句与实时剪辑建议清单
+  const quotes = (snap.goldenQuotes ?? []).filter((q) => !q.pendingBind && q.text.trim());
+  if (quotes.length > 0) {
+    lines.push('## 手动标注金句');
+    const tagMap: Record<string, string> = {
+      golden: '金句',
+      opening: '开场',
+      insight: '观点',
+      story: '案例',
+      funny: '笑点',
+    };
+    for (const q of quotes) {
+      const tLabel = tagMap[q.tag ?? 'golden'] ?? '金句';
+      const notePart = q.note ? `（备注：${q.note}）` : '';
+      lines.push(
+        `- [${formatLiveMmSs(q.startMs)} - ${formatLiveMmSs(q.endMs)}] 【${tLabel}】**${q.speakerName}**：${q.text}${notePart}`
+      );
+    }
+    lines.push('');
+  }
+
+  const suggestions = snap.editSuggestions ?? [];
+  if (suggestions.length > 0) {
+    const stats = summarizeLiveEditStats(suggestions, quotes);
+    lines.push('## 实时剪辑建议清单');
+    lines.push(
+      `- **预计可精简时长**：约 ${(stats.totalSavedMs / 1000).toFixed(1)} 秒（重说建议 ${stats.activeRetakeCount} 处，口语词标记 ${stats.totalFillerCount} 处 / 已采纳建议 ${stats.acceptedFillerCount} 处；仅做剪辑建议，未对原始音频执行实际剪辑）`
+    );
+    const retakes = suggestions.filter((s) => s.kind === 'retake' && s.status !== 'dismissed');
+    for (const r of retakes) {
+      const spk = r.speakerName || speakerNameMap.get(r.speakerId) || '发言人';
+      const repPart = r.replacementPreview ? ` → 保留：「${r.replacementPreview}」` : '';
+      lines.push(
+        `- [${formatLiveMmSs(r.startMs)} - ${formatLiveMmSs(r.endMs)}] **重说剪辑**（${spk} · ${r.triggerWord ?? '重说'}）：~~${r.cutPreview}~~${repPart}`
+      );
+    }
+    lines.push('');
+  }
 
   // 9. 完整逐字稿
   lines.push('## 完整逐字稿', '');

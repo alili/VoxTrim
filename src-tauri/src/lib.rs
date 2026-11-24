@@ -2,6 +2,7 @@ pub mod audio_dsp;
 pub mod live_mix_stream;
 pub mod live_session;
 pub mod models;
+pub mod native_audio;
 pub mod video_export;
 
 use audio_dsp::{
@@ -1675,12 +1676,19 @@ pub fn run() {
             live_session::live_session_start,
             live_session::live_session_send,
             live_session::live_session_stop,
+            native_audio::native_audio_list_devices,
+            native_audio::native_audio_start_capture,
+            native_audio::native_audio_start_multi_device_capture,
+            native_audio::native_audio_pause_capture,
+            native_audio::native_audio_resume_capture,
+            native_audio::native_audio_stop_capture,
         ])
         .build(tauri::generate_context!())
         .expect("error while building PodCraft Studio Tauri application");
 
     app.run(|app_handle, event| {
         if let tauri::RunEvent::Exit = &event {
+            native_audio::stop_all();
             live_session::kill_all();
         }
         #[cfg(any(target_os = "macos", target_os = "ios", target_os = "android"))]

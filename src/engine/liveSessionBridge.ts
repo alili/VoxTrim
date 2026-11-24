@@ -48,24 +48,37 @@ export async function startLiveSessionTransport(
 
     let sendChain = Promise.resolve();
     let disposed = false;
+    let stopping = false;
 
     return {
       outputDir,
       send(cmds) {
         if (disposed || cmds.length === 0) return;
+        const isAudioOnly = cmds.every(
+          (c) => c.type === 'audio' || c.type === 'audio_multitrack'
+        );
+        if (stopping && isAudioOnly) return;
         const lines = cmds.map((c) => JSON.stringify(c)).join('\n');
         sendChain = sendChain
-          .then(() => invoke<void>('live_session_send', { sessionId, lines }))
+          .then(() => {
+            if (disposed || (stopping && isAudioOnly)) return;
+            return invoke<void>('live_session_send', { sessionId, lines });
+          })
           .catch(() => {
             // ignore send failures after stop
           });
       },
       async stop() {
-        await sendChain;
+        stopping = true;
+        await Promise.race([
+          sendChain,
+          new Promise<void>((resolve) => setTimeout(resolve, 1500)),
+        ]);
         await invoke<void>('live_session_stop', { sessionId });
       },
       dispose() {
         disposed = true;
+        stopping = true;
         unlisten();
       },
     };
@@ -91,6 +104,7 @@ export async function startLiveSessionTransport(
   let pendingLines: string[] = [];
   let flushTimer: ReturnType<typeof setTimeout> | null = null;
   let disposed = false;
+  let stopping = false;
 
   const flushBatch = async () => {
     if (flushTimer !== null) {
@@ -114,7 +128,7 @@ export async function startLiveSessionTransport(
   return {
     outputDir,
     send(cmds) {
-      if (disposed || cmds.length === 0) return;
+      if (disposed || stopping || cmds.length === 0) return;
       for (const c of cmds) {
         pendingLines.push(JSON.stringify(c));
       }
@@ -125,11 +139,16 @@ export async function startLiveSessionTransport(
       }
     },
     async stop() {
-      await flushBatch();
+      stopping = true;
+      await Promise.race([
+        flushBatch(),
+        new Promise<void>((resolve) => setTimeout(resolve, 1500)),
+      ]);
       await fetch(`/api/live/stop?sid=${encodeURIComponent(sessionId)}`, { method: 'POST' });
     },
     dispose() {
       disposed = true;
+      stopping = true;
       if (flushTimer !== null) {
         clearTimeout(flushTimer);
         flushTimer = null;

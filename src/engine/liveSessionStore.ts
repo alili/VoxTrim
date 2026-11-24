@@ -2,6 +2,11 @@ import { useSyncExternalStore } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { PodcastProjectState } from '../types/podcast';
 import {
+  LiveAudioFormat,
+  LiveEditConfig,
+  LiveEditSuggestion,
+  LiveEditSuggestionStatus,
+  LiveGoldenQuote,
   LiveOutlineItem,
   LiveQuestion,
   LiveSessionPhase,
@@ -13,11 +18,21 @@ import {
   LiveSpeakerRole,
   LiveSpeakerSuggestionCandidate,
   LiveTargetFieldItem,
+  LiveTrackFileRecord,
   LiveUtterance,
   LiveUtteranceUploadState,
   RecentLiveSessionItem,
   SuspectedDuplicateSpeakerPair,
 } from '../types/liveSession';
+import {
+  analyzeNewUtteranceForEdits,
+  buildTrackAudioFileName,
+  DEFAULT_LIVE_EDIT_CONFIG,
+  DEFAULT_RETAKE_KEYWORDS,
+  expandRetakeSuggestionScope,
+  reanalyzeUtteranceAfterCorrection,
+  rescanAllLiveEditSuggestions,
+} from './liveEditAssistant';
 import {
   buildAsrConfigFromPlatform,
   buildLlmConfigForFeature,
@@ -26,8 +41,10 @@ import {
 import {
   int16ToBase64,
   LiveAudioCaptureHandle,
+  MultitrackAudioFrame,
   startLiveAudioCapture,
 } from './liveAudioCapture';
+import type { TrackSpeakerMapping } from './audioHardwareProfiles';
 import { LiveTransportHandle, startLiveSessionTransport } from './liveSessionBridge';
 import { buildLiveSessionMarkdown } from './liveMinutesExporter';
 import { computeLiveSpeechAnalytics } from './liveSpeechAnalytics';
@@ -42,7 +59,12 @@ export function createInitialLiveSnapshot(): LiveSessionSnapshot {
     prep: null,
     speakers: [],
     outputDir: null,
+    audioFormat: 'm4a',
     wavPath: null,
+    trackWavPaths: null,
+    trackFiles: [],
+    stoppingMessage: null,
+    audioSavedOnStop: false,
     sessionJsonPath: null,
     minutesPath: null,
     reportPath: null,
@@ -54,6 +76,9 @@ export function createInitialLiveSnapshot(): LiveSessionSnapshot {
     llmMessage: null,
     elapsedMs: 0,
     utterances: [],
+    editConfig: { ...DEFAULT_LIVE_EDIT_CONFIG },
+    editSuggestions: [],
+    goldenQuotes: [],
     partial: null,
     profile: { background: [], stories: [], viewpoints: [] },
     questions: [],
@@ -97,9 +122,33 @@ export function applyLiveEvent(
         ...snap,
         phase: snap.phase === 'starting' ? 'recording' : snap.phase,
         asrEngine: ev.asrEngine,
+        audioFormat: ev.audioFormat ?? snap.audioFormat ?? 'm4a',
         wavPath: ev.wavPath,
         outputDir: ev.outputDir || snap.outputDir,
+        trackWavPaths: ev.trackWavPaths ?? snap.trackWavPaths ?? null,
+        trackFiles:
+          ev.trackFiles && ev.trackFiles.length > 0 ? ev.trackFiles : snap.trackFiles,
       };
+
+    case 'stopping_progress': {
+      const nextTrackFiles =
+        ev.trackFiles && ev.trackFiles.length > 0
+          ? ev.trackFiles
+          : snap.trackFiles;
+      return {
+        ...snap,
+        stoppingMessage: ev.message ?? snap.stoppingMessage ?? null,
+        audioFormat: ev.audioFormat ?? snap.audioFormat,
+        wavPath: ev.wavPath || snap.wavPath,
+        trackWavPaths: ev.trackWavPaths ?? snap.trackWavPaths ?? null,
+        trackFiles: nextTrackFiles,
+        audioSavedOnStop:
+          snap.audioSavedOnStop ||
+          ev.stage === 'asr' ||
+          ev.stage === 'summary' ||
+          Boolean(ev.wavPath),
+      };
+    }
 
     case 'engine':
       return {
@@ -153,11 +202,50 @@ export function applyLiveEvent(
               role: 'counterpart' as const,
             },
           ];
-      return {
+      const nextUtterances = [...snap.utterances, ev.utterance];
+      if (
+        snap.utterances.length > 0 &&
+        ev.utterance.startMs < snap.utterances[snap.utterances.length - 1].startMs
+      ) {
+        nextUtterances.sort((a, b) => a.startMs - b.startMs || a.endMs - b.endMs);
+      }
+
+      // 若存在 partial 期间打标的 pendingBind 金句，自动绑定到该刚定稿语句
+      let boundPending = false;
+      const spkName =
+        nextSpeakers.find((s) => s.id === ev.utterance.speakerId)?.name ?? '发言人';
+      const nextGoldenQuotes = (snap.goldenQuotes ?? []).map((gq) => {
+        if (!gq.pendingBind) return gq;
+        const nearByTime = Math.abs(ev.utterance.startMs - gq.markedAtMs) <= 12_000;
+        const sameSpk = !gq.speakerId || gq.speakerId === ev.utterance.speakerId;
+        if (!boundPending && (nearByTime || sameSpk)) {
+          boundPending = true;
+          return {
+            ...gq,
+            pendingBind: false,
+            utteranceIds: [ev.utterance.id],
+            speakerId: ev.utterance.speakerId,
+            speakerName: spkName,
+            trackChannelIndex: ev.utterance.trackChannelIndex,
+            text: ev.utterance.text,
+            startMs: ev.utterance.startMs,
+            endMs: ev.utterance.endMs,
+          };
+        }
+        return gq;
+      });
+
+      const baseSnap: LiveSessionSnapshot = {
         ...snap,
         speakers: nextSpeakers,
         partial: null,
-        utterances: [...snap.utterances, ev.utterance],
+        utterances: nextUtterances,
+        goldenQuotes: nextGoldenQuotes,
+      };
+      const nextSuggestions = analyzeNewUtteranceForEdits(baseSnap, ev.utterance);
+      return {
+        ...baseSnap,
+        editSuggestions: nextSuggestions,
       };
     }
 
@@ -212,7 +300,7 @@ export function applyLiveEvent(
 
       const reMap = new Map(ev.reassignments.map((r) => [r.utteranceId, r]));
       const nextUtterances = snap.utterances.map((u) => {
-        if (u.speakerSource === 'manual') return u;
+        if (u.speakerSource === 'manual' || u.speakerSource === 'track') return u;
         const hit = reMap.get(u.id);
         if (!hit) return u;
         return {
@@ -246,36 +334,55 @@ export function applyLiveEvent(
       };
     }
 
-    case 'utterance_correction':
-      return {
-        ...snap,
-        utterances: snap.utterances.map((u) => {
-          if (u.id !== ev.utteranceId) return u;
-          const rawText = ev.rawText ?? u.rawText ?? u.text;
-          if (ev.status === 'streaming') {
-            return {
-              ...u,
-              rawText,
-              correctionStatus: 'streaming',
-              streamingCorrectedText: ev.correctedText,
-            };
-          }
-          if (ev.status === 'done') {
-            return {
-              ...u,
-              rawText,
-              text: ev.correctedText,
-              correctionStatus: 'done',
-              streamingCorrectedText: undefined,
-            };
-          }
+    case 'utterance_correction': {
+      const updatedUtts = snap.utterances.map((u) => {
+        if (u.id !== ev.utteranceId) return u;
+        const rawText = ev.rawText ?? u.rawText ?? u.text;
+        if (ev.status === 'streaming') {
           return {
             ...u,
-            correctionStatus: 'unchanged',
+            rawText,
+            correctionStatus: 'streaming' as const,
+            streamingCorrectedText: ev.correctedText,
+          };
+        }
+        if (ev.status === 'done') {
+          return {
+            ...u,
+            rawText,
+            text: ev.correctedText,
+            correctionStatus: 'done' as const,
             streamingCorrectedText: undefined,
           };
-        }),
+        }
+        return {
+          ...u,
+          correctionStatus: 'unchanged' as const,
+          streamingCorrectedText: undefined,
+        };
+      });
+      if (ev.status !== 'done') {
+        return { ...snap, utterances: updatedUtts };
+      }
+      const uttMap = new Map(updatedUtts.map((u) => [u.id, u]));
+      const nextQuotes = (snap.goldenQuotes ?? []).map((gq) => {
+        if (!gq.utteranceIds.includes(ev.utteranceId)) return gq;
+        const joined = gq.utteranceIds
+          .map((uid) => uttMap.get(uid)?.text ?? '')
+          .filter(Boolean)
+          .join('');
+        return joined ? { ...gq, text: joined } : gq;
+      });
+      const updatedSnap: LiveSessionSnapshot = {
+        ...snap,
+        utterances: updatedUtts,
+        goldenQuotes: nextQuotes,
       };
+      return {
+        ...updatedSnap,
+        editSuggestions: reanalyzeUtteranceAfterCorrection(updatedSnap, ev.utteranceId),
+      };
+    }
 
     case 'insight_request':
       return {
@@ -429,15 +536,25 @@ export function applyLiveEvent(
         errorMessage: ev.message,
       };
 
-    case 'stopped':
+    case 'stopped': {
+      const nextTrackFiles =
+        ev.trackFiles && ev.trackFiles.length > 0
+          ? ev.trackFiles
+          : snap.trackFiles?.map((tf) => ({ ...tf, status: 'saved' as const }));
       return {
         ...snap,
         phase: 'stopped',
+        audioFormat: ev.audioFormat ?? snap.audioFormat,
         wavPath: ev.wavPath || snap.wavPath,
+        trackWavPaths: ev.trackWavPaths ?? snap.trackWavPaths ?? null,
+        trackFiles: nextTrackFiles,
         sessionJsonPath: ev.sessionJsonPath || snap.sessionJsonPath,
         elapsedMs: ev.durationMs > 0 ? ev.durationMs : snap.elapsedMs,
         partial: null,
+        stoppingMessage: null,
+        audioSavedOnStop: true,
       };
+    }
 
     case 'process_exit':
       if (
@@ -449,6 +566,7 @@ export function applyLiveEvent(
         return {
           ...snap,
           phase: snap.utterances.length > 0 ? 'stopped' : 'error',
+          stoppingMessage: null,
           errorMessage: snap.utterances.length > 0 ? null : '后台录制进程意外退出',
         };
       }
@@ -500,6 +618,14 @@ const levelListeners = new Set<() => void>();
 let activeTransport: LiveTransportHandle | null = null;
 let activeCapture: LiveAudioCaptureHandle | null = null;
 let elapsedTimer: ReturnType<typeof setInterval> | null = null;
+let stopFallbackTimer: ReturnType<typeof setTimeout> | null = null;
+
+function clearStopFallbackTimer(): void {
+  if (stopFallbackTimer !== null) {
+    clearTimeout(stopFallbackTimer);
+    stopFallbackTimer = null;
+  }
+}
 let audioSeq = 0;
 let partialSpeakerOverride: {
   speakerId: string;
@@ -512,9 +638,60 @@ function emitSnap(next: LiveSessionSnapshot): void {
   for (const l of listeners) l();
 }
 
+let channelLevels: number[] = [];
+const channelLevelListeners = new Set<() => void>();
+
+export interface LiveTrackStatus {
+  dominantChannel: number | null;
+  activeChannels: number[];
+  bleedChannels: number[];
+}
+
+const INITIAL_TRACK_STATUS: LiveTrackStatus = {
+  dominantChannel: null,
+  activeChannels: [],
+  bleedChannels: [],
+};
+let trackStatus: LiveTrackStatus = INITIAL_TRACK_STATUS;
+const trackStatusListeners = new Set<() => void>();
+
 function emitLevel(rms: number): void {
   micLevel = rms;
   for (const l of levelListeners) l();
+}
+
+function emitChannelLevels(levels: number[]): void {
+  channelLevels = levels;
+  for (const l of channelLevelListeners) l();
+}
+
+function emitTrackStatus(next: LiveTrackStatus): void {
+  trackStatus = next;
+  for (const l of trackStatusListeners) l();
+}
+
+export function useLiveChannelLevels(): number[] {
+  return useSyncExternalStore(
+    (cb) => {
+      channelLevelListeners.add(cb);
+      return () => {
+        channelLevelListeners.delete(cb);
+      };
+    },
+    () => channelLevels
+  );
+}
+
+export function useLiveTrackStatus(): LiveTrackStatus {
+  return useSyncExternalStore(
+    (cb) => {
+      trackStatusListeners.add(cb);
+      return () => {
+        trackStatusListeners.delete(cb);
+      };
+    },
+    () => trackStatus
+  );
 }
 
 function clearElapsedTimer(): void {
@@ -539,6 +716,7 @@ function startElapsedTimer(): void {
 
 async function cleanupHardwareAndTransport(): Promise<void> {
   clearElapsedTimer();
+  clearStopFallbackTimer();
   partialSpeakerOverride = null;
   const cap = activeCapture;
   activeCapture = null;
@@ -546,6 +724,8 @@ async function cleanupHardwareAndTransport(): Promise<void> {
     await cap.stop();
   }
   emitLevel(0);
+  emitChannelLevels([]);
+  emitTrackStatus(INITIAL_TRACK_STATUS);
   const tr = activeTransport;
   activeTransport = null;
   if (tr) {
@@ -642,6 +822,14 @@ export function buildLiveAnalysisReportDoc(snap: LiveSessionSnapshot) {
   };
 }
 
+function inferAudioFormatFromPath(filePath?: string | null, rawFmt?: unknown): LiveAudioFormat {
+  if (rawFmt === 'm4a' || rawFmt === 'mp3' || rawFmt === 'wav') return rawFmt;
+  const lower = String(filePath ?? '').toLowerCase();
+  if (lower.endsWith('.m4a') || lower.endsWith('.aac')) return 'm4a';
+  if (lower.endsWith('.mp3')) return 'mp3';
+  return 'wav';
+}
+
 export function parseAndRestoreLiveSession(
   rawJson: string,
   sourcePath?: string
@@ -664,6 +852,7 @@ export function parseAndRestoreLiveSession(
       llmStatus: 'idle',
       analyzingUpToUtteranceId: null,
       outputDir: s.outputDir || dirFromPath,
+      audioFormat: inferAudioFormatFromPath(s.wavPath, s.audioFormat),
       reportPath: sourcePath || s.reportPath || null,
       speakers: Array.isArray(s.speakers) ? s.speakers : [],
       utterances: Array.isArray(s.utterances) ? s.utterances : [],
@@ -678,6 +867,13 @@ export function parseAndRestoreLiveSession(
       contentDuplicateHints: Array.isArray(s.contentDuplicateHints)
         ? s.contentDuplicateHints
         : [],
+      captureMode: s.captureMode ?? (Array.isArray(s.trackMappings) && s.trackMappings.length > 0 ? 'multitrack' : 'mono'),
+      trackMappings: Array.isArray(s.trackMappings) ? s.trackMappings : undefined,
+      trackWavPaths: s.trackWavPaths ?? null,
+      trackFiles: Array.isArray(s.trackFiles) ? s.trackFiles : [],
+      editConfig: s.editConfig ?? { ...DEFAULT_LIVE_EDIT_CONFIG },
+      editSuggestions: Array.isArray(s.editSuggestions) ? s.editSuggestions : [],
+      goldenQuotes: Array.isArray(s.goldenQuotes) ? s.goldenQuotes : [],
     };
   }
 
@@ -737,7 +933,41 @@ export function parseAndRestoreLiveSession(
     prep,
     speakers: Array.isArray(parsed.speakers) ? (parsed.speakers as LiveSpeaker[]) : [],
     outputDir: dirFromPath,
+    audioFormat: inferAudioFormatFromPath(
+      typeof parsed.wavPath === 'string' ? parsed.wavPath : null,
+      parsed.audioFormat
+    ),
     wavPath: typeof parsed.wavPath === 'string' ? parsed.wavPath : null,
+    trackWavPaths:
+      parsed.trackWavPaths && typeof parsed.trackWavPaths === 'object'
+        ? (parsed.trackWavPaths as Record<string, string>)
+        : null,
+    trackFiles: Array.isArray(parsed.trackFiles)
+      ? (parsed.trackFiles as LiveTrackFileRecord[])
+      : [],
+    captureMode:
+      parsed.captureMode === 'multitrack' ||
+      (Array.isArray(parsed.trackMappings) && parsed.trackMappings.length > 0)
+        ? 'multitrack'
+        : 'mono',
+    trackMappings: Array.isArray(parsed.trackMappings)
+      ? (parsed.trackMappings as LiveSessionSnapshot['trackMappings'])
+      : undefined,
+    editConfig: {
+      ...DEFAULT_LIVE_EDIT_CONFIG,
+      enableFillerSuggestions: prep?.enableRealtimeEditSuggestions ?? true,
+      enableRetakeAutoCut: prep?.enableRetakeAutoCut ?? true,
+      retakeKeywords:
+        prep?.retakeKeywords && prep.retakeKeywords.length > 0
+          ? prep.retakeKeywords
+          : [...DEFAULT_RETAKE_KEYWORDS],
+    },
+    editSuggestions: Array.isArray(parsed.editSuggestions)
+      ? (parsed.editSuggestions as LiveEditSuggestion[])
+      : [],
+    goldenQuotes: Array.isArray(parsed.goldenQuotes)
+      ? (parsed.goldenQuotes as LiveGoldenQuote[])
+      : [],
     sessionJsonPath: sourcePath || null,
     reportPath: sourcePath || null,
     elapsedMs: typeof parsed.durationMs === 'number' ? parsed.durationMs : 0,
@@ -782,7 +1012,7 @@ export async function saveLiveReportAndMinutes(
 
   const md = buildLiveSessionMarkdown(snap);
   const reportDoc = buildLiveAnalysisReportDoc({ ...snap, minutesPath, reportPath });
-  const reportJson = JSON.stringify(reportDoc, null, 2);
+  const reportJson = JSON.stringify(reportDoc);
 
   await invoke<string>('save_project_file', { filePath: minutesPath, contentJson: md });
   await invoke<string>('save_project_file', { filePath: reportPath, contentJson: reportJson });
@@ -866,6 +1096,8 @@ export async function startLiveSession(opts: {
   prep: LiveSessionPrep;
   speakers: LiveSpeaker[];
   deviceId?: string;
+  multiDeviceIds?: string[];
+  trackMappings?: TrackSpeakerMapping[];
   projectState: PodcastProjectState;
 }): Promise<void> {
   if (
@@ -892,6 +1124,24 @@ export async function startLiveSession(opts: {
     status: 'missing',
   }));
 
+  const enabledTrackMappings = (opts.trackMappings ?? []).filter((m) => m.enabled);
+  const isMultitrack = enabledTrackMappings.length > 0;
+  const useNativeMultitrack = isTauriRuntime() && isMultitrack;
+  const audioFormat: LiveAudioFormat = opts.prep.audioFormat ?? 'm4a';
+
+  const customHabitWords = opts.projectState.glossary
+    .filter((g) => g.type === 'habit' && g.word.trim())
+    .map((g) => g.word.trim());
+  const editConfig: LiveEditConfig = {
+    enableFillerSuggestions: opts.prep.enableRealtimeEditSuggestions ?? true,
+    enableRetakeAutoCut: opts.prep.enableRetakeAutoCut ?? true,
+    retakeKeywords:
+      opts.prep.retakeKeywords && opts.prep.retakeKeywords.length > 0
+        ? opts.prep.retakeKeywords
+        : [...DEFAULT_RETAKE_KEYWORDS],
+    customHabitWords,
+  };
+
   emitSnap({
     ...createInitialLiveSnapshot(),
     sessionId,
@@ -903,6 +1153,10 @@ export async function startLiveSession(opts: {
     outline: initialOutline,
     targetFields: initialTargetFields,
     speakerAnalysisMode: opts.prep.speakerAnalysisMode ?? 'hybrid',
+    captureMode: isMultitrack ? 'multitrack' : 'mono',
+    audioFormat,
+    trackMappings: isMultitrack ? enabledTrackMappings : undefined,
+    editConfig,
   });
 
   const platformCfg = getCachedAiPlatformConfig();
@@ -923,6 +1177,7 @@ export async function startLiveSession(opts: {
     type: 'start',
     sessionId,
     asrEngine: opts.prep.asrEngine,
+    audioFormat,
     enableStreamCorrection: opts.prep.enableStreamCorrection ?? true,
     speakerAnalysisMode: opts.prep.speakerAnalysisMode ?? 'hybrid',
     scenario: opts.prep.scenario,
@@ -940,6 +1195,8 @@ export async function startLiveSession(opts: {
     },
     speakers: opts.speakers,
     firstSpeakerId: opts.prep.firstSpeakerId,
+    trackMappings: isMultitrack ? enabledTrackMappings : undefined,
+    nativeTrackRecording: useNativeMultitrack,
     asrConfig,
     llmConfig,
     correctionLlmConfig,
@@ -949,11 +1206,20 @@ export async function startLiveSession(opts: {
   let captureReady = false;
   let aborted = false;
   const pendingChunks: Int16Array[] = [];
+  const pendingMultitrackFrames: MultitrackAudioFrame[] = [];
   let resolvedTransport: LiveTransportHandle | null = null;
   let resolvedCapture: LiveAudioCaptureHandle | null = null;
 
   try {
     const transportPromise = startLiveSessionTransport(startPayload, (ev) => {
+      if (ev.type === 'track_status') {
+        emitTrackStatus({
+          dominantChannel: ev.dominantChannel,
+          activeChannels: ev.activeChannels,
+          bleedChannels: ev.bleedChannels,
+        });
+        return;
+      }
       let next = applyLiveEvent(snapshot, ev);
       let deferredAssign: {
         utteranceId: string;
@@ -998,6 +1264,10 @@ export async function startLiveSession(opts: {
       }
       emitSnap(next);
 
+      if (ev.type === 'final' || (ev.type === 'utterance_correction' && ev.status === 'done')) {
+        syncEditStateToSidecar();
+      }
+
       if (deferredAssign) {
         activeTransport?.send([
           {
@@ -1010,13 +1280,16 @@ export async function startLiveSession(opts: {
       }
 
       if (ev.type === 'error' && ev.fatal) {
+        clearStopFallbackTimer();
         void cleanupHardwareAndTransport();
       } else if (ev.type === 'stopped') {
+        clearStopFallbackTimer();
         void (async () => {
           await cleanupHardwareAndTransport();
           await autoSaveMinutesIfTauri(snapshot);
         })();
       } else if (ev.type === 'process_exit' && next.phase !== 'recording' && next.phase !== 'paused') {
+        clearStopFallbackTimer();
         void cleanupHardwareAndTransport();
       }
     }).then((tr) => {
@@ -1024,34 +1297,137 @@ export async function startLiveSession(opts: {
       return tr;
     });
 
-    const capturePromise = startLiveAudioCapture({
-      deviceId: opts.deviceId,
-      onLevel: (rms) => emitLevel(rms),
-      onChunk: (pcm) => {
-        if (aborted) return;
-        if (
-          snapshot.phase === 'paused' ||
-          snapshot.phase === 'stopping' ||
-          snapshot.phase === 'stopped' ||
-          snapshot.phase === 'error'
-        ) {
-          return;
-        }
-        if (!activeTransport) {
-          if (pendingChunks.length < 200) {
-            pendingChunks.push(pcm);
-          }
-          return;
-        }
-        const seq = audioSeq++;
-        activeTransport.send([{ type: 'audio', pcm: int16ToBase64(pcm), seq }]);
-      },
-    }).then((cap) => {
-      resolvedCapture = cap;
-      return cap;
-    });
+    const launchCapture = (trackRecordings?: Array<{ channelIndex: number; filePath: string }>) =>
+      startLiveAudioCapture({
+        deviceId: opts.deviceId,
+        multiDeviceIds: isMultitrack ? opts.multiDeviceIds : undefined,
+        captureMode: isMultitrack ? 'multitrack' : 'mono',
+        activeChannels: isMultitrack
+          ? enabledTrackMappings.map((m) => m.channelIndex)
+          : undefined,
+        sessionId: useNativeMultitrack ? sessionId : undefined,
+        audioFormat,
+        trackRecordings,
+        onLevel: (rms) => emitLevel(rms),
+        onChannelLevels: (levels) => emitChannelLevels(levels),
+        onChunk: isMultitrack
+          ? undefined
+          : (pcm) => {
+              if (aborted) return;
+              if (
+                snapshot.phase === 'paused' ||
+                snapshot.phase === 'stopping' ||
+                snapshot.phase === 'stopped' ||
+                snapshot.phase === 'error'
+              ) {
+                return;
+              }
+              if (!activeTransport) {
+                if (pendingChunks.length < 200) {
+                  pendingChunks.push(pcm);
+                }
+                return;
+              }
+              const seq = audioSeq++;
+              activeTransport.send([{ type: 'audio', pcm: int16ToBase64(pcm), seq }]);
+            },
+        onMultitrackFrame: isMultitrack
+          ? (frame) => {
+              if (aborted) return;
+              if (
+                snapshot.phase === 'paused' ||
+                snapshot.phase === 'stopping' ||
+                snapshot.phase === 'stopped' ||
+                snapshot.phase === 'error'
+              ) {
+                return;
+              }
+              if (!activeTransport) {
+                if (pendingMultitrackFrames.length < 200) {
+                  pendingMultitrackFrames.push(frame);
+                }
+                return;
+              }
+              const seq = audioSeq++;
+              activeTransport.send([
+                {
+                  type: 'audio_multitrack',
+                  seq,
+                  channels: frame.channels.map((c) => ({
+                    channelIndex: c.channelIndex,
+                    pcm: int16ToBase64(c.pcm),
+                  })),
+                },
+              ]);
+            }
+          : undefined,
+      }).then((cap) => {
+        resolvedCapture = cap;
+        return cap;
+      });
 
-    const [transport, capture] = await Promise.all([transportPromise, capturePromise]);
+    let transport: LiveTransportHandle;
+    let capture: LiveAudioCaptureHandle;
+    let nativeTrackFiles: LiveTrackFileRecord[] | undefined;
+    let nativeTrackWavPaths: Record<string, string> | undefined;
+
+    if (useNativeMultitrack) {
+      transport = await transportPromise;
+      const outDir = (transport.outputDir || snapshot.outputDir || '').replace(/[\\/]+$/, '');
+      const sep = outDir.includes('\\') ? '\\' : '/';
+      const trackRecordings = outDir
+        ? enabledTrackMappings.map((m, idx) => {
+            const spkName =
+              opts.speakers.find((s) => s.id === m.speakerId)?.name ||
+              m.speakerName ||
+              m.channelLabel;
+            const fname = buildTrackAudioFileName(
+              idx,
+              spkName,
+              m.channelLabel,
+              m.channelIndex,
+              audioFormat
+            );
+            return {
+              channelIndex: m.channelIndex,
+              filePath: `${outDir}${sep}tracks${sep}${fname}`,
+            };
+          })
+        : undefined;
+      capture = await launchCapture(trackRecordings);
+      if (capture.trackFiles && capture.trackFiles.length > 0) {
+        nativeTrackFiles = capture.trackFiles.map((tf) => {
+          const mapping = enabledTrackMappings.find((m) => m.channelIndex === tf.channelIndex);
+          const spk = opts.speakers.find((s) => s.id === mapping?.speakerId);
+          const fname =
+            tf.filePath.split(/[/\\]/).pop() || `track_${tf.channelIndex + 1}.${audioFormat}`;
+          const tfFmt = inferAudioFormatFromPath(tf.filePath, tf.format);
+          return {
+            channelIndex: tf.channelIndex,
+            channelLabel: mapping?.channelLabel || `Ch ${tf.channelIndex + 1}`,
+            speakerId: mapping?.speakerId || spk?.id || `spk_track_${tf.channelIndex + 1}`,
+            speakerName: spk?.name || mapping?.speakerName || mapping?.channelLabel || `发言人 ${tf.channelIndex + 1}`,
+            fileName: fname,
+            filePath: tf.filePath,
+            sampleRate: tf.sampleRate,
+            bitDepth: tf.bitDepth,
+            channels: tf.channels,
+            format: tfFmt,
+            bitrateKbps: tf.bitrateKbps,
+            recorder: 'native' as const,
+            status: 'recording' as const,
+          };
+        });
+        nativeTrackWavPaths = {};
+        for (const tf of nativeTrackFiles) {
+          nativeTrackWavPaths[String(tf.channelIndex)] = tf.filePath;
+        }
+        transport.send([{ type: 'register_track_files', trackFiles: nativeTrackFiles }]);
+      }
+    } else {
+      const capturePromise = launchCapture();
+      [transport, capture] = await Promise.all([transportPromise, capturePromise]);
+    }
 
     const currentPhase = getLivePhase();
     if (currentPhase === 'stopping' || currentPhase === 'stopped') {
@@ -1066,6 +1442,20 @@ export async function startLiveSession(opts: {
     activeCapture = capture;
     captureReady = true;
 
+    if (pendingMultitrackFrames.length > 0) {
+      const cmds = pendingMultitrackFrames
+        .splice(0, pendingMultitrackFrames.length)
+        .map((frame) => ({
+          type: 'audio_multitrack',
+          seq: audioSeq++,
+          channels: frame.channels.map((c) => ({
+            channelIndex: c.channelIndex,
+            pcm: int16ToBase64(c.pcm),
+          })),
+        }));
+      transport.send(cmds);
+    }
+
     if (pendingChunks.length > 0) {
       const cmds = pendingChunks.splice(0, pendingChunks.length).map((pcm) => ({
         type: 'audio',
@@ -1078,12 +1468,18 @@ export async function startLiveSession(opts: {
     emitSnap({
       ...snapshot,
       outputDir: transport.outputDir || snapshot.outputDir,
+      trackFiles:
+        nativeTrackFiles && nativeTrackFiles.length > 0
+          ? nativeTrackFiles
+          : snapshot.trackFiles,
+      trackWavPaths: nativeTrackWavPaths ?? snapshot.trackWavPaths ?? null,
       phase: 'recording',
     });
     startElapsedTimer();
   } catch (err) {
     aborted = true;
     pendingChunks.length = 0;
+    pendingMultitrackFrames.length = 0;
     const capToStop = resolvedCapture as LiveAudioCaptureHandle | null;
     if (capToStop && !activeCapture) {
       await capToStop.stop().catch(() => {});
@@ -1117,27 +1513,59 @@ export function resumeLiveSession(): void {
   emitSnap({ ...snapshot, phase: 'recording' });
 }
 
+export async function forceFinishStopLiveSession(): Promise<void> {
+  clearStopFallbackTimer();
+  if (snapshot.phase === 'stopped' || snapshot.phase === 'idle') {
+    return;
+  }
+  const finalizedTrackFiles = snapshot.trackFiles?.map((tf) => ({
+    ...tf,
+    status: 'saved' as const,
+  }));
+  await cleanupHardwareAndTransport();
+  emitSnap({
+    ...snapshot,
+    phase: 'stopped',
+    partial: null,
+    stoppingMessage: null,
+    audioSavedOnStop: true,
+    trackFiles: finalizedTrackFiles,
+  });
+  await autoSaveMinutesIfTauri(snapshot);
+}
+
 export async function stopLiveSession(): Promise<void> {
   if (snapshot.phase !== 'recording' && snapshot.phase !== 'paused' && snapshot.phase !== 'starting') {
     return;
   }
   clearElapsedTimer();
+  clearStopFallbackTimer();
+  emitLevel(0);
+  emitSnap({
+    ...snapshot,
+    phase: 'stopping',
+    partial: null,
+    stoppingMessage: '正在停止麦克风并封存录音文件…',
+    audioSavedOnStop: false,
+  });
+
+  stopFallbackTimer = setTimeout(() => {
+    void forceFinishStopLiveSession();
+  }, 28_000);
+
   const cap = activeCapture;
   activeCapture = null;
   if (cap) {
-    await cap.stop();
+    await cap.stop().catch(() => {});
   }
-  emitLevel(0);
-  emitSnap({ ...snapshot, phase: 'stopping', partial: null });
   if (activeTransport) {
     try {
       await activeTransport.stop();
     } catch {
-      await cleanupHardwareAndTransport();
-      emitSnap({ ...snapshot, phase: 'stopped' });
+      await forceFinishStopLiveSession();
     }
   } else {
-    emitSnap({ ...snapshot, phase: 'stopped' });
+    await forceFinishStopLiveSession();
   }
 }
 
@@ -1227,7 +1655,7 @@ export function findSpeakerReassignSuggestions(
   for (const u of utterances) {
     if (u.id === sourceUtteranceId) continue;
     if (u.speakerId === targetSpeakerId) continue;
-    if (u.speakerSource === 'manual') continue;
+    if (u.speakerSource === 'manual' || u.speakerSource === 'track') continue;
 
     const uCluster = u.voiceprintCluster || u.speakerLabel || '';
     if (srcCluster && uCluster && srcCluster === uCluster) {
@@ -1366,6 +1794,9 @@ export function renameLiveSpeaker(speakerId: string, newName: string): void {
     speakers: snapshot.speakers.map((s) =>
       s.id === speakerId ? { ...s, name: cleanName } : s
     ),
+    trackMappings: snapshot.trackMappings?.map((m) =>
+      m.speakerId === speakerId ? { ...m, speakerName: cleanName } : m
+    ),
     topicFlow:
       oldName && oldName !== cleanName && snapshot.topicFlow
         ? snapshot.topicFlow.map((tf) => ({
@@ -1378,6 +1809,44 @@ export function renameLiveSpeaker(speakerId: string, newName: string): void {
   if (snapshot.phase === 'stopped') {
     void autoSaveMinutesIfTauri(snapshot);
   }
+}
+
+export function updateLiveTrackMappings(nextMappings: TrackSpeakerMapping[]): void {
+  const enabled = nextMappings.filter((m) => m.enabled);
+  const bySpk = new Map<string, TrackSpeakerMapping>();
+  for (const m of enabled) {
+    if (!bySpk.has(m.speakerId)) bySpk.set(m.speakerId, m);
+  }
+  const existingIds = new Set(snapshot.speakers.map((s) => s.id));
+  const updatedSpeakers = snapshot.speakers.map((s) => {
+    const m = bySpk.get(s.id);
+    if (!m) return s;
+    return {
+      ...s,
+      name: m.speakerName.trim() || s.name,
+      role: m.role,
+      trackChannelIndex: m.channelIndex,
+      trackLabel: m.channelLabel,
+    };
+  });
+  for (const [sid, m] of bySpk.entries()) {
+    if (!existingIds.has(sid)) {
+      updatedSpeakers.push({
+        id: sid,
+        name: m.speakerName.trim() || m.channelLabel,
+        role: m.role,
+        speakerKind: m.role === 'self' ? 'host' : 'guest',
+        trackChannelIndex: m.channelIndex,
+        trackLabel: m.channelLabel,
+      });
+    }
+  }
+  emitSnap({
+    ...snapshot,
+    speakers: updatedSpeakers,
+    trackMappings: nextMappings,
+  });
+  activeTransport?.send([{ type: 'update_track_mappings', trackMappings: enabled }]);
 }
 
 function averageVoiceprintVector(utterances: LiveUtterance[]): number[] | null {
@@ -1438,6 +1907,13 @@ export function findSuspectedDuplicateSpeakers(
     for (let j = i + 1; j < snap.speakers.length; j++) {
       const spA = snap.speakers[i];
       const spB = snap.speakers[j];
+      if (
+        typeof spA.trackChannelIndex === 'number' &&
+        typeof spB.trackChannelIndex === 'number' &&
+        spA.trackChannelIndex !== spB.trackChannelIndex
+      ) {
+        continue;
+      }
       const countA = uttsBySpeaker.get(spA.id)?.length ?? 0;
       const countB = uttsBySpeaker.get(spB.id)?.length ?? 0;
 
@@ -1578,12 +2054,30 @@ export function mergeLiveSpeakers(
     (h) => h.sourceSpeakerId !== sourceSpeakerId && h.targetSpeakerId !== sourceSpeakerId
   );
 
+  const mapProfileSpk = <T extends { speakerId?: string }>(items: T[]): T[] =>
+    items.map((it) => (it.speakerId === sourceSpeakerId ? { ...it, speakerId: targetSpeakerId } : it));
+
+  const nextProfile = {
+    ...snapshot.profile,
+    background: mapProfileSpk(snapshot.profile.background),
+    stories: mapProfileSpk(snapshot.profile.stories),
+    viewpoints: mapProfileSpk(snapshot.profile.viewpoints),
+  };
+
+  const nextTrackMappings = snapshot.trackMappings?.map((m) =>
+    m.speakerId === sourceSpeakerId
+      ? { ...m, speakerId: targetSpeakerId, speakerName: targetSpeaker.name }
+      : m
+  );
+
   emitSnap({
     ...snapshot,
     speakers: snapshot.speakers.filter((s) => s.id !== sourceSpeakerId),
     utterances: nextUtterances,
     turnSummaries: nextTurnSummaries,
     topicFlow: nextTopicFlow,
+    profile: nextProfile,
+    trackMappings: nextTrackMappings,
     partial: nextPartial,
     contentDuplicateHints: nextDupHints,
   });
@@ -1844,7 +2338,7 @@ export async function requestLiveSpeakerContentAnalysis(
       speakers: snapshot.speakers,
       utterances: snapshot.utterances,
       mode: analysisMode,
-      allowNewSpeakers: snapshot.scenario === 'chat',
+      allowNewSpeakers: snapshot.scenario === 'chat' && snapshot.captureMode !== 'multitrack',
       projectState,
     });
     if (!res || res.ok === false) {
@@ -1889,4 +2383,303 @@ export async function requestLiveSpeakerContentAnalysis(
 export async function resetLiveSession(): Promise<void> {
   await cleanupHardwareAndTransport();
   emitSnap(createInitialLiveSnapshot());
+}
+
+function syncEditStateToSidecar(): void {
+  activeTransport?.send([
+    {
+      type: 'sync_edit_state',
+      editSuggestions: snapshot.editSuggestions ?? [],
+      goldenQuotes: snapshot.goldenQuotes ?? [],
+    },
+  ]);
+}
+
+function persistEditStateChange(nextSnap: LiveSessionSnapshot): void {
+  emitSnap(nextSnap);
+  syncEditStateToSidecar();
+  if (nextSnap.phase === 'stopped') {
+    void autoSaveMinutesIfTauri(nextSnap);
+  }
+}
+
+export function setLiveEditSuggestionStatus(
+  suggestionId: string,
+  status: LiveEditSuggestionStatus
+): void {
+  const nextSuggestions = (snapshot.editSuggestions ?? []).map((s) =>
+    s.id === suggestionId ? { ...s, status } : s
+  );
+  persistEditStateChange({ ...snapshot, editSuggestions: nextSuggestions });
+}
+
+export function batchSetLiveFillerSuggestionsStatus(
+  status: LiveEditSuggestionStatus,
+  wordFilter?: string
+): void {
+  const cleanWord = wordFilter?.trim();
+  const nextSuggestions = (snapshot.editSuggestions ?? []).map((s) => {
+    if (s.kind !== 'filler' && s.kind !== 'stutter') return s;
+    if (cleanWord && s.fillerWord !== cleanWord) return s;
+    return { ...s, status };
+  });
+  persistEditStateChange({ ...snapshot, editSuggestions: nextSuggestions });
+}
+
+export function adjustLiveRetakeScope(suggestionId: string, delta: 1 | -1): void {
+  const nextSuggestions = expandRetakeSuggestionScope(snapshot, suggestionId, delta);
+  persistEditStateChange({ ...snapshot, editSuggestions: nextSuggestions });
+}
+
+export function addManualCutSuggestion(utteranceId: string): LiveEditSuggestion | null {
+  const utt = snapshot.utterances.find((u) => u.id === utteranceId);
+  if (!utt) return null;
+  const spkName = snapshot.speakers.find((s) => s.id === utt.speakerId)?.name ?? '发言人';
+  const sug: LiveEditSuggestion = {
+    id: `mcut_${utteranceId}_${Date.now()}`,
+    kind: 'manual_cut',
+    status: 'accepted',
+    speakerId: utt.speakerId,
+    speakerName: spkName,
+    trackChannelIndex: utt.trackChannelIndex,
+    utteranceId: utt.id,
+    affectedUtteranceIds: [utt.id],
+    spans: [
+      {
+        utteranceId: utt.id,
+        charStart: 0,
+        charEnd: utt.text.length,
+        text: utt.text,
+        startMs: utt.startMs,
+        endMs: utt.endMs,
+        role: 'manual',
+      },
+    ],
+    startMs: utt.startMs,
+    endMs: utt.endMs,
+    savedMs: Math.max(150, utt.endMs - utt.startMs),
+    title: '手动标记待剪片段',
+    reason: '录制过程手动标记剪除',
+    cutPreview: utt.text.length > 50 ? `${utt.text.slice(0, 48)}…` : utt.text,
+    createdAt: Date.now(),
+  };
+  persistEditStateChange({
+    ...snapshot,
+    editSuggestions: [...(snapshot.editSuggestions ?? []), sug],
+  });
+  return sug;
+}
+
+export function updateLiveEditConfig(patch: Partial<LiveEditConfig>): void {
+  const current = snapshot.editConfig ?? { ...DEFAULT_LIVE_EDIT_CONFIG };
+  const nextConfig: LiveEditConfig = {
+    ...current,
+    ...patch,
+  };
+  const nextSnap = {
+    ...snapshot,
+    editConfig: nextConfig,
+  };
+  const nextSuggestions = rescanAllLiveEditSuggestions(nextSnap);
+  persistEditStateChange({ ...nextSnap, editSuggestions: nextSuggestions });
+}
+
+export function rescanLiveEditSuggestions(): void {
+  const nextSuggestions = rescanAllLiveEditSuggestions(snapshot);
+  persistEditStateChange({ ...snapshot, editSuggestions: nextSuggestions });
+}
+
+export function markLiveGoldenQuote(opts?: {
+  utteranceId?: string;
+  note?: string;
+  tag?: LiveGoldenQuote['tag'];
+}): { action: 'added' | 'removed' | 'pending'; quote?: LiveGoldenQuote } {
+  const quotes = snapshot.goldenQuotes ?? [];
+  const targetUtt = opts?.utteranceId
+    ? snapshot.utterances.find((u) => u.id === opts.utteranceId)
+    : undefined;
+
+  if (targetUtt) {
+    const existing = quotes.find(
+      (q) => !q.pendingBind && q.utteranceIds.includes(targetUtt.id)
+    );
+    if (existing) {
+      persistEditStateChange({
+        ...snapshot,
+        goldenQuotes: quotes.filter((q) => q.id !== existing.id),
+      });
+      return { action: 'removed', quote: existing };
+    }
+    const spkName =
+      snapshot.speakers.find((s) => s.id === targetUtt.speakerId)?.name ?? '发言人';
+    const quote: LiveGoldenQuote = {
+      id: `gq_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      utteranceIds: [targetUtt.id],
+      speakerId: targetUtt.speakerId,
+      speakerName: spkName,
+      trackChannelIndex: targetUtt.trackChannelIndex,
+      text: targetUtt.text,
+      startMs: targetUtt.startMs,
+      endMs: targetUtt.endMs,
+      note: opts?.note,
+      tag: opts?.tag ?? 'golden',
+      pendingBind: false,
+      markedAtMs: targetUtt.startMs,
+      createdAt: Date.now(),
+    };
+    persistEditStateChange({
+      ...snapshot,
+      goldenQuotes: [...quotes, quote],
+    });
+    return { action: 'added', quote };
+  }
+
+  // 无指定 utteranceId 时（例如点击顶部「⭐ 标金句」或按快捷键）：
+  // 1. 如果当前有 partial 正在听写且已有文本，先建立 pendingBind 锚点，定稿时自动回绑
+  if (snapshot.partial && snapshot.partial.text.trim().length > 0) {
+    const spkId = snapshot.partial.speakerId || snapshot.speakers[0]?.id || 'spk_self';
+    const spkName = snapshot.speakers.find((s) => s.id === spkId)?.name ?? '发言人';
+    const quote: LiveGoldenQuote = {
+      id: `gq_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      utteranceIds: [],
+      speakerId: spkId,
+      speakerName: spkName,
+      text: snapshot.partial.text.trim(),
+      startMs: snapshot.partial.startMs,
+      endMs: Math.max(snapshot.partial.startMs + 500, snapshot.partial.endMs),
+      note: opts?.note,
+      tag: opts?.tag ?? 'golden',
+      pendingBind: true,
+      markedAtMs: snapshot.partial.startMs || snapshot.elapsedMs,
+      createdAt: Date.now(),
+    };
+    persistEditStateChange({
+      ...snapshot,
+      goldenQuotes: [...quotes, quote],
+    });
+    return { action: 'pending', quote };
+  }
+
+  // 2. 否则绑定最近一条未标过的非重说定稿句
+  const activeRetakeIds = new Set<string>();
+  for (const s of snapshot.editSuggestions ?? []) {
+    if (s.kind === 'retake' && s.status !== 'dismissed') {
+      for (const id of s.affectedUtteranceIds) activeRetakeIds.add(id);
+    }
+  }
+  const lastGood = [...snapshot.utterances]
+    .reverse()
+    .find((u) => !activeRetakeIds.has(u.id)) ?? snapshot.utterances[snapshot.utterances.length - 1];
+
+  if (lastGood) {
+    const already = quotes.find((q) => !q.pendingBind && q.utteranceIds.includes(lastGood.id));
+    if (already) {
+      return { action: 'added', quote: already };
+    }
+    const spkName =
+      snapshot.speakers.find((s) => s.id === lastGood.speakerId)?.name ?? '发言人';
+    const quote: LiveGoldenQuote = {
+      id: `gq_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      utteranceIds: [lastGood.id],
+      speakerId: lastGood.speakerId,
+      speakerName: spkName,
+      trackChannelIndex: lastGood.trackChannelIndex,
+      text: lastGood.text,
+      startMs: lastGood.startMs,
+      endMs: lastGood.endMs,
+      note: opts?.note,
+      tag: opts?.tag ?? 'golden',
+      pendingBind: false,
+      markedAtMs: lastGood.startMs,
+      createdAt: Date.now(),
+    };
+    persistEditStateChange({
+      ...snapshot,
+      goldenQuotes: [...quotes, quote],
+    });
+    return { action: 'added', quote };
+  }
+
+  // 3. 连一句都还没有时，先创建时间戳打点锚点
+  const spk0 = snapshot.speakers[0];
+  const quote: LiveGoldenQuote = {
+    id: `gq_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+    utteranceIds: [],
+    speakerId: spk0?.id ?? 'spk_self',
+    speakerName: spk0?.name ?? '发言人',
+    text: '（正在等待下一句定稿绑定…）',
+    startMs: snapshot.elapsedMs,
+    endMs: snapshot.elapsedMs + 1000,
+    note: opts?.note,
+    tag: opts?.tag ?? 'golden',
+    pendingBind: true,
+    markedAtMs: snapshot.elapsedMs,
+    createdAt: Date.now(),
+  };
+  persistEditStateChange({
+    ...snapshot,
+    goldenQuotes: [...quotes, quote],
+  });
+  return { action: 'pending', quote };
+}
+
+export function updateLiveGoldenQuote(
+  quoteId: string,
+  patch: Partial<Pick<LiveGoldenQuote, 'note' | 'tag' | 'text'>>
+): void {
+  const nextQuotes = (snapshot.goldenQuotes ?? []).map((q) =>
+    q.id === quoteId ? { ...q, ...patch } : q
+  );
+  persistEditStateChange({ ...snapshot, goldenQuotes: nextQuotes });
+}
+
+export function expandLiveGoldenQuote(
+  quoteId: string,
+  direction: 'prev' | 'next'
+): boolean {
+  const quotes = snapshot.goldenQuotes ?? [];
+  const target = quotes.find((q) => q.id === quoteId);
+  if (!target || target.utteranceIds.length === 0) return false;
+
+  const utts = snapshot.utterances;
+  const anchorId =
+    direction === 'prev'
+      ? target.utteranceIds[0]
+      : target.utteranceIds[target.utteranceIds.length - 1];
+  const idx = utts.findIndex((u) => u.id === anchorId);
+  if (idx === -1) return false;
+
+  const nextIdx = direction === 'prev' ? idx - 1 : idx + 1;
+  if (nextIdx < 0 || nextIdx >= utts.length) return false;
+  const adj = utts[nextIdx];
+  if (target.utteranceIds.includes(adj.id)) return false;
+
+  const nextIds =
+    direction === 'prev' ? [adj.id, ...target.utteranceIds] : [...target.utteranceIds, adj.id];
+  const uttMap = new Map(utts.map((u) => [u.id, u]));
+  const joinedUtts = nextIds.map((id) => uttMap.get(id)).filter((u): u is LiveUtterance => Boolean(u));
+  if (joinedUtts.length === 0) return false;
+
+  const nextText = joinedUtts.map((u) => u.text).join('');
+  const nextStartMs = Math.min(...joinedUtts.map((u) => u.startMs));
+  const nextEndMs = Math.max(...joinedUtts.map((u) => u.endMs));
+
+  const nextQuotes = quotes.map((q) =>
+    q.id === quoteId
+      ? {
+          ...q,
+          utteranceIds: nextIds,
+          text: nextText,
+          startMs: nextStartMs,
+          endMs: nextEndMs,
+        }
+      : q
+  );
+  persistEditStateChange({ ...snapshot, goldenQuotes: nextQuotes });
+  return true;
+}
+
+export function removeLiveGoldenQuote(quoteId: string): void {
+  const nextQuotes = (snapshot.goldenQuotes ?? []).filter((q) => q.id !== quoteId);
+  persistEditStateChange({ ...snapshot, goldenQuotes: nextQuotes });
 }

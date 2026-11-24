@@ -1,5 +1,6 @@
 export type LiveScenario = 'chat' | 'dialogue' | 'listen' | 'interview' | 'sales';
 export type LiveAsrEngineMode = 'auto' | 'volcengine' | 'local';
+export type LiveAudioFormat = 'm4a' | 'mp3' | 'wav';
 export type LiveSpeakerRole = 'self' | 'counterpart';
 export type LiveSpeakerKind =
   | 'host'
@@ -14,6 +15,7 @@ export type LiveSpeakerSource =
   | 'voiceprint'
   | 'content'
   | 'hybrid'
+  | 'track'
   | 'manual'
   | 'fallback';
 export type LiveUtteranceUploadState = 'none' | 'pending' | 'uploading' | 'uploaded';
@@ -23,6 +25,9 @@ export interface LiveSpeaker {
   name: string;
   role: LiveSpeakerRole;
   speakerKind?: LiveSpeakerKind;
+  /** 硬件多轨模式下绑定的通道索引与标签 */
+  trackChannelIndex?: number;
+  trackLabel?: string;
   /** 内容分析推断的建议姓名（如从自我介绍或他人称呼中提取） */
   inferredName?: string;
   /** 内容分析推断的身份/角色/立场视角 */
@@ -62,10 +67,99 @@ export interface LiveSessionPrep {
   hasHost?: boolean;
   captureAudience?: boolean;
   asrEngine: LiveAsrEngineMode;
+  audioFormat?: LiveAudioFormat;
   enableStreamCorrection?: boolean;
+  enableRealtimeEditSuggestions?: boolean;
+  enableRetakeAutoCut?: boolean;
+  retakeKeywords?: string[];
   speakerAnalysisMode?: LiveSpeakerAnalysisMode;
   outline: Array<{ id: string; text: string }>;
   targetFields?: Array<{ id: string; label: string }>;
+}
+
+export interface LiveUtteranceWord {
+  text: string;
+  startMs: number;
+  endMs: number;
+  type?: 'word' | 'laughter';
+}
+
+export interface LiveTrackFileRecord {
+  channelIndex: number;
+  channelLabel: string;
+  speakerId: string;
+  speakerName: string;
+  fileName: string;
+  filePath: string;
+  sampleRate: number;
+  bitDepth: number;
+  channels: number;
+  format?: LiveAudioFormat;
+  bitrateKbps?: number;
+  recorder: 'native' | 'sidecar';
+  status: 'recording' | 'saved';
+}
+
+export type LiveEditSuggestionKind = 'filler' | 'retake' | 'stutter' | 'manual_cut';
+export type LiveEditSuggestionStatus = 'suggested' | 'auto_applied' | 'accepted' | 'dismissed';
+
+export interface LiveEditTextSpan {
+  utteranceId: string;
+  charStart: number;
+  charEnd: number;
+  text: string;
+  startMs: number;
+  endMs: number;
+  role: 'misspoken' | 'trigger' | 'filler' | 'stutter' | 'manual';
+}
+
+export interface LiveEditSuggestion {
+  id: string;
+  kind: LiveEditSuggestionKind;
+  status: LiveEditSuggestionStatus;
+  speakerId: string;
+  speakerName?: string;
+  trackChannelIndex?: number;
+  /** 建议主句（触发句或口语词所在句） */
+  utteranceId: string;
+  /** 本条建议涉及的所有语句（按时间顺序） */
+  affectedUtteranceIds: string[];
+  spans: LiveEditTextSpan[];
+  startMs: number;
+  endMs: number;
+  savedMs: number;
+  title: string;
+  reason: string;
+  triggerWord?: string;
+  fillerWord?: string;
+  fillerCategory?: string;
+  cutPreview: string;
+  replacementUtteranceId?: string;
+  replacementPreview?: string;
+  createdAt: number;
+}
+
+export interface LiveGoldenQuote {
+  id: string;
+  utteranceIds: string[];
+  speakerId: string;
+  speakerName: string;
+  trackChannelIndex?: number;
+  text: string;
+  startMs: number;
+  endMs: number;
+  note?: string;
+  tag?: 'golden' | 'opening' | 'insight' | 'story' | 'funny';
+  pendingBind?: boolean;
+  markedAtMs: number;
+  createdAt: number;
+}
+
+export interface LiveEditConfig {
+  enableFillerSuggestions: boolean;
+  enableRetakeAutoCut: boolean;
+  retakeKeywords: string[];
+  customHabitWords?: string[];
 }
 
 export interface LiveUtterance {
@@ -79,6 +173,8 @@ export interface LiveUtterance {
   speakerId: string;
   speakerLabel?: string;
   speakerSource: LiveSpeakerSource;
+  /** 词级时间戳（用于精确字符到毫秒映射与一键导入剪辑台） */
+  words?: LiveUtteranceWord[];
   /** 该段语音保留的声纹簇标识（如 v0 / v1 / c1），手动修改发言人后仍保留 */
   voiceprintCluster?: string;
   /** 声纹匹配置信度 (0 ~ 1) */
@@ -89,6 +185,9 @@ export interface LiveUtterance {
   contentConfidence?: number;
   /** 内容分析或融合判定的简短原因说明 */
   speakerReason?: string;
+  /** 硬件多轨模式下的物理通道索引与主导占比 */
+  trackChannelIndex?: number;
+  trackDominanceRatio?: number;
 }
 
 export interface LiveSpeakerSuggestionCandidate {
@@ -107,18 +206,23 @@ export interface LivePartial {
 export interface LiveProfileBackgroundItem {
   text: string;
   evidenceMs: number;
+  speakerId?: string;
 }
 
 export interface LiveProfileStoryItem {
   title: string;
   gist: string;
   evidenceMs: number;
+  speakerId?: string;
 }
 
 export interface LiveProfileViewpointItem {
+  /** 可选：AI 提炼的卡片核心短标题（8~18字） */
+  title?: string;
   claim: string;
   support: string;
   evidenceMs: number;
+  speakerId?: string;
 }
 
 export interface LiveSalesObjection {
@@ -220,7 +324,12 @@ export interface LiveSessionSnapshot {
   prep: LiveSessionPrep | null;
   speakers: LiveSpeaker[];
   outputDir: string | null;
+  audioFormat?: LiveAudioFormat;
   wavPath: string | null;
+  trackWavPaths?: Record<string, string> | null;
+  trackFiles?: LiveTrackFileRecord[];
+  stoppingMessage?: string | null;
+  audioSavedOnStop?: boolean;
   sessionJsonPath: string | null;
   minutesPath: string | null;
   reportPath?: string | null;
@@ -232,6 +341,9 @@ export interface LiveSessionSnapshot {
   llmMessage: string | null;
   elapsedMs: number;
   utterances: LiveUtterance[];
+  editConfig?: LiveEditConfig;
+  editSuggestions?: LiveEditSuggestion[];
+  goldenQuotes?: LiveGoldenQuote[];
   partial: LivePartial | null;
   profile: LiveProfile;
   questions: LiveQuestion[];
@@ -250,6 +362,15 @@ export interface LiveSessionSnapshot {
   contentDuplicateHints?: LiveContentDuplicateHint[];
   speakerAnalysisStatus?: 'idle' | 'analyzing' | 'done' | 'error';
   speakerAnalysisSummary?: string | null;
+  captureMode?: 'mono' | 'multitrack';
+  trackMappings?: Array<{
+    channelIndex: number;
+    channelLabel: string;
+    enabled: boolean;
+    speakerId: string;
+    speakerName: string;
+    role: LiveSpeakerRole;
+  }>;
 }
 
 export interface SuspectedDuplicateSpeakerPair {
@@ -280,8 +401,20 @@ export type LiveSidecarEvent =
   | {
       type: 'ready';
       asrEngine: string;
+      audioFormat?: LiveAudioFormat;
       wavPath: string;
       outputDir: string;
+      trackWavPaths?: Record<string, string> | null;
+      trackFiles?: LiveTrackFileRecord[];
+    }
+  | {
+      type: 'stopping_progress';
+      stage: 'audio' | 'asr' | 'summary';
+      message?: string;
+      audioFormat?: LiveAudioFormat;
+      wavPath?: string;
+      trackWavPaths?: Record<string, string> | null;
+      trackFiles?: LiveTrackFileRecord[];
     }
   | {
       type: 'engine';
@@ -388,9 +521,18 @@ export type LiveSidecarEvent =
     }
   | {
       type: 'stopped';
+      audioFormat?: LiveAudioFormat;
       wavPath: string;
+      trackWavPaths?: Record<string, string> | null;
+      trackFiles?: LiveTrackFileRecord[];
       sessionJsonPath: string;
       durationMs: number;
+    }
+  | {
+      type: 'track_status';
+      dominantChannel: number | null;
+      activeChannels: number[];
+      bleedChannels: number[];
     }
   | {
       type: 'process_exit';

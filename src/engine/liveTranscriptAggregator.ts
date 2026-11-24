@@ -43,6 +43,7 @@ const DEFAULT_SOFT_SPLIT_GAP_MS = 4_000;
 export function isSpeakerConfirmedUtterance(u: LiveUtterance): boolean {
   if (
     u.speakerSource === 'manual' ||
+    u.speakerSource === 'track' ||
     u.speakerSource === 'cloud' ||
     u.speakerSource === 'hybrid'
   ) {
@@ -60,6 +61,7 @@ export function isSpeakerConfirmedUtterance(u: LiveUtterance): boolean {
 function isUtteranceUncertain(u: LiveUtterance): boolean {
   if (
     u.speakerSource === 'manual' ||
+    u.speakerSource === 'track' ||
     u.speakerSource === 'cloud' ||
     u.speakerSource === 'hybrid'
   ) {
@@ -76,7 +78,8 @@ function isUtteranceUncertain(u: LiveUtterance): boolean {
 }
 
 const SOURCE_PRIORITY: Record<LiveSpeakerSource, number> = {
-  manual: 6,
+  manual: 7,
+  track: 6,
   hybrid: 5,
   cloud: 4,
   content: 3,

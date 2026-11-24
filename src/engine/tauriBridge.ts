@@ -572,6 +572,7 @@ export async function analyzeLiveSpeakersByContent(params: {
       startMs: u.startMs,
       endMs: u.endMs,
       speakerId: u.speakerId,
+      speakerLabel: u.speakerLabel,
       speakerSource: u.speakerSource,
       voiceprintCluster: u.voiceprintCluster,
       voiceprintConfidence: u.voiceprintConfidence,

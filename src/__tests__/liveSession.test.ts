@@ -957,4 +957,140 @@ describe('liveSession report persistence, reopen & speaker merge', () => {
     expect(suggestions[0].utteranceId).toBe('u2');
     expect(suggestions[0].reason).toContain('内容');
   });
+
+  it('protects hardware track utterances from speaker_analysis, sorts out-of-order finals, and skips distinct physical mics in duplicate detection', async () => {
+    await resetLiveSession();
+    let snap: ReturnType<typeof createInitialLiveSnapshot> = {
+      ...createInitialLiveSnapshot(),
+      speakers: [
+        { id: 'spk_self', name: '我', role: 'self' as const, trackChannelIndex: 0, trackLabel: 'Mic 1' },
+        { id: 'spk_other', name: '嘉宾', role: 'counterpart' as const, trackChannelIndex: 1, trackLabel: 'Mic 2' },
+      ],
+      captureMode: 'multitrack' as const,
+    };
+
+    // Out-of-order parallel track finals should be sorted by startMs
+    snap = applyLiveEvent(snap, {
+      type: 'final',
+      utterance: {
+        id: 'u_2',
+        text: '后发先至的发言',
+        startMs: 3000,
+        endMs: 5000,
+        speakerId: 'spk_other',
+        speakerSource: 'track',
+      },
+    });
+    snap = applyLiveEvent(snap, {
+      type: 'final',
+      utterance: {
+        id: 'u_1',
+        text: '先说但后定稿的发言',
+        startMs: 1000,
+        endMs: 2500,
+        speakerId: 'spk_self',
+        speakerSource: 'track',
+      },
+    });
+    expect(snap.utterances.map((u) => u.id)).toEqual(['u_1', 'u_2']);
+
+    // speaker_analysis must never overwrite track utterances
+    snap = applyLiveEvent(snap, {
+      type: 'speaker_analysis',
+      mode: 'manual',
+      engine: 'cloud_llm',
+      reassignments: [
+        {
+          utteranceId: 'u_1',
+          speakerId: 'spk_other',
+          speakerSource: 'content',
+          contentConfidence: 0.99,
+          reason: '测试误改',
+        },
+      ],
+      speakerProfiles: [],
+      duplicateHints: [],
+    });
+    expect(snap.utterances[0].speakerId).toBe('spk_self');
+    expect(snap.utterances[0].speakerSource).toBe('track');
+
+    // Distinct physical mics should not be flagged as duplicate speakers even if names match
+    const dupCheckSnap = {
+      ...snap,
+      speakers: [
+        { id: 'spk_self', name: '同名', role: 'counterpart' as const, trackChannelIndex: 0 },
+        { id: 'spk_other', name: '同名', role: 'counterpart' as const, trackChannelIndex: 1 },
+      ],
+    };
+    expect(findSuspectedDuplicateSpeakers(dupCheckSnap)).toEqual([]);
+
+    // Reassign suggestions must skip track utterances
+    expect(
+      findSpeakerReassignSuggestions(snap.utterances, 'u_1', 'spk_other', snap.speakers)
+    ).toEqual([]);
+  });
+
+  it('tracks stopping_progress audioSavedOnStop and restores legacy/compressed audioFormat correctly', () => {
+    let snap = createInitialLiveSnapshot();
+    snap = applyLiveEvent(snap, {
+      type: 'ready',
+      asrEngine: 'local_sensevoice',
+      audioFormat: 'm4a',
+      wavPath: '/tmp/live/recording.m4a',
+      outputDir: '/tmp/live',
+    });
+    expect(snap.audioFormat).toBe('m4a');
+
+    snap = { ...snap, phase: 'stopping', audioSavedOnStop: false };
+    snap = applyLiveEvent(snap, {
+      type: 'stopping_progress',
+      stage: 'asr',
+      message: '录音已保存，正在收尾语音转写…',
+      audioFormat: 'm4a',
+      wavPath: '/tmp/live/recording.m4a',
+    });
+    expect(snap.audioSavedOnStop).toBe(true);
+    expect(snap.stoppingMessage).toContain('录音已保存');
+
+    snap = applyLiveEvent(snap, {
+      type: 'stopped',
+      audioFormat: 'm4a',
+      wavPath: '/tmp/live/recording.m4a',
+      sessionJsonPath: '/tmp/live/session.json',
+      durationMs: 12000,
+    });
+    expect(snap.phase).toBe('stopped');
+    expect(snap.stoppingMessage).toBeNull();
+
+    // Legacy analysis-report.json without audioFormat should infer 'wav' from .wav path
+    const legacyDoc = {
+      version: 1,
+      savedAt: Date.now(),
+      snapshot: {
+        ...snap,
+        audioFormat: undefined,
+        wavPath: '/tmp/legacy/recording.wav',
+      },
+    };
+    const restoredLegacy = parseAndRestoreLiveSession(
+      JSON.stringify(legacyDoc),
+      '/tmp/legacy/analysis-report.json'
+    );
+    expect(restoredLegacy.audioFormat).toBe('wav');
+
+    const mp3Session = {
+      sessionId: 'sess_mp3',
+      scenario: 'chat',
+      title: 'MP3 测试',
+      durationMs: 5000,
+      wavPath: '/tmp/mp3/recording.mp3',
+      speakers: [],
+      utterances: [],
+    };
+    const restoredMp3 = parseAndRestoreLiveSession(
+      JSON.stringify(mp3Session),
+      '/tmp/mp3/session.json'
+    );
+    expect(restoredMp3.audioFormat).toBe('mp3');
+  });
 });

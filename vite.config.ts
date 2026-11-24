@@ -1790,7 +1790,7 @@ function podcraftLocalSidecarPlugin(): Plugin {
               // ignore
             }
           }
-        }, 60_000);
+        }, 35_000);
       }
       res.statusCode = 200;
       res.end('ok');

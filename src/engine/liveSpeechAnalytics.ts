@@ -4,6 +4,7 @@ import {
   LiveQuestion,
   LiveSessionSnapshot,
   LiveSpeaker,
+  LiveTurnSummary,
   LiveUtterance,
 } from '../types/liveSession';
 
@@ -115,6 +116,7 @@ export interface LogicMapBranch {
   relation: LogicRelationType;
   relationLabel: string;
   title: string;
+  summary?: string;
   detail?: string;
   speakerId?: string;
   evidenceMs: number;
@@ -144,6 +146,12 @@ export interface LogicGraphNode {
   relation: LogicRelationType;
   relationLabel: string;
   title: string;
+  /** 提炼后的卡片核心短标题（8~20字） */
+  headline?: string;
+  /** 去口语冗余后的完整精炼摘要 */
+  summary?: string;
+  /** 原始发言摘录（供按需展开对比） */
+  rawQuote?: string;
   detail?: string;
   speakerId?: string;
   speakerName?: string;
@@ -341,6 +349,216 @@ function clipText(text: string, maxLen = 44): string {
   const clean = text.trim().replace(/\s+/g, ' ');
   if (clean.length <= maxLen) return clean;
   return `${clean.slice(0, maxLen - 1)}…`;
+}
+
+export interface CardTextSummary {
+  headline: string;
+  summary: string;
+}
+
+const SPOKEN_PHRASE_RE =
+  /(?:怎么说呢|怎么讲呢|就是说|其实吧|那其实|然后呢|说实话|老实说|对不对|是不是|知道吧|对吧|是吧|懂吧|某种程度上)/g;
+const PURE_FILLER_PARTICLE_RE =
+  /(?:^|[，,。？！；：、\s])[嗯呃额唔诶啊哦]+(?=[，,。？！；：、\s]|$)/g;
+const CONTEXT_CRUTCH_RE =
+  /(?:^|[，,。？！；：、\s])(然后|就是|那个|其实)(?=[，,。？！；：\s]|我|你|他|她|它|这|那|如果|因为|所以|但是|不过|我们|大家)/g;
+const WEAK_CLAUSE_LEAD_RE =
+  /^(?:我觉得|我认为|我们觉得|我个人觉得|说白了|坦白讲|简单来说|也就是说|换句话说|实际上|其实|那|然后|就是|并且|而且|另外|此外)[，,、\s]*/;
+const TRAILING_DANGLING_CHAR_RE = /[的了和与在是、，,；;：:]+$/;
+
+/**
+ * 在不拦腰截断英文/数字 token（如 900ms、INT8）的前提下收束文本长度。
+ */
+function smartClipAtBoundary(text: string, maxLen: number, addEllipsis = true): string {
+  const clean = text.trim().replace(/\s+/g, ' ');
+  if (clean.length <= maxLen) return clean;
+  const budget = addEllipsis ? Math.max(4, maxLen - 1) : maxLen;
+  let cut = budget;
+  // 若截断点正好落在 ASCII 字母数字内部，回退到该 token 起始前
+  if (
+    cut > 2 &&
+    cut < clean.length &&
+    /[A-Za-z0-9._%-]/.test(clean[cut - 1]) &&
+    /[A-Za-z0-9._%-]/.test(clean[cut])
+  ) {
+    let back = cut - 1;
+    while (back > 2 && /[A-Za-z0-9._%-]/.test(clean[back - 1])) {
+      back -= 1;
+    }
+    if (back >= Math.floor(budget * 0.45)) {
+      cut = back;
+    }
+  }
+  const slice = clean.slice(0, cut).replace(TRAILING_DANGLING_CHAR_RE, '').trim();
+  const finalBase = slice || clean.slice(0, budget).trim();
+  return addEllipsis ? `${finalBase}…` : finalBase;
+}
+
+/**
+ * 去除口语语气词、起手口癖与冗余标点，并在自然边界收束成精炼可读句子。
+ */
+export function cleanSpokenText(text: string, maxLen = 72): string {
+  const rawCompact = (text || '').trim().replace(/\s+/g, ' ');
+  if (!rawCompact) return '';
+
+  let cleaned = rawCompact
+    .replace(SPOKEN_PHRASE_RE, '')
+    .replace(PURE_FILLER_PARTICLE_RE, ' ')
+    .replace(CONTEXT_CRUTCH_RE, ' ')
+    .replace(/\s*([，,。？！；：、])\s*/g, '$1')
+    .replace(/([，,；;、]){2,}/g, '$1')
+    .replace(/^[，,、；;：:\s]+/, '')
+    .replace(/[，,、；;：:\s]+$/, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  if (!cleaned) {
+    cleaned = rawCompact;
+  }
+  return smartClipAtBoundary(cleaned, maxLen, true);
+}
+
+function finalizeHeadlineCandidate(candidate: string, maxHeadlineLen: number): string {
+  let c = candidate
+    .replace(WEAK_CLAUSE_LEAD_RE, '')
+    .replace(/^[，,、；;：:\s]+/, '')
+    .replace(/[。！!？?，,、；;：:\s]+$/, '')
+    .trim();
+  if (!c) return '';
+  if (c.length <= maxHeadlineLen) return c;
+  return smartClipAtBoundary(c, maxHeadlineLen, true);
+}
+
+function scoreClauseForHeadline(clause: string): number {
+  const c = clause.replace(WEAK_CLAUSE_LEAD_RE, '').trim();
+  if (c.length < 4) return -10;
+  let score = Math.min(18, c.length);
+  const facts = c.match(FACT_MARKER_RE);
+  if (facts) score += facts.length * 8;
+  const latin = c.match(/[A-Za-z0-9_]{2,}/g);
+  if (latin) score += latin.length * 5;
+  if (/(核心|关键|本质|必须|提升|降低|解决|实现|导致|避免|依赖|价值)/.test(c)) {
+    score += 6;
+  }
+  if (c.length > 26) score -= Math.min(8, Math.floor((c.length - 26) / 3));
+  return score;
+}
+
+/**
+ * 为逻辑连接导图卡片提炼「核心短标题（headline）」与「去口语冗余的完整摘要（summary）」。
+ */
+export function summarizeLogicCardText(
+  rawText: string,
+  options?: {
+    relation?: LogicRelationType;
+    explicitHeadline?: string;
+    maxHeadlineLen?: number;
+    maxSummaryLen?: number;
+  }
+): CardTextSummary {
+  const maxHeadlineLen = options?.maxHeadlineLen ?? 20;
+  const maxSummaryLen = options?.maxSummaryLen ?? 72;
+  const relation = options?.relation;
+
+  const summary = cleanSpokenText(rawText, maxSummaryLen);
+  if (!summary) {
+    return { headline: '', summary: '' };
+  }
+
+  const explicit = options?.explicitHeadline
+    ? cleanSpokenText(options.explicitHeadline, 24)
+    : '';
+  if (explicit) {
+    return {
+      headline: explicit.replace(/[。！!]+$/, ''),
+      summary,
+    };
+  }
+
+  const summaryNoPeriod = summary.replace(/[。！!]+$/, '').trim();
+  if (summaryNoPeriod.length <= maxHeadlineLen) {
+    return { headline: summaryNoPeriod, summary };
+  }
+
+  // 按逻辑关系提取核心短标题
+  if (relation === 'causal') {
+    const m = summaryNoPeriod.match(
+      /^(?:因为|由于|之所以)?(.+?)[，,、\s]*(?:所以|因此|导致|从而|结果就是)[，,、\s]*(.+)$/
+    );
+    if (m) {
+      const causePart = finalizeHeadlineCandidate(m[1], Math.floor(maxHeadlineLen * 0.45));
+      const effectPart = finalizeHeadlineCandidate(m[2], Math.floor(maxHeadlineLen * 0.55));
+      const arrowJoined = `${causePart.replace(/…$/, '')}→${effectPart}`;
+      if (causePart && effectPart && arrowJoined.length <= maxHeadlineLen + 2) {
+        return { headline: arrowJoined, summary };
+      }
+      if (effectPart) {
+        return { headline: effectPart, summary };
+      }
+    }
+  } else if (relation === 'contrast') {
+    const m = summaryNoPeriod.match(
+      /(?:但是|不过|然而|反而|恰恰相反)[，,、\s]*(.+)$/
+    );
+    if (m && m[1].trim().length >= 4) {
+      const subClauses = m[1].split(/[，,；;。？！]+/).filter((s) => s.trim().length >= 3);
+      const picked = finalizeHeadlineCandidate(subClauses[0] ?? m[1], maxHeadlineLen);
+      if (picked) return { headline: picked, summary };
+    }
+  } else if (relation === 'conclusion') {
+    const m = summaryNoPeriod.match(
+      /(?:总结|核心是|本质上|归根结底|简而言之|总的来说|关键在于)[：:，,、\s]*(.+)$/
+    );
+    if (m && m[1].trim().length >= 4) {
+      const picked = finalizeHeadlineCandidate(m[1], maxHeadlineLen);
+      if (picked) return { headline: picked, summary };
+    }
+  } else if (relation === 'example') {
+    const stripped = summaryNoPeriod
+      .replace(/^(?:比如|例如|举个例子|比如说|像之前|打个比方)[：:，,、\s]*/g, '')
+      .trim();
+    const clauses = stripped.split(/[。？！；，,、]+/).map((s) => s.trim()).filter(Boolean);
+    if (clauses.length > 0) {
+      const best = [...clauses].sort(
+        (a, b) => scoreClauseForHeadline(b) - scoreClauseForHeadline(a)
+      )[0];
+      const picked = finalizeHeadlineCandidate(best, maxHeadlineLen);
+      if (picked) return { headline: picked, summary };
+    }
+  } else if (relation === 'progression') {
+    const stripped = summaryNoPeriod
+      .replace(
+        /^(?:首先|其次|最后|第一|第二|第三|另外|此外|并且|而且|更重要的是)[：:，,、\s]*/g,
+        ''
+      )
+      .trim();
+    const clauses = stripped.split(/[。？！；，,、]+/).map((s) => s.trim()).filter(Boolean);
+    if (clauses.length > 0) {
+      const best = [...clauses].sort(
+        (a, b) => scoreClauseForHeadline(b) - scoreClauseForHeadline(a)
+      )[0];
+      const picked = finalizeHeadlineCandidate(best, maxHeadlineLen);
+      if (picked) return { headline: picked, summary };
+    }
+  }
+
+  // 通用子句打分回退
+  const clauses = summaryNoPeriod
+    .split(/[。？！；，,、]+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (clauses.length > 1) {
+    const best = [...clauses].sort(
+      (a, b) => scoreClauseForHeadline(b) - scoreClauseForHeadline(a)
+    )[0];
+    const picked = finalizeHeadlineCandidate(best, maxHeadlineLen);
+    if (picked) return { headline: picked, summary };
+  }
+
+  return {
+    headline: finalizeHeadlineCandidate(summaryNoPeriod, maxHeadlineLen) || smartClipAtBoundary(summaryNoPeriod, maxHeadlineLen, true),
+    summary,
+  };
 }
 
 /**
@@ -547,6 +765,70 @@ function tokenOverlapScore(a: Set<string>, b: Set<string>): number {
   return overlap;
 }
 
+const LOGIC_RELATION_PRIORITY: Record<
+  'causal' | 'contrast' | 'progression' | 'example' | 'conclusion',
+  number
+> = {
+  conclusion: 0,
+  contrast: 1,
+  causal: 2,
+  example: 3,
+  progression: 4,
+};
+
+function findMatchingTurnSummary(
+  utt: LiveUtterance,
+  uttTok: Set<string>,
+  turnSummaries: LiveTurnSummary[]
+): LiveTurnSummary | null {
+  if (!turnSummaries || turnSummaries.length === 0) return null;
+  let best: LiveTurnSummary | null = null;
+  let bestDist = Number.MAX_SAFE_INTEGER;
+  for (const ts of turnSummaries) {
+    if (!ts.summary || !ts.summary.trim()) continue;
+    const dist = Math.abs(ts.startMs - utt.startMs);
+    const sameSpeaker = ts.speakerId === utt.speakerId && dist <= 15_000;
+    const semanticNear =
+      dist <= 10_000 &&
+      tokenOverlapScore(uttTok, extractSemanticTokens(ts.summary)) >= 1;
+    if ((sameSpeaker || semanticNear) && dist < bestDist) {
+      bestDist = dist;
+      best = ts;
+    }
+  }
+  return best;
+}
+
+export function resolveEvidenceSpeakerId(
+  explicitSpeakerId: string | undefined,
+  evidenceMs: number,
+  utterances: LiveUtterance[]
+): string | undefined {
+  const clean = explicitSpeakerId?.trim();
+  if (clean) return clean;
+  if (utterances.length === 0 || evidenceMs < 0) return undefined;
+  for (const u of utterances) {
+    if (evidenceMs >= u.startMs && evidenceMs <= u.endMs) {
+      return u.speakerId;
+    }
+  }
+  let bestSpk: string | undefined;
+  let bestDist = 5001;
+  for (const u of utterances) {
+    const dist =
+      evidenceMs < u.startMs
+        ? u.startMs - evidenceMs
+        : evidenceMs > u.endMs
+          ? evidenceMs - u.endMs
+          : 0;
+    if (dist < bestDist) {
+      bestDist = dist;
+      bestSpk = u.speakerId;
+    }
+  }
+  return bestSpk;
+}
+
 function buildLogicConnectionMap(
   utterances: LiveUtterance[],
   profile: LiveProfile,
@@ -554,7 +836,9 @@ function buildLogicConnectionMap(
   outline: LiveOutlineItem[],
   rootTopic: string,
   questions: LiveQuestion[] = [],
-  speakerLookup: Map<string, LiveSpeaker> = new Map()
+  speakerLookup: Map<string, LiveSpeaker> = new Map(),
+  turnSummaries: LiveTurnSummary[] = [],
+  allUtterances: LiveUtterance[] = utterances
 ): LogicConnectionMap {
   const connectorCounts = {
     causal: 0,
@@ -572,22 +856,44 @@ function buildLogicConnectionMap(
   }> = [];
 
   for (const u of utterances) {
+    let bestForUtt: {
+      relation: 'causal' | 'contrast' | 'progression' | 'example' | 'conclusion';
+      label: string;
+      keyword: string;
+    } | null = null;
+
     for (const group of LOGIC_CONNECTOR_GROUPS) {
-      let groupMatched = false;
+      let groupMatchedKw: string | null = null;
       for (const kw of group.keywords) {
         if (u.text.includes(kw)) {
           connectorCounts[group.relation] += 1;
-          if (!groupMatched) {
-            groupMatched = true;
-            detectedTurns.push({
-              utt: u,
-              relation: group.relation,
-              label: group.label,
-              keyword: kw,
-            });
+          if (!groupMatchedKw) {
+            groupMatchedKw = kw;
           }
         }
       }
+      if (groupMatchedKw) {
+        if (
+          !bestForUtt ||
+          LOGIC_RELATION_PRIORITY[group.relation] <
+            LOGIC_RELATION_PRIORITY[bestForUtt.relation]
+        ) {
+          bestForUtt = {
+            relation: group.relation,
+            label: group.label,
+            keyword: groupMatchedKw,
+          };
+        }
+      }
+    }
+
+    if (bestForUtt) {
+      detectedTurns.push({
+        utt: u,
+        relation: bestForUtt.relation,
+        label: bestForUtt.label,
+        keyword: bestForUtt.keyword,
+      });
     }
   }
 
@@ -602,13 +908,18 @@ function buildLogicConnectionMap(
 
   // 1. 优先展示 AI 提炼的核心观点 + 论据支点
   profile.viewpoints.slice(0, 5).forEach((vp, idx) => {
+    const vpCard = summarizeLogicCardText(vp.claim, {
+      relation: 'viewpoint',
+      explicitHeadline: vp.title,
+    });
+    const cleanSupport = vp.support ? cleanSpokenText(vp.support, 80) : '';
     const children: LogicMapChildNode[] = [];
-    if (vp.support) {
+    if (cleanSupport) {
       children.push({
         id: `vp-sup-${idx}`,
         relation: 'example',
         relationLabel: '论据支撑',
-        text: clipText(vp.support, 54),
+        text: cleanSupport,
         evidenceMs: vp.evidenceMs,
       });
     }
@@ -617,8 +928,9 @@ function buildLogicConnectionMap(
       kind: 'viewpoint',
       relation: 'viewpoint',
       relationLabel: '核心观点',
-      title: clipText(vp.claim, 40),
-      detail: vp.support ? clipText(vp.support, 60) : undefined,
+      title: vpCard.headline || clipText(vp.claim, 40),
+      summary: vpCard.summary,
+      detail: cleanSupport || undefined,
       evidenceMs: vp.evidenceMs,
       children,
     });
@@ -626,21 +938,24 @@ function buildLogicConnectionMap(
 
   // 2. 故事与案例分支
   profile.stories.slice(0, 3).forEach((st, idx) => {
+    const stHeadline = cleanSpokenText(st.title, 26) || clipText(st.title, 34);
+    const stSummary = cleanSpokenText(st.gist, 80);
     branches.push({
       id: `st-${idx}`,
       kind: 'story',
       relation: 'story',
       relationLabel: '案例/经历',
-      title: clipText(st.title, 34),
-      detail: clipText(st.gist, 56),
+      title: stHeadline,
+      summary: stSummary,
+      detail: stSummary || undefined,
       evidenceMs: st.evidenceMs,
-      children: st.gist
+      children: stSummary
         ? [
             {
               id: `st-gist-${idx}`,
               relation: 'example',
               relationLabel: '关键脉络',
-              text: clipText(st.gist, 50),
+              text: stSummary,
               evidenceMs: st.evidenceMs,
             },
           ]
@@ -651,12 +966,18 @@ function buildLogicConnectionMap(
   // 3. 实时话语逻辑连接链（补充因果/转折/递进/总结等实时话语节点）
   const recentLogicTurns = detectedTurns.slice(-6);
   recentLogicTurns.forEach((item, idx) => {
+    const uttTok = extractSemanticTokens(item.utt.text);
+    const matchedTs = findMatchingTurnSummary(item.utt, uttTok, turnSummaries);
+    const card = summarizeLogicCardText(matchedTs?.summary || item.utt.text, {
+      relation: item.relation,
+    });
     branches.push({
       id: `lt-${item.utt.id}-${idx}`,
       kind: 'utterance',
       relation: item.relation,
       relationLabel: `${item.label} · ${item.keyword}`,
-      title: clipText(item.utt.text, 44),
+      title: card.headline || clipText(item.utt.text, 44),
+      summary: card.summary,
       speakerId: item.utt.speakerId,
       evidenceMs: item.utt.startMs,
       children: [],
@@ -666,12 +987,14 @@ function buildLogicConnectionMap(
   // 4. 若暂无观点也无逻辑词，使用最近要点或提纲作为导图节点保底
   if (branches.length === 0) {
     keyPoints.slice(0, 4).forEach((kp, idx) => {
+      const card = summarizeLogicCardText(kp, { relation: 'conclusion' });
       branches.push({
         id: `kp-${idx}`,
         kind: 'outline',
         relation: 'conclusion',
         relationLabel: '要点提炼',
-        title: clipText(kp, 44),
+        title: card.headline || clipText(kp, 44),
+        summary: card.summary,
         evidenceMs: utterances[0]?.startMs ?? 0,
         children: [],
       });
@@ -680,12 +1003,14 @@ function buildLogicConnectionMap(
 
   if (branches.length === 0 && outline.length > 0) {
     outline.slice(0, 4).forEach((ol) => {
+      const card = summarizeLogicCardText(ol.text, { relation: 'outline' });
       branches.push({
         id: `ol-${ol.id}`,
         kind: 'outline',
         relation: 'outline',
         relationLabel: ol.status === 'covered' ? '已覆盖' : ol.status === 'partial' ? '讨论中' : '待展开',
-        title: clipText(ol.text, 40),
+        title: card.headline || clipText(ol.text, 40),
+        summary: card.summary,
         detail: ol.note,
         evidenceMs: 0,
         children: [],
@@ -746,16 +1071,29 @@ function buildLogicConnectionMap(
     const turnNodeIds: string[] = [];
 
     // 1) 核心观点节点 (tier 1) + 论据支点节点 (tier 3)
+    const viewpointRawClaimById = new Map<string, string>();
     profile.viewpoints.slice(0, 5).forEach((vp, idx) => {
       const vpId = `vp-${idx}`;
+      const vpSpkId = resolveEvidenceSpeakerId(vp.speakerId, vp.evidenceMs, allUtterances);
+      const vpSpkName = vpSpkId ? speakerLookup.get(vpSpkId)?.name : undefined;
       viewpointNodeIds.push(vpId);
+      viewpointRawClaimById.set(vpId, vp.claim);
+      const vpCard = summarizeLogicCardText(vp.claim, {
+        relation: 'viewpoint',
+        explicitHeadline: vp.title,
+      });
+      const cleanSupport = vp.support ? cleanSpokenText(vp.support, 80) : '';
       nodes.push({
         id: vpId,
         kind: 'viewpoint',
         relation: 'viewpoint',
         relationLabel: '核心观点',
-        title: clipText(vp.claim, 38),
-        detail: vp.support ? clipText(vp.support, 58) : undefined,
+        title: vpCard.headline || clipText(vp.claim, 38),
+        headline: vpCard.headline || clipText(vp.claim, 38),
+        summary: vpCard.summary,
+        detail: cleanSupport || undefined,
+        speakerId: vpSpkId,
+        speakerName: vpSpkName,
         evidenceMs: vp.evidenceMs,
         tier: 1,
         expandableForQuestion: false,
@@ -765,12 +1103,18 @@ function buildLogicConnectionMap(
 
       if (vp.support) {
         const supId = `vp-sup-${idx}`;
+        const supTitle = cleanSupport || clipText(vp.support, 80);
+        const supHeadline =
+          summarizeLogicCardText(vp.support, { relation: 'example', maxHeadlineLen: 24 }).headline ||
+          supTitle;
         nodes.push({
           id: supId,
           kind: 'support',
           relation: 'example',
           relationLabel: '论据支点',
-          title: clipText(vp.support, 40),
+          title: supTitle,
+          headline: supHeadline,
+          summary: supTitle,
           evidenceMs: vp.evidenceMs,
           tier: 3,
           expandableForQuestion: false,
@@ -784,8 +1128,8 @@ function buildLogicConnectionMap(
     for (let i = 1; i < viewpointNodeIds.length; i++) {
       const prevId = viewpointNodeIds[i - 1];
       const currId = viewpointNodeIds[i];
-      const currNode = nodes.find((n) => n.id === currId);
-      const rel = currNode ? detectLogicRelation(currNode.title).relation : null;
+      const rawClaim = viewpointRawClaimById.get(currId) ?? '';
+      const rel = rawClaim ? detectLogicRelation(rawClaim).relation : null;
       if (rel === 'contrast' || rel === 'causal' || rel === 'progression' || rel === 'conclusion') {
         const labelMap: Record<string, string> = {
           causal: '因果推导',
@@ -808,14 +1152,22 @@ function buildLogicConnectionMap(
     // 2) 案例/故事节点 (tier 2) —— 可直接佐证多个观点
     profile.stories.slice(0, 3).forEach((st, idx) => {
       const stId = `st-${idx}`;
+      const stSpkId = resolveEvidenceSpeakerId(st.speakerId, st.evidenceMs, allUtterances);
+      const stSpkName = stSpkId ? speakerLookup.get(stSpkId)?.name : undefined;
       storyNodeIds.push(stId);
+      const stHeadline = cleanSpokenText(st.title, 26) || clipText(st.title, 34);
+      const stSummary = cleanSpokenText(st.gist, 80);
       nodes.push({
         id: stId,
         kind: 'story',
         relation: 'story',
         relationLabel: '案例/经历',
-        title: clipText(st.title, 34),
-        detail: clipText(st.gist, 56),
+        title: stHeadline,
+        headline: stHeadline,
+        summary: stSummary,
+        detail: stSummary || undefined,
+        speakerId: stSpkId,
+        speakerName: stSpkName,
         evidenceMs: st.evidenceMs,
         tier: 2,
         expandableForQuestion: false,
@@ -845,20 +1197,30 @@ function buildLogicConnectionMap(
       turnNodeIds.push(ltId);
       const spkName = speakerLookup.get(item.utt.speakerId)?.name;
       const tier = item.relation === 'conclusion' ? 3 : 2;
+      const ltTok = extractSemanticTokens(item.utt.text);
+      const matchedTs = findMatchingTurnSummary(item.utt, ltTok, turnSummaries);
+      const ltCard = summarizeLogicCardText(matchedTs?.summary || item.utt.text, {
+        relation: item.relation,
+      });
+      const combinedTok = matchedTs?.summary
+        ? extractSemanticTokens(`${item.utt.text} ${matchedTs.summary}`)
+        : ltTok;
       nodes.push({
         id: ltId,
         kind: 'utterance',
         relation: item.relation,
         relationLabel: `${item.label} · ${item.keyword}`,
-        title: clipText(item.utt.text, 42),
+        title: ltCard.headline || clipText(item.utt.text, 42),
+        headline: ltCard.headline || clipText(item.utt.text, 42),
+        summary: ltCard.summary,
+        rawQuote: item.utt.text,
         speakerId: item.utt.speakerId,
         speakerName: spkName,
         evidenceMs: item.utt.startMs,
         tier,
         expandableForQuestion: false,
       });
-      const ltTok = extractSemanticTokens(item.utt.text);
-      nodeTokens.set(ltId, ltTok);
+      nodeTokens.set(ltId, combinedTok);
 
       let connected = false;
       // 与前一条话语逻辑节点形成逻辑流转
@@ -878,7 +1240,7 @@ function buildLogicConnectionMap(
       let semanticMatches = 0;
       for (const targetId of [...viewpointNodeIds, ...storyNodeIds]) {
         const targetTok = nodeTokens.get(targetId) ?? new Set();
-        if (tokenOverlapScore(ltTok, targetTok) >= 1) {
+        if (tokenOverlapScore(combinedTok, targetTok) >= 1) {
           addEdge(
             ltId,
             targetId,
@@ -892,6 +1254,31 @@ function buildLogicConnectionMap(
         }
       }
 
+      // 若无词元重叠，补充检查时间邻近（<= 15s）的观点或案例，避免孤立飘散
+      if (semanticMatches === 0 && (viewpointNodeIds.length > 0 || storyNodeIds.length > 0)) {
+        let nearestId: string | null = null;
+        let nearestDist = 15_001;
+        for (const targetId of [...viewpointNodeIds, ...storyNodeIds]) {
+          const targetNode = nodes.find((n) => n.id === targetId);
+          if (!targetNode || targetNode.evidenceMs <= 0) continue;
+          const d = Math.abs(targetNode.evidenceMs - item.utt.startMs);
+          if (d < nearestDist) {
+            nearestDist = d;
+            nearestId = targetId;
+          }
+        }
+        if (nearestId) {
+          addEdge(
+            ltId,
+            nearestId,
+            item.relation,
+            item.label,
+            item.relation === 'contrast'
+          );
+          connected = true;
+        }
+      }
+
       if (!connected) {
         addEdge('node-topic', ltId, item.relation, item.label, item.relation === 'contrast');
       }
@@ -902,12 +1289,15 @@ function buildLogicConnectionMap(
       if (keyPoints.length > 0) {
         keyPoints.slice(0, 4).forEach((kp, idx) => {
           const kpId = `kp-${idx}`;
+          const kpCard = summarizeLogicCardText(kp, { relation: 'conclusion' });
           nodes.push({
             id: kpId,
             kind: 'outline',
             relation: 'conclusion',
             relationLabel: '要点提炼',
-            title: clipText(kp, 40),
+            title: kpCard.headline || clipText(kp, 40),
+            headline: kpCard.headline || clipText(kp, 40),
+            summary: kpCard.summary,
             evidenceMs: utterances[0]?.startMs ?? 0,
             tier: 1,
             expandableForQuestion: false,
@@ -918,13 +1308,16 @@ function buildLogicConnectionMap(
       } else {
         outline.slice(0, 4).forEach((ol) => {
           const olId = `ol-${ol.id}`;
+          const olCard = summarizeLogicCardText(ol.text, { relation: 'outline' });
           nodes.push({
             id: olId,
             kind: 'outline',
             relation: 'outline',
             relationLabel:
               ol.status === 'covered' ? '已覆盖' : ol.status === 'partial' ? '讨论中' : '待展开',
-            title: clipText(ol.text, 38),
+            title: olCard.headline || clipText(ol.text, 38),
+            headline: olCard.headline || clipText(ol.text, 38),
+            summary: olCard.summary,
             detail: ol.note,
             evidenceMs: 0,
             tier: 1,
@@ -1159,13 +1552,16 @@ export function computeLiveSpeechAnalytics(
     | 'elapsedMs'
     | 'title'
     | 'prep'
-  > & { questions?: LiveQuestion[] },
+  > & { questions?: LiveQuestion[]; turnSummaries?: LiveTurnSummary[] },
   filterSpeakerId?: string | null
 ): LiveSpeechAnalyticsResult {
   const allUtterances = snap.utterances;
   const utterances = filterSpeakerId
     ? allUtterances.filter((u) => u.speakerId === filterSpeakerId)
     : allUtterances;
+  const turnSummaries = filterSpeakerId
+    ? (snap.turnSummaries ?? []).filter((ts) => ts.speakerId === filterSpeakerId)
+    : (snap.turnSummaries ?? []);
 
   const speakerLookup = new Map<string, LiveSpeaker>();
   for (const s of snap.speakers) {
@@ -1334,19 +1730,44 @@ export function computeLiveSpeechAnalytics(
       ? Math.max(0, Math.round(((totalChars - fillerCharsTotal) / totalChars) * 100))
       : 0;
 
+  const effectiveProfile: LiveProfile = filterSpeakerId
+    ? {
+        ...snap.profile,
+        background: snap.profile.background.filter(
+          (b) =>
+            resolveEvidenceSpeakerId(b.speakerId, b.evidenceMs, allUtterances) ===
+            filterSpeakerId
+        ),
+        stories: snap.profile.stories.filter(
+          (s) =>
+            resolveEvidenceSpeakerId(s.speakerId, s.evidenceMs, allUtterances) ===
+            filterSpeakerId
+        ),
+        viewpoints: snap.profile.viewpoints.filter(
+          (v) =>
+            resolveEvidenceSpeakerId(v.speakerId, v.evidenceMs, allUtterances) ===
+            filterSpeakerId
+        ),
+      }
+    : snap.profile;
+
   const substantivePointsCount =
-    snap.profile.viewpoints.length + snap.profile.stories.length + snap.keyPoints.length;
+    effectiveProfile.viewpoints.length +
+    effectiveProfile.stories.length +
+    snap.keyPoints.length;
   const pointsPerMin =
     activeMin > 0 ? Number(((substantivePointsCount + factMarkerCount) / activeMin).toFixed(1)) : 0;
 
   const logicMap = buildLogicConnectionMap(
     utterances,
-    snap.profile,
+    effectiveProfile,
     snap.keyPoints,
     snap.outline,
     snap.title || snap.prep?.topic || '当前录制主题',
     snap.questions ?? [],
-    speakerLookup
+    speakerLookup,
+    turnSummaries,
+    allUtterances
   );
 
   const densityScore =
@@ -1433,7 +1854,7 @@ export function computeLiveSpeechAnalytics(
   const logicStructureScore =
     utterances.length === 0
       ? 0
-      : clampScore(45 + logicMap.totalConnectors * 8 + snap.profile.viewpoints.length * 7);
+      : clampScore(45 + logicMap.totalConnectors * 8 + effectiveProfile.viewpoints.length * 7);
 
   const dimensions: HabitDimension[] = [
     { key: 'fluency', label: '流畅度', score: fluencyScore },

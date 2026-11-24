@@ -4,6 +4,7 @@ import {
   LogicConnectionMap,
 } from '../engine/liveSpeechAnalytics';
 import {
+  buildStructuredLogicGroups,
   computeMindMapLayout,
   MindMapPositionedNode,
 } from '../engine/logicMindMapLayout';
@@ -268,5 +269,72 @@ describe('logicMindMapLayout', () => {
     expect(updatedBranch.hiddenDescendantCount).toBeGreaterThanOrEqual(1);
     expect(collapsed.curves).toHaveLength(collapsed.nodes.length - 1);
     assertNoOverlap(collapsed.nodes);
+  });
+
+  it('builds aggregated structured logic groups with inline support, sub-items, and docked questions', () => {
+    const snap = buildDenseSnapshot();
+    const { logicMap } = computeLiveSpeechAnalytics(snap);
+    const view = buildStructuredLogicGroups(logicMap);
+
+    expect(view.rootTopic).toBe('端侧语音与 AI 架构深度复盘');
+    expect(view.branches.length).toBeGreaterThanOrEqual(3);
+    expect(view.totalDockedQuestions).toBeGreaterThanOrEqual(3);
+    expect(view.rootDockedQuestions.some((q) => q.questionId === 'q_root')).toBe(true);
+
+    const vp0 = view.branches.find((b) => b.id === 'vp-0');
+    expect(vp0).toBeDefined();
+    expect(vp0?.inlineSupport?.text).toContain('900ms');
+    expect(vp0?.headline.length).toBeGreaterThan(0);
+    expect(vp0?.dockedQuestions.some((q) => q.questionId === 'q_int8')).toBe(true);
+  });
+
+  it('handles utterance-only and empty maps safely in buildStructuredLogicGroups', () => {
+    const emptyMap: LogicConnectionMap = {
+      rootTopic: '空主题',
+      totalConnectors: 0,
+      connectorCounts: {
+        causal: 0,
+        contrast: 0,
+        progression: 0,
+        example: 0,
+        conclusion: 0,
+      },
+      branches: [],
+      nodes: [],
+      edges: [],
+      expandableNodeIds: [],
+    };
+    const emptyView = buildStructuredLogicGroups(emptyMap);
+    expect(emptyView.rootId).toBeNull();
+    expect(emptyView.branches).toHaveLength(0);
+
+    const base = createInitialLiveSnapshot();
+    const uttOnlySnap: LiveSessionSnapshot = {
+      ...base,
+      title: '纯话语逻辑测试',
+      speakers: [{ id: 's1', name: '嘉宾', role: 'counterpart' }],
+      utterances: [
+        {
+          id: 'u1',
+          text: '因为研发周期紧，所以我们先上线了核心语音转写功能。',
+          startMs: 5_000,
+          endMs: 12_000,
+          speakerId: 's1',
+          speakerSource: 'manual',
+        },
+        {
+          id: 'u2',
+          text: '但是后续需要补齐说话人分离与实时摘要能力。',
+          startMs: 14_000,
+          endMs: 22_000,
+          speakerId: 's1',
+          speakerSource: 'manual',
+        },
+      ],
+    };
+    const { logicMap } = computeLiveSpeechAnalytics(uttOnlySnap);
+    const uttView = buildStructuredLogicGroups(logicMap);
+    expect(uttView.branches.length).toBeGreaterThanOrEqual(1);
+    expect(uttView.totalNodeCount).toBeGreaterThanOrEqual(2);
   });
 });

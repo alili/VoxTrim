@@ -11,11 +11,13 @@ from __future__ import annotations
 
 import base64
 import collections
+import difflib
 import hashlib
 import json
 import os
 import queue
 import re
+import subprocess
 import sys
 import threading
 import time
@@ -133,14 +135,35 @@ class UtteranceTracker:
                     if key not in self._committed_keys and rel_end > self._last_final_end_rel_ms:
                         self._committed_keys.add(key)
                         self._last_final_end_rel_ms = rel_end
-                        finals.append(
-                            {
-                                "text": text,
-                                "startMs": abs_start,
-                                "endMs": abs_end,
-                                "cloudSpeakerId": cloud_spk,
-                            }
-                        )
+                        raw_words = utt.get("words")
+                        mapped_words: List[Dict[str, Any]] = []
+                        if isinstance(raw_words, list):
+                            for w in raw_words:
+                                if not isinstance(w, dict):
+                                    continue
+                                w_txt = str(w.get("text") or "")
+                                if not w_txt:
+                                    continue
+                                w_rel_s = int(w.get("start_time") if w.get("start_time") is not None else rel_start)
+                                w_rel_e = int(w.get("end_time") if w.get("end_time") is not None else w_rel_s)
+                                w_abs_s = self.offset_ms + max(0, w_rel_s)
+                                w_abs_e = self.offset_ms + max(w_rel_s, w_rel_e)
+                                mapped_words.append(
+                                    {
+                                        "text": w_txt,
+                                        "startMs": w_abs_s,
+                                        "endMs": w_abs_e,
+                                    }
+                                )
+                        fin_item: Dict[str, Any] = {
+                            "text": text,
+                            "startMs": abs_start,
+                            "endMs": abs_end,
+                            "cloudSpeakerId": cloud_spk,
+                        }
+                        if mapped_words:
+                            fin_item["words"] = mapped_words
+                        finals.append(fin_item)
                 else:
                     latest_partial = {
                         "text": text,
@@ -511,7 +534,7 @@ def analyze_speakers_by_local_rules(
         )
 
         effective_spk = cur_spk
-        if src != "manual" and hint.get("speakerId"):
+        if src not in ("manual", "track") and hint.get("speakerId"):
             pred_spk = str(hint["speakerId"])
             conf = float(hint.get("confidence") or 0.0)
             vp_conf = u.get("voiceprintConfidence")
@@ -898,6 +921,54 @@ class SpeakerResolver:
                     self._history = self._history[-40:]
             return spk_id, label, source
 
+    def register_track_utterance(
+        self,
+        utterance_id: str,
+        start_ms: int,
+        end_ms: int,
+        speaker_id: str,
+        label: str,
+        text: str,
+        reason: str = "",
+        channel_index: Optional[int] = None,
+        dominance_ratio: Optional[float] = None,
+    ) -> None:
+        """Registers a hardware-track attributed utterance so manual assign() and content history work."""
+        with self._lock:
+            self._last_speaker_id = speaker_id
+            self._utterance_labels[utterance_id] = None
+            meta: Dict[str, Any] = {}
+            if reason:
+                meta["speakerReason"] = reason
+            if channel_index is not None:
+                meta["trackChannelIndex"] = int(channel_index)
+            if dominance_ratio is not None:
+                meta["trackDominanceRatio"] = round(float(dominance_ratio), 2)
+            if meta:
+                self._utterance_content_meta[utterance_id] = meta
+            self._utterances[utterance_id] = {
+                "id": utterance_id,
+                "startMs": int(start_ms),
+                "endMs": int(end_ms),
+                "speakerId": speaker_id,
+                "speakerLabel": label,
+                "speakerSource": "track",
+                **meta,
+            }
+            clean_text = str(text or "").strip()
+            if clean_text:
+                self._history.append(
+                    {
+                        "id": utterance_id,
+                        "text": clean_text,
+                        "startMs": int(start_ms),
+                        "endMs": int(end_ms),
+                        "speakerId": speaker_id,
+                    }
+                )
+                if len(self._history) > 40:
+                    self._history = self._history[-40:]
+
     def get_utterance_voiceprint(self, utterance_id: str) -> Dict[str, Any]:
         with self._lock:
             return dict(self._utterance_vp_meta.get(utterance_id, {}))
@@ -928,7 +999,7 @@ class SpeakerResolver:
                 continue
             if u.get("speakerId") == target_speaker_id:
                 continue
-            if u.get("speakerSource") == "manual":
+            if u.get("speakerSource") in ("manual", "track"):
                 continue
 
             u_label = self._utterance_labels.get(uid) or u.get("voiceprintCluster")
@@ -1031,7 +1102,7 @@ class SpeakerResolver:
                 utt = self._utterances.get(uid)
                 if utt is None or target_spk not in self.speaker_ids:
                     continue
-                if utt.get("speakerSource") == "manual":
+                if utt.get("speakerSource") in ("manual", "track"):
                     continue
                 src_type = "hybrid" if item.get("speakerSource") == "hybrid" else "content"
                 conf = float(item.get("contentConfidence") or 0.75)
@@ -1085,6 +1156,658 @@ class SpeakerResolver:
                 "newSpeakers": applied_new_speakers,
                 "summary": str(res.get("summary") or ""),
             }
+
+
+class TrackEnergyTracker:
+    """
+    实时硬件多音轨 DSP 处理器：
+    - 128-tap 滑动均值高通去直流/低切滤波（纯 NumPy）
+    - 20ms 子帧自适应底噪估计与通道语音参考电平归一化
+    - 帧级 FFT 归一化互相关 + TDOA 到达时间差防串音（支持副麦高增益场景）
+    - 在线房间串音耦合系数 EMA 学习 + 160ms 释放保持与 5ms 斜坡门控
+    - 输出 gatedChannels（分轨 ASR）、automix（单流兜底 ASR）、rawMixed（recording.wav）
+    - 支持毫秒级主导通道查询、词级切分与串音比例检测
+    """
+
+    def __init__(
+        self,
+        track_mappings: Optional[List[Dict[str, Any]]] = None,
+        sample_rate: int = LIVE_SAMPLE_RATE,
+    ) -> None:
+        self.sample_rate = max(8000, int(sample_rate))
+        self.lock = threading.Lock()
+        self.mappings: Dict[int, Dict[str, Any]] = {}
+        # 20ms subframe timeline: (start_ms, end_ms, dominant_ch, active_chs, scores, bleed_chs)
+        self.subframes: List[Tuple[int, int, Optional[int], Tuple[int, ...], Dict[int, float], Tuple[int, ...]]] = []
+        self.total_samples = 0
+
+        # Per-channel DSP state
+        self._hpf_tails: Dict[int, np.ndarray] = {}
+        self._noise_floor: Dict[int, float] = {}
+        self._speech_ref: Dict[int, float] = {}
+        self._speech_ref_calibrated: Dict[int, bool] = {}
+        self._hold_subframes: Dict[int, int] = {}
+        self._prev_gain: Dict[int, float] = {}
+        self._bleed_gain: Dict[Tuple[int, int], float] = {}
+
+        if track_mappings:
+            self.update_mappings(track_mappings)
+
+    @property
+    def enabled(self) -> bool:
+        with self.lock:
+            return len(self.mappings) > 0
+
+    def active_channels(self) -> List[int]:
+        with self.lock:
+            return sorted(self.mappings.keys())
+
+    def resolve_channel_speaker(self, channel_index: int) -> Optional[Tuple[str, str]]:
+        with self.lock:
+            info = self.mappings.get(int(channel_index))
+            if not info:
+                return None
+            return str(info["speakerId"]), str(info["label"])
+
+    def update_mappings(self, track_mappings: List[Dict[str, Any]]) -> None:
+        with self.lock:
+            self.mappings.clear()
+            for m in track_mappings or []:
+                if not isinstance(m, dict):
+                    continue
+                if m.get("enabled") is False:
+                    continue
+                try:
+                    ch = int(m.get("channelIndex"))
+                except (TypeError, ValueError):
+                    continue
+                sid = str(m.get("speakerId") or "").strip()
+                if not sid:
+                    continue
+                lbl = str(m.get("channelLabel") or m.get("label") or f"音轨 {ch + 1}").strip()
+                role = "self" if m.get("role") == "self" else "counterpart"
+                spk_name = str(m.get("speakerName") or "").strip() or lbl
+                self.mappings[ch] = {
+                    "speakerId": sid,
+                    "label": lbl,
+                    "speakerName": spk_name,
+                    "role": role,
+                }
+
+    def _highpass_frame(self, ch: int, raw_f32: np.ndarray) -> np.ndarray:
+        n = int(raw_f32.shape[0])
+        if n == 0:
+            return raw_f32
+        win = 128  # 8ms @ 16kHz
+        tail = self._hpf_tails.get(ch)
+        if tail is not None and tail.size > 0:
+            combined = np.concatenate([tail, raw_f32])
+            tail_len = int(tail.size)
+        else:
+            combined = raw_f32
+            tail_len = 0
+
+        cs = np.concatenate([[0.0], np.cumsum(combined, dtype=np.float64)])
+        idx = np.arange(tail_len, tail_len + n, dtype=np.int64)
+        starts = np.maximum(0, idx - win + 1)
+        counts = (idx + 1 - starts).astype(np.float64)
+        means = (cs[idx + 1] - cs[starts]) / counts
+        hp = (raw_f32.astype(np.float64) - means).astype(np.float32)
+
+        keep = min(win - 1, int(combined.shape[0]))
+        self._hpf_tails[ch] = combined[-keep:].astype(np.float32, copy=True)
+        return hp
+
+    def _analyze_frame_crosstalk(
+        self,
+        hp_map: Dict[int, np.ndarray],
+        frame_rms: Dict[int, float],
+        max_len: int,
+    ) -> Tuple[Dict[Tuple[int, int], Tuple[float, int]], set[int]]:
+        """
+        Compute pairwise normalized cross-correlation (TDOA lag in [-160, +160] samples)
+        for channels above noise floor.
+        Returns:
+          pair_corr[(a, b)] = (max_corr, lag_samples)  # positive lag => a leads b
+          tdoa_bleed_chs: set of channels confirmed as acoustic bleed of another channel
+        """
+        cand_chs: List[int] = []
+        for ch, rms in frame_rms.items():
+            nf = self._noise_floor.get(ch, 0.002)
+            if rms > max(0.002, nf * 1.8):
+                cand_chs.append(ch)
+        if len(cand_chs) < 2 or max_len < 64:
+            return {}, set()
+
+        fft_n = 1 << ((2 * max_len - 1).bit_length())
+        max_lag = min(160, max_len // 2)
+        specs: Dict[int, np.ndarray] = {}
+        norms: Dict[int, float] = {}
+        for ch in cand_chs:
+            sig = hp_map[ch]
+            norms[ch] = float(np.sqrt(np.sum(sig * sig, dtype=np.float64)))
+            specs[ch] = np.fft.rfft(sig, n=fft_n)
+
+        pair_corr: Dict[Tuple[int, int], Tuple[float, int]] = {}
+        tdoa_bleed: set[int] = set()
+
+        for i in range(len(cand_chs)):
+            a = cand_chs[i]
+            if norms[a] < 1e-6:
+                continue
+            for j in range(i + 1, len(cand_chs)):
+                b = cand_chs[j]
+                if norms[b] < 1e-6:
+                    continue
+                denom = norms[a] * norms[b] + 1e-9
+                cc = np.fft.irfft(np.conj(specs[a]) * specs[b], n=fft_n) / denom
+                pos_slice = cc[0 : max_lag + 1]
+                neg_slice = cc[fft_n - max_lag : fft_n]
+                pos_idx = int(np.argmax(pos_slice))
+                pos_val = float(pos_slice[pos_idx])
+                neg_idx = int(np.argmax(neg_slice))
+                neg_val = float(neg_slice[neg_idx])
+                if pos_val >= neg_val:
+                    max_corr = pos_val
+                    best_lag = pos_idx  # >0: signal arrives at `a` first, then `b`
+                else:
+                    max_corr = neg_val
+                    best_lag = neg_idx - max_lag  # <0: signal arrives at `b` first, then `a`
+
+                pair_corr[(a, b)] = (max_corr, best_lag)
+                pair_corr[(b, a)] = (max_corr, -best_lag)
+
+                if max_corr >= 0.40:
+                    if best_lag >= 2 and frame_rms[b] <= frame_rms[a] * 3.5:
+                        tdoa_bleed.add(b)
+                        ratio = frame_rms[b] / max(frame_rms[a], 1e-6)
+                        prev_bg = self._bleed_gain.get((a, b))
+                        self._bleed_gain[(a, b)] = ratio if prev_bg is None else (0.85 * prev_bg + 0.15 * ratio)
+                    elif best_lag <= -2 and frame_rms[a] <= frame_rms[b] * 3.5:
+                        tdoa_bleed.add(a)
+                        ratio = frame_rms[a] / max(frame_rms[b], 1e-6)
+                        prev_bg = self._bleed_gain.get((b, a))
+                        self._bleed_gain[(b, a)] = ratio if prev_bg is None else (0.85 * prev_bg + 0.15 * ratio)
+
+        return pair_corr, tdoa_bleed
+
+    def process_frame(self, channel_pcms: Dict[int, np.ndarray]) -> Dict[str, Any]:
+        if not channel_pcms:
+            empty = np.zeros(0, dtype="<i2")
+            return {
+                "startMs": int(self.total_samples * 1000 / self.sample_rate),
+                "endMs": int(self.total_samples * 1000 / self.sample_rate),
+                "rawMixed": empty,
+                "automix": empty,
+                "gatedChannels": {},
+                "dominantChannel": None,
+                "activeChannels": [],
+                "bleedChannels": [],
+            }
+        max_len = max((len(arr) for arr in channel_pcms.values()), default=0)
+        if max_len == 0:
+            empty = np.zeros(0, dtype="<i2")
+            return {
+                "startMs": int(self.total_samples * 1000 / self.sample_rate),
+                "endMs": int(self.total_samples * 1000 / self.sample_rate),
+                "rawMixed": empty,
+                "automix": empty,
+                "gatedChannels": {},
+                "dominantChannel": None,
+                "activeChannels": [],
+                "bleedChannels": [],
+            }
+
+        all_chs = sorted(channel_pcms.keys())
+        with self.lock:
+            if self.mappings:
+                mapped_chs = [c for c in all_chs if c in self.mappings]
+                chs = mapped_chs if mapped_chs else all_chs
+            else:
+                chs = all_chs
+        raw_f32_map: Dict[int, np.ndarray] = {}
+        mix_acc = np.zeros(max_len, dtype=np.float64)
+        for ch in chs:
+            arr = channel_pcms[ch]
+            f_i16 = arr.astype(np.float64)
+            if len(f_i16) < max_len:
+                padded = np.zeros(max_len, dtype=np.float64)
+                padded[: len(f_i16)] = f_i16
+                f_i16 = padded
+            mix_acc += f_i16
+            raw_f32_map[ch] = (f_i16 / 32768.0).astype(np.float32)
+
+        raw_mixed = np.clip(np.rint(mix_acc), -32768, 32767).astype("<i2")
+
+        sub_len = max(160, min(320, max_len))  # 20ms @ 16kHz
+        ramp_len = min(80, sub_len // 2)       # 5ms ramp
+
+        with self.lock:
+            frame_start_samples = self.total_samples
+            frame_start_ms = int(frame_start_samples * 1000 / self.sample_rate)
+            frame_end_ms = int((frame_start_samples + max_len) * 1000 / self.sample_rate)
+
+            hp_map: Dict[int, np.ndarray] = {}
+            ac_rms_map: Dict[int, float] = {}
+            raw_rms_map: Dict[int, float] = {}
+            for ch in chs:
+                hp = self._highpass_frame(ch, raw_f32_map[ch])
+                hp_map[ch] = hp
+                ac_rms_map[ch] = float(np.sqrt(np.mean(hp * hp, dtype=np.float64) + 1e-12))
+                raw_rms_map[ch] = float(np.sqrt(np.mean(raw_f32_map[ch] * raw_f32_map[ch], dtype=np.float64) + 1e-12))
+
+            # Fallback to raw_f32 when input is pure DC (e.g. synthetic constant unit test waveforms)
+            use_raw_dc_fallback = max(ac_rms_map.values(), default=0.0) < 5e-5
+            sig_map = raw_f32_map if use_raw_dc_fallback else hp_map
+            frame_rms_map = raw_rms_map if use_raw_dc_fallback else ac_rms_map
+
+            pair_corr, tdoa_bleed = self._analyze_frame_crosstalk(sig_map, frame_rms_map, max_len)
+
+            gated_f32: Dict[int, np.ndarray] = {ch: sig_map[ch].copy() for ch in chs}
+            automix_f32 = np.zeros(max_len, dtype=np.float64)
+
+            frame_dom_scores: Dict[int, float] = {ch: 0.0 for ch in chs}
+            frame_active_set: set[int] = set()
+            frame_bleed_set: set[int] = set()
+
+            pos = 0
+            while pos < max_len:
+                end = min(max_len, pos + sub_len)
+                sf_start_ms = int((frame_start_samples + pos) * 1000 / self.sample_rate)
+                sf_end_ms = int((frame_start_samples + end) * 1000 / self.sample_rate)
+
+                sf_rms: Dict[int, float] = {}
+                sf_norm: Dict[int, float] = {}
+                sf_active: List[int] = []
+
+                for ch in chs:
+                    seg = sig_map[ch][pos:end]
+                    r = float(np.sqrt(np.mean(seg * seg, dtype=np.float64) + 1e-12))
+                    sf_rms[ch] = r
+                    nf = self._noise_floor.get(ch, 0.002)
+                    if r < nf:
+                        nf = max(0.0003, 0.80 * nf + 0.20 * r)
+                    elif r < nf * 2.5:
+                        nf = min(0.03, 0.992 * nf + 0.008 * r)
+                    self._noise_floor[ch] = nf
+
+                    voiced_thr = 0.004 if use_raw_dc_fallback else max(0.004, nf * 2.4)
+                    excess = max(0.0, r - nf * 1.35)
+                    if use_raw_dc_fallback:
+                        norm_val = r
+                    elif self._speech_ref_calibrated.get(ch, False):
+                        sref = max(0.012, self._speech_ref.get(ch, 0.06))
+                        norm_val = excess / sref
+                    else:
+                        snr_weight = min(1.0, excess / max(0.004, nf * 1.5))
+                        norm_val = (excess / 0.06) * (0.5 + 0.5 * snr_weight)
+                    sf_norm[ch] = norm_val
+
+                    if r >= voiced_thr:
+                        sf_active.append(ch)
+
+                sf_bleed: set[int] = set()
+                dom_ch: Optional[int] = None
+                if sf_active:
+                    # Pick candidate with highest normalized score (excluding TDOA-confirmed bleed unless all are bleed)
+                    non_tdoa = [c for c in sf_active if c not in tdoa_bleed]
+                    pool = non_tdoa if non_tdoa else sf_active
+                    best_ch = max(pool, key=lambda c: sf_norm[c])
+                    dom_ch = best_ch
+                    best_norm = sf_norm[best_ch]
+                    best_rms = sf_rms[best_ch]
+
+                    for other in sf_active:
+                        if other == best_ch:
+                            continue
+                        corr, lag = pair_corr.get((best_ch, other), (0.0, 0))
+                        bg = self._bleed_gain.get((best_ch, other))
+                        is_b = False
+                        if other in tdoa_bleed and corr >= 0.40 and lag >= 2 and sf_rms[other] <= best_rms * 3.5:
+                            is_b = True
+                        elif corr >= 0.28 and sf_norm[other] < best_norm * 0.45:
+                            is_b = True
+                        elif bg is not None and sf_rms[other] <= best_rms * bg * 1.45 and sf_norm[other] < 0.35:
+                            is_b = True
+                        elif sf_norm[other] < best_norm * 0.25 and sf_rms[other] < 0.04:
+                            is_b = True
+
+                        if is_b:
+                            sf_bleed.add(other)
+
+                    # Update speech_ref only when best_ch is cleanly dominant
+                    if not use_raw_dc_fallback and best_ch not in sf_bleed:
+                        others_non_bleed = [c for c in sf_active if c != best_ch and c not in sf_bleed]
+                        nf_best = self._noise_floor.get(best_ch, 0.002)
+                        if not others_non_bleed and best_rms >= max(0.008, nf_best * 3.0):
+                            prev_ref = self._speech_ref.get(best_ch, best_rms)
+                            new_ref = max(0.012, min(0.50, 0.96 * prev_ref + 0.04 * best_rms))
+                            self._speech_ref[best_ch] = new_ref
+                            self._speech_ref_calibrated[best_ch] = True
+
+                clean_active = [c for c in sf_active if c not in sf_bleed]
+                for c in clean_active:
+                    frame_dom_scores[c] += sf_norm[c]
+                    frame_active_set.add(c)
+                for b in sf_bleed:
+                    frame_bleed_set.add(b)
+
+                self.subframes.append(
+                    (
+                        sf_start_ms,
+                        sf_end_ms,
+                        dom_ch if dom_ch in clean_active else (clean_active[0] if clean_active else None),
+                        tuple(clean_active),
+                        {c: round(sf_norm[c], 5) for c in chs},
+                        tuple(sorted(sf_bleed)),
+                    )
+                )
+
+                # Apply smoothed gating + automix
+                for ch in chs:
+                    is_open = ch in clean_active
+                    if is_open:
+                        self._hold_subframes[ch] = 8  # 160ms hold
+                        target_gain = 1.0
+                    else:
+                        rem = self._hold_subframes.get(ch, 0)
+                        if rem > 0 and ch not in sf_bleed:
+                            self._hold_subframes[ch] = rem - 1
+                            target_gain = 1.0
+                        else:
+                            self._hold_subframes[ch] = 0
+                            target_gain = 0.0 if ch in sf_bleed else 0.02
+
+                    prev_g = self._prev_gain.get(ch, target_gain)
+                    seg_len = end - pos
+                    if abs(target_gain - prev_g) > 1e-4 and seg_len > 0:
+                        r_len = min(ramp_len, seg_len)
+                        ramp = np.linspace(prev_g, target_gain, r_len, dtype=np.float32)
+                        gated_f32[ch][pos : pos + r_len] *= ramp
+                        if seg_len > r_len:
+                            gated_f32[ch][pos + r_len : end] *= target_gain
+                    elif target_gain < 0.999:
+                        gated_f32[ch][pos:end] *= target_gain
+                    self._prev_gain[ch] = target_gain
+
+                    if is_open:
+                        # Compensate quiet dynamic mics moderately for automix ASR
+                        sref = self._speech_ref.get(ch, 0.06)
+                        comp = min(2.5, max(1.0, 0.08 / max(0.02, sref))) if self._speech_ref_calibrated.get(ch) else 1.0
+                        automix_f32[pos:end] += gated_f32[ch][pos:end].astype(np.float64) * comp
+
+                pos = end
+
+            if len(self.subframes) > 180000:
+                self.subframes = self.subframes[-150000:]
+            self.total_samples += max_len
+
+            gated_channels_i16: Dict[int, np.ndarray] = {
+                ch: np.clip(np.rint(gated_f32[ch] * 32768.0), -32768, 32767).astype("<i2")
+                for ch in chs
+            }
+            # Soft clip automix to avoid harsh harmonic distortion on overlapping speech
+            automix_soft = np.tanh(automix_f32 * 0.9) / np.tanh(0.9)
+            automix_i16 = np.clip(np.rint(automix_soft * 32767.0), -32768, 32767).astype("<i2")
+
+            dominant_channel: Optional[int] = None
+            if frame_active_set:
+                dominant_channel = max(frame_active_set, key=lambda c: frame_dom_scores.get(c, 0.0))
+
+            return {
+                "startMs": frame_start_ms,
+                "endMs": frame_end_ms,
+                "rawMixed": raw_mixed,
+                "automix": automix_i16,
+                "gatedChannels": gated_channels_i16,
+                "dominantChannel": dominant_channel,
+                "activeChannels": sorted(frame_active_set),
+                "bleedChannels": sorted(frame_bleed_set),
+            }
+
+    def append_frame(self, channel_pcms: Dict[int, np.ndarray]) -> np.ndarray:
+        res = self.process_frame(channel_pcms)
+        return res["rawMixed"]
+
+    def check_channel_bleed_ratio(
+        self, channel_index: int, start_ms: int, end_ms: int
+    ) -> Tuple[float, Optional[int], float]:
+        """Returns (bleed_ratio, true_dominant_channel, dominant_score_ratio)."""
+        with self.lock:
+            if not self.subframes:
+                return 0.0, None, 1.0
+            q_start = max(0, int(start_ms))
+            q_end = int(end_ms) if int(end_ms) > q_start else q_start + 1
+            total_sf = 0
+            bleed_sf = 0
+            score_totals: Dict[int, float] = {}
+            for sf_start, sf_end, dom_ch, active_chs, scores, bleed_chs in self.subframes:
+                if sf_end <= q_start or sf_start >= q_end:
+                    continue
+                total_sf += 1
+                if channel_index in bleed_chs:
+                    bleed_sf += 1
+                for c in active_chs:
+                    score_totals[c] = score_totals.get(c, 0.0) + scores.get(c, 0.0)
+            if total_sf == 0:
+                return 0.0, None, 1.0
+            bleed_ratio = bleed_sf / float(total_sf)
+            if not score_totals:
+                return bleed_ratio, None, 1.0
+            best_ch = max(score_totals.keys(), key=lambda c: score_totals[c])
+            ch_score = score_totals.get(channel_index, 0.0)
+            ratio = score_totals[best_ch] / max(ch_score, 1e-6)
+            return bleed_ratio, best_ch, ratio
+
+    def resolve_speaker_detailed(
+        self, start_ms: int, end_ms: int
+    ) -> Optional[Dict[str, Any]]:
+        with self.lock:
+            if not self.mappings or not self.subframes:
+                return None
+            q_start = max(0, int(start_ms))
+            q_end = int(end_ms) if int(end_ms) > q_start else q_start + 1
+            totals: Dict[int, float] = {ch: 0.0 for ch in self.mappings}
+            matched = 0
+            for sf_start, sf_end, _dom_ch, active_chs, scores, _bleed in self.subframes:
+                if sf_end <= q_start or sf_start >= q_end:
+                    continue
+                matched += 1
+                for ch in active_chs:
+                    if ch in totals:
+                        totals[ch] += scores.get(ch, 0.0)
+            if matched == 0:
+                for _s, _e, _d, active_chs, scores, _b in self.subframes[-15:]:
+                    for ch in active_chs:
+                        if ch in totals:
+                            totals[ch] += scores.get(ch, 0.0)
+
+            sum_all = sum(totals.values())
+            if sum_all <= 1e-8:
+                return None
+            best_ch = max(totals.keys(), key=lambda c: totals[c])
+            best_score = totals[best_ch]
+            if best_score <= 1e-8:
+                return None
+            dom_ratio = round(best_score / sum_all, 2)
+            info = self.mappings[best_ch]
+            return {
+                "speakerId": info["speakerId"],
+                "label": info["label"],
+                "reason": f"硬件音轨 {info['label']} 主导",
+                "channelIndex": best_ch,
+                "dominanceRatio": dom_ratio,
+            }
+
+    def resolve_speaker(self, start_ms: int, end_ms: int) -> Optional[Tuple[str, str, str]]:
+        det = self.resolve_speaker_detailed(start_ms, end_ms)
+        if not det:
+            return None
+        return det["speakerId"], det["label"], det["reason"]
+
+    def resolve_utterance_segments(
+        self,
+        text: str,
+        start_ms: int,
+        end_ms: int,
+        words: Optional[List[Dict[str, Any]]] = None,
+    ) -> List[Dict[str, Any]]:
+        """
+        For single-stream automix fallback ASR: splits a sentence across speakers when
+        word-level timestamps show a mid-utterance mic/speaker transition.
+        """
+        clean_text = str(text or "").strip()
+        if not clean_text:
+            return []
+        if not words or len(self.mappings) < 2:
+            det = self.resolve_speaker_detailed(start_ms, end_ms)
+            if not det:
+                return []
+            return [
+                {
+                    "text": clean_text,
+                    "startMs": int(start_ms),
+                    "endMs": int(end_ms),
+                    **det,
+                }
+            ]
+
+        word_items: List[Dict[str, Any]] = []
+        for w in words:
+            w_txt = str(w.get("text") or "")
+            if not w_txt:
+                continue
+            ws = int(w.get("startMs") if w.get("startMs") is not None else start_ms)
+            we = int(w.get("endMs") if w.get("endMs") is not None else ws)
+            det = self.resolve_speaker_detailed(ws, max(ws + 1, we))
+            ch = det["channelIndex"] if det else None
+            word_items.append({"text": w_txt, "startMs": ws, "endMs": we, "ch": ch})
+
+        if not word_items:
+            det = self.resolve_speaker_detailed(start_ms, end_ms)
+            if not det:
+                return []
+            return [{"text": clean_text, "startMs": int(start_ms), "endMs": int(end_ms), **det}]
+
+        # Fill None channels from neighbors
+        last_ch: Optional[int] = None
+        for wi in word_items:
+            if wi["ch"] is None and last_ch is not None:
+                wi["ch"] = last_ch
+            elif wi["ch"] is not None:
+                last_ch = wi["ch"]
+        next_ch: Optional[int] = None
+        for wi in reversed(word_items):
+            if wi["ch"] is None and next_ch is not None:
+                wi["ch"] = next_ch
+            elif wi["ch"] is not None:
+                next_ch = wi["ch"]
+
+        # 3-word median/majority smoothing to eliminate single-word jitter
+        smoothed_chs: List[Optional[int]] = []
+        for i in range(len(word_items)):
+            window = [
+                word_items[k]["ch"]
+                for k in range(max(0, i - 1), min(len(word_items), i + 2))
+                if word_items[k]["ch"] is not None
+            ]
+            if not window:
+                smoothed_chs.append(word_items[i]["ch"])
+            elif len(window) == 3 and window[0] == window[2] and window[1] != window[0]:
+                smoothed_chs.append(window[0])
+            else:
+                smoothed_chs.append(word_items[i]["ch"])
+        for i, ch in enumerate(smoothed_chs):
+            word_items[i]["ch"] = ch
+
+        # Group contiguous words by channel
+        groups: List[Dict[str, Any]] = []
+        for wi in word_items:
+            ch = wi["ch"]
+            if groups and groups[-1]["ch"] == ch:
+                groups[-1]["words"].append(wi)
+                groups[-1]["endMs"] = max(groups[-1]["endMs"], wi["endMs"])
+            else:
+                groups.append(
+                    {
+                        "ch": ch,
+                        "startMs": wi["startMs"],
+                        "endMs": wi["endMs"],
+                        "words": [wi],
+                    }
+                )
+
+        # Absorb tiny fragments (< 2 chars and < 250ms) into neighbor
+        merged_groups: List[Dict[str, Any]] = []
+        for g in groups:
+            g_text = "".join(w["text"] for w in g["words"]).strip()
+            g_dur = max(0, g["endMs"] - g["startMs"])
+            if merged_groups and len(g_text) < 2 and g_dur < 250:
+                merged_groups[-1]["words"].extend(g["words"])
+                merged_groups[-1]["endMs"] = max(merged_groups[-1]["endMs"], g["endMs"])
+            else:
+                merged_groups.append(g)
+
+        if len(merged_groups) <= 1:
+            det = self.resolve_speaker_detailed(start_ms, end_ms)
+            if not det:
+                return []
+            clean_words = [
+                {
+                    "text": str(w["text"]),
+                    "startMs": int(w["startMs"]),
+                    "endMs": int(w["endMs"]),
+                }
+                for w in word_items
+            ]
+            seg_obj: Dict[str, Any] = {
+                "text": clean_text,
+                "startMs": int(start_ms),
+                "endMs": int(end_ms),
+                **det,
+            }
+            if clean_words:
+                seg_obj["words"] = clean_words
+            return [seg_obj]
+
+        segments: List[Dict[str, Any]] = []
+        for g in merged_groups:
+            seg_text = "".join(w["text"] for w in g["words"]).strip()
+            if not seg_text:
+                continue
+            s_ms = int(g["startMs"])
+            e_ms = int(max(s_ms + 1, g["endMs"]))
+            det = self.resolve_speaker_detailed(s_ms, e_ms)
+            if not det and g["ch"] is not None:
+                ch_spk = self.resolve_channel_speaker(int(g["ch"]))
+                if ch_spk:
+                    det = {
+                        "speakerId": ch_spk[0],
+                        "label": ch_spk[1],
+                        "reason": f"硬件音轨 {ch_spk[1]} 主导",
+                        "channelIndex": int(g["ch"]),
+                        "dominanceRatio": 1.0,
+                    }
+            if not det:
+                continue
+            clean_words = [
+                {
+                    "text": str(w["text"]),
+                    "startMs": int(w["startMs"]),
+                    "endMs": int(w["endMs"]),
+                }
+                for w in g["words"]
+            ]
+            seg_obj = {
+                "text": seg_text,
+                "startMs": s_ms,
+                "endMs": e_ms,
+                **det,
+            }
+            if clean_words:
+                seg_obj["words"] = clean_words
+            segments.append(seg_obj)
+        return segments
 
 
 def should_trigger_insight(
@@ -1169,13 +1892,15 @@ def build_live_insight_prompt(ctx: Dict[str, Any]) -> str:
         return "主提问人/我" if spk.get("role") == "self" else "回答人/对方"
 
     # Build recent transcript window up to 3500 chars from the end
+    summarized_ids = set(str(x) for x in (ctx.get("summarizedIds") or []) if x)
     lines_rev: List[str] = []
     total_chars = 0
     for utt in reversed(utterances):
-        spk = speaker_by_id.get(str(utt.get("speakerId")), {})
+        spk_id = str(utt.get("speakerId") or "")
+        spk = speaker_by_id.get(spk_id, {})
         name = spk.get("name") or "发言人"
         role_tag = _speaker_role_tag(spk)
-        line = f"[{_format_mm_ss(int(utt.get('startMs') or 0))}][{name}({role_tag})]: {utt.get('text', '')}"
+        line = f"[{_format_mm_ss(int(utt.get('startMs') or 0))}][{name}({role_tag}) | speakerId={spk_id}]: {utt.get('text', '')}"
         if total_chars + len(line) > 3500 and lines_rev:
             break
         lines_rev.append(line)
@@ -1184,7 +1909,9 @@ def build_live_insight_prompt(ctx: Dict[str, Any]) -> str:
 
     new_turn_lines: List[str] = []
     for utt in utterances:
-        if int(utt.get("startMs") or 0) > last_summarized_ms:
+        uid = str(utt.get("id") or "")
+        is_new = (uid not in summarized_ids) if summarized_ids else (int(utt.get("startMs") or 0) > last_summarized_ms)
+        if is_new:
             spk = speaker_by_id.get(str(utt.get("speakerId")), {})
             name = spk.get("name") or "发言人"
             new_turn_lines.append(
@@ -1351,9 +2078,9 @@ def build_live_insight_prompt(ctx: Dict[str, Any]) -> str:
         f"4. Output JSON Schema:\n"
         f"{{\n"
         f'  "profile": {{\n'
-        f'    "background": [{{"text": "不超过80字", "evidenceMs": 0}}],\n'
-        f'    "stories": [{{"title": "短标题", "gist": "不超过80字", "evidenceMs": 0}}],\n'
-        f'    "viewpoints": [{{"claim": "核心观点<=80字", "support": "论据<=80字", "evidenceMs": 0}}]'
+        f'    "background": [{{"text": "不超过80字", "evidenceMs": 0, "speakerId": "发言人speakerId"}}],\n'
+        f'    "stories": [{{"title": "短标题", "gist": "不超过80字", "evidenceMs": 0, "speakerId": "发言人speakerId"}}],\n'
+        f'    "viewpoints": [{{"title": "核心短标题8~16字", "claim": "核心观点<=80字", "support": "论据<=80字", "evidenceMs": 0, "speakerId": "发言人speakerId"}}]'
         f"{sales_schema_hint}\n"
         f"  }},\n"
         f'  "questions": [{{"type": "{q_types.split("|")[0]}", "text": "口语化问题<=40字", "why": "提问意图<=40字", "relatedTo": "关联要点", "targetField": "可获取的目标字段名(可选)"}}],\n'
@@ -1371,6 +2098,42 @@ def _clip_str(val: Any, max_len: int = 80) -> str:
     return s[:max_len]
 
 
+def _resolve_item_speaker_id(
+    raw_spk: Any,
+    evidence_ms: int,
+    valid_speaker_ids: Optional[List[str]],
+    utterances: Optional[List[Dict[str, Any]]],
+) -> Optional[str]:
+    valid_set = set(valid_speaker_ids or [])
+    cand = str(raw_spk or "").strip()
+    if cand and (not valid_set or cand in valid_set):
+        return cand
+    if utterances and evidence_ms >= 0:
+        # 1. Exact/covering match
+        for u in utterances:
+            st = int(u.get("startMs") or 0)
+            en = int(u.get("endMs") or st)
+            if st <= evidence_ms <= en:
+                uid_spk = str(u.get("speakerId") or "").strip()
+                if uid_spk and (not valid_set or uid_spk in valid_set):
+                    return uid_spk
+        # 2. Nearest utterance within 5000ms
+        best_spk: Optional[str] = None
+        best_dist = 5001
+        for u in utterances:
+            st = int(u.get("startMs") or 0)
+            en = int(u.get("endMs") or st)
+            dist = 0 if st <= evidence_ms <= en else min(abs(evidence_ms - st), abs(evidence_ms - en))
+            if dist < best_dist:
+                uid_spk = str(u.get("speakerId") or "").strip()
+                if uid_spk and (not valid_set or uid_spk in valid_set):
+                    best_dist = dist
+                    best_spk = uid_spk
+        if best_spk:
+            return best_spk
+    return None
+
+
 def normalize_live_insight(
     raw: Dict[str, Any],
     scenario: str,
@@ -1380,6 +2143,7 @@ def normalize_live_insight(
     valid_speaker_ids: Optional[List[str]] = None,
     outline_items: Optional[List[Dict[str, Any]]] = None,
     target_fields: Optional[List[Dict[str, Any]]] = None,
+    utterances: Optional[List[Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     raw = raw if isinstance(raw, dict) else {}
     raw_profile = raw.get("profile") if isinstance(raw.get("profile"), dict) else {}
@@ -1387,31 +2151,43 @@ def normalize_live_insight(
     bg_list = []
     for item in (raw_profile.get("background") or [])[:8]:
         if isinstance(item, dict) and str(item.get("text") or "").strip():
-            bg_list.append(
-                {"text": _clip_str(item.get("text"), 80), "evidenceMs": max(0, int(item.get("evidenceMs") or 0))}
-            )
+            ev_ms = max(0, int(item.get("evidenceMs") or 0))
+            bg_obj: Dict[str, Any] = {"text": _clip_str(item.get("text"), 80), "evidenceMs": ev_ms}
+            spk_id = _resolve_item_speaker_id(item.get("speakerId"), ev_ms, valid_speaker_ids, utterances)
+            if spk_id:
+                bg_obj["speakerId"] = spk_id
+            bg_list.append(bg_obj)
 
     stories_list = []
     for item in (raw_profile.get("stories") or [])[:8]:
         if isinstance(item, dict) and (str(item.get("title") or "").strip() or str(item.get("gist") or "").strip()):
-            stories_list.append(
-                {
-                    "title": _clip_str(item.get("title") or "故事片段", 40),
-                    "gist": _clip_str(item.get("gist"), 80),
-                    "evidenceMs": max(0, int(item.get("evidenceMs") or 0)),
-                }
-            )
+            ev_ms = max(0, int(item.get("evidenceMs") or 0))
+            st_obj: Dict[str, Any] = {
+                "title": _clip_str(item.get("title") or "故事片段", 40),
+                "gist": _clip_str(item.get("gist"), 80),
+                "evidenceMs": ev_ms,
+            }
+            spk_id = _resolve_item_speaker_id(item.get("speakerId"), ev_ms, valid_speaker_ids, utterances)
+            if spk_id:
+                st_obj["speakerId"] = spk_id
+            stories_list.append(st_obj)
 
     viewpoints_list = []
     for item in (raw_profile.get("viewpoints") or [])[:8]:
         if isinstance(item, dict) and str(item.get("claim") or "").strip():
-            viewpoints_list.append(
-                {
-                    "claim": _clip_str(item.get("claim"), 80),
-                    "support": _clip_str(item.get("support"), 80),
-                    "evidenceMs": max(0, int(item.get("evidenceMs") or 0)),
-                }
-            )
+            ev_ms = max(0, int(item.get("evidenceMs") or 0))
+            vp_item: Dict[str, Any] = {
+                "claim": _clip_str(item.get("claim"), 80),
+                "support": _clip_str(item.get("support"), 80),
+                "evidenceMs": ev_ms,
+            }
+            vp_title = _clip_str(item.get("title"), 24)
+            if vp_title:
+                vp_item["title"] = vp_title
+            spk_id = _resolve_item_speaker_id(item.get("speakerId"), ev_ms, valid_speaker_ids, utterances)
+            if spk_id:
+                vp_item["speakerId"] = spk_id
+            viewpoints_list.append(vp_item)
 
     profile: Dict[str, Any] = {
         "background": bg_list,
@@ -1638,6 +2414,7 @@ class VolcStreamingAsr:
         on_final: Callable[[Dict[str, Any]], None],
         on_error: Callable[[str, bool], None],
         get_session_ms: Callable[[], int],
+        enable_speaker_params: bool = True,
     ) -> None:
         self.asr_config = dict(asr_config or {})
         self.hotwords = [str(w).strip() for w in (hotwords or []) if str(w).strip()]
@@ -1653,11 +2430,11 @@ class VolcStreamingAsr:
             [explicit_res] if explicit_res else list(VOLC_STREAM_RESOURCE_CANDIDATES)
         )
         self._res_idx = 0
-        self._enable_speaker_params = True
+        self._enable_speaker_params = bool(enable_speaker_params)
         self._enable_hotwords = bool(self.hotwords)
 
-        self._audio_q: "queue.Queue[Optional[bytes]]" = queue.Queue()
-        self._backlog: Deque[bytes] = collections.deque()
+        self._audio_q: "queue.Queue[Optional[Tuple[int, bytes]]]" = queue.Queue()
+        self._backlog: Deque[Tuple[int, bytes]] = collections.deque()
         self._backlog_bytes = 0
         self._paused = False
         self._stopping = False
@@ -1670,15 +2447,20 @@ class VolcStreamingAsr:
         self._thread = threading.Thread(target=self._run_loop, name="VolcStreamingAsr", daemon=True)
         self._creds: Optional[Dict[str, str]] = None
         self.fatal_reason: Optional[str] = None
-        self.stop_timeout_sec = 3.0
+        self.stop_timeout_sec = 2.0
 
     def start(self) -> None:
         self._thread.start()
 
-    def push_audio(self, pcm_bytes: bytes) -> None:
+    def push_audio(self, pcm_bytes: bytes, start_ms: Optional[int] = None) -> None:
         if self._stopping or self._closed or self._paused or not pcm_bytes:
             return
-        self._audio_q.put(pcm_bytes)
+        if start_ms is None:
+            dur_ms = int(len(pcm_bytes) * 1000 // (LIVE_SAMPLE_RATE * 2))
+            chunk_start_ms = max(0, int(self.get_session_ms()) - dur_ms)
+        else:
+            chunk_start_ms = max(0, int(start_ms))
+        self._audio_q.put((chunk_start_ms, pcm_bytes))
 
     def pause(self) -> None:
         self._paused = True
@@ -1700,10 +2482,21 @@ class VolcStreamingAsr:
         self._paused = False
         self._pause_event.set()
 
-    def stop(self, timeout_sec: float = 3.0) -> None:
+    def stop(self, timeout_sec: float = 2.0) -> None:
         self._stopping = True
         self._paused = False
         self._pause_event.set()
+        # Drain stale backlog beyond the last 8 chunks so stop never stalls flushing old audio
+        kept: List[Tuple[int, bytes]] = []
+        while True:
+            try:
+                item = self._audio_q.get_nowait()
+                if item is not None:
+                    kept.append(item)
+            except queue.Empty:
+                break
+        for item in kept[-8:]:
+            self._audio_q.put(item)
         self._audio_q.put(None)
         self._finished_event.wait(timeout=timeout_sec)
         self._closed = True
@@ -1764,11 +2557,12 @@ class VolcStreamingAsr:
             "request": req_obj,
         }
 
-    def _enqueue_backlog(self, chunk: bytes) -> None:
-        self._backlog.append(chunk)
+    def _enqueue_backlog(self, item: Tuple[int, bytes]) -> None:
+        _, chunk = item
+        self._backlog.append(item)
         self._backlog_bytes += len(chunk)
         while self._backlog_bytes > RECONNECT_BUFFER_MAX_BYTES and self._backlog:
-            dropped = self._backlog.popleft()
+            _, dropped = self._backlog.popleft()
             self._backlog_bytes -= len(dropped)
 
     def _run_loop(self) -> None:
@@ -1822,8 +2616,20 @@ class VolcStreamingAsr:
                 backoff_idx += 1
                 continue
 
-            conn_offset_ms = self.get_session_ms()
-            tracker = UtteranceTracker(offset_ms=conn_offset_ms)
+            tracker_lock = threading.Lock()
+            tracker_ref: List[Optional[UtteranceTracker]] = [None]
+
+            def _ensure_tracker(start_ms_hint: Optional[int] = None) -> UtteranceTracker:
+                with tracker_lock:
+                    if tracker_ref[0] is None:
+                        off = (
+                            max(0, int(start_ms_hint))
+                            if start_ms_hint is not None
+                            else max(0, int(self.get_session_ms()))
+                        )
+                        tracker_ref[0] = UtteranceTracker(offset_ms=off)
+                    return tracker_ref[0]
+
             with self._ws_lock:
                 self._ws = ws
 
@@ -1841,12 +2647,14 @@ class VolcStreamingAsr:
 
             # Flush buffered audio from reconnect window
             while self._backlog:
-                chunk = self._backlog.popleft()
+                b_item = self._backlog.popleft()
+                b_start_ms, chunk = b_item
                 self._backlog_bytes -= len(chunk)
+                _ensure_tracker(b_start_ms)
                 try:
                     ws.send_binary(build_audio_frame(chunk, is_last=False))
                 except Exception:
-                    self._enqueue_backlog(chunk)
+                    self._enqueue_backlog(b_item)
                     break
 
             param_rejected = threading.Event()
@@ -1875,7 +2683,8 @@ class VolcStreamingAsr:
 
                         if frame["kind"] == "response":
                             got_valid_response.set()
-                            finals, partial = tracker.process_payload(frame.get("payload") or {})
+                            cur_tracker = _ensure_tracker(None)
+                            finals, partial = cur_tracker.process_payload(frame.get("payload") or {})
                             for fin in finals:
                                 self.on_final(fin)
                             if partial is not None:
@@ -1908,8 +2717,10 @@ class VolcStreamingAsr:
                         pass
                     break
 
+                c_start_ms, c_bytes = item
+                _ensure_tracker(c_start_ms)
                 try:
-                    ws.send_binary(build_audio_frame(item, is_last=False))
+                    ws.send_binary(build_audio_frame(c_bytes, is_last=False))
                 except Exception:
                     self._enqueue_backlog(item)
                     break
@@ -1948,6 +2759,43 @@ def _has_volcengine_credentials(asr_config: Dict[str, Any]) -> bool:
     return bool(ak and sk)
 
 
+def _decode_samples_with_words(
+    rec: Any,
+    punct: Any,
+    samples_f32: np.ndarray,
+    seg_start_ms: int,
+    seg_end_ms: int,
+) -> Tuple[str, List[Dict[str, Any]]]:
+    if samples_f32.size < 1600:
+        return "", []
+    stream = rec.create_stream()
+    stream.accept_waveform(LIVE_SAMPLE_RATE, samples_f32)
+    rec.decode_stream(stream)
+    res = getattr(stream, "result", None)
+    text = str(getattr(res, "text", "") or "").strip()
+    if punct is not None and text:
+        try:
+            text = str(punct.add_punctuation(text) or text).strip()
+        except Exception:
+            pass
+    words: List[Dict[str, Any]] = []
+    try:
+        raw_tokens = getattr(res, "tokens", None)
+        rel_ts = getattr(res, "timestamps", None)
+        event_tag = str(getattr(res, "event", "") or "")
+        if raw_tokens:
+            words = podcraft_ai.postprocess_asr_tokens(
+                list(raw_tokens),
+                list(rel_ts or []),
+                int(seg_start_ms),
+                int(max(seg_start_ms + 120, seg_end_ms)),
+                event_tag,
+            )
+    except Exception:
+        words = []
+    return text, words
+
+
 class LocalStreamingAsr:
     """Near-real-time offline ASR using Silero VAD + SenseVoice/Paraformer (sherpa-onnx)."""
 
@@ -1972,7 +2820,7 @@ class LocalStreamingAsr:
         self.get_session_ms = get_session_ms
         self._prefill_pcm = prefill_pcm
         self._base_ms = max(0, int(base_ms))
-        self.stop_timeout_sec = 5.0
+        self.stop_timeout_sec = 3.0
         self.fatal_reason: Optional[str] = None
 
         self._q: "queue.Queue[Optional[Tuple[str, Any]]]" = queue.Queue()
@@ -1984,10 +2832,10 @@ class LocalStreamingAsr:
     def start(self) -> None:
         self._thread.start()
 
-    def push_audio(self, pcm_bytes: bytes) -> None:
+    def push_audio(self, pcm_bytes: bytes, start_ms: Optional[int] = None) -> None:
         if self._stopping or self._paused or not pcm_bytes:
             return
-        self._q.put(("audio", pcm_bytes))
+        self._q.put(("audio", (start_ms, pcm_bytes)))
 
     def pause(self) -> None:
         if self._stopping or self._paused:
@@ -2029,18 +2877,21 @@ class LocalStreamingAsr:
             seg_start = int(seg.start)
             seg_samples = np.array(seg.samples, dtype=np.float32)
             vad.pop()
-            text = self._decode_samples(rec, punct, seg_samples)
+            start_samples = vad_base_samples + seg_start
+            end_samples = start_samples + int(seg_samples.size)
+            s_ms = int(start_samples * 1000 // LIVE_SAMPLE_RATE)
+            e_ms = int(end_samples * 1000 // LIVE_SAMPLE_RATE)
+            text, words = _decode_samples_with_words(rec, punct, seg_samples, s_ms, e_ms)
             if text:
-                start_samples = vad_base_samples + seg_start
-                end_samples = start_samples + int(seg_samples.size)
-                self.on_final(
-                    {
-                        "text": text,
-                        "startMs": int(start_samples * 1000 // LIVE_SAMPLE_RATE),
-                        "endMs": int(end_samples * 1000 // LIVE_SAMPLE_RATE),
-                        "cloudSpeakerId": None,
-                    }
-                )
+                fin_ev: Dict[str, Any] = {
+                    "text": text,
+                    "startMs": s_ms,
+                    "endMs": e_ms,
+                    "cloudSpeakerId": None,
+                }
+                if words:
+                    fin_ev["words"] = words
+                self.on_final(fin_ev)
 
     def _run_loop(self) -> None:
         self.on_status("connecting", "正在加载本地离线语音模型...")
@@ -2071,6 +2922,7 @@ class LocalStreamingAsr:
         self.on_status("connected", None)
 
         vad_base_samples = int(self._base_ms * LIVE_SAMPLE_RATE // 1000)
+        need_base_anchor = self._base_ms == 0 and (self._prefill_pcm is None or self._prefill_pcm.size == 0)
         leftover = np.zeros(0, dtype=np.float32)
         last_partial_at = 0.0
         last_partial_text = ""
@@ -2088,7 +2940,7 @@ class LocalStreamingAsr:
             self._drain_vad_finals(vad, rec, punct, vad_base_samples)
 
             now = time.monotonic()
-            if (now - last_partial_at) >= 0.35:
+            if not self._stopping and (now - last_partial_at) >= 0.35:
                 cur_seg = getattr(vad, "current_segment", None)
                 if cur_seg is not None:
                     cur_samples = np.asarray(getattr(cur_seg, "samples", []) or [], dtype=np.float32)
@@ -2125,7 +2977,12 @@ class LocalStreamingAsr:
 
             kind, val = item
             if kind == "audio":
-                arr = np.frombuffer(val, dtype="<i2").astype(np.float32) / 32768.0
+                chunk_start_ms, pcm_val = val if isinstance(val, tuple) else (None, val)
+                if need_base_anchor:
+                    if chunk_start_ms is not None:
+                        vad_base_samples = int(max(0, int(chunk_start_ms)) * LIVE_SAMPLE_RATE // 1000)
+                    need_base_anchor = False
+                arr = np.frombuffer(pcm_val, dtype="<i2").astype(np.float32) / 32768.0
                 _feed_float32(arr)
             elif kind == "pause":
                 vad.flush()
@@ -2138,9 +2995,532 @@ class LocalStreamingAsr:
                 leftover = np.zeros(0, dtype=np.float32)
                 last_partial_text = ""
                 vad_base_samples = int(self.get_session_ms() * LIVE_SAMPLE_RATE // 1000)
+                need_base_anchor = True
                 self.on_status("connected", None)
 
         self._finished.set()
+
+
+MAX_CONCURRENT_VOLC_TRACKS = 4
+_GHOST_PUNCT_RE = re.compile(r"[\s，。？！、；：,.?!;:…~～—\-()（）「」『』“”\"'`]+")
+
+
+class MultitrackGhostFilter:
+    """
+    Filters residual cross-mic acoustic bleed transcripts when two tracks emit near-identical
+    text around the same time window while one track is clearly dominant.
+    """
+
+    def __init__(self, maxlen: int = 24) -> None:
+        self._lock = threading.Lock()
+        self._recent: Deque[Tuple[int, int, int, str]] = collections.deque(maxlen=maxlen)
+
+    @staticmethod
+    def _norm(text: str) -> str:
+        return _GHOST_PUNCT_RE.sub("", str(text or "")).strip().lower()
+
+    def should_drop(
+        self,
+        channel_index: int,
+        start_ms: int,
+        end_ms: int,
+        text: str,
+        track_tracker: Optional[TrackEnergyTracker],
+    ) -> bool:
+        norm_txt = self._norm(text)
+        if not norm_txt:
+            return False
+
+        is_bleed_window = False
+        dom_ch: Optional[int] = None
+        if track_tracker is not None and track_tracker.enabled:
+            bleed_ratio, dom_ch, score_ratio = track_tracker.check_channel_bleed_ratio(
+                channel_index, start_ms, end_ms
+            )
+            if bleed_ratio >= 0.70 or (dom_ch is not None and dom_ch != channel_index and score_ratio > 2.5):
+                is_bleed_window = True
+
+        with self._lock:
+            if is_bleed_window:
+                for o_start, o_end, o_ch, o_norm in self._recent:
+                    if o_ch == channel_index:
+                        continue
+                    if dom_ch is not None and o_ch != dom_ch:
+                        continue
+                    overlaps = not (o_end < start_ms - 1800 or o_start > end_ms + 1800)
+                    if not overlaps:
+                        continue
+                    sim = difflib.SequenceMatcher(None, norm_txt, o_norm).ratio()
+                    if sim >= 0.60 or (len(norm_txt) >= 3 and norm_txt in o_norm):
+                        return True
+            self._recent.append((int(start_ms), int(end_ms), int(channel_index), norm_txt))
+        return False
+
+
+class MultitrackLocalStreamingAsr:
+    """
+    Shares a single SenseVoice/Paraformer recognizer + Punctuation instance across N hardware tracks,
+    running an independent lightweight Silero VAD per track so speaker switches & overlaps stay clean.
+    """
+
+    def __init__(
+        self,
+        channels: List[int],
+        asr_config: Dict[str, Any],
+        hotwords: List[str],
+        on_status: Callable[[str, Optional[str]], None],
+        on_partial: Callable[[Dict[str, Any]], None],
+        on_final: Callable[[Dict[str, Any]], None],
+        on_error: Callable[[str, bool], None],
+        get_session_ms: Callable[[], int],
+    ) -> None:
+        self.channels = sorted(set(int(c) for c in channels)) or [0]
+        self.asr_config = dict(asr_config or {})
+        self.hotwords = list(hotwords or [])
+        self.on_status = on_status
+        self.on_partial = on_partial
+        self.on_final = on_final
+        self.on_error = on_error
+        self.get_session_ms = get_session_ms
+        self.stop_timeout_sec = 6.0
+        self.fatal_reason: Optional[str] = None
+
+        self._q: "queue.Queue[Optional[Tuple[str, Any]]]" = queue.Queue()
+        self._paused = False
+        self._stopping = False
+        self._finished = threading.Event()
+        self._thread = threading.Thread(
+            target=self._run_loop, name="MultitrackLocalStreamingAsr", daemon=True
+        )
+
+    def start(self) -> None:
+        self._thread.start()
+
+    def push_multitrack(self, frame_res: Dict[str, Any]) -> None:
+        if self._stopping or self._paused:
+            return
+        gated = frame_res.get("gatedChannels") or {}
+        if not gated:
+            return
+        self._q.put(("frame", (int(frame_res.get("startMs") or 0), gated)))
+
+    def push_audio(self, pcm_bytes: bytes, start_ms: Optional[int] = None) -> None:
+        if self._stopping or self._paused or not pcm_bytes:
+            return
+        arr = np.frombuffer(pcm_bytes, dtype="<i2")
+        ch0 = self.channels[0] if self.channels else 0
+        s_ms = int(start_ms) if start_ms is not None else max(0, int(self.get_session_ms()))
+        self._q.put(("frame", (s_ms, {ch0: arr})))
+
+    def update_active_channels(self, channels: List[int]) -> None:
+        clean = sorted(set(int(c) for c in channels))
+        if clean:
+            self._q.put(("channels", clean))
+
+    def pause(self) -> None:
+        if self._stopping or self._paused:
+            return
+        self._paused = True
+        self._q.put(("pause", None))
+
+    def resume(self) -> None:
+        if self._stopping or not self._paused:
+            return
+        self._paused = False
+        self._q.put(("resume", None))
+
+    def stop(self, timeout_sec: float = 3.0) -> None:
+        self._stopping = True
+        self._paused = False
+        self._q.put(None)
+        self._finished.wait(timeout=timeout_sec)
+
+    @staticmethod
+    def _decode_samples(rec: Any, punct: Any, samples_f32: np.ndarray) -> str:
+        if samples_f32.size < 1600:
+            return ""
+        stream = rec.create_stream()
+        stream.accept_waveform(LIVE_SAMPLE_RATE, samples_f32)
+        rec.decode_stream(stream)
+        text = str(getattr(stream.result, "text", "") or "").strip()
+        if punct is not None and text:
+            try:
+                text = str(punct.add_punctuation(text) or text).strip()
+            except Exception:
+                pass
+        return text
+
+    def _run_loop(self) -> None:
+        self.on_status("connecting", "正在加载多路离线语音模型...")
+        try:
+            import sherpa_onnx  # type: ignore
+
+            if not os.path.isfile(podcraft_ai.SILERO_VAD_PATH):
+                raise RuntimeError("未找到 silero_vad.onnx")
+            rec, punct, _engine_name = podcraft_ai.build_local_sherpa_recognizer()
+
+            def _make_vad() -> Any:
+                vad_cfg = sherpa_onnx.VadModelConfig()
+                vad_cfg.silero_vad.model = podcraft_ai.SILERO_VAD_PATH
+                vad_cfg.silero_vad.threshold = 0.35
+                vad_cfg.silero_vad.min_silence_duration = 0.35
+                vad_cfg.silero_vad.min_speech_duration = 0.16
+                vad_cfg.silero_vad.max_speech_duration = 15.0
+                vad_cfg.silero_vad.window_size = 512
+                vad_cfg.sample_rate = LIVE_SAMPLE_RATE
+                return sherpa_onnx.VoiceActivityDetector(vad_cfg, buffer_size_in_seconds=60)
+
+            vads: Dict[int, Any] = {ch: _make_vad() for ch in self.channels}
+        except Exception:
+            reason = "本地语音识别模型缺失（需要 SenseVoice/Paraformer + silero_vad.onnx），请在依赖向导中下载"
+            self.fatal_reason = reason
+            self.on_status("error", reason)
+            self.on_error(reason, True)
+            self._finished.set()
+            return
+
+        self.on_status("connected", None)
+
+        base_samples: Dict[int, Optional[int]] = {ch: None for ch in self.channels}
+        leftovers: Dict[int, np.ndarray] = {ch: np.zeros(0, dtype=np.float32) for ch in self.channels}
+        last_partial_at: Dict[int, float] = {}
+        last_partial_text: Dict[int, str] = {}
+
+        def _drain_ch(ch: int) -> None:
+            vad = vads.get(ch)
+            b_samp = base_samples.get(ch)
+            if vad is None or b_samp is None:
+                return
+            while not vad.empty():
+                seg = vad.front
+                seg_start = int(seg.start)
+                seg_samples = np.array(seg.samples, dtype=np.float32)
+                vad.pop()
+                start_samp = b_samp + seg_start
+                end_samp = start_samp + int(seg_samples.size)
+                s_ms = int(start_samp * 1000 // LIVE_SAMPLE_RATE)
+                e_ms = int(end_samp * 1000 // LIVE_SAMPLE_RATE)
+                text, words = _decode_samples_with_words(rec, punct, seg_samples, s_ms, e_ms)
+                if text:
+                    fin_ev: Dict[str, Any] = {
+                        "text": text,
+                        "startMs": s_ms,
+                        "endMs": e_ms,
+                        "channelIndex": ch,
+                        "cloudSpeakerId": None,
+                    }
+                    if words:
+                        fin_ev["words"] = words
+                    self.on_final(fin_ev)
+
+        while True:
+            item = self._q.get()
+            if item is None:
+                for ch in list(vads.keys()):
+                    lo = leftovers.get(ch)
+                    if lo is not None and lo.size > 0:
+                        padded = np.pad(lo, (0, 512 - int(lo.size)))
+                        vads[ch].accept_waveform(padded)
+                        leftovers[ch] = np.zeros(0, dtype=np.float32)
+                    vads[ch].flush()
+                    _drain_ch(ch)
+                break
+
+            kind, val = item
+            if kind == "frame":
+                frame_start_ms, gated_map = val
+                now = time.monotonic()
+                for ch, arr_i16 in gated_map.items():
+                    if ch not in vads:
+                        vads[ch] = _make_vad()
+                        leftovers[ch] = np.zeros(0, dtype=np.float32)
+                        base_samples[ch] = None
+                    if base_samples.get(ch) is None:
+                        base_samples[ch] = int(max(0, frame_start_ms) * LIVE_SAMPLE_RATE // 1000)
+
+                    samples_f32 = arr_i16.astype(np.float32) / 32768.0
+                    lo = leftovers.get(ch, np.zeros(0, dtype=np.float32))
+                    buf = np.concatenate([lo, samples_f32]) if lo.size else samples_f32
+                    win = 512
+                    usable = (int(buf.size) // win) * win
+                    vad = vads[ch]
+                    for idx in range(0, usable, win):
+                        vad.accept_waveform(buf[idx : idx + win])
+                    leftovers[ch] = buf[usable:]
+                    _drain_ch(ch)
+
+                    if not self._stopping and (now - last_partial_at.get(ch, 0.0)) >= 0.35:
+                        cur_seg = getattr(vad, "current_segment", None)
+                        if cur_seg is not None:
+                            cur_samples = np.asarray(getattr(cur_seg, "samples", []) or [], dtype=np.float32)
+                            if cur_samples.size >= int(0.32 * LIVE_SAMPLE_RATE):
+                                tail = cur_samples[-10 * LIVE_SAMPLE_RATE :]
+                                p_text = self._decode_samples(rec, punct, tail)
+                                if p_text and p_text != last_partial_text.get(ch, ""):
+                                    last_partial_text[ch] = p_text
+                                    st_samp = int(base_samples[ch] or 0) + int(getattr(cur_seg, "start", 0))
+                                    en_samp = st_samp + int(cur_samples.size)
+                                    self.on_partial(
+                                        {
+                                            "text": p_text,
+                                            "startMs": int(st_samp * 1000 // LIVE_SAMPLE_RATE),
+                                            "endMs": int(en_samp * 1000 // LIVE_SAMPLE_RATE),
+                                            "channelIndex": ch,
+                                            "cloudSpeakerId": None,
+                                        }
+                                    )
+                                last_partial_at[ch] = now
+            elif kind == "channels":
+                new_chs = list(val)
+                for ch in new_chs:
+                    if ch not in vads:
+                        vads[ch] = _make_vad()
+                        leftovers[ch] = np.zeros(0, dtype=np.float32)
+                        base_samples[ch] = None
+            elif kind == "pause":
+                for ch in list(vads.keys()):
+                    vads[ch].flush()
+                    _drain_ch(ch)
+                    leftovers[ch] = np.zeros(0, dtype=np.float32)
+                    last_partial_text[ch] = ""
+                self.on_status("paused", None)
+            elif kind == "resume":
+                for ch in list(vads.keys()):
+                    vads[ch].reset()
+                    leftovers[ch] = np.zeros(0, dtype=np.float32)
+                    last_partial_text[ch] = ""
+                    base_samples[ch] = None
+                self.on_status("connected", None)
+
+        self._finished.set()
+
+
+class MultitrackVolcStreamingAsr:
+    """
+    Per-track Volcengine SAUC streaming ASR with:
+      - Immediate primary track connection (status & credential check)
+      - Lazy secondary track wake-up with 600ms ring pre-roll (avoids billing silent/unplugged mics)
+      - 45s idle hibernation for secondary tracks
+      - Automatic fallback to single-stream automix + word-level segmentation if quota/concurrency hits limit
+    """
+
+    def __init__(
+        self,
+        channels: List[int],
+        asr_config: Dict[str, Any],
+        hotwords: List[str],
+        on_status: Callable[[str, Optional[str]], None],
+        on_partial: Callable[[Dict[str, Any]], None],
+        on_final: Callable[[Dict[str, Any]], None],
+        on_error: Callable[[str, bool], None],
+        get_session_ms: Callable[[], int],
+    ) -> None:
+        self.channels = sorted(set(int(c) for c in channels)) or [0]
+        self.asr_config = dict(asr_config or {})
+        self.hotwords = list(hotwords or [])
+        self.on_status = on_status
+        self.on_partial = on_partial
+        self.on_final = on_final
+        self.on_error = on_error
+        self.get_session_ms = get_session_ms
+        self.stop_timeout_sec = 2.0
+
+        self._lock = threading.Lock()
+        self._primary_ch = self.channels[0]
+        self._streams: Dict[int, VolcStreamingAsr] = {}
+        self._prerolls: Dict[int, Deque[Tuple[int, bytes]]] = {
+            ch: collections.deque(maxlen=10) for ch in self.channels
+        }
+        self._active_streak: Dict[int, int] = {ch: 0 for ch in self.channels}
+        self._last_active_at: Dict[int, float] = {ch: time.monotonic() for ch in self.channels}
+        self._automix_fallback = False
+        self._paused = False
+        self._stopped = False
+
+    def _spawn_stream(self, ch: int, prefill: Optional[List[Tuple[int, bytes]]] = None) -> VolcStreamingAsr:
+        def _on_st(st: str, msg: Optional[str]) -> None:
+            if ch == self._primary_ch:
+                self.on_status(st, msg)
+
+        def _on_p(p: Dict[str, Any]) -> None:
+            ev = dict(p)
+            with self._lock:
+                is_fallback = self._automix_fallback
+            if not is_fallback:
+                ev["channelIndex"] = ch
+            self.on_partial(ev)
+
+        def _on_f(f: Dict[str, Any]) -> None:
+            ev = dict(f)
+            with self._lock:
+                is_fallback = self._automix_fallback
+            if not is_fallback:
+                ev["channelIndex"] = ch
+            self.on_final(ev)
+
+        def _on_err(msg: str, fatal: bool) -> None:
+            if ch == self._primary_ch:
+                self.on_error(msg, fatal)
+                return
+            # Secondary track quota/concurrency limit -> gracefully degrade to single-stream automix
+            with self._lock:
+                already_fb = self._automix_fallback
+                self._automix_fallback = True
+                secs_to_stop = [
+                    self._streams.pop(k)
+                    for k in list(self._streams.keys())
+                    if k != self._primary_ch
+                ]
+            for old_sec in secs_to_stop:
+                threading.Thread(target=old_sec.stop, kwargs={"timeout_sec": 1.0}, daemon=True).start()
+            if not already_fb:
+                self.on_error(
+                    f"副音轨云端并发受限（{msg}），已自动切换为单流混音+词级分人模式",
+                    False,
+                )
+
+        eng = VolcStreamingAsr(
+            asr_config=self.asr_config,
+            hotwords=self.hotwords,
+            on_status=_on_st,
+            on_partial=_on_p,
+            on_final=_on_f,
+            on_error=_on_err,
+            get_session_ms=self.get_session_ms,
+            enable_speaker_params=False,
+        )
+        if prefill:
+            for s_ms, b in prefill[-6:]:
+                eng.push_audio(b, start_ms=s_ms)
+        eng.start()
+        return eng
+
+    def start(self) -> None:
+        with self._lock:
+            if self._stopped:
+                return
+            self._streams[self._primary_ch] = self._spawn_stream(self._primary_ch)
+
+    def push_multitrack(self, frame_res: Dict[str, Any]) -> None:
+        with self._lock:
+            if self._stopped or self._paused:
+                return
+            is_fb = self._automix_fallback
+            primary_ch = self._primary_ch
+
+        if is_fb:
+            automix = frame_res.get("automix")
+            if automix is not None and len(automix) > 0:
+                p_eng = self._streams.get(primary_ch)
+                if p_eng is not None:
+                    p_eng.push_audio(automix.tobytes(), start_ms=int(frame_res.get("startMs") or 0))
+            return
+
+        gated = frame_res.get("gatedChannels") or {}
+        active_set = set(frame_res.get("activeChannels") or [])
+        start_ms = int(frame_res.get("startMs") or 0)
+        now = time.monotonic()
+
+        to_stop: List[VolcStreamingAsr] = []
+        with self._lock:
+            for ch, arr in gated.items():
+                if ch not in self._prerolls:
+                    self._prerolls[ch] = collections.deque(maxlen=10)
+                    self._active_streak[ch] = 0
+                    self._last_active_at[ch] = now
+                pcm_bytes = arr.tobytes()
+                self._prerolls[ch].append((start_ms, pcm_bytes))
+
+                is_act = ch in active_set
+                if is_act:
+                    self._active_streak[ch] = self._active_streak.get(ch, 0) + 1
+                    self._last_active_at[ch] = now
+                else:
+                    self._active_streak[ch] = 0
+
+                eng = self._streams.get(ch)
+                if eng is not None:
+                    eng.push_audio(pcm_bytes, start_ms=start_ms)
+                    if (
+                        ch != primary_ch
+                        and not is_act
+                        and (now - self._last_active_at.get(ch, now)) >= 45.0
+                    ):
+                        self._streams.pop(ch, None)
+                        to_stop.append(eng)
+                else:
+                    if ch != primary_ch and self._active_streak.get(ch, 0) >= 2:
+                        if len(self._streams) >= MAX_CONCURRENT_VOLC_TRACKS:
+                            idle_candidates = [
+                                k
+                                for k in self._streams
+                                if k != primary_ch and (now - self._last_active_at.get(k, now)) >= 8.0
+                            ]
+                            if idle_candidates:
+                                oldest = min(idle_candidates, key=lambda k: self._last_active_at.get(k, now))
+                                to_stop.append(self._streams.pop(oldest))
+                        if len(self._streams) < MAX_CONCURRENT_VOLC_TRACKS:
+                            prefill = list(self._prerolls[ch])
+                            self._streams[ch] = self._spawn_stream(ch, prefill=prefill)
+                        else:
+                            # All MAX_CONCURRENT_VOLC_TRACKS are actively speaking concurrently -> automix fallback
+                            self._automix_fallback = True
+                            for k in list(self._streams.keys()):
+                                if k != primary_ch:
+                                    to_stop.append(self._streams.pop(k))
+                            break
+
+        for eng in to_stop:
+            threading.Thread(target=eng.stop, kwargs={"timeout_sec": 1.5}, daemon=True).start()
+
+    def push_audio(self, pcm_bytes: bytes, start_ms: Optional[int] = None) -> None:
+        with self._lock:
+            eng = self._streams.get(self._primary_ch)
+        if eng is not None:
+            eng.push_audio(pcm_bytes, start_ms=start_ms)
+
+    def update_active_channels(self, channels: List[int]) -> None:
+        clean = sorted(set(int(c) for c in channels))
+        if not clean:
+            return
+        with self._lock:
+            self.channels = clean
+            for ch in clean:
+                self._prerolls.setdefault(ch, collections.deque(maxlen=10))
+
+    def pause(self) -> None:
+        with self._lock:
+            self._paused = True
+            streams = list(self._streams.values())
+        for eng in streams:
+            eng.pause()
+
+    def resume(self) -> None:
+        with self._lock:
+            self._paused = False
+            streams = list(self._streams.values())
+        for eng in streams:
+            eng.resume()
+
+    def stop(self, timeout_sec: float = 2.0) -> None:
+        with self._lock:
+            self._stopped = True
+            streams = list(self._streams.values())
+            self._streams.clear()
+        if not streams:
+            return
+        if len(streams) == 1:
+            streams[0].stop(timeout_sec=timeout_sec)
+            return
+        deadline = time.monotonic() + timeout_sec
+        threads: List[threading.Thread] = []
+        for eng in streams:
+            t = threading.Thread(target=eng.stop, kwargs={"timeout_sec": timeout_sec}, daemon=True)
+            t.start()
+            threads.append(t)
+        for t in threads:
+            rem = max(0.05, deadline - time.monotonic())
+            t.join(timeout=rem)
 
 
 class AsrRouter:
@@ -2157,6 +3537,7 @@ class AsrRouter:
         on_final: Callable[[Dict[str, Any]], None],
         on_error: Callable[[str, bool], None],
         on_engine_switch: Callable[[str, str], None],
+        track_channels: Optional[List[int]] = None,
     ) -> None:
         self.mode = mode if mode in ("auto", "volcengine", "local") else "auto"
         self.asr_config = dict(asr_config or {})
@@ -2167,6 +3548,8 @@ class AsrRouter:
         self.on_final = on_final
         self.on_error = on_error
         self.on_engine_switch = on_engine_switch
+        self.track_channels = sorted(set(int(c) for c in (track_channels or [])))
+        self.is_multitrack = len(self.track_channels) >= 2
 
         self._lock = threading.Lock()
         self._switched = False
@@ -2180,26 +3563,50 @@ class AsrRouter:
 
         if self._use_local:
             self.initial_engine_name = "local_sensevoice"
-            self._active: Any = LocalStreamingAsr(
-                asr_config=self.asr_config,
-                hotwords=self.hotwords,
-                on_status=self.on_status,
-                on_partial=self.on_partial,
-                on_final=self.on_final,
-                on_error=self.on_error,
-                get_session_ms=lambda: self.ring.total_ms,
-            )
+            if self.is_multitrack:
+                self._active: Any = MultitrackLocalStreamingAsr(
+                    channels=self.track_channels,
+                    asr_config=self.asr_config,
+                    hotwords=self.hotwords,
+                    on_status=self.on_status,
+                    on_partial=self.on_partial,
+                    on_final=self.on_final,
+                    on_error=self.on_error,
+                    get_session_ms=lambda: self.ring.total_ms,
+                )
+            else:
+                self._active = LocalStreamingAsr(
+                    asr_config=self.asr_config,
+                    hotwords=self.hotwords,
+                    on_status=self.on_status,
+                    on_partial=self.on_partial,
+                    on_final=self.on_final,
+                    on_error=self.on_error,
+                    get_session_ms=lambda: self.ring.total_ms,
+                )
         else:
             self.initial_engine_name = "volcengine_sauc_bigmodel"
-            self._active = VolcStreamingAsr(
-                asr_config=self.asr_config,
-                hotwords=self.hotwords,
-                on_status=self._wrap_volc_status,
-                on_partial=self.on_partial,
-                on_final=self.on_final,
-                on_error=self._wrap_volc_error,
-                get_session_ms=lambda: self.ring.total_ms,
-            )
+            if self.is_multitrack:
+                self._active = MultitrackVolcStreamingAsr(
+                    channels=self.track_channels,
+                    asr_config=self.asr_config,
+                    hotwords=self.hotwords,
+                    on_status=self._wrap_volc_status,
+                    on_partial=self.on_partial,
+                    on_final=self.on_final,
+                    on_error=self._wrap_volc_error,
+                    get_session_ms=lambda: self.ring.total_ms,
+                )
+            else:
+                self._active = VolcStreamingAsr(
+                    asr_config=self.asr_config,
+                    hotwords=self.hotwords,
+                    on_status=self._wrap_volc_status,
+                    on_partial=self.on_partial,
+                    on_final=self.on_final,
+                    on_error=self._wrap_volc_error,
+                    get_session_ms=lambda: self.ring.total_ms,
+                )
 
     def _wrap_volc_status(self, st: str, msg: Optional[str]) -> None:
         if self.mode == "auto" and st == "error":
@@ -2219,20 +3626,32 @@ class AsrRouter:
         self.on_engine_switch("local_sensevoice", msg)
         self.on_error(f"火山流式识别不可用，已自动切换到本地离线识别：{msg}", False)
 
-        total_ms = self.ring.total_ms
-        base_ms = max(0, total_ms - 170000) if total_ms > 180000 else 0
-        prefill = self.ring.slice_int16(base_ms, total_ms)
-        local_asr = LocalStreamingAsr(
-            asr_config=self.asr_config,
-            hotwords=self.hotwords,
-            on_status=self.on_status,
-            on_partial=self.on_partial,
-            on_final=self.on_final,
-            on_error=self.on_error,
-            get_session_ms=lambda: self.ring.total_ms,
-            prefill_pcm=prefill,
-            base_ms=base_ms,
-        )
+        if self.is_multitrack:
+            local_asr: Any = MultitrackLocalStreamingAsr(
+                channels=self.track_channels,
+                asr_config=self.asr_config,
+                hotwords=self.hotwords,
+                on_status=self.on_status,
+                on_partial=self.on_partial,
+                on_final=self.on_final,
+                on_error=self.on_error,
+                get_session_ms=lambda: self.ring.total_ms,
+            )
+        else:
+            total_ms = self.ring.total_ms
+            base_ms = max(0, total_ms - 170000) if total_ms > 180000 else 0
+            prefill = self.ring.slice_int16(base_ms, total_ms)
+            local_asr = LocalStreamingAsr(
+                asr_config=self.asr_config,
+                hotwords=self.hotwords,
+                on_status=self.on_status,
+                on_partial=self.on_partial,
+                on_final=self.on_final,
+                on_error=self.on_error,
+                get_session_ms=lambda: self.ring.total_ms,
+                prefill_pcm=prefill,
+                base_ms=base_ms,
+            )
         with self._lock:
             self._active = local_asr
         local_asr.start()
@@ -2242,10 +3661,28 @@ class AsrRouter:
             eng = self._active
         eng.start()
 
-    def push_audio(self, pcm_bytes: bytes) -> None:
+    def push_audio(self, pcm_bytes: bytes, start_ms: Optional[int] = None) -> None:
         with self._lock:
             eng = self._active
-        eng.push_audio(pcm_bytes)
+        eng.push_audio(pcm_bytes, start_ms=start_ms)
+
+    def push_multitrack(self, frame_res: Dict[str, Any]) -> None:
+        with self._lock:
+            eng = self._active
+        if hasattr(eng, "push_multitrack"):
+            eng.push_multitrack(frame_res)
+        else:
+            automix = frame_res.get("automix")
+            if automix is not None and len(automix) > 0:
+                eng.push_audio(automix.tobytes(), start_ms=int(frame_res.get("startMs") or 0))
+
+    def update_active_channels(self, channels: List[int]) -> None:
+        clean = sorted(set(int(c) for c in channels))
+        self.track_channels = clean
+        with self._lock:
+            eng = self._active
+        if hasattr(eng, "update_active_channels"):
+            eng.update_active_channels(clean)
 
     def pause(self) -> None:
         with self._lock:
@@ -2300,6 +3737,7 @@ class LiveCopilot:
         self._counterpart_turn_chars = 0
         self._last_speaker_role: Optional[str] = None
         self._last_summarized_ms = -1
+        self._summarized_ids: set[str] = set()
         self._utterances: List[Dict[str, Any]] = []
         self._prev_insight: Dict[str, Any] = {
             "profile": {"background": [], "stories": [], "viewpoints": []},
@@ -2327,6 +3765,8 @@ class LiveCopilot:
 
         with self._cond:
             self._utterances.append(dict(utt))
+            if len(self._utterances) >= 2 and int(utt.get("startMs") or 0) < int(self._utterances[-2].get("startMs") or 0):
+                self._utterances.sort(key=lambda x: (int(x.get("startMs") or 0), int(x.get("endMs") or 0)))
             self._chars_since_last += text_len
             counterpart_ended = 0
             if role == "counterpart":
@@ -2406,13 +3846,19 @@ class LiveCopilot:
         with self._lock:
             self._outline_overrides[item_id] = status
 
-    def wait_current_and_stop(self, timeout_sec: float = 25.0) -> None:
+    def signal_stop(self) -> None:
         with self._cond:
             self._stopping = True
             self._pending = False
             self._cond.notify_all()
+
+    def join_stop(self, timeout_sec: float = 2.5) -> None:
         if self._thread.is_alive():
             self._thread.join(timeout=timeout_sec)
+
+    def wait_current_and_stop(self, timeout_sec: float = 25.0) -> None:
+        self.signal_stop()
+        self.join_stop(timeout_sec=timeout_sec)
 
     def _run_once(self) -> None:
         with self._lock:
@@ -2427,6 +3873,7 @@ class LiveCopilot:
                 "speakers": self.speakers,
                 "utterances": utterances_snap,
                 "lastSummarizedMs": last_sum_ms,
+                "summarizedIds": list(self._summarized_ids),
                 "prevInsight": self._prev_insight,
                 "adoptedQuestions": list(self._adopted_questions),
                 "dismissedQuestions": list(self._dismissed_questions),
@@ -2457,10 +3904,15 @@ class LiveCopilot:
                 valid_speaker_ids=[str(s["id"]) for s in self.speakers],
                 outline_items=self.prep.get("outline") or [],
                 target_fields=self.prep.get("targetFields") or [],
+                utterances=utterances_snap,
             )
             with self._lock:
                 self._seq += 1
                 seq = self._seq
+                for u_snap in utterances_snap:
+                    uid = str(u_snap.get("id") or "")
+                    if uid:
+                        self._summarized_ids.add(uid)
                 if norm["turnSummaries"]:
                     self._last_summarized_ms = max(
                         self._last_summarized_ms,
@@ -2596,6 +4048,8 @@ def build_speaker_content_analysis_prompt(ctx: Dict[str, Any]) -> str:
         vp_cluster = str(u.get("voiceprintCluster") or "")
         if src == "manual":
             src_tag = "已人工确认锚点(严禁修改)"
+        elif src == "track":
+            src_tag = f"独立硬件音轨锚点({u.get('speakerLabel') or 'track'}, 严禁修改归属)"
         elif src == "cloud":
             src_tag = f"云端声纹({vp_cluster or 'c'})"
         elif src == "voiceprint":
@@ -2634,7 +4088,7 @@ def build_speaker_content_analysis_prompt(ctx: Dict[str, Any]) -> str:
         f"2. 称呼与点名交接（如“接下来请张总说说…”后一句通常归属张总）。\n"
         f"3. 语义连贯与断句粘连（如“另外/而且/所以说”开头的连续阐述不应中途跳变发言人）。\n"
         f"4. 角色身份、第一人称自述与立场视角一致性（从中提取发言人真实姓名 inferredName 与身份定位 inferredIdentity）。\n"
-        f"5. 绝对保护规则：任何标注为「已人工确认锚点」的句子严禁出现在 reassignments 中，请将它们作为判断上下文的基准锚点。\n"
+        f"5. 绝对保护规则：任何标注为「已人工确认锚点」或「独立硬件音轨锚点」的句子严禁出现在 reassignments 中，也严禁将不同独立硬件音轨席位列为 duplicateHints，请将它们作为判断上下文的基准锚点。\n"
         f"6. {new_spk_rule}\n\n"
         f"# 对话逐句列表\n" + "\n".join(utt_lines) + "\n\n"
         f"# 严格输出合法 JSON（仅包含确实需要修正或提取出的信息，无把握不要硬改）：\n"
@@ -2695,7 +4149,7 @@ def normalize_speaker_content_analysis(
         if not uid or uid in seen_uids or uid not in utt_by_id or target_spk not in all_valid_spk_ids:
             continue
         utt = utt_by_id[uid]
-        if utt.get("speakerSource") == "manual":
+        if utt.get("speakerSource") in ("manual", "track"):
             continue
         if target_spk == str(utt.get("speakerId") or ""):
             continue
@@ -2960,6 +4414,7 @@ class LiveSpeakerContentAnalyzer:
         llm_config: Dict[str, Any],
         mode: str = "hybrid",
         on_result: Optional[Callable[[Dict[str, Any], str], None]] = None,
+        allow_new_speakers: Optional[bool] = None,
     ) -> None:
         self.scenario = scenario
         self.prep = dict(prep or {})
@@ -2967,6 +4422,9 @@ class LiveSpeakerContentAnalyzer:
         self.llm_config = dict(llm_config or {})
         self.mode = mode if mode in VALID_SPEAKER_ANALYSIS_MODES else "hybrid"
         self.on_result = on_result
+        self.allow_new_speakers = (
+            bool(allow_new_speakers) if allow_new_speakers is not None else (scenario == "chat")
+        )
 
         self._lock = threading.Lock()
         self._cond = threading.Condition(self._lock)
@@ -3047,13 +4505,19 @@ class LiveSpeakerContentAnalyzer:
             self._pending_trigger_kind = "manual"
             self._cond.notify()
 
-    def stop(self, timeout_sec: float = 4.0) -> None:
+    def signal_stop(self) -> None:
         with self._cond:
             self._stopping = True
             self._pending = False
             self._cond.notify_all()
+
+    def join_stop(self, timeout_sec: float = 2.5) -> None:
         if self._thread.is_alive():
             self._thread.join(timeout=timeout_sec)
+
+    def stop(self, timeout_sec: float = 4.0) -> None:
+        self.signal_stop()
+        self.join_stop(timeout_sec=timeout_sec)
 
     def _run_once(self, trigger_kind: str, mode_to_use: str) -> None:
         with self._lock:
@@ -3071,7 +4535,7 @@ class LiveSpeakerContentAnalyzer:
                 "speakers": spks_snap,
                 "utterances": utts_snap,
                 "mode": mode_to_use,
-                "allowNewSpeakers": self.scenario == "chat",
+                "allowNewSpeakers": self.allow_new_speakers,
                 "llmConfig": self.llm_config,
             }
         )
@@ -3237,12 +4701,18 @@ class LiveTranscriptCorrector:
             return
         self._queue.put(dict(utt))
 
-    def stop(self, timeout_sec: float = 4.0) -> None:
+    def signal_stop(self) -> None:
         self._stopping = True
         if self.enabled:
             self._queue.put(None)
-            if self._thread.is_alive():
-                self._thread.join(timeout=timeout_sec)
+
+    def join_stop(self, timeout_sec: float = 2.5) -> None:
+        if self.enabled and self._thread.is_alive():
+            self._thread.join(timeout=timeout_sec)
+
+    def stop(self, timeout_sec: float = 4.0) -> None:
+        self.signal_stop()
+        self.join_stop(timeout_sec=timeout_sec)
 
     def _build_prompt(self, raw_text: str) -> Tuple[str, str]:
         system_prompt = (
@@ -3324,6 +4794,209 @@ def _atomic_write_json(path: str, data: Dict[str, Any]) -> None:
     os.replace(tmp_path, path)
 
 
+def _sanitize_track_filename_part(raw: str, fallback: str = "track") -> str:
+    cleaned = re.sub(r'[\\/:*?"<>|\s]+', "_", str(raw or "").strip())
+    cleaned = re.sub(r"_+", "_", cleaned).strip("._-")
+    if not cleaned:
+        return fallback
+    return cleaned[:24]
+
+
+def _normalize_audio_format(raw: Any) -> str:
+    val = str(raw or "").strip().lower()
+    if val in ("m4a", "aac"):
+        return "m4a"
+    if val == "mp3":
+        return "mp3"
+    return "wav"
+
+
+def _replace_ext(file_path: str, ext: str) -> str:
+    root, _ = os.path.splitext(file_path)
+    return f"{root}.{ext}"
+
+
+def _build_track_audio_filename(
+    order_idx: int,
+    speaker_name: str,
+    channel_label: str,
+    channel_index: int,
+    audio_format: str = "wav",
+) -> str:
+    ext = _normalize_audio_format(audio_format)
+    spk_part = _sanitize_track_filename_part(speaker_name, f"发言人{channel_index + 1}")
+    ch_part = _sanitize_track_filename_part(channel_label, f"Ch{channel_index + 1}")
+    if spk_part == ch_part:
+        return f"{order_idx + 1:02d}_{spk_part}.{ext}"
+    return f"{order_idx + 1:02d}_{spk_part}_{ch_part}.{ext}"
+
+
+def _build_track_wav_filename(
+    order_idx: int,
+    speaker_name: str,
+    channel_label: str,
+    channel_index: int,
+) -> str:
+    return _build_track_audio_filename(
+        order_idx, speaker_name, channel_label, channel_index, audio_format="wav"
+    )
+
+
+class StreamingAudioWriter:
+    """Real-time PCM16 audio writer supporting compressed M4A/MP3 via FFmpeg pipe or lossless WAV."""
+
+    def __init__(
+        self,
+        file_path: str,
+        sample_rate: int = LIVE_SAMPLE_RATE,
+        audio_format: str = "wav",
+        bitrate_kbps: Optional[int] = None,
+    ) -> None:
+        self.sample_rate = max(8000, int(sample_rate))
+        self.requested_format = _normalize_audio_format(audio_format)
+        self.actual_format = self.requested_format
+        self.actual_path = _replace_ext(file_path, self.actual_format)
+        self.bitrate_kbps: Optional[int] = (
+            int(bitrate_kbps)
+            if bitrate_kbps is not None
+            else (48 if self.requested_format in ("m4a", "mp3") else None)
+        )
+        self._bytes_written = 0
+        self._bytes_since_flush = 0
+        self._wave_writer: Optional[wave.Wave_write] = None
+        self._proc: Optional[subprocess.Popen[bytes]] = None
+        self._broken_pipe = False
+
+        parent = os.path.dirname(self.actual_path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+
+        if self.requested_format in ("m4a", "mp3"):
+            br = f"{self.bitrate_kbps or 48}k"
+            args: List[str] = [
+                podcraft_ai.find_ffmpeg_bin(),
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-f",
+                "s16le",
+                "-ar",
+                str(self.sample_rate),
+                "-ac",
+                "1",
+                "-i",
+                "pipe:0",
+            ]
+            if self.requested_format == "m4a":
+                args.extend(
+                    [
+                        "-c:a",
+                        "aac",
+                        "-b:a",
+                        br,
+                        "-movflags",
+                        "+faststart",
+                        "-f",
+                        "mp4",
+                        self.actual_path,
+                    ]
+                )
+            else:
+                args.extend(
+                    [
+                        "-c:a",
+                        "libmp3lame",
+                        "-b:a",
+                        br,
+                        "-f",
+                        "mp3",
+                        self.actual_path,
+                    ]
+                )
+            try:
+                self._proc = subprocess.Popen(
+                    args,
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+                return
+            except OSError:
+                self._proc = None
+                self.actual_format = "wav"
+                self.actual_path = _replace_ext(file_path, "wav")
+                self.bitrate_kbps = None
+
+        wf = wave.open(self.actual_path, "wb")
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(self.sample_rate)
+        self._wave_writer = wf
+
+    def write_pcm(self, pcm_bytes: bytes) -> None:
+        if not pcm_bytes:
+            return
+        if self._wave_writer is not None:
+            self._wave_writer.writeframes(pcm_bytes)
+            self._bytes_written += len(pcm_bytes)
+            return
+        if self._proc is not None and self._proc.stdin is not None and not self._broken_pipe:
+            try:
+                self._proc.stdin.write(pcm_bytes)
+                n = len(pcm_bytes)
+                self._bytes_written += n
+                self._bytes_since_flush += n
+                if self._bytes_since_flush >= self.sample_rate * 2:
+                    self._proc.stdin.flush()
+                    self._bytes_since_flush = 0
+            except (BrokenPipeError, OSError):
+                self._broken_pipe = True
+                try:
+                    self._proc.stdin.close()
+                except Exception:
+                    pass
+
+    def close_input(self) -> None:
+        if self._wave_writer is not None:
+            try:
+                self._wave_writer.close()
+            except Exception:
+                pass
+            self._wave_writer = None
+            return
+        if self._proc is not None and self._proc.stdin is not None:
+            try:
+                if not self._broken_pipe and self._bytes_written == 0:
+                    silence_samples = max(800, self.sample_rate // 10)
+                    self._proc.stdin.write(b"\x00" * (silence_samples * 2))
+                self._proc.stdin.flush()
+            except Exception:
+                pass
+            try:
+                self._proc.stdin.close()
+            except Exception:
+                pass
+
+    def wait_closed(self, timeout_sec: float = 10.0) -> None:
+        if self._proc is None:
+            return
+        try:
+            self._proc.wait(timeout=max(0.1, float(timeout_sec)))
+        except subprocess.TimeoutExpired:
+            try:
+                self._proc.kill()
+                self._proc.wait(timeout=1.0)
+            except Exception:
+                pass
+        finally:
+            self._proc = None
+
+    def close(self, timeout_sec: float = 10.0) -> None:
+        self.close_input()
+        self.wait_closed(timeout_sec=timeout_sec)
+
+
 def run_live_session() -> None:
     """Main entry point for `python -u podcraft_ai.py live`."""
     podcraft_ai.load_dotenv_local()
@@ -3358,7 +5031,8 @@ def run_live_session() -> None:
             time.strftime("%Y%m%d-%H%M%S"),
         )
     os.makedirs(output_dir, exist_ok=True)
-    wav_path = os.path.join(output_dir, "recording.wav")
+    requested_audio_format = _normalize_audio_format(start_cmd.get("audioFormat") or "wav")
+    raw_wav_path = os.path.join(output_dir, f"recording.{requested_audio_format}")
     session_json_path = os.path.join(output_dir, "session.json")
 
     scenario = str(start_cmd.get("scenario") or "interview")
@@ -3388,22 +5062,115 @@ def run_live_session() -> None:
     if speaker_analysis_mode not in VALID_SPEAKER_ANALYSIS_MODES:
         speaker_analysis_mode = "hybrid"
 
-    wav_file = wave.open(wav_path, "wb")
-    wav_file.setnchannels(1)
-    wav_file.setsampwidth(2)
-    wav_file.setframerate(LIVE_SAMPLE_RATE)
+    audio_writer = StreamingAudioWriter(
+        raw_wav_path,
+        sample_rate=LIVE_SAMPLE_RATE,
+        audio_format=requested_audio_format,
+    )
+    wav_path = audio_writer.actual_path
+    actual_audio_format = audio_writer.actual_format
     wav_lock = threading.Lock()
+
+    track_mappings_cmd = start_cmd.get("trackMappings") or []
+    native_track_recording = bool(start_cmd.get("nativeTrackRecording", False))
+    track_tracker = TrackEnergyTracker(track_mappings_cmd, sample_rate=LIVE_SAMPLE_RATE)
+    tracks_dir = os.path.join(output_dir, "tracks")
+    track_audio_writers: Dict[int, StreamingAudioWriter] = {}
+    track_wav_paths: Dict[int, str] = {}
+    track_files: Dict[int, Dict[str, Any]] = {}
+
+    def _open_sidecar_track_audio(ch_idx: int, order_idx: int, mapping_info: Dict[str, Any], prefill_ms: int = 0) -> None:
+        if ch_idx in track_audio_writers:
+            return
+        os.makedirs(tracks_dir, exist_ok=True)
+        spk_name = str(mapping_info.get("speakerName") or "").strip() or str(mapping_info.get("label") or f"发言人 {ch_idx + 1}")
+        ch_label = str(mapping_info.get("label") or f"Ch {ch_idx + 1}")
+        fname = _build_track_audio_filename(order_idx, spk_name, ch_label, ch_idx, audio_format=actual_audio_format)
+        t_path = os.path.join(tracks_dir, fname)
+        tw = StreamingAudioWriter(
+            t_path,
+            sample_rate=LIVE_SAMPLE_RATE,
+            audio_format=actual_audio_format,
+        )
+        if prefill_ms > 0:
+            zero_samples = int((prefill_ms / 1000.0) * LIVE_SAMPLE_RATE)
+            if zero_samples > 0:
+                tw.write_pcm(b"\x00" * (zero_samples * 2))
+        track_audio_writers[ch_idx] = tw
+        track_wav_paths[ch_idx] = tw.actual_path
+        t_info: Dict[str, Any] = {
+            "channelIndex": ch_idx,
+            "channelLabel": ch_label,
+            "speakerId": str(mapping_info.get("speakerId") or f"spk_track_{ch_idx + 1}"),
+            "speakerName": spk_name,
+            "fileName": os.path.basename(tw.actual_path),
+            "filePath": tw.actual_path,
+            "sampleRate": LIVE_SAMPLE_RATE,
+            "bitDepth": 16,
+            "channels": 1,
+            "format": tw.actual_format,
+            "recorder": "sidecar",
+            "status": "recording",
+        }
+        if tw.bitrate_kbps is not None:
+            t_info["bitrateKbps"] = tw.bitrate_kbps
+        track_files[ch_idx] = t_info
+
+    def _apply_registered_track_files(items: List[Dict[str, Any]]) -> None:
+        for item in items or []:
+            if not isinstance(item, dict):
+                continue
+            try:
+                ch_idx = int(item.get("channelIndex"))
+            except (TypeError, ValueError):
+                continue
+            fpath = str(item.get("filePath") or "").strip()
+            if not fpath:
+                continue
+            fname = str(item.get("fileName") or os.path.basename(fpath))
+            track_wav_paths[ch_idx] = fpath
+            fmt_val = _normalize_audio_format(item.get("format") or os.path.splitext(fpath)[1].lstrip("."))
+            t_info: Dict[str, Any] = {
+                "channelIndex": ch_idx,
+                "channelLabel": str(item.get("channelLabel") or f"Ch {ch_idx + 1}"),
+                "speakerId": str(item.get("speakerId") or f"spk_track_{ch_idx + 1}"),
+                "speakerName": str(item.get("speakerName") or f"发言人 {ch_idx + 1}"),
+                "fileName": fname,
+                "filePath": fpath,
+                "sampleRate": int(item.get("sampleRate") or LIVE_SAMPLE_RATE),
+                "bitDepth": int(item.get("bitDepth") or 16),
+                "channels": int(item.get("channels") or 1),
+                "format": fmt_val,
+                "recorder": str(item.get("recorder") or "native"),
+                "status": str(item.get("status") or "recording"),
+            }
+            if item.get("bitrateKbps") is not None:
+                t_info["bitrateKbps"] = int(item["bitrateKbps"])
+            track_files[ch_idx] = t_info
+
+    if track_tracker.enabled:
+        if native_track_recording:
+            _apply_registered_track_files(start_cmd.get("trackFiles") or [])
+        else:
+            for order_i, ch_idx in enumerate(track_tracker.active_channels()):
+                m_info = track_tracker.mappings.get(ch_idx, {})
+                _open_sidecar_track_audio(ch_idx, order_i, m_info)
 
     state_lock = threading.Lock()
     utterances: List[Dict[str, Any]] = []
+    edit_suggestions: List[Dict[str, Any]] = []
+    golden_quotes: List[Dict[str, Any]] = []
     latest_insight: Optional[Dict[str, Any]] = None
     final_summary: Optional[Dict[str, Any]] = None
     utt_counter = 0
 
+    is_multitrack_mode = track_tracker.enabled
+    ghost_filter = MultitrackGhostFilter()
+
     resolver = SpeakerResolver(
         speakers=speakers,
         first_speaker_id=first_speaker_id,
-        auto_discover=(scenario == "chat"),
+        auto_discover=(scenario == "chat" and not is_multitrack_mode),
         scenario=scenario,
         prep=prep,
         analysis_mode=speaker_analysis_mode,
@@ -3411,17 +5178,25 @@ def run_live_session() -> None:
 
     def _build_session_doc() -> Dict[str, Any]:
         with state_lock:
+            ordered_track_files = [track_files[k] for k in sorted(track_files.keys())] if track_files else None
             return {
                 "sessionId": session_id,
                 "scenario": scenario,
                 "title": title,
                 "prep": prep,
+                "captureMode": "multitrack" if is_multitrack_mode else "mono",
+                "trackMappings": track_mappings_cmd if is_multitrack_mode else None,
                 "speakers": resolver.speakers,
                 "utterances": list(utterances),
+                "editSuggestions": list(edit_suggestions),
+                "goldenQuotes": list(golden_quotes),
                 "latestInsight": latest_insight,
                 "finalSummary": final_summary,
                 "durationMs": resolver.ring.total_ms,
+                "audioFormat": actual_audio_format,
                 "wavPath": wav_path,
+                "trackWavPaths": {str(k): v for k, v in track_wav_paths.items()} if track_wav_paths else None,
+                "trackFiles": ordered_track_files,
                 "updatedAt": int(time.time() * 1000),
             }
 
@@ -3463,7 +5238,7 @@ def run_live_session() -> None:
             with state_lock:
                 for u in utterances:
                     hit = re_map.get(u.get("id"))
-                    if hit and u.get("speakerSource") != "manual":
+                    if hit and u.get("speakerSource") not in ("manual", "track"):
                         u["speakerId"] = hit["speakerId"]
                         u["speakerSource"] = hit["speakerSource"]
                         u["contentConfidence"] = hit["contentConfidence"]
@@ -3494,6 +5269,7 @@ def run_live_session() -> None:
         llm_config=llm_cfg,
         mode=speaker_analysis_mode,
         on_result=_on_speaker_analysis_result,
+        allow_new_speakers=(scenario == "chat" and not is_multitrack_mode),
     )
 
     def _on_correction(uid: str, status: str, corrected_text: str, raw_text: str) -> None:
@@ -3525,7 +5301,21 @@ def run_live_session() -> None:
     )
 
     def _on_partial(p: Dict[str, Any]) -> None:
-        spk_id = resolver.preview_speaker_for_cloud(p.get("cloudSpeakerId"))
+        spk_id = None
+        ch_idx = p.get("channelIndex")
+        if ch_idx is not None and track_tracker.enabled:
+            ch_hit = track_tracker.resolve_channel_speaker(int(ch_idx))
+            if ch_hit:
+                spk_id = ch_hit[0]
+        if not spk_id and track_tracker.enabled:
+            resolved = track_tracker.resolve_speaker(
+                max(0, int(p.get("endMs") or 0) - 600),
+                int(p.get("endMs") or 0),
+            )
+            if resolved:
+                spk_id = resolved[0]
+        if not spk_id:
+            spk_id = resolver.preview_speaker_for_cloud(p.get("cloudSpeakerId"))
         ev: Dict[str, Any] = {
             "type": "partial",
             "text": p["text"],
@@ -3536,17 +5326,116 @@ def run_live_session() -> None:
             ev["speakerId"] = spk_id
         emit(ev)
 
+    def _emit_track_utterance(
+        text: str,
+        start_ms: int,
+        end_ms: int,
+        spk_id: str,
+        label: str,
+        track_reason: str,
+        channel_index: Optional[int] = None,
+        dominance_ratio: Optional[float] = None,
+        words: Optional[List[Dict[str, Any]]] = None,
+    ) -> None:
+        nonlocal utt_counter
+        with state_lock:
+            utt_counter += 1
+            uid = f"u_{utt_counter}"
+        resolver.register_track_utterance(
+            uid,
+            start_ms,
+            end_ms,
+            spk_id,
+            label,
+            text,
+            reason=track_reason,
+            channel_index=channel_index,
+            dominance_ratio=dominance_ratio,
+        )
+        utt_obj: Dict[str, Any] = {
+            "id": uid,
+            "text": text,
+            "startMs": start_ms,
+            "endMs": end_ms,
+            "speakerId": spk_id,
+            "speakerLabel": label,
+            "speakerSource": "track",
+            "speakerReason": track_reason,
+        }
+        if channel_index is not None:
+            utt_obj["trackChannelIndex"] = int(channel_index)
+        if dominance_ratio is not None:
+            utt_obj["trackDominanceRatio"] = round(float(dominance_ratio), 2)
+        if words:
+            utt_obj["words"] = words
+        with state_lock:
+            utterances.append(utt_obj)
+            if len(utterances) >= 2 and start_ms < int(utterances[-2].get("startMs") or 0):
+                utterances.sort(key=lambda x: (int(x.get("startMs") or 0), int(x.get("endMs") or 0)))
+        emit({"type": "final", "utterance": utt_obj})
+        copilot.on_final_utterance(utt_obj)
+        content_analyzer.on_final_utterance(utt_obj)
+        corrector.enqueue(utt_obj)
+
     def _on_final(f: Dict[str, Any]) -> None:
         nonlocal utt_counter
+        start_ms = int(f["startMs"])
+        end_ms = int(f["endMs"])
+        text = str(f.get("text") or "").strip()
+        if not text:
+            return
+
+        ch_idx = f.get("channelIndex")
+        if ch_idx is not None and track_tracker.enabled:
+            ch_int = int(ch_idx)
+            if ghost_filter.should_drop(ch_int, start_ms, end_ms, text, track_tracker):
+                return
+            ch_hit = track_tracker.resolve_channel_speaker(ch_int)
+            if ch_hit:
+                spk_id, label = ch_hit
+                _, dom_ch, score_ratio = track_tracker.check_channel_bleed_ratio(ch_int, start_ms, end_ms)
+                dom_ratio = 1.0 if (dom_ch is None or dom_ch == ch_int) else round(1.0 / max(1.0, score_ratio), 2)
+                _emit_track_utterance(
+                    text=text,
+                    start_ms=start_ms,
+                    end_ms=end_ms,
+                    spk_id=spk_id,
+                    label=label,
+                    track_reason=f"独立硬件音轨 {label}",
+                    channel_index=ch_int,
+                    dominance_ratio=dom_ratio,
+                    words=f.get("words"),
+                )
+                return
+
+        if track_tracker.enabled:
+            segs = track_tracker.resolve_utterance_segments(
+                text, start_ms, end_ms, words=f.get("words")
+            )
+            if segs:
+                for seg in segs:
+                    _emit_track_utterance(
+                        text=str(seg["text"]),
+                        start_ms=int(seg["startMs"]),
+                        end_ms=int(seg["endMs"]),
+                        spk_id=str(seg["speakerId"]),
+                        label=str(seg["label"]),
+                        track_reason=str(seg.get("reason") or f"硬件音轨 {seg['label']} 主导"),
+                        channel_index=seg.get("channelIndex"),
+                        dominance_ratio=seg.get("dominanceRatio"),
+                        words=seg.get("words"),
+                    )
+                return
+
         with state_lock:
             utt_counter += 1
             uid = f"u_{utt_counter}"
         spk_id, label, source = resolver.resolve(
             uid,
-            int(f["startMs"]),
-            int(f["endMs"]),
+            start_ms,
+            end_ms,
             cloud_speaker_id=f.get("cloudSpeakerId"),
-            text=str(f.get("text") or ""),
+            text=text,
         )
         for added_spk in resolver.pop_newly_added_speakers():
             copilot.add_speaker(added_spk)
@@ -3556,15 +5445,17 @@ def run_live_session() -> None:
         content_meta = resolver.get_utterance_content_meta(uid)
         utt_obj = {
             "id": uid,
-            "text": f["text"],
-            "startMs": int(f["startMs"]),
-            "endMs": int(f["endMs"]),
+            "text": text,
+            "startMs": start_ms,
+            "endMs": end_ms,
             "speakerId": spk_id,
             "speakerLabel": label,
             "speakerSource": source,
             **vp_meta,
             **content_meta,
         }
+        if f.get("words"):
+            utt_obj["words"] = f.get("words")
         with state_lock:
             utterances.append(utt_obj)
         emit({"type": "final", "utterance": utt_obj})
@@ -3579,6 +5470,7 @@ def run_live_session() -> None:
         emit({"type": "engine", "asrEngine": engine_name, "reason": reason})
 
     asr_mode = str(start_cmd.get("asrEngine") or "auto").strip()
+    active_track_chs = track_tracker.active_channels()
     asr = AsrRouter(
         mode=asr_mode,
         asr_config=asr_config,
@@ -3589,6 +5481,7 @@ def run_live_session() -> None:
         on_final=_on_final,
         on_error=_on_asr_error,
         on_engine_switch=_on_engine_switch,
+        track_channels=active_track_chs if len(active_track_chs) >= 2 else None,
     )
 
     stop_autosave = threading.Event()
@@ -3607,8 +5500,11 @@ def run_live_session() -> None:
         {
             "type": "ready",
             "asrEngine": asr.initial_engine_name,
+            "audioFormat": actual_audio_format,
             "wavPath": wav_path,
             "outputDir": output_dir,
+            "trackWavPaths": {str(k): v for k, v in track_wav_paths.items()} if track_wav_paths else None,
+            "trackFiles": [track_files[k] for k in sorted(track_files.keys())] if track_files else None,
         }
     )
     copilot.start()
@@ -3617,6 +5513,8 @@ def run_live_session() -> None:
     asr.start()
 
     paused = False
+    last_track_status_at = 0.0
+    last_track_status_sig: Optional[Tuple[Optional[int], Tuple[int, ...], Tuple[int, ...]]] = None
     for raw_line in sys.stdin:
         line = raw_line.strip()
         if not line:
@@ -3641,8 +5539,109 @@ def run_live_session() -> None:
             pcm_arr = np.frombuffer(pcm_bytes, dtype="<i2")
             resolver.append_audio(pcm_arr)
             with wav_lock:
-                wav_file.writeframes(pcm_bytes)
+                audio_writer.write_pcm(pcm_bytes)
             asr.push_audio(pcm_bytes)
+        elif ctype == "audio_multitrack":
+            if paused:
+                continue
+            ch_list = cmd.get("channels") or []
+            if not ch_list:
+                continue
+            ch_pcms: Dict[int, np.ndarray] = {}
+            for item in ch_list:
+                if not isinstance(item, dict):
+                    continue
+                try:
+                    ch_idx = int(item.get("channelIndex"))
+                except (TypeError, ValueError):
+                    continue
+                b64 = item.get("pcm") or ""
+                if not b64:
+                    continue
+                try:
+                    raw_bytes = base64.b64decode(b64)
+                except Exception:
+                    continue
+                if not raw_bytes:
+                    continue
+                arr = np.frombuffer(raw_bytes, dtype="<i2")
+                ch_pcms[ch_idx] = arr
+                tw = track_audio_writers.get(ch_idx)
+                if tw is not None:
+                    with wav_lock:
+                        tw.write_pcm(raw_bytes)
+            if not ch_pcms:
+                continue
+            frame_res = track_tracker.process_frame(ch_pcms)
+            raw_mixed_arr = frame_res["rawMixed"]
+            if len(raw_mixed_arr) == 0:
+                continue
+            resolver.append_audio(raw_mixed_arr)
+            with wav_lock:
+                audio_writer.write_pcm(raw_mixed_arr.tobytes())
+            if asr.is_multitrack:
+                asr.push_multitrack(frame_res)
+            else:
+                automix_arr = frame_res["automix"]
+                push_arr = automix_arr if len(automix_arr) > 0 else raw_mixed_arr
+                asr.push_audio(push_arr.tobytes(), start_ms=int(frame_res.get("startMs") or 0))
+
+            dom_ch = frame_res.get("dominantChannel")
+            act_chs = tuple(frame_res.get("activeChannels") or [])
+            bld_chs = tuple(frame_res.get("bleedChannels") or [])
+            sig = (dom_ch, act_chs, bld_chs)
+            now_ts = time.monotonic()
+            if sig != last_track_status_sig or (now_ts - last_track_status_at) >= 0.25:
+                last_track_status_sig = sig
+                last_track_status_at = now_ts
+                emit(
+                    {
+                        "type": "track_status",
+                        "dominantChannel": dom_ch,
+                        "activeChannels": list(act_chs),
+                        "bleedChannels": list(bld_chs),
+                    }
+                )
+        elif ctype == "update_track_mappings":
+            new_maps = cmd.get("trackMappings") or []
+            track_tracker.update_mappings(new_maps)
+            asr.update_active_channels(track_tracker.active_channels())
+            if not native_track_recording and track_tracker.enabled:
+                for order_i, ch_idx in enumerate(track_tracker.active_channels()):
+                    if ch_idx not in track_audio_writers:
+                        m_info = track_tracker.mappings.get(ch_idx, {})
+                        with wav_lock:
+                            _open_sidecar_track_audio(ch_idx, order_i, m_info, prefill_ms=resolver.ring.total_ms)
+            for m in new_maps:
+                if not isinstance(m, dict) or m.get("enabled") is False:
+                    continue
+                sid = str(m.get("speakerId") or "").strip()
+                sname = str(m.get("speakerName") or "").strip()
+                srole = "self" if m.get("role") == "self" else "counterpart"
+                try:
+                    ch_i = int(m.get("channelIndex"))
+                except (TypeError, ValueError):
+                    ch_i = None
+                if ch_i is not None and ch_i in track_files and sname:
+                    track_files[ch_i]["speakerName"] = sname
+                if not sid:
+                    continue
+                if sid not in resolver.speaker_ids:
+                    added = resolver.add_speaker(sid, sname or str(m.get("channelLabel") or "发言人"), srole)
+                    copilot.add_speaker(added)
+                    content_analyzer.add_speaker(added)
+                elif sname:
+                    resolver.rename_speaker(sid, sname)
+                    copilot.rename_speaker(sid, sname)
+                    content_analyzer.rename_speaker(sid, sname)
+        elif ctype == "register_track_files":
+            _apply_registered_track_files(cmd.get("trackFiles") or [])
+        elif ctype == "sync_edit_state":
+            with state_lock:
+                if isinstance(cmd.get("editSuggestions"), list):
+                    edit_suggestions = list(cmd.get("editSuggestions") or [])
+                if isinstance(cmd.get("goldenQuotes"), list):
+                    golden_quotes = list(cmd.get("goldenQuotes") or [])
         elif ctype == "pause":
             paused = True
             asr.pause()
@@ -3704,31 +5703,113 @@ def run_live_session() -> None:
         elif ctype == "stop":
             break
 
-    # Ordered shutdown
-    asr.stop()
-    content_analyzer.stop(timeout_sec=4.0)
-    corrector.stop(timeout_sec=4.0)
-    copilot.wait_current_and_stop(timeout_sec=25.0)
-    final_summary = copilot.generate_final_summary(timeout_sec=30.0)
-    if final_summary is not None:
-        emit({"type": "final_summary", **final_summary})
-
+    # Ordered fast shutdown: save audio files FIRST before ASR/LLM teardown
     stop_autosave.set()
+    emit(
+        {
+            "type": "stopping_progress",
+            "stage": "audio",
+            "message": "正在封装并保存录音文件…",
+        }
+    )
+
+    with wav_lock:
+        all_writers = [audio_writer] + list(track_audio_writers.values())
+        for w in all_writers:
+            try:
+                w.close_input()
+            except Exception:
+                pass
+        close_deadline = time.monotonic() + 10.0
+        for w in all_writers:
+            try:
+                rem = max(0.2, close_deadline - time.monotonic())
+                w.wait_closed(timeout_sec=rem)
+            except Exception:
+                pass
+    for tf in track_files.values():
+        tf["status"] = "saved"
+
+    ordered_track_files = [track_files[k] for k in sorted(track_files.keys())] if track_files else None
+    track_paths_map = {str(k): v for k, v in track_wav_paths.items()} if track_wav_paths else None
+
+    emit(
+        {
+            "type": "stopping_progress",
+            "stage": "asr",
+            "message": "录音已保存，正在收尾语音转写…",
+            "audioFormat": actual_audio_format,
+            "wavPath": wav_path,
+            "trackWavPaths": track_paths_map,
+            "trackFiles": ordered_track_files,
+        }
+    )
+
+    try:
+        asr.stop()
+    except Exception:
+        pass
+
+    # Signal all background LLM workers simultaneously and wait with a single shared 2.5s budget
+    content_analyzer.signal_stop()
+    corrector.signal_stop()
+    copilot.signal_stop()
+    worker_deadline = time.monotonic() + 2.5
+    for worker in (content_analyzer, corrector):
+        try:
+            worker.join_stop(timeout_sec=max(0.1, worker_deadline - time.monotonic()))
+        except Exception:
+            pass
+    try:
+        copilot.join_stop(timeout_sec=max(0.1, worker_deadline - time.monotonic()))
+    except Exception:
+        pass
+
+    # Persist session.json right after ASR teardown so transcript & audio are 100% safe
     try:
         _atomic_write_json(session_json_path, _build_session_doc())
     except Exception as exc:
         emit({"type": "error", "message": f"保存 session.json 失败: {exc}", "fatal": False})
 
-    with wav_lock:
-        try:
-            wav_file.close()
-        except Exception:
-            pass
+    # Generate final summary in a bounded daemon thread so slow network/DNS never hangs shutdown
+    if copilot.enabled:
+        emit(
+            {
+                "type": "stopping_progress",
+                "stage": "summary",
+                "message": "录音与文稿已保存，正在生成全场总结…",
+                "audioFormat": actual_audio_format,
+                "wavPath": wav_path,
+                "trackWavPaths": track_paths_map,
+                "trackFiles": ordered_track_files,
+            }
+        )
+        summary_holder: List[Optional[Dict[str, Any]]] = [None]
+
+        def _run_summary() -> None:
+            try:
+                summary_holder[0] = copilot.generate_final_summary(timeout_sec=10.0)
+            except Exception:
+                summary_holder[0] = None
+
+        sum_thread = threading.Thread(target=_run_summary, name="LiveFinalSummary", daemon=True)
+        sum_thread.start()
+        sum_thread.join(timeout=12.0)
+        final_summary = summary_holder[0]
+        if final_summary is not None:
+            emit({"type": "final_summary", **final_summary})
+            try:
+                _atomic_write_json(session_json_path, _build_session_doc())
+            except Exception:
+                pass
 
     emit(
         {
             "type": "stopped",
+            "audioFormat": actual_audio_format,
             "wavPath": wav_path,
+            "trackWavPaths": track_paths_map,
+            "trackFiles": ordered_track_files,
             "sessionJsonPath": session_json_path,
             "durationMs": resolver.ring.total_ms,
         }

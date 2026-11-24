@@ -3,30 +3,42 @@ import {
   Activity,
   BookOpen,
   Briefcase,
+  Check,
   ChevronDown,
   ChevronLeft,
   ChevronRight,
   ChevronUp,
   Clock,
   Compass,
+  Copy,
+  FileAudio,
   GitBranch,
   Layers,
   MessageSquareWarning,
+  Play,
   RotateCcw,
+  Scissors,
   Sparkles,
+  Star,
+  Trash2,
   TrendingUp,
+  Undo2,
   Zap,
 } from 'lucide-react';
 import {
+  LiveEditConfig,
+  LiveEditSuggestionStatus,
+  LiveGoldenQuote,
   LiveOutlineItem,
   LiveSessionSnapshot,
   LiveTopicFlowItem,
 } from '../types/liveSession';
+import { summarizeLiveEditStats } from '../engine/liveEditAssistant';
 import {
   computeInsightUpdateStatus,
   computeLiveSpeechAnalytics,
-  LogicMapBranch,
   LogicRelationType,
+  resolveEvidenceSpeakerId,
 } from '../engine/liveSpeechAnalytics';
 import { formatLiveMmSs } from '../engine/liveMinutesExporter';
 import { LogicConnectionGraph } from './LogicConnectionGraph';
@@ -39,6 +51,19 @@ interface LiveAnalyticsCenterPaneProps {
   onQuestionAction?: (questionId: string, action: 'adopted' | 'dismissed') => void;
   selectedTopicId?: string | null;
   onSelectTopicId?: (topicId: string | null) => void;
+  onMarkGoldenQuote?: () => void;
+  onSetSuggestionStatus?: (id: string, status: LiveEditSuggestionStatus) => void;
+  onBatchFillers?: (status: LiveEditSuggestionStatus, wordFilter?: string) => void;
+  onAdjustRetakeScope?: (id: string, delta: 1 | -1) => void;
+  onUpdateGoldenQuote?: (
+    id: string,
+    patch: Partial<Pick<LiveGoldenQuote, 'note' | 'tag'>>
+  ) => void;
+  onExpandGoldenQuote?: (id: string, direction: 'prev' | 'next') => void;
+  onRemoveGoldenQuote?: (id: string) => void;
+  onUpdateEditConfig?: (patch: Partial<LiveEditConfig>) => void;
+  onAuditionTrack?: (filePath: string) => void;
+  auditioningTrackPath?: string | null;
 }
 
 const RELATION_STYLE: Record<LogicRelationType, string> = {
@@ -57,6 +82,13 @@ const SPEAKER_BAR_COLORS = [
   'bg-emerald-500',
   'bg-amber-500',
   'bg-purple-500',
+];
+
+const SPEAKER_TAG_COLORS = [
+  'bg-blue-500/15 text-blue-300 border-blue-500/35',
+  'bg-emerald-500/15 text-emerald-300 border-emerald-500/35',
+  'bg-amber-500/15 text-amber-300 border-amber-500/35',
+  'bg-purple-500/15 text-purple-300 border-purple-500/35',
 ];
 
 function nextOutlineStatus(cur: LiveOutlineItem['status']): LiveOutlineItem['status'] {
@@ -97,13 +129,23 @@ export const LiveAnalyticsCenterPane: React.FC<LiveAnalyticsCenterPaneProps> = (
   onQuestionAction,
   selectedTopicId: controlledTopicId,
   onSelectTopicId,
+  onMarkGoldenQuote,
+  onSetSuggestionStatus,
+  onBatchFillers,
+  onAdjustRetakeScope,
+  onUpdateGoldenQuote,
+  onExpandGoldenQuote,
+  onRemoveGoldenQuote,
+  onUpdateEditConfig,
+  onAuditionTrack,
+  auditioningTrackPath,
 }) => {
   const [selectedSpeakerId, setSelectedSpeakerId] = useState<string | null>(null);
-  const [logicViewMode, setLogicViewMode] = useState<'graph' | 'list'>('graph');
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
   const [internalTopicId, setInternalTopicId] = useState<string | null>(null);
   const [filterByTopic, setFilterByTopic] = useState(false);
   const [showAllTopicTimeline, setShowAllTopicTimeline] = useState(true);
+  const [editTab, setEditTab] = useState<'all' | 'retake' | 'filler' | 'quote' | 'tracks'>('all');
 
   const selectedTopicId =
     controlledTopicId !== undefined ? controlledTopicId : internalTopicId;
@@ -172,26 +214,66 @@ export const LiveAnalyticsCenterPane: React.FC<LiveAnalyticsCenterPaneProps> = (
   }, [topicFlow.length, filterByTopic]);
 
   const effectiveSnap = useMemo(() => {
-    if (!filterByTopic || !topicWindowInfo.viewedItem) {
-      return snap;
+    let baseSnap = snap;
+    if (filterByTopic && topicWindowInfo.viewedItem) {
+      const { rangeStartMs, rangeEndMs, isLast } = topicWindowInfo;
+      const inRange = (ms: number) =>
+        isLast ? ms >= rangeStartMs : ms >= rangeStartMs && ms < rangeEndMs;
+
+      baseSnap = {
+        ...snap,
+        title: topicWindowInfo.viewedItem.topic || snap.title,
+        utterances: snap.utterances.filter((u) => inRange(u.startMs)),
+        turnSummaries: snap.turnSummaries.filter((ts) => inRange(ts.startMs)),
+        profile: {
+          ...snap.profile,
+          background: snap.profile.background.filter((b) => inRange(b.evidenceMs)),
+          stories: snap.profile.stories.filter((s) => inRange(s.evidenceMs)),
+          viewpoints: snap.profile.viewpoints.filter((v) => inRange(v.evidenceMs)),
+        },
+      };
     }
-    const { rangeStartMs, rangeEndMs, isLast } = topicWindowInfo;
-    const inRange = (ms: number) =>
-      isLast ? ms >= rangeStartMs : ms >= rangeStartMs && ms < rangeEndMs;
+
+    if (!selectedSpeakerId) {
+      return baseSnap;
+    }
 
     return {
-      ...snap,
-      title: topicWindowInfo.viewedItem.topic || snap.title,
-      utterances: snap.utterances.filter((u) => inRange(u.startMs)),
-      turnSummaries: snap.turnSummaries.filter((ts) => inRange(ts.startMs)),
+      ...baseSnap,
+      turnSummaries: baseSnap.turnSummaries.filter(
+        (ts) => ts.speakerId === selectedSpeakerId
+      ),
       profile: {
-        ...snap.profile,
-        background: snap.profile.background.filter((b) => inRange(b.evidenceMs)),
-        stories: snap.profile.stories.filter((s) => inRange(s.evidenceMs)),
-        viewpoints: snap.profile.viewpoints.filter((v) => inRange(v.evidenceMs)),
+        ...baseSnap.profile,
+        background: baseSnap.profile.background.filter(
+          (b) =>
+            resolveEvidenceSpeakerId(b.speakerId, b.evidenceMs, snap.utterances) ===
+            selectedSpeakerId
+        ),
+        stories: baseSnap.profile.stories.filter(
+          (s) =>
+            resolveEvidenceSpeakerId(s.speakerId, s.evidenceMs, snap.utterances) ===
+            selectedSpeakerId
+        ),
+        viewpoints: baseSnap.profile.viewpoints.filter(
+          (v) =>
+            resolveEvidenceSpeakerId(v.speakerId, v.evidenceMs, snap.utterances) ===
+            selectedSpeakerId
+        ),
       },
     };
-  }, [snap, filterByTopic, topicWindowInfo]);
+  }, [snap, filterByTopic, topicWindowInfo, selectedSpeakerId]);
+
+  const speakerBadgeLookup = useMemo(() => {
+    const map = new Map<string, { name: string; cls: string }>();
+    snap.speakers.forEach((sp, idx) => {
+      map.set(sp.id, {
+        name: sp.name,
+        cls: SPEAKER_TAG_COLORS[idx % SPEAKER_TAG_COLORS.length],
+      });
+    });
+    return map;
+  }, [snap.speakers]);
 
   const analytics = useMemo(
     () => computeLiveSpeechAnalytics(effectiveSnap, selectedSpeakerId),
@@ -278,13 +360,21 @@ export const LiveAnalyticsCenterPane: React.FC<LiveAnalyticsCenterPaneProps> = (
               onClick={() =>
                 setSelectedSpeakerId((prev) => (prev === sp.id ? null : sp.id))
               }
-              className={`px-2 py-0.5 rounded-md text-[11px] border cursor-pointer transition ${
+              title={
+                sp.trackLabel ? `绑定硬件音轨：${sp.trackLabel}` : undefined
+              }
+              className={`px-2 py-0.5 rounded-md text-[11px] border cursor-pointer transition inline-flex items-center gap-1 ${
                 selectedSpeakerId === sp.id
                   ? 'bg-blue-600/25 text-blue-200 border-blue-500/50 font-semibold'
                   : 'bg-zinc-900 text-zinc-400 border-zinc-800 hover:text-zinc-200'
               }`}
             >
-              {sp.name}
+              <span>{sp.name}</span>
+              {sp.trackLabel && (
+                <span className="text-[9.5px] font-mono text-teal-300/80">
+                  ({sp.trackLabel})
+                </span>
+              )}
             </button>
           ))}
         </div>
@@ -391,6 +481,509 @@ export const LiveAnalyticsCenterPane: React.FC<LiveAnalyticsCenterPaneProps> = (
             </div>
           </section>
         )}
+
+        {/* 实时剪辑建议、口语词标记、重说自动剪辑与手动金句工作台 */}
+        {(() => {
+          const allSuggestions = snap.editSuggestions ?? [];
+          const allQuotes = snap.goldenQuotes ?? [];
+          const trackFiles = snap.trackFiles ?? [];
+          const editStats = summarizeLiveEditStats(allSuggestions, allQuotes);
+          const retakeSuggestions = allSuggestions.filter((s) => s.kind === 'retake');
+          const fillerSuggestions = allSuggestions.filter(
+            (s) => s.kind === 'filler' || s.kind === 'stutter'
+          );
+          const hasTracks =
+            trackFiles.length > 0 ||
+            (snap.trackWavPaths && Object.keys(snap.trackWavPaths).length > 0);
+          const trackCount =
+            trackFiles.length > 0
+              ? trackFiles.length
+              : Object.keys(snap.trackWavPaths ?? {}).length;
+
+          const QUOTE_TAGS: Array<{
+            id: NonNullable<LiveGoldenQuote['tag']>;
+            label: string;
+          }> = [
+            { id: 'golden', label: '金句' },
+            { id: 'opening', label: '开场' },
+            { id: 'insight', label: '观点' },
+            { id: 'story', label: '案例' },
+            { id: 'funny', label: '笑点' },
+          ];
+
+          return (
+            <section className="rounded-xl border border-amber-500/30 bg-gradient-to-br from-zinc-900/90 via-zinc-900/75 to-amber-950/15 p-3.5 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  <Scissors className="w-4 h-4 text-amber-400" />
+                  <h3 className="text-xs font-bold text-zinc-100">实时剪辑建议与金句标注</h3>
+                  {editStats.activeRetakeCount > 0 && (
+                    <span className="px-1.5 py-0.5 rounded bg-rose-500/15 border border-rose-500/35 text-[10px] text-rose-200 font-medium">
+                      重说已剪 {editStats.activeRetakeCount} 处 (-
+                      {(editStats.retakeSavedMs / 1000).toFixed(1)}s)
+                    </span>
+                  )}
+                  {editStats.totalFillerCount > 0 && (
+                    <span className="px-1.5 py-0.5 rounded bg-amber-500/15 border border-amber-500/35 text-[10px] text-amber-200 font-medium">
+                      口语词 {editStats.totalFillerCount} 处
+                      {editStats.acceptedFillerCount > 0
+                        ? ` (已采纳 ${editStats.acceptedFillerCount})`
+                        : ''}
+                    </span>
+                  )}
+                  {allQuotes.length > 0 && (
+                    <span className="px-1.5 py-0.5 rounded bg-yellow-500/15 border border-yellow-500/35 text-[10px] text-yellow-200 font-medium">
+                      ⭐ 金句 {allQuotes.length} 条
+                    </span>
+                  )}
+                  {hasTracks && (
+                    <span className="px-1.5 py-0.5 rounded bg-teal-500/15 border border-teal-500/35 text-[10px] text-teal-200 font-medium">
+                      独立分轨 {trackCount} 路
+                    </span>
+                  )}
+                </div>
+
+                <div className="flex items-center gap-2">
+                  {onUpdateEditConfig && (
+                    <label className="inline-flex items-center gap-1 text-[10.5px] text-zinc-300 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={snap.editConfig?.enableRetakeAutoCut ?? true}
+                        onChange={(e) =>
+                          onUpdateEditConfig({ enableRetakeAutoCut: e.target.checked })
+                        }
+                        className="rounded border-zinc-700 bg-zinc-900 text-rose-500 focus:ring-0"
+                      />
+                      <span>重说建议</span>
+                    </label>
+                  )}
+                  {onMarkGoldenQuote && (
+                    <button
+                      type="button"
+                      onClick={onMarkGoldenQuote}
+                      className="px-2.5 py-1 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/45 text-[11px] font-semibold text-amber-200 inline-flex items-center gap-1 cursor-pointer transition"
+                      title="快捷键 ⌘⇧G / ⌥M"
+                    >
+                      <Star className="w-3 h-3 fill-amber-400 text-amber-400" />
+                      <span>立即标金句</span>
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {/* Tab 切换 */}
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-800/80 pb-2">
+                <div className="flex flex-wrap items-center gap-1">
+                  {(
+                    [
+                      { id: 'all', label: '全部概览' },
+                      { id: 'retake', label: `重说剪辑 (${retakeSuggestions.length})` },
+                      { id: 'filler', label: `口语词 (${fillerSuggestions.length})` },
+                      { id: 'quote', label: `手动金句 (${allQuotes.length})` },
+                      ...(hasTracks
+                        ? [{ id: 'tracks', label: `分轨文件 (${trackCount})` }]
+                        : []),
+                    ] as Array<{ id: typeof editTab; label: string }>
+                  ).map((t) => (
+                    <button
+                      key={t.id}
+                      type="button"
+                      onClick={() => setEditTab(t.id)}
+                      className={`px-2 py-1 rounded-md text-[11px] cursor-pointer transition ${
+                        editTab === t.id
+                          ? 'bg-zinc-800 text-zinc-100 font-semibold border border-zinc-700'
+                          : 'text-zinc-400 hover:text-zinc-200 border border-transparent'
+                      }`}
+                    >
+                      {t.label}
+                    </button>
+                  ))}
+                </div>
+
+                {(editTab === 'filler' || editTab === 'all') &&
+                  fillerSuggestions.length > 0 &&
+                  onBatchFillers && (
+                    <div className="flex items-center gap-1.5 text-[10.5px]">
+                      <button
+                        type="button"
+                        onClick={() => onBatchFillers('accepted')}
+                        className="px-2 py-0.5 rounded bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/35 text-amber-200 cursor-pointer"
+                      >
+                        一键剪掉全部口语词
+                      </button>
+                      {editStats.acceptedFillerCount > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => onBatchFillers('suggested')}
+                          className="px-2 py-0.5 rounded bg-zinc-800 hover:bg-zinc-700 border border-zinc-700 text-zinc-300 cursor-pointer"
+                        >
+                          恢复保留
+                        </button>
+                      )}
+                    </div>
+                  )}
+              </div>
+
+              {/* 1. 重说剪辑建议列表 */}
+              {(editTab === 'all' || editTab === 'retake') && (
+                <div className="space-y-2">
+                  {retakeSuggestions.length === 0 ? (
+                    editTab === 'retake' && (
+                      <div className="rounded-lg border border-dashed border-zinc-800 bg-zinc-950/50 py-4 text-center text-[11px] text-zinc-500">
+                        录制时若说错话，直接说「重说」「重来」「刚才说错了」等口令，系统将实时生成剪辑建议（仅做建议，不执行实际剪辑）。
+                      </div>
+                    )
+                  ) : (
+                    <div className="space-y-1.5 max-h-56 overflow-y-auto pr-1">
+                      {retakeSuggestions.map((r) => {
+                        const isActive = r.status !== 'dismissed';
+                        return (
+                          <div
+                            key={r.id}
+                            className={`rounded-lg border p-2.5 text-xs space-y-1.5 ${
+                              isActive
+                                ? 'border-rose-500/40 bg-rose-950/20'
+                                : 'border-zinc-800 bg-zinc-950/60 opacity-75'
+                            }`}
+                          >
+                            <div className="flex flex-wrap items-center justify-between gap-1.5">
+                              <div className="flex items-center gap-1.5 min-w-0">
+                                <span
+                                  className={`px-1.5 py-0.5 rounded border text-[10px] font-semibold ${
+                                    isActive
+                                      ? 'bg-rose-500/20 border-rose-500/45 text-rose-200'
+                                      : 'bg-zinc-800 border-zinc-700 text-zinc-400'
+                                  }`}
+                                >
+                                  {isActive ? '💡 建议剪辑' : '已忽略'}
+                                </span>
+                                <span className="text-[11px] font-medium text-zinc-200">
+                                  {r.speakerName || '发言人'} · 口令「{r.triggerWord || '重说'}」
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() => onJumpToMs(r.startMs)}
+                                  className="text-[10px] font-mono text-blue-400 hover:underline cursor-pointer"
+                                >
+                                  [{formatLiveMmSs(r.startMs)} - {formatLiveMmSs(r.endMs)}]
+                                </button>
+                              </div>
+                              <div className="flex items-center gap-1 shrink-0">
+                                {onAdjustRetakeScope && isActive && (
+                                  <>
+                                    <button
+                                      type="button"
+                                      onClick={() => onAdjustRetakeScope(r.id, 1)}
+                                      className="px-1.5 py-0.5 rounded bg-zinc-800 hover:bg-zinc-700 text-[10px] text-zinc-300 cursor-pointer"
+                                      title="建议范围多含前 1 句"
+                                    >
+                                      +前1句
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => onAdjustRetakeScope(r.id, -1)}
+                                      className="px-1.5 py-0.5 rounded bg-zinc-800 hover:bg-zinc-700 text-[10px] text-zinc-300 cursor-pointer"
+                                      title="建议范围少含 1 句"
+                                    >
+                                      -1句
+                                    </button>
+                                  </>
+                                )}
+                                {onSetSuggestionStatus && (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      onSetSuggestionStatus(
+                                        r.id,
+                                        isActive ? 'dismissed' : 'suggested'
+                                      )
+                                    }
+                                    className="px-2 py-0.5 rounded bg-zinc-800 hover:bg-zinc-700 border border-zinc-700 text-[10px] text-zinc-200 inline-flex items-center gap-1 cursor-pointer"
+                                  >
+                                    {isActive ? (
+                                      <>
+                                        <Undo2 className="w-2.5 h-2.5" />
+                                        <span>忽略建议</span>
+                                      </>
+                                    ) : (
+                                      <span>恢复建议</span>
+                                    )}
+                                  </button>
+                                )}
+                              </div>
+                            </div>
+                            <div className="text-[11px] leading-snug space-y-0.5">
+                              <div className="text-rose-300/90 line-through truncate">
+                                建议剪除：{r.cutPreview}
+                              </div>
+                              {r.replacementPreview && (
+                                <div className="text-emerald-300 truncate">
+                                  建议保留：{r.replacementPreview}
+                                </div>
+                              )}
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* 2. 口语词标记 */}
+              {(editTab === 'all' || editTab === 'filler') && fillerSuggestions.length > 0 && (
+                <div className="space-y-1.5">
+                  {editTab === 'all' && (
+                    <div className="text-[11px] font-medium text-zinc-400">
+                      实时口语词建议（仅标记，不执行实际剪辑）
+                    </div>
+                  )}
+                  <div className="flex flex-wrap gap-1.5 max-h-40 overflow-y-auto pr-1">
+                    {fillerSuggestions.slice(-30).map((f) => {
+                      const isAccepted =
+                        f.status === 'accepted' || f.status === 'auto_applied';
+                      const isDismissed = f.status === 'dismissed';
+                      return (
+                        <button
+                          key={f.id}
+                          type="button"
+                          onClick={() => {
+                            if (!onSetSuggestionStatus) return;
+                            onSetSuggestionStatus(
+                              f.id,
+                              isAccepted ? 'suggested' : 'accepted'
+                            );
+                          }}
+                          title={`${f.speakerName || '发言人'} [${formatLiveMmSs(f.startMs)}] · ${f.fillerCategory || '口语词'} · 点击切换建议状态（仅做标记）`}
+                          className={`px-2 py-0.5 rounded-lg border text-[11px] inline-flex items-center gap-1 cursor-pointer transition ${
+                            isAccepted
+                              ? 'border-rose-500/45 bg-rose-500/15 text-rose-200 line-through'
+                              : isDismissed
+                                ? 'border-zinc-800 bg-zinc-950/40 text-zinc-500'
+                                : 'border-amber-500/40 bg-amber-500/10 hover:bg-amber-500/20 text-amber-200'
+                          }`}
+                        >
+                          <span className="font-mono text-[9.5px] opacity-70">
+                            {formatLiveMmSs(f.startMs)}
+                          </span>
+                          <span>{f.fillerWord || f.cutPreview}</span>
+                          {isAccepted && <Check className="w-2.5 h-2.5 text-rose-300" />}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
+              {/* 3. 手动标注金句 */}
+              {(editTab === 'all' || editTab === 'quote') && (
+                <div className="space-y-2">
+                  {allQuotes.length === 0 ? (
+                    editTab === 'quote' && (
+                      <div className="rounded-lg border border-dashed border-zinc-800 bg-zinc-950/50 py-4 text-center text-[11px] text-zinc-500">
+                        录制中点击顶部「⭐ 标金句」、按 ⌘⇧G / ⌥M 或点击右侧语句卡片星标即可随时记录金句。
+                      </div>
+                    )
+                  ) : (
+                    <div className="space-y-1.5 max-h-60 overflow-y-auto pr-1">
+                      {allQuotes.map((gq) => (
+                        <div
+                          key={gq.id}
+                          className="rounded-lg border border-yellow-500/35 bg-yellow-950/15 p-2.5 text-xs space-y-1.5"
+                        >
+                          <div className="flex flex-wrap items-center justify-between gap-1.5">
+                            <div className="flex items-center gap-1.5 min-w-0">
+                              <Star className="w-3.5 h-3.5 fill-amber-400 text-amber-400 shrink-0" />
+                              <span className="font-semibold text-amber-200">
+                                {gq.speakerName}
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() => onJumpToMs(gq.startMs)}
+                                className="text-[10px] font-mono text-blue-400 hover:underline cursor-pointer"
+                              >
+                                [{formatLiveMmSs(gq.startMs)} - {formatLiveMmSs(gq.endMs)}]
+                              </button>
+                              {gq.pendingBind && (
+                                <span className="px-1.5 py-0.2 rounded bg-cyan-500/20 text-cyan-200 text-[9.5px] animate-pulse">
+                                  待本句说完自动锁定…
+                                </span>
+                              )}
+                            </div>
+                            <div className="flex items-center gap-1 shrink-0">
+                              {!gq.pendingBind && onExpandGoldenQuote && (
+                                <>
+                                  <button
+                                    type="button"
+                                    onClick={() => onExpandGoldenQuote(gq.id, 'prev')}
+                                    className="px-1.5 py-0.5 rounded bg-zinc-800 hover:bg-zinc-700 text-[10px] text-zinc-300 cursor-pointer"
+                                    title="把上一句也合并进这条金句"
+                                  >
+                                    +扩前句
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => onExpandGoldenQuote(gq.id, 'next')}
+                                    className="px-1.5 py-0.5 rounded bg-zinc-800 hover:bg-zinc-700 text-[10px] text-zinc-300 cursor-pointer"
+                                    title="把下一句也合并进这条金句"
+                                  >
+                                    +扩后句
+                                  </button>
+                                </>
+                              )}
+                              <button
+                                type="button"
+                                onClick={() => void navigator.clipboard.writeText(gq.text)}
+                                className="p-1 rounded bg-zinc-800 hover:bg-zinc-700 text-zinc-300 cursor-pointer"
+                                title="复制金句"
+                              >
+                                <Copy className="w-3 h-3" />
+                              </button>
+                              {onRemoveGoldenQuote && (
+                                <button
+                                  type="button"
+                                  onClick={() => onRemoveGoldenQuote(gq.id)}
+                                  className="p-1 rounded bg-zinc-800 hover:bg-rose-500/25 text-zinc-400 hover:text-rose-300 cursor-pointer"
+                                  title="删除金句"
+                                >
+                                  <Trash2 className="w-3 h-3" />
+                                </button>
+                              )}
+                            </div>
+                          </div>
+
+                          <p className="text-zinc-100 leading-relaxed">{gq.text}</p>
+
+                          <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                            {onUpdateGoldenQuote &&
+                              QUOTE_TAGS.map((tg) => (
+                                <button
+                                  key={tg.id}
+                                  type="button"
+                                  onClick={() => onUpdateGoldenQuote(gq.id, { tag: tg.id })}
+                                  className={`px-1.5 py-0.2 rounded text-[10px] border cursor-pointer ${
+                                    (gq.tag ?? 'golden') === tg.id
+                                      ? 'border-amber-400/60 bg-amber-500/20 text-amber-200 font-medium'
+                                      : 'border-zinc-800 bg-zinc-950/60 text-zinc-400 hover:text-zinc-200'
+                                  }`}
+                                >
+                                  {tg.label}
+                                </button>
+                              ))}
+                            {onUpdateGoldenQuote && (
+                              <input
+                                type="text"
+                                value={gq.note ?? ''}
+                                onChange={(e) =>
+                                  onUpdateGoldenQuote(gq.id, { note: e.target.value })
+                                }
+                                placeholder="添加金句备注（可选）…"
+                                className="flex-1 min-w-[140px] h-6 px-2 rounded bg-zinc-950/70 border border-zinc-800 text-[11px] text-zinc-200 placeholder:text-zinc-600 focus:outline-none focus:border-amber-500/60"
+                              />
+                            )}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* 4. 独立分轨文件列表 */}
+              {hasTracks && (editTab === 'tracks' || (editTab === 'all' && snap.phase === 'stopped')) && (
+                <div className="space-y-1.5 pt-1 border-t border-zinc-800/70">
+                  <div className="text-[11px] font-medium text-teal-300 flex items-center gap-1.5">
+                    <FileAudio className="w-3.5 h-3.5" />
+                    <span>独立分轨音频文件（每路发言人独立记录）</span>
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                    {(trackFiles.length > 0
+                      ? trackFiles
+                      : Object.entries(snap.trackWavPaths ?? {}).map(([ch, fp]) => {
+                          const ext = fp.split('.').pop()?.toLowerCase();
+                          return {
+                            channelIndex: Number(ch),
+                            channelLabel: `Ch ${Number(ch) + 1}`,
+                            speakerId: '',
+                            speakerName: `通道 ${Number(ch) + 1}`,
+                            fileName: fp.split(/[/\\]/).pop() || `track_${Number(ch) + 1}.wav`,
+                            filePath: fp,
+                            sampleRate: 16000,
+                            bitDepth: 16,
+                            channels: 1,
+                            format: (ext === 'm4a' || ext === 'mp3' ? ext : 'wav') as 'm4a' | 'mp3' | 'wav',
+                            bitrateKbps: undefined as number | undefined,
+                            recorder: 'sidecar' as const,
+                            status: snap.phase === 'stopped' ? ('saved' as const) : ('recording' as const),
+                          };
+                        })
+                    ).map((tf) => {
+                      const isAuditioning = auditioningTrackPath === tf.filePath;
+                      return (
+                        <div
+                          key={tf.channelIndex}
+                          className="rounded-lg border border-zinc-800 bg-zinc-950/75 px-2.5 py-2 flex items-center justify-between gap-2 text-xs"
+                        >
+                          <div className="min-w-0 space-y-0.5">
+                            <div className="flex items-center gap-1.5">
+                              <span className="font-semibold text-zinc-100 truncate">
+                                {tf.speakerName}
+                              </span>
+                              <span className="text-[10px] font-mono text-zinc-400">
+                                ({tf.channelLabel})
+                              </span>
+                              <span
+                                className={`px-1 py-0.2 rounded text-[9.5px] ${
+                                  tf.status === 'saved'
+                                    ? 'bg-emerald-500/15 text-emerald-300'
+                                    : 'bg-rose-500/15 text-rose-300 animate-pulse'
+                                }`}
+                              >
+                                {tf.status === 'saved' ? '已保存' : '录制中'}
+                              </span>
+                            </div>
+                            <div className="text-[10px] font-mono text-zinc-500 truncate" title={tf.filePath}>
+                              {tf.fileName} · {Math.round(tf.sampleRate / 1000)}kHz{' '}
+                              {(() => {
+                                const ext = tf.format || tf.fileName.split('.').pop()?.toLowerCase();
+                                if (ext === 'm4a') return `M4A${tf.bitrateKbps ? ` ${tf.bitrateKbps}k` : ''}`;
+                                if (ext === 'mp3') return `MP3${tf.bitrateKbps ? ` ${tf.bitrateKbps}k` : ''}`;
+                                return `WAV ${tf.bitDepth}bit`;
+                              })()}
+                            </div>
+                          </div>
+                          {snap.phase === 'stopped' && onAuditionTrack && (
+                            <button
+                              type="button"
+                              onClick={() => onAuditionTrack(tf.filePath)}
+                              className={`px-2 py-1 rounded text-[10.5px] inline-flex items-center gap-1 shrink-0 cursor-pointer transition ${
+                                isAuditioning
+                                  ? 'bg-blue-600 text-white'
+                                  : 'bg-zinc-800 hover:bg-zinc-700 text-zinc-200'
+                              }`}
+                            >
+                              <Play className="w-2.5 h-2.5" />
+                              <span>{isAuditioning ? '试听中' : '试听单轨'}</span>
+                            </button>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
+              {editTab === 'all' &&
+                retakeSuggestions.length === 0 &&
+                fillerSuggestions.length === 0 &&
+                allQuotes.length === 0 && (
+                  <div className="rounded-lg border border-dashed border-zinc-800 bg-zinc-950/40 py-3 px-3 text-[11px] text-zinc-400">
+                    开口说话后将实时生成口语词标记；说出「重说 / 重来」将给出前序口误剪辑建议（仅做建议，不执行实际剪辑）；随时按 ⌘⇧G / ⌥M 或点「⭐ 立即标金句」记录高光片段。
+                  </div>
+                )}
+            </section>
+          );
+        })()}
 
         {/* 议题时间轴：以时间轴串联不同的议题块，支持点击切换查看 */}
         {(snap.scenario === 'chat' || topicFlow.length > 0) && (() => {
@@ -1017,21 +1610,32 @@ export const LiveAnalyticsCenterPane: React.FC<LiveAnalyticsCenterPaneProps> = (
               </div>
             ) : (
               <div className="space-y-1.5 max-h-64 overflow-y-auto pr-1">
-                {effectiveSnap.profile.background.map((b, i) => (
-                  <div
-                    key={i}
-                    className="rounded-lg border border-zinc-800 bg-zinc-950/70 p-2.5 text-xs text-zinc-200 space-y-1"
-                  >
-                    <p className="leading-relaxed">{b.text}</p>
-                    <button
-                      type="button"
-                      onClick={() => onJumpToMs(b.evidenceMs)}
-                      className="text-[10px] font-mono text-blue-400 hover:underline cursor-pointer"
+                {effectiveSnap.profile.background.map((b, i) => {
+                  const spkId = resolveEvidenceSpeakerId(b.speakerId, b.evidenceMs, snap.utterances);
+                  const spkBadge = spkId ? speakerBadgeLookup.get(spkId) : undefined;
+                  return (
+                    <div
+                      key={i}
+                      className="rounded-lg border border-zinc-800 bg-zinc-950/70 p-2.5 text-xs text-zinc-200 space-y-1"
                     >
-                      [{formatLiveMmSs(b.evidenceMs)}]
-                    </button>
-                  </div>
-                ))}
+                      <p className="leading-relaxed">{b.text}</p>
+                      <div className="flex items-center justify-between gap-2">
+                        <button
+                          type="button"
+                          onClick={() => onJumpToMs(b.evidenceMs)}
+                          className="text-[10px] font-mono text-blue-400 hover:underline cursor-pointer"
+                        >
+                          [{formatLiveMmSs(b.evidenceMs)}]
+                        </button>
+                        {spkBadge && snap.speakers.length > 1 && (
+                          <span className={`px-1.5 py-0.2 rounded border text-[9.5px] ${spkBadge.cls}`}>
+                            {spkBadge.name}
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
               </div>
             )}
           </section>
@@ -1053,22 +1657,33 @@ export const LiveAnalyticsCenterPane: React.FC<LiveAnalyticsCenterPaneProps> = (
               </div>
             ) : (
               <div className="space-y-1.5 max-h-64 overflow-y-auto pr-1">
-                {effectiveSnap.profile.stories.map((st, i) => (
-                  <div
-                    key={i}
-                    className="rounded-lg border border-zinc-800 bg-zinc-950/70 p-2.5 text-xs text-zinc-200 space-y-1"
-                  >
-                    <div className="font-semibold text-zinc-100">{st.title}</div>
-                    <p className="text-zinc-300 leading-relaxed">{st.gist}</p>
-                    <button
-                      type="button"
-                      onClick={() => onJumpToMs(st.evidenceMs)}
-                      className="text-[10px] font-mono text-blue-400 hover:underline cursor-pointer"
+                {effectiveSnap.profile.stories.map((st, i) => {
+                  const spkId = resolveEvidenceSpeakerId(st.speakerId, st.evidenceMs, snap.utterances);
+                  const spkBadge = spkId ? speakerBadgeLookup.get(spkId) : undefined;
+                  return (
+                    <div
+                      key={i}
+                      className="rounded-lg border border-zinc-800 bg-zinc-950/70 p-2.5 text-xs text-zinc-200 space-y-1"
                     >
-                      [{formatLiveMmSs(st.evidenceMs)}]
-                    </button>
-                  </div>
-                ))}
+                      <div className="font-semibold text-zinc-100">{st.title}</div>
+                      <p className="text-zinc-300 leading-relaxed">{st.gist}</p>
+                      <div className="flex items-center justify-between gap-2">
+                        <button
+                          type="button"
+                          onClick={() => onJumpToMs(st.evidenceMs)}
+                          className="text-[10px] font-mono text-blue-400 hover:underline cursor-pointer"
+                        >
+                          [{formatLiveMmSs(st.evidenceMs)}]
+                        </button>
+                        {spkBadge && snap.speakers.length > 1 && (
+                          <span className={`px-1.5 py-0.2 rounded border text-[9.5px] ${spkBadge.cls}`}>
+                            {spkBadge.name}
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
               </div>
             )}
           </section>
@@ -1090,24 +1705,35 @@ export const LiveAnalyticsCenterPane: React.FC<LiveAnalyticsCenterPaneProps> = (
               </div>
             ) : (
               <div className="space-y-1.5 max-h-64 overflow-y-auto pr-1">
-                {effectiveSnap.profile.viewpoints.map((vp, i) => (
-                  <div
-                    key={i}
-                    className="rounded-lg border border-zinc-800 bg-zinc-950/70 p-2.5 text-xs text-zinc-200 space-y-1"
-                  >
-                    <p className="font-medium text-zinc-100 leading-relaxed">{vp.claim}</p>
-                    {vp.support && (
-                      <p className="text-[11px] text-zinc-400 leading-relaxed">{vp.support}</p>
-                    )}
-                    <button
-                      type="button"
-                      onClick={() => onJumpToMs(vp.evidenceMs)}
-                      className="text-[10px] font-mono text-blue-400 hover:underline cursor-pointer"
+                {effectiveSnap.profile.viewpoints.map((vp, i) => {
+                  const spkId = resolveEvidenceSpeakerId(vp.speakerId, vp.evidenceMs, snap.utterances);
+                  const spkBadge = spkId ? speakerBadgeLookup.get(spkId) : undefined;
+                  return (
+                    <div
+                      key={i}
+                      className="rounded-lg border border-zinc-800 bg-zinc-950/70 p-2.5 text-xs text-zinc-200 space-y-1"
                     >
-                      [{formatLiveMmSs(vp.evidenceMs)}]
-                    </button>
-                  </div>
-                ))}
+                      <p className="font-medium text-zinc-100 leading-relaxed">{vp.claim}</p>
+                      {vp.support && (
+                        <p className="text-[11px] text-zinc-400 leading-relaxed">{vp.support}</p>
+                      )}
+                      <div className="flex items-center justify-between gap-2">
+                        <button
+                          type="button"
+                          onClick={() => onJumpToMs(vp.evidenceMs)}
+                          className="text-[10px] font-mono text-blue-400 hover:underline cursor-pointer"
+                        >
+                          [{formatLiveMmSs(vp.evidenceMs)}]
+                        </button>
+                        {spkBadge && snap.speakers.length > 1 && (
+                          <span className={`px-1.5 py-0.2 rounded border text-[9.5px] ${spkBadge.cls}`}>
+                            {spkBadge.name}
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
               </div>
             )}
           </section>
@@ -1120,9 +1746,7 @@ export const LiveAnalyticsCenterPane: React.FC<LiveAnalyticsCenterPaneProps> = (
               <GitBranch className="w-4 h-4 text-purple-400" />
               <h3 className="text-xs font-bold text-zinc-100">逻辑连接导图</h3>
               <span className="text-[11px] text-zinc-500">
-                {logicViewMode === 'graph'
-                  ? '思维导图 · 中心发散 · 提问吸附至关联模块'
-                  : '点击节点可定位右侧原文'}
+                提炼每张卡片核心总结 · 关联论据与案例聚合成脉络
               </span>
             </div>
 
@@ -1143,30 +1767,6 @@ export const LiveAnalyticsCenterPane: React.FC<LiveAnalyticsCenterPaneProps> = (
                   {c.label} {c.count}
                 </span>
               ))}
-              <div className="inline-flex rounded border border-zinc-700 overflow-hidden ml-1">
-                <button
-                  type="button"
-                  onClick={() => setLogicViewMode('graph')}
-                  className={`px-2 py-0.5 cursor-pointer transition ${
-                    logicViewMode === 'graph'
-                      ? 'bg-purple-600/30 text-purple-200 font-semibold'
-                      : 'bg-zinc-900 text-zinc-400 hover:text-zinc-200'
-                  }`}
-                >
-                  图谱
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setLogicViewMode('list')}
-                  className={`px-2 py-0.5 cursor-pointer transition ${
-                    logicViewMode === 'list'
-                      ? 'bg-purple-600/30 text-purple-200 font-semibold'
-                      : 'bg-zinc-900 text-zinc-400 hover:text-zinc-200'
-                  }`}
-                >
-                  列表
-                </button>
-              </div>
             </div>
           </div>
 
@@ -1174,72 +1774,12 @@ export const LiveAnalyticsCenterPane: React.FC<LiveAnalyticsCenterPaneProps> = (
             <div className="rounded-lg border border-dashed border-zinc-800 bg-zinc-950/50 py-6 text-center text-xs text-zinc-500">
               对话展开后，将自动抽取核心观点、因果/转折/递进逻辑链与论据支点生成逻辑连接图…
             </div>
-          ) : logicViewMode === 'graph' ? (
+          ) : (
             <LogicConnectionGraph
               logicMap={analytics.logicMap}
               onJumpToMs={onJumpToMs}
               onQuestionAction={onQuestionAction}
             />
-          ) : (
-            <div className="relative rounded-lg border border-zinc-800/80 bg-zinc-950/70 p-3 overflow-x-auto">
-              <div className="flex items-stretch gap-4 min-w-[520px]">
-                {/* 中心主题根节点 */}
-                <div className="w-40 shrink-0 flex items-center">
-                  <div className="w-full rounded-xl border border-cyan-500/40 bg-cyan-950/30 p-3 shadow-sm">
-                    <div className="text-[10px] font-semibold uppercase tracking-wider text-cyan-400 mb-1">
-                      核心主题
-                    </div>
-                    <div className="text-xs font-bold text-zinc-100 leading-snug">
-                      {analytics.logicMap.rootTopic}
-                    </div>
-                  </div>
-                </div>
-
-                {/* 分支连线与节点列表 */}
-                <div className="flex-1 space-y-2 border-l-2 border-zinc-800 pl-4 relative">
-                  {analytics.logicMap.branches.map((branch: LogicMapBranch) => (
-                    <div key={branch.id} className="relative flex items-start gap-2.5">
-                      {/* 横向分支连接线 */}
-                      <span
-                        className="absolute -left-4 top-3.5 w-3.5 h-0.5 bg-zinc-700"
-                        aria-hidden="true"
-                      />
-                      <button
-                        type="button"
-                        onClick={() => onJumpToMs(branch.evidenceMs)}
-                        className="flex-1 text-left rounded-lg border border-zinc-800 bg-zinc-900/85 hover:border-zinc-600 hover:bg-zinc-900 p-2.5 transition cursor-pointer space-y-1.5"
-                      >
-                        <div className="flex items-center justify-between gap-2">
-                          <span
-                            className={`px-1.5 py-0.5 rounded border text-[10px] font-medium ${
-                              RELATION_STYLE[branch.relation]
-                            }`}
-                          >
-                            {branch.relationLabel}
-                          </span>
-                          <span className="text-[10px] font-mono text-blue-400">
-                            [{formatLiveMmSs(branch.evidenceMs)}]
-                          </span>
-                        </div>
-                        <div className="text-xs font-medium text-zinc-100 leading-snug">
-                          {branch.title}
-                        </div>
-                        {branch.children.length > 0 && (
-                          <div className="pl-2.5 border-l border-zinc-700 space-y-1 mt-1">
-                            {branch.children.map((ch) => (
-                              <div key={ch.id} className="text-[11px] text-zinc-400 leading-snug">
-                                <span className="text-zinc-500 mr-1">[{ch.relationLabel}]</span>
-                                {ch.text}
-                              </div>
-                            ))}
-                          </div>
-                        )}
-                      </button>
-                    </div>
-                  ))}
-                </div>
-              </div>
-            </div>
           )}
         </section>
 

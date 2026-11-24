@@ -1,0 +1,148 @@
+import { describe, expect, it } from 'vitest';
+import {
+  buildDefaultTrackMappings,
+  identifyAudioHardware,
+} from '../engine/audioHardwareProfiles';
+import {
+  aggregateLiveUtterances,
+  isSpeakerConfirmedUtterance,
+} from '../engine/liveTranscriptAggregator';
+import type { LiveSpeaker, LiveUtterance } from '../types/liveSession';
+
+describe('audioHardwareProfiles', () => {
+  it('identifies Zoom PodTrak P4 / P4next and supports 4-6 independent tracks', () => {
+    const p4next4ch = identifyAudioHardware('ZOOM PodTrak P4next Audio', 4);
+    expect(p4next4ch.kind).toBe('zoom_p4next');
+    expect(p4next4ch.brand).toBe('Zoom');
+    expect(p4next4ch.supportsMultitrack).toBe(true);
+    expect(p4next4ch.channels).toHaveLength(4);
+    expect(p4next4ch.channels.every((c) => c.defaultEnabled)).toBe(true);
+    expect(p4next4ch.channels.map((c) => c.defaultLabel)).toEqual([
+      'Mic 1',
+      'Mic 2',
+      'Mic 3',
+      'Mic 4',
+    ]);
+
+    const p46ch = identifyAudioHardware('Zoom PodTrak P4', 6);
+    expect(p46ch.kind).toBe('zoom_p4');
+    expect(p46ch.channels).toHaveLength(6);
+    expect(p46ch.channels.every((c) => c.defaultEnabled)).toBe(true);
+    expect(p46ch.channels.map((c) => c.defaultLabel)).toEqual([
+      'Mic 1',
+      'Mic 2',
+      'Mic 3',
+      'Mic 4',
+      'USB/远端 5',
+      'USB/远端 6',
+    ]);
+    expect(p46ch.badgeText).toContain('6路分轨');
+  });
+
+  it('identifies RØDECaster Pro / Pro II Multitrack with 4-6 tracks skipping Ch1-2 Main Mix', () => {
+    const profile14 = identifyAudioHardware('RØDECaster Pro II Multitrack', 14);
+    expect(profile14.kind).toBe('rodecaster_multitrack');
+    expect(profile14.brand).toBe('RØDE');
+    expect(profile14.supportsMultitrack).toBe(true);
+    expect(profile14.channels[0].defaultEnabled).toBe(false);
+    expect(profile14.channels[1].defaultEnabled).toBe(false);
+    const enabled = profile14.channels.filter((c) => c.defaultEnabled);
+    expect(enabled.map((c) => c.channelIndex)).toEqual([2, 3, 4, 5, 6, 7]);
+    expect(enabled.map((c) => c.defaultLabel)).toEqual([
+      'Mic 1',
+      'Mic 2',
+      'Mic 3',
+      'Mic 4',
+      '远端/USB 5',
+      '远端/USB 6',
+    ]);
+
+    const profileUnprobed = identifyAudioHardware('RØDECaster Pro Multitrack', 0);
+    expect(profileUnprobed.channels).toHaveLength(8);
+    expect(profileUnprobed.channels.filter((c) => c.defaultEnabled)).toHaveLength(6);
+    expect(profileUnprobed.badgeText).toContain('6路分轨');
+  });
+
+  it('identifies RØDE Wireless PRO as 2-channel L/R split device', () => {
+    const profile = identifyAudioHardware('RODE Wireless PRO RX', 2);
+    expect(profile.kind).toBe('rode_wireless_split');
+    expect(profile.brand).toBe('RØDE');
+    expect(profile.supportsMultitrack).toBe(true);
+    expect(profile.channels).toHaveLength(2);
+    expect(profile.channels[0].defaultLabel).toContain('TX 1');
+    expect(profile.channels[1].defaultLabel).toContain('TX 2');
+  });
+
+  it('identifies generic multi-channel interface vs mono mic', () => {
+    const multi = identifyAudioHardware('Focusrite Scarlett 4i4 USB', 4);
+    expect(multi.kind).toBe('generic_multitrack');
+    expect(multi.supportsMultitrack).toBe(true);
+    expect(multi.channels).toHaveLength(4);
+
+    const mono = identifyAudioHardware('MacBook Pro 麦克风', 1);
+    expect(mono.kind).toBe('mono_mic');
+    expect(mono.supportsMultitrack).toBe(false);
+  });
+
+  it('builds default track-to-speaker mappings for P4next', () => {
+    const profile = identifyAudioHardware('Zoom P4next', 4);
+    const speakers: LiveSpeaker[] = [
+      { id: 'spk_self', name: '主持人', role: 'self' },
+      { id: 'spk_other_1', name: '嘉宾A', role: 'counterpart' },
+    ];
+    const mappings = buildDefaultTrackMappings(profile, speakers);
+    expect(mappings).toHaveLength(4);
+    expect(mappings[0]).toMatchObject({
+      channelIndex: 0,
+      enabled: true,
+      speakerId: 'spk_self',
+      speakerName: '主持人',
+      role: 'self',
+    });
+    expect(mappings[1]).toMatchObject({
+      channelIndex: 1,
+      enabled: true,
+      speakerId: 'spk_other_1',
+      speakerName: '嘉宾A',
+      role: 'counterpart',
+    });
+    expect(mappings[2].speakerId).toBe('spk_other_3');
+    expect(mappings[2].speakerName).toBe('');
+    expect(mappings[3].speakerId).toBe('spk_other_4');
+    expect(mappings[3].speakerName).toBe('');
+
+    const emptyMappings = buildDefaultTrackMappings(profile, []);
+    expect(emptyMappings.every((m) => m.speakerName === '')).toBe(true);
+  });
+
+  it('treats hardware track speakerSource as confirmed and high priority in aggregator', () => {
+    const utt: LiveUtterance = {
+      id: 'u_1',
+      text: '欢迎收听本期播客',
+      startMs: 0,
+      endMs: 2000,
+      speakerId: 'spk_self',
+      speakerSource: 'track',
+      speakerReason: '硬件音轨 Mic 1 主导',
+    };
+    expect(isSpeakerConfirmedUtterance(utt)).toBe(true);
+    const blocks = aggregateLiveUtterances([utt]);
+    expect(blocks).toHaveLength(1);
+    expect(blocks[0].isSpeakerConfirmed).toBe(true);
+    expect(blocks[0].isUncertain).toBe(false);
+    expect(blocks[0].speakerSource).toBe('track');
+  });
+
+  it('assigns unique speakerIds to disabled channels without colliding with enabled speakers', () => {
+    const profile = identifyAudioHardware('RØDECaster Pro II Multitrack', 8);
+    const mappings = buildDefaultTrackMappings(profile, []);
+    const disabled = mappings.filter((m) => !m.enabled);
+    const enabled = mappings.filter((m) => m.enabled);
+    expect(disabled.length).toBeGreaterThanOrEqual(2);
+    const enabledIds = new Set(enabled.map((m) => m.speakerId));
+    for (const d of disabled) {
+      expect(enabledIds.has(d.speakerId)).toBe(false);
+    }
+    expect(new Set(disabled.map((m) => m.speakerId)).size).toBe(disabled.length);
+  });
+});

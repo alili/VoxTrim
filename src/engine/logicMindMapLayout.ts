@@ -173,10 +173,25 @@ function estimateWrappedLines(
 }
 
 function widthForDepth(depth: number): number {
-  if (depth === 0) return 184;
-  if (depth === 1) return 214;
-  if (depth === 2) return 192;
-  return 178;
+  if (depth === 0) return 196;
+  if (depth === 1) return 236;
+  if (depth === 2) return 212;
+  return 196;
+}
+
+/**
+ * 判断节点的完整摘要（summary）是否相对短标题（headline）存在增量信息，避免同句重复展示。
+ */
+export function hasDistinctSummary(headline: string, summary?: string): boolean {
+  if (!summary) return false;
+  const norm = (s: string) =>
+    s
+      .trim()
+      .replace(/[。！!？?，,、；;：:\s…]+/g, '');
+  const h = norm(headline);
+  const s = norm(summary);
+  if (!s || s === h) return false;
+  return s.length > h.length + 2 || !s.startsWith(h);
 }
 
 interface RawCrossEdge {
@@ -438,7 +453,26 @@ function buildMindMapHierarchy(logicMap: LogicConnectionMap): TreeData | null {
       continue;
     }
 
-    // 未关联观点/案例的实时话语：尽量局部成簇，避免全平铺在根节点导致过宽
+    // 未关联观点/案例的实时话语：优先归并到 20s 时间窗内最近的观点/案例，其次局部成簇
+    if (hasAnyMacroBranch) {
+      const macroCandidates = [...primaryBranches, ...stories].filter(
+        (n) => (n.kind === 'viewpoint' || n.kind === 'story') && depthOf(n.id) <= 2 && n.evidenceMs > 0
+      );
+      let nearestMacro: LogicGraphNode | null = null;
+      let nearestDist = 20_001;
+      for (const m of macroCandidates) {
+        const d = Math.abs(m.evidenceMs - utt.evidenceMs);
+        if (d < nearestDist) {
+          nearestDist = d;
+          nearestMacro = m;
+        }
+      }
+      if (nearestMacro) {
+        assignParent(utt.id, nearestMacro.id);
+        continue;
+      }
+    }
+
     if (
       lastRootUtteranceId &&
       neighbors.get(utt.id)?.has(lastRootUtteranceId) &&
@@ -582,14 +616,20 @@ export function computeMindMapLayout(
 
     let bodyHeight = 64;
     if (depth === 0) {
-      const titleLines = estimateWrappedLines(node.title, width - 28, 12.5, 3);
+      const titleLines = estimateWrappedLines(node.headline || node.title, width - 28, 12.5, 3);
       bodyHeight = 38 + titleLines * 17 + 14;
     } else {
-      const titleLines = estimateWrappedLines(node.title, width - 24, 11, 2);
-      bodyHeight = 24 + titleLines * 16 + 16;
+      const cardHeadline = node.headline || node.title;
+      const showCompactSummary = hasDistinctSummary(cardHeadline, node.summary);
+      const titleLines = estimateWrappedLines(cardHeadline, width - 24, 11.5, 2);
+      bodyHeight = 24 + titleLines * 16 + 14;
+      if (showCompactSummary && node.summary) {
+        const sumLines = estimateWrappedLines(node.summary, width - 24, 10, 2);
+        bodyHeight += 4 + sumLines * 14;
+      }
       if (inlineSup) {
         const supLines = estimateWrappedLines(inlineSup.text, width - 28, 10, 2);
-        bodyHeight += 12 + supLines * 14 + 6;
+        bodyHeight += 10 + supLines * 14 + 6;
       }
       if (!options.showDockedQuestions && docked.length > 0) {
         bodyHeight += 4;
@@ -928,5 +968,312 @@ export function computeMindMapLayout(
     autoFitScale,
     totalDockedQuestions,
     questionModuleIds,
+  };
+}
+
+export interface StructuredLogicPoint {
+  id: string;
+  node: LogicGraphNode;
+  headline: string;
+  summary: string;
+  rawQuote?: string;
+  evidenceMs: number;
+  dockedQuestions: DockedQuestion[];
+}
+
+export interface StructuredLogicSubItem {
+  id: string;
+  node: LogicGraphNode;
+  headline: string;
+  summary: string;
+  rawQuote?: string;
+  speakerName?: string;
+  evidenceMs: number;
+  dockedQuestions: DockedQuestion[];
+  subPoints: StructuredLogicPoint[];
+}
+
+export interface StructuredBranchCrossLink {
+  targetBranchId: string;
+  targetIndex: number;
+  targetHeadline: string;
+  relationLabel: string;
+  color: string;
+}
+
+export interface StructuredBranchTransition {
+  relation: string;
+  label: string;
+  color: string;
+}
+
+export interface StructuredLogicBranch {
+  id: string;
+  index: number;
+  node: LogicGraphNode;
+  headline: string;
+  summary: string;
+  rawQuote?: string;
+  inlineSupport?: InlineSupportBlock;
+  speakerName?: string;
+  evidenceMs: number;
+  isRecurring: boolean;
+  occurrenceCount: number;
+  subItems: StructuredLogicSubItem[];
+  dockedQuestions: DockedQuestion[];
+  transitionToNext?: StructuredBranchTransition;
+  crossLinks: StructuredBranchCrossLink[];
+}
+
+export interface StructuredLogicView {
+  rootId: string | null;
+  rootTopic: string;
+  rootDockedQuestions: DockedQuestion[];
+  branches: StructuredLogicBranch[];
+  totalNodeCount: number;
+  totalSubItemCount: number;
+  totalDockedQuestions: number;
+  crossLinkCount: number;
+}
+
+function dedupDockedQuestions(lists: DockedQuestion[][]): DockedQuestion[] {
+  const seen = new Set<string>();
+  const out: DockedQuestion[] = [];
+  for (const list of lists) {
+    for (const q of list) {
+      const key = q.questionId ? `qid:${q.questionId}` : `txt:${q.text}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push(q);
+    }
+  }
+  out.sort((a, b) => {
+    if (a.source !== b.source) return a.source === 'ai' ? -1 : 1;
+    return a.evidenceMs - b.evidenceMs;
+  });
+  return out;
+}
+
+function resolveBranchId(
+  nodeId: string,
+  rootId: string,
+  parentMap: Map<string, string | null>
+): string {
+  let cur: string | null | undefined = nodeId;
+  const seen = new Set<string>();
+  while (cur && !seen.has(cur)) {
+    seen.add(cur);
+    const p: string | null = parentMap.get(cur) ?? null;
+    if (p === rootId || p === null) return cur;
+    cur = p;
+  }
+  return nodeId;
+}
+
+/**
+ * 构建高聚合、适合从上到下阅读的结构化逻辑脉络视图。
+ */
+export function buildStructuredLogicGroups(
+  logicMap: LogicConnectionMap
+): StructuredLogicView {
+  const empty: StructuredLogicView = {
+    rootId: null,
+    rootTopic: logicMap.rootTopic || '实时对话主题',
+    rootDockedQuestions: [],
+    branches: [],
+    totalNodeCount: 0,
+    totalSubItemCount: 0,
+    totalDockedQuestions: 0,
+    crossLinkCount: 0,
+  };
+
+  const tree = buildMindMapHierarchy(logicMap);
+  if (!tree) return empty;
+
+  const {
+    rootId,
+    contentById,
+    parentMap,
+    childrenMap,
+    inlineSupportByNodeId,
+    dockedByNodeId,
+    rawCrossEdges,
+  } = tree;
+
+  const rootNode = contentById.get(rootId)!;
+  const rootTopic = rootNode.headline || rootNode.title || logicMap.rootTopic || '实时对话主题';
+  const rootDockedQuestions = dedupDockedQuestions([dockedByNodeId.get(rootId) ?? []]);
+
+  const l1Ids = childrenMap.get(rootId) ?? [];
+  const branchIndexById = new Map<string, number>();
+  l1Ids.forEach((bId, idx) => branchIndexById.set(bId, idx + 1));
+
+  const branches: StructuredLogicBranch[] = l1Ids.map((bId, idx) => {
+    const bNode = contentById.get(bId)!;
+    const l2Ids = childrenMap.get(bId) ?? [];
+
+    const subItems: StructuredLogicSubItem[] = l2Ids.map((subId) => {
+      const sNode = contentById.get(subId)!;
+      const l3Ids = childrenMap.get(subId) ?? [];
+      const subPoints: StructuredLogicPoint[] = l3Ids.map((pId) => {
+        const pNode = contentById.get(pId)!;
+        return {
+          id: pId,
+          node: pNode,
+          headline: pNode.headline || pNode.title,
+          summary: pNode.summary || pNode.detail || pNode.title,
+          rawQuote: pNode.rawQuote,
+          evidenceMs: pNode.evidenceMs,
+          dockedQuestions: dockedByNodeId.get(pId) ?? [],
+        };
+      });
+
+      const subDocked = dedupDockedQuestions([
+        dockedByNodeId.get(subId) ?? [],
+        ...subPoints.map((sp) => sp.dockedQuestions),
+      ]);
+
+      return {
+        id: subId,
+        node: sNode,
+        headline: sNode.headline || sNode.title,
+        summary: sNode.summary || sNode.detail || sNode.title,
+        rawQuote: sNode.rawQuote,
+        speakerName: sNode.speakerName,
+        evidenceMs: sNode.evidenceMs,
+        dockedQuestions: subDocked,
+        subPoints,
+      };
+    });
+
+    const branchDocked = dedupDockedQuestions([
+      dockedByNodeId.get(bId) ?? [],
+      ...subItems.map((si) => si.dockedQuestions),
+    ]);
+
+    return {
+      id: bId,
+      index: idx + 1,
+      node: bNode,
+      headline: bNode.headline || bNode.title,
+      summary: bNode.summary || bNode.detail || bNode.title,
+      rawQuote: bNode.rawQuote,
+      inlineSupport: inlineSupportByNodeId.get(bId),
+      speakerName: bNode.speakerName,
+      evidenceMs: bNode.evidenceMs,
+      isRecurring: Boolean(bNode.isRecurring),
+      occurrenceCount: bNode.occurrenceCount ?? 0,
+      subItems,
+      dockedQuestions: branchDocked,
+      crossLinks: [],
+    };
+  });
+
+  const branchById = new Map<string, StructuredLogicBranch>();
+  for (const b of branches) {
+    branchById.set(b.id, b);
+  }
+
+  // 计算相邻主脉络过渡关系 & 非相邻跨脉络关联
+  const crossPairSeen = new Set<string>();
+  let crossLinkCount = 0;
+
+  for (const raw of rawCrossEdges) {
+    const srcBranchId = resolveBranchId(raw.sourceId, rootId, parentMap);
+    const dstBranchId = resolveBranchId(raw.targetId, rootId, parentMap);
+    if (srcBranchId === dstBranchId) continue;
+
+    const srcBranch = branchById.get(srcBranchId);
+    const dstBranch = branchById.get(dstBranchId);
+    if (!srcBranch || !dstBranch) continue;
+
+    const color = getEdgeColor(raw.edge);
+    const label = raw.edge.label || '逻辑关联';
+
+    if (dstBranch.index === srcBranch.index + 1 && !srcBranch.transitionToNext) {
+      srcBranch.transitionToNext = {
+        relation: raw.edge.relation,
+        label,
+        color,
+      };
+      continue;
+    }
+    if (srcBranch.index === dstBranch.index + 1 && !dstBranch.transitionToNext) {
+      dstBranch.transitionToNext = {
+        relation: raw.edge.relation,
+        label,
+        color,
+      };
+      continue;
+    }
+
+    const fwdKey = `${srcBranchId}->${dstBranchId}:${label}`;
+    if (!crossPairSeen.has(fwdKey)) {
+      crossPairSeen.add(fwdKey);
+      srcBranch.crossLinks.push({
+        targetBranchId: dstBranchId,
+        targetIndex: dstBranch.index,
+        targetHeadline: dstBranch.headline,
+        relationLabel: label,
+        color,
+      });
+      crossLinkCount += 1;
+    }
+
+    const revKey = `${dstBranchId}->${srcBranchId}:${label}`;
+    if (!crossPairSeen.has(revKey)) {
+      crossPairSeen.add(revKey);
+      dstBranch.crossLinks.push({
+        targetBranchId: srcBranchId,
+        targetIndex: srcBranch.index,
+        targetHeadline: srcBranch.headline,
+        relationLabel: label,
+        color,
+      });
+    }
+  }
+
+  // 同时检查 logicMap.edges 中直接连接相邻 L1 节点的边（如观点间因果/转折/递进/呼应）
+  for (const edge of logicMap.edges) {
+    if (
+      edge.relation === 'topic_link' ||
+      edge.relation === 'support_of' ||
+      edge.relation === 'sequence' ||
+      edge.relation === 'question_suggest'
+    ) {
+      continue;
+    }
+    const sIdx = branchIndexById.get(edge.source);
+    const tIdx = branchIndexById.get(edge.target);
+    if (sIdx !== undefined && tIdx !== undefined && tIdx === sIdx + 1) {
+      const b = branchById.get(edge.source);
+      if (b && !b.transitionToNext) {
+        b.transitionToNext = {
+          relation: edge.relation,
+          label: edge.label || '逻辑关联',
+          color: getEdgeColor(edge),
+        };
+      }
+    }
+  }
+
+  const totalSubItemCount = branches.reduce(
+    (sum, b) => sum + b.subItems.length,
+    0
+  );
+  const allDocked = dedupDockedQuestions([
+    rootDockedQuestions,
+    ...branches.map((b) => b.dockedQuestions),
+  ]);
+
+  return {
+    rootId,
+    rootTopic,
+    rootDockedQuestions,
+    branches,
+    totalNodeCount: contentById.size,
+    totalSubItemCount,
+    totalDockedQuestions: allDocked.length,
+    crossLinkCount,
   };
 }

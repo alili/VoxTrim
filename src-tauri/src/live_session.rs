@@ -4,13 +4,15 @@ use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
 use tauri::{AppHandle, Emitter};
 
 struct LiveProc {
     child: Child,
-    stdin: Option<ChildStdin>,
+    stdin: Arc<Mutex<Option<ChildStdin>>>,
+    stopping: Arc<AtomicBool>,
 }
 
 #[derive(Clone, Serialize)]
@@ -56,8 +58,8 @@ fn sanitize_title(raw: &str) -> String {
 }
 
 fn format_utc_compact_timestamp() -> String {
-    let secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();
     // Civil date conversion (Howard Hinnant algorithm) in local offset (+08:00 fallback or UTC)
@@ -91,6 +93,12 @@ fn resolve_default_output_dir(title: &str) -> Result<PathBuf, String> {
 
 #[tauri::command]
 pub async fn live_session_start(app: AppHandle, start_json: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || live_session_start_sync(app, start_json))
+        .await
+        .map_err(|e| format!("启动录制会话任务失败: {}", e))?
+}
+
+fn live_session_start_sync(app: AppHandle, start_json: String) -> Result<String, String> {
     let env: StartEnvelope =
         serde_json::from_str(&start_json).map_err(|e| format!("start_json 格式无效: {}", e))?;
     let session_id = env
@@ -154,13 +162,18 @@ pub async fn live_session_start(app: AppHandle, start_json: String) -> Result<St
 
     if let Ok(mut guard) = procs_lock().lock() {
         if let Some(mut old) = guard.remove(&session_id) {
+            old.stopping.store(true, Ordering::Relaxed);
+            if let Ok(mut st_guard) = old.stdin.lock() {
+                *st_guard = None;
+            }
             let _ = old.child.kill();
         }
         guard.insert(
             session_id.clone(),
             LiveProc {
                 child,
-                stdin: Some(stdin),
+                stdin: Arc::new(Mutex::new(Some(stdin))),
+                stopping: Arc::new(AtomicBool::new(false)),
             },
         );
     }
@@ -212,16 +225,28 @@ pub async fn live_session_start(app: AppHandle, start_json: String) -> Result<St
     Ok(output_dir_str)
 }
 
-#[tauri::command]
-pub async fn live_session_send(session_id: String, lines: String) -> Result<(), String> {
-    let mut guard = procs_lock()
+pub(crate) fn send_lines_sync(session_id: &str, lines: &str) -> Result<(), String> {
+    let (stdin_arc, stopping) = {
+        let guard = procs_lock()
+            .lock()
+            .map_err(|_| "Live session lock poisoned".to_string())?;
+        let entry = guard
+            .get(session_id)
+            .ok_or_else(|| format!("录制会话不存在或已结束: {}", session_id))?;
+        (Arc::clone(&entry.stdin), Arc::clone(&entry.stopping))
+    };
+
+    if stopping.load(Ordering::Relaxed) {
+        return Ok(());
+    }
+
+    let mut stdin_guard = stdin_arc
         .lock()
-        .map_err(|_| "Live session lock poisoned".to_string())?;
-    let entry = guard
-        .get_mut(&session_id)
-        .ok_or_else(|| format!("录制会话不存在或已结束: {}", session_id))?;
-    let stdin = entry
-        .stdin
+        .map_err(|_| "Live session stdin lock poisoned".to_string())?;
+    if stopping.load(Ordering::Relaxed) {
+        return Ok(());
+    }
+    let stdin = stdin_guard
         .as_mut()
         .ok_or_else(|| "录制会话 stdin 已关闭".to_string())?;
     stdin
@@ -237,22 +262,42 @@ pub async fn live_session_send(session_id: String, lines: String) -> Result<(), 
 }
 
 #[tauri::command]
+pub async fn live_session_send(session_id: String, lines: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || send_lines_sync(&session_id, &lines))
+        .await
+        .map_err(|e| format!("发送录制指令失败: {}", e))?
+}
+
+#[tauri::command]
 pub async fn live_session_stop(session_id: String) -> Result<(), String> {
-    {
-        let mut guard = procs_lock()
-            .lock()
-            .map_err(|_| "Live session lock poisoned".to_string())?;
-        if let Some(entry) = guard.get_mut(&session_id) {
-            if let Some(stdin) = entry.stdin.as_mut() {
-                let _ = stdin.write_all(b"{\"type\":\"stop\"}\n");
-                let _ = stdin.flush();
+    let sid = session_id.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let target = {
+            let guard = procs_lock()
+                .lock()
+                .map_err(|_| "Live session lock poisoned".to_string())?;
+            guard
+                .get(&sid)
+                .map(|entry| (Arc::clone(&entry.stdin), Arc::clone(&entry.stopping)))
+        };
+
+        if let Some((stdin_arc, stopping)) = target {
+            stopping.store(true, Ordering::Relaxed);
+            if let Ok(mut stdin_guard) = stdin_arc.lock() {
+                if let Some(mut stdin) = stdin_guard.take() {
+                    let _ = stdin.write_all(b"{\"type\":\"stop\"}\n");
+                    let _ = stdin.flush();
+                    drop(stdin);
+                }
             }
-            entry.stdin = None;
         }
-    }
+        Ok::<(), String>(())
+    })
+    .await
+    .map_err(|e| format!("停止录制会话失败: {}", e))??;
 
     std::thread::spawn(move || {
-        for _ in 0..60 {
+        for _ in 0..35 {
             std::thread::sleep(Duration::from_secs(1));
             let still_running = procs_lock()
                 .lock()
@@ -276,6 +321,10 @@ pub async fn live_session_stop(session_id: String) -> Result<(), String> {
 pub fn kill_all() {
     if let Ok(mut guard) = procs_lock().lock() {
         for (_id, mut entry) in guard.drain() {
+            entry.stopping.store(true, Ordering::Relaxed);
+            if let Ok(mut stdin_guard) = entry.stdin.lock() {
+                *stdin_guard = None;
+            }
             let _ = entry.child.kill();
             let _ = entry.child.wait();
         }

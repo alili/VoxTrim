@@ -1172,5 +1172,613 @@ class LiveSessionLogicTests(unittest.TestCase):
             srv.server_close()
 
 
+class TestTrackEnergyTracker(unittest.TestCase):
+    def test_resolves_dominant_hardware_track_and_mixes_pcm(self):
+        tracker = live_session.TrackEnergyTracker(
+            [
+                {"channelIndex": 0, "channelLabel": "Mic 1", "speakerId": "spk_self", "enabled": True},
+                {"channelIndex": 1, "channelLabel": "Mic 2", "speakerId": "spk_other_1", "enabled": True},
+            ],
+            sample_rate=16000,
+        )
+        self.assertTrue(tracker.enabled)
+        self.assertEqual(tracker.active_channels(), [0, 1])
+
+        # 0..200ms: Mic 1 说话，Mic 2 仅有微弱串音
+        loud = np.full(1600, 12000, dtype="<i2")
+        quiet = np.full(1600, 200, dtype="<i2")
+        mixed1 = tracker.append_frame({0: loud, 1: quiet})
+        self.assertEqual(len(mixed1), 1600)
+        self.assertEqual(int(mixed1[0]), 12200)
+        tracker.append_frame({0: loud, 1: quiet})
+
+        # 200..400ms: Mic 2 说话，Mic 1 静音
+        silent = np.zeros(1600, dtype="<i2")
+        mixed2 = tracker.append_frame({0: silent, 1: loud})
+        self.assertEqual(int(mixed2[0]), 12000)
+        tracker.append_frame({0: silent, 1: loud})
+
+        hit1 = tracker.resolve_speaker(0, 200)
+        self.assertIsNotNone(hit1)
+        self.assertEqual(hit1[0], "spk_self")
+        self.assertIn("Mic 1", hit1[2])
+
+        hit2 = tracker.resolve_speaker(200, 400)
+        self.assertIsNotNone(hit2)
+        self.assertEqual(hit2[0], "spk_other_1")
+        self.assertIn("Mic 2", hit2[2])
+
+    def test_clipping_protection_when_summing_tracks(self):
+        tracker = live_session.TrackEnergyTracker(
+            [
+                {"channelIndex": 0, "channelLabel": "TX 1", "speakerId": "spk_1", "enabled": True},
+                {"channelIndex": 1, "channelLabel": "TX 2", "speakerId": "spk_2", "enabled": True},
+            ],
+            sample_rate=16000,
+        )
+        hot = np.full(1600, 25000, dtype="<i2")
+        mixed = tracker.append_frame({0: hot, 1: hot})
+        self.assertEqual(int(mixed[0]), 32767)
+
+    def test_normalize_live_insight_viewpoints_optional_title(self):
+        raw = {
+            "profile": {
+                "background": [],
+                "stories": [],
+                "viewpoints": [
+                    {
+                        "title": "这是一个超过二十四个字的超级长的核心短标题用于验证裁剪",
+                        "claim": "端侧模型必须做量化才能在消费级设备上稳定运行",
+                        "support": "实测内存占用下降超过 60%",
+                        "evidenceMs": 12000,
+                    },
+                    {
+                        "claim": "没有传 title 字段的旧格式观点",
+                        "support": "保持向后兼容",
+                        "evidenceMs": 24000,
+                    },
+                ],
+            },
+            "questions": [],
+            "turnSummaries": [],
+            "keyPoints": [],
+            "outlineCoverage": [],
+        }
+        norm = live_session.normalize_live_insight(raw, scenario="interview")
+        vps = norm["profile"]["viewpoints"]
+        self.assertEqual(len(vps), 2)
+        self.assertIn("title", vps[0])
+        self.assertEqual(len(vps[0]["title"]), 24)
+        self.assertNotIn("title", vps[1])
+
+    def test_highpass_removes_dc_bias_on_idle_channel(self):
+        tracker = live_session.TrackEnergyTracker(
+            [
+                {"channelIndex": 0, "channelLabel": "Mic 1", "speakerId": "spk_self", "enabled": True},
+                {"channelIndex": 1, "channelLabel": "Mic 2", "speakerId": "spk_other", "enabled": True},
+            ],
+            sample_rate=16000,
+        )
+        t = np.arange(1600, dtype=np.float64) / 16000.0
+        speech_ch0 = (np.sin(2 * np.pi * 440.0 * t) * 5000.0).astype("<i2")
+        dc_bias_ch1 = np.full(1600, 3000, dtype="<i2")
+        res = tracker.process_frame({0: speech_ch0, 1: dc_bias_ch1})
+        res = tracker.process_frame({0: speech_ch0, 1: dc_bias_ch1})
+        self.assertEqual(res["dominantChannel"], 0)
+        det = tracker.resolve_speaker_detailed(100, 200)
+        self.assertIsNotNone(det)
+        self.assertEqual(det["speakerId"], "spk_self")
+
+    def test_tdoa_rejects_high_gain_bleed_mic_and_preserves_uncorrelated_overlap(self):
+        tracker = live_session.TrackEnergyTracker(
+            [
+                {"channelIndex": 0, "channelLabel": "Mic 1", "speakerId": "spk_self", "enabled": True},
+                {"channelIndex": 1, "channelLabel": "Mic 2", "speakerId": "spk_other", "enabled": True},
+            ],
+            sample_rate=16000,
+        )
+        rng = np.random.default_rng(42)
+        base_sig = rng.normal(0.0, 4000.0, size=1664)
+        # Band-limit slightly so 128-tap HPF passes cleanly
+        src_a = base_sig[:1600].astype("<i2")
+        # Mic 2 has 1.6x higher gain than Mic 1, but arrives 32 samples (2ms) later!
+        delayed_bleed_b = np.clip(np.concatenate([np.zeros(32), base_sig[:1568] * 1.6]), -32767, 32767).astype("<i2")
+
+        res = tracker.process_frame({0: src_a, 1: delayed_bleed_b})
+        self.assertEqual(res["dominantChannel"], 0)
+        self.assertIn(1, res["bleedChannels"])
+
+        # Uncorrelated simultaneous speech on both mics => both active, neither marked as bleed
+        sig_a2 = rng.normal(0.0, 5000.0, size=1600).astype("<i2")
+        sig_b2 = rng.normal(0.0, 5000.0, size=1600).astype("<i2")
+        res2 = tracker.process_frame({0: sig_a2, 1: sig_b2})
+        self.assertEqual(set(res2["activeChannels"]), {0, 1})
+        self.assertEqual(res2["bleedChannels"], [])
+
+    def test_word_level_segmentation_and_utterance_words(self):
+        tracker = live_session.TrackEnergyTracker(
+            [
+                {"channelIndex": 0, "channelLabel": "Mic 1", "speakerId": "spk_self", "enabled": True},
+                {"channelIndex": 1, "channelLabel": "Mic 2", "speakerId": "spk_other", "enabled": True},
+            ],
+            sample_rate=16000,
+        )
+        t = np.arange(1600, dtype=np.float64) / 16000.0
+        tone = (np.sin(2 * np.pi * 350.0 * t) * 8000.0).astype("<i2")
+        silent = np.zeros(1600, dtype="<i2")
+        # 0..300ms ch0 speaks; 300..600ms ch1 speaks
+        for _ in range(3):
+            tracker.process_frame({0: tone, 1: silent})
+        for _ in range(3):
+            tracker.process_frame({0: silent, 1: tone})
+
+        ut = live_session.UtteranceTracker(offset_ms=0)
+        finals, _ = ut.process_payload(
+            {
+                "result": {
+                    "utterances": [
+                        {
+                            "text": "你好吗我很好",
+                            "start_time": 0,
+                            "end_time": 600,
+                            "definite": True,
+                            "words": [
+                                {"text": "你好", "start_time": 0, "end_time": 150},
+                                {"text": "吗", "start_time": 150, "end_time": 280},
+                                {"text": "我", "start_time": 310, "end_time": 420},
+                                {"text": "很好", "start_time": 420, "end_time": 600},
+                            ],
+                        }
+                    ]
+                }
+            }
+        )
+        self.assertEqual(len(finals), 1)
+        segs = tracker.resolve_utterance_segments(
+            finals[0]["text"], finals[0]["startMs"], finals[0]["endMs"], words=finals[0]["words"]
+        )
+        self.assertEqual(len(segs), 2)
+        self.assertEqual(segs[0]["speakerId"], "spk_self")
+        self.assertEqual(segs[0]["text"], "你好吗")
+        self.assertEqual(segs[1]["speakerId"], "spk_other")
+        self.assertEqual(segs[1]["text"], "我很好")
+
+    def test_ghost_filter_and_track_resolver_protection(self):
+        tracker = live_session.TrackEnergyTracker(
+            [
+                {"channelIndex": 0, "channelLabel": "Mic 1", "speakerId": "spk_self", "enabled": True},
+                {"channelIndex": 1, "channelLabel": "Mic 2", "speakerId": "spk_other", "enabled": True},
+            ],
+            sample_rate=16000,
+        )
+        rng = np.random.default_rng(7)
+        base_sig = rng.normal(0.0, 5000.0, size=1664)
+        src_a = base_sig[:1600].astype("<i2")
+        bleed_b = np.clip(np.concatenate([np.zeros(24), base_sig[:1576] * 0.4]), -32767, 32767).astype("<i2")
+        tracker.process_frame({0: src_a, 1: bleed_b})
+
+        gf = live_session.MultitrackGhostFilter()
+        self.assertFalse(gf.should_drop(0, 0, 100, "今天天气不错", tracker))
+        # Ghost bleed on ch1 with near-identical text in same window -> dropped
+        self.assertTrue(gf.should_drop(1, 10, 100, "今天天气不错。", tracker))
+        # Different overlapping speech -> kept
+        self.assertFalse(gf.should_drop(1, 10, 100, "我完全同意你的看法", tracker))
+
+        # SpeakerResolver track registration + assign + prompt protection
+        resolver = live_session.SpeakerResolver(
+            speakers=[
+                {"id": "spk_self", "name": "我", "role": "self"},
+                {"id": "spk_other", "name": "嘉宾", "role": "counterpart"},
+            ]
+        )
+        resolver.register_track_utterance(
+            "u_1", 0, 1000, "spk_self", "Mic 1", "欢迎收听", reason="独立硬件音轨 Mic 1"
+        )
+        upd = resolver.assign("u_1", "spk_other", apply_to_label=False)
+        self.assertIsNotNone(upd)
+        self.assertEqual(upd["speakerId"], "spk_other")
+
+        prompt = live_session.build_speaker_content_analysis_prompt(
+            {
+                "scenario": "interview",
+                "speakers": resolver.speakers,
+                "utterances": [
+                    {
+                        "id": "u_2",
+                        "startMs": 1000,
+                        "endMs": 2000,
+                        "speakerId": "spk_self",
+                        "speakerLabel": "Mic 1",
+                        "speakerSource": "track",
+                        "text": "我是主持人张三",
+                    }
+                ],
+            }
+        )
+        self.assertIn("独立硬件音轨锚点", prompt)
+        self.assertNotIn("待定(fallback)", prompt)
+
+        norm_spk = live_session.normalize_speaker_content_analysis(
+            {"reassignments": [{"utteranceId": "u_2", "speakerId": "spk_other", "confidence": 0.99}]},
+            utterances=[{"id": "u_2", "speakerId": "spk_self", "speakerSource": "track"}],
+            speakers=resolver.speakers,
+        )
+        self.assertEqual(norm_spk["reassignments"], [])
+
+    def test_normalize_live_insight_resolves_speaker_id(self):
+        raw = {
+            "profile": {
+                "background": [{"text": "曾任算法负责人", "evidenceMs": 2500}],
+                "stories": [{"title": "上线事故", "gist": "深夜回滚版本", "evidenceMs": 6000, "speakerId": "spk_other"}],
+                "viewpoints": [{"claim": "多轨防串音是关键", "support": "TDOA有效", "evidenceMs": 1000}],
+            },
+            "questions": [],
+            "turnSummaries": [],
+            "keyPoints": [],
+            "outlineCoverage": [],
+        }
+        utts = [
+            {"id": "u_1", "startMs": 500, "endMs": 1500, "speakerId": "spk_self"},
+            {"id": "u_2", "startMs": 2000, "endMs": 3500, "speakerId": "spk_other"},
+        ]
+        norm = live_session.normalize_live_insight(
+            raw,
+            scenario="interview",
+            valid_speaker_ids=["spk_self", "spk_other"],
+            utterances=utts,
+        )
+        self.assertEqual(norm["profile"]["background"][0]["speakerId"], "spk_other")
+        self.assertEqual(norm["profile"]["stories"][0]["speakerId"], "spk_other")
+        self.assertEqual(norm["profile"]["viewpoints"][0]["speakerId"], "spk_self")
+
+    def test_multitrack_sidecar_writes_independent_wavs_and_saves_status(self):
+        import base64
+        import io
+        import json
+        import os
+        import tempfile
+        import wave
+        from unittest import mock
+
+        class _FakeAsrRouter:
+            def __init__(self, *args, **kwargs):
+                self.initial_engine_name = "mock-asr"
+                self.is_multitrack = True
+
+            def start(self):
+                pass
+
+            def push_audio(self, *args, **kwargs):
+                pass
+
+            def push_multitrack(self, *args, **kwargs):
+                pass
+
+            def update_active_channels(self, *args, **kwargs):
+                pass
+
+            def pause(self):
+                pass
+
+            def resume(self):
+                pass
+
+            def stop(self):
+                pass
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            samples = np.ones(1600, dtype="<i2") * 500
+            ch_b64 = base64.b64encode(samples.tobytes()).decode("ascii")
+            cmds = [
+                {
+                    "type": "start",
+                    "sessionId": "sess_mt_py",
+                    "outputDir": tmpdir,
+                    "scenario": "interview",
+                    "title": "Python 分轨测试",
+                    "nativeTrackRecording": False,
+                    "speakers": [
+                        {"id": "spk_1", "name": "主播A", "role": "self"},
+                        {"id": "spk_2", "name": "嘉宾B", "role": "counterpart"},
+                    ],
+                    "trackMappings": [
+                        {"channelIndex": 0, "enabled": True, "label": "CH1", "speakerId": "spk_1", "speakerName": "主播A"},
+                        {"channelIndex": 1, "enabled": True, "label": "CH2", "speakerId": "spk_2", "speakerName": "嘉宾B"},
+                    ],
+                },
+                {
+                    "type": "audio_multitrack",
+                    "channels": [
+                        {"channelIndex": 0, "pcm": ch_b64},
+                        {"channelIndex": 1, "pcm": ch_b64},
+                    ],
+                },
+                {"type": "stop"},
+            ]
+            stdin_buf = io.StringIO("\n".join(json.dumps(c, ensure_ascii=False) for c in cmds) + "\n")
+            stdout_buf = io.StringIO()
+
+            with mock.patch.object(live_session, "AsrRouter", _FakeAsrRouter), \
+                 mock.patch.object(live_session.sys, "stdin", stdin_buf), \
+                 mock.patch.object(live_session.sys, "stdout", stdout_buf):
+                live_session.run_live_session()
+
+            events = [json.loads(line) for line in stdout_buf.getvalue().splitlines() if line.strip()]
+            stopped_ev = [e for e in events if e.get("type") == "stopped"][-1]
+            self.assertEqual(len(stopped_ev.get("trackFiles") or []), 2)
+            for tf in stopped_ev["trackFiles"]:
+                self.assertEqual(tf["status"], "saved")
+                self.assertTrue(os.path.exists(tf["filePath"]))
+                with wave.open(tf["filePath"], "rb") as wf:
+                    self.assertEqual(wf.getnchannels(), 1)
+                    self.assertEqual(wf.getnframes(), 1600)
+
+            with open(os.path.join(tmpdir, "session.json"), "r", encoding="utf-8") as f:
+                saved_doc = json.load(f)
+            self.assertEqual(len(saved_doc.get("trackFiles") or []), 2)
+            self.assertTrue(all(tf["status"] == "saved" for tf in saved_doc["trackFiles"]))
+
+    def test_native_track_recording_skips_sidecar_wav_and_persists_sync_edit_state(self):
+        import io
+        import json
+        import os
+        import tempfile
+        from unittest import mock
+
+        class _FakeAsrRouter:
+            def __init__(self, *args, **kwargs):
+                self.initial_engine_name = "mock-asr"
+                self.is_multitrack = True
+
+            def start(self):
+                pass
+
+            def push_audio(self, *args, **kwargs):
+                pass
+
+            def push_multitrack(self, *args, **kwargs):
+                pass
+
+            def update_active_channels(self, *args, **kwargs):
+                pass
+
+            def pause(self):
+                pass
+
+            def resume(self):
+                pass
+
+            def stop(self):
+                pass
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            native_path = os.path.join(tmpdir, "tracks", "01_主播A_CH1.wav")
+            cmds = [
+                {
+                    "type": "start",
+                    "sessionId": "sess_native_py",
+                    "outputDir": tmpdir,
+                    "scenario": "interview",
+                    "title": "Native 分轨测试",
+                    "nativeTrackRecording": True,
+                    "speakers": [{"id": "spk_1", "name": "主播A", "role": "self"}],
+                    "trackMappings": [
+                        {"channelIndex": 0, "enabled": True, "label": "CH1", "speakerId": "spk_1", "speakerName": "主播A"},
+                    ],
+                },
+                {
+                    "type": "register_track_files",
+                    "trackFiles": [
+                        {
+                            "channelIndex": 0,
+                            "channelLabel": "CH1",
+                            "speakerId": "spk_1",
+                            "speakerName": "主播A",
+                            "fileName": "01_主播A_CH1.wav",
+                            "filePath": native_path,
+                            "sampleRate": 48000,
+                            "channels": 1,
+                            "recorder": "native",
+                            "status": "recording",
+                        }
+                    ],
+                },
+                {
+                    "type": "sync_edit_state",
+                    "editSuggestions": [
+                        {"id": "sug_1", "kind": "retake", "status": "accepted", "reason": "重说"}
+                    ],
+                    "goldenQuotes": [
+                        {"id": "gq_1", "text": "核心观点金句", "startMs": 1000, "endMs": 3000}
+                    ],
+                },
+                {"type": "stop"},
+            ]
+            stdin_buf = io.StringIO("\n".join(json.dumps(c, ensure_ascii=False) for c in cmds) + "\n")
+            stdout_buf = io.StringIO()
+
+            with mock.patch.object(live_session, "AsrRouter", _FakeAsrRouter), \
+                 mock.patch.object(live_session.sys, "stdin", stdin_buf), \
+                 mock.patch.object(live_session.sys, "stdout", stdout_buf):
+                live_session.run_live_session()
+
+            # nativeTrackRecording=True 时 Python 不应自建 tracks/*.wav
+            self.assertFalse(os.path.exists(native_path))
+
+            with open(os.path.join(tmpdir, "session.json"), "r", encoding="utf-8") as f:
+                saved_doc = json.load(f)
+            self.assertEqual(len(saved_doc.get("trackFiles") or []), 1)
+            self.assertEqual(saved_doc["trackFiles"][0]["filePath"], native_path)
+            self.assertEqual(len(saved_doc.get("editSuggestions") or []), 1)
+            self.assertEqual(len(saved_doc.get("goldenQuotes") or []), 1)
+
+    def test_compressed_m4a_and_mp3_recording_smaller_than_wav(self) -> None:
+        import io
+        import json
+        import os
+        import subprocess
+        import tempfile
+        from unittest import mock
+
+        ffmpeg_bin = live_session.podcraft_ai.find_ffmpeg_bin()
+        try:
+            subprocess.run(
+                [ffmpeg_bin, "-version"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=True,
+            )
+        except Exception:
+            self.skipTest("ffmpeg not available")
+
+        class _FakeAsrRouter:
+            def __init__(self, *args, **kwargs):
+                self.initial_engine_name = "mock-asr"
+                self.is_multitrack = False
+
+            def start(self):
+                pass
+
+            def push_audio(self, *args, **kwargs):
+                pass
+
+            def update_active_channels(self, *args, **kwargs):
+                pass
+
+            def pause(self):
+                pass
+
+            def resume(self):
+                pass
+
+            def stop(self):
+                pass
+
+        # 1 second 16kHz mono sine wave (~32,044 bytes as WAV)
+        t_idx = np.arange(16000, dtype=np.float32)
+        pcm_arr = (np.sin(t_idx * 0.08) * 14000.0).astype("<i2")
+        pcm_b64 = base64.b64encode(pcm_arr.tobytes()).decode("ascii")
+        raw_wav_bytes = 44 + pcm_arr.nbytes
+
+        for fmt in ("m4a", "mp3"):
+            with tempfile.TemporaryDirectory() as tmpdir:
+                cmds = [
+                    {
+                        "type": "start",
+                        "sessionId": f"sess_cmp_{fmt}",
+                        "outputDir": tmpdir,
+                        "scenario": "chat",
+                        "title": f"压缩录制_{fmt}",
+                        "audioFormat": fmt,
+                        "speakers": [{"id": "spk_1", "name": "我", "role": "self"}],
+                    },
+                    {"type": "audio", "pcm": pcm_b64, "seq": 0},
+                    {"type": "stop"},
+                ]
+                stdin_buf = io.StringIO("\n".join(json.dumps(c, ensure_ascii=False) for c in cmds) + "\n")
+                stdout_buf = io.StringIO()
+
+                with mock.patch.object(live_session, "AsrRouter", _FakeAsrRouter), \
+                     mock.patch.object(live_session.sys, "stdin", stdin_buf), \
+                     mock.patch.object(live_session.sys, "stdout", stdout_buf):
+                    live_session.run_live_session()
+
+                events = [json.loads(ln) for ln in stdout_buf.getvalue().splitlines() if ln.strip()]
+                ready_ev = [e for e in events if e.get("type") == "ready"][-1]
+                stopped_ev = [e for e in events if e.get("type") == "stopped"][-1]
+
+                self.assertEqual(ready_ev.get("audioFormat"), fmt)
+                self.assertEqual(stopped_ev.get("audioFormat"), fmt)
+                out_path = stopped_ev.get("wavPath") or ""
+                self.assertTrue(out_path.endswith(f".{fmt}"))
+                self.assertTrue(os.path.isfile(out_path))
+                size = os.path.getsize(out_path)
+                self.assertGreater(size, 400)
+                self.assertLess(size, raw_wav_bytes // 2)
+
+                with open(os.path.join(tmpdir, "session.json"), "r", encoding="utf-8") as fh:
+                    saved_doc = json.load(fh)
+                self.assertEqual(saved_doc.get("audioFormat"), fmt)
+                self.assertEqual(saved_doc.get("wavPath"), out_path)
+
+    def test_stop_saves_audio_before_slow_final_summary(self) -> None:
+        import io
+        import json
+        import os
+        import tempfile
+        from unittest import mock
+
+        class _FakeAsrRouter:
+            def __init__(self, *args, **kwargs):
+                self.initial_engine_name = "mock-asr"
+                self.is_multitrack = False
+
+            def start(self):
+                pass
+
+            def push_audio(self, *args, **kwargs):
+                pass
+
+            def update_active_channels(self, *args, **kwargs):
+                pass
+
+            def pause(self):
+                pass
+
+            def resume(self):
+                pass
+
+            def stop(self):
+                pass
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            pcm_b64 = base64.b64encode(np.zeros(1600, dtype="<i2").tobytes()).decode("ascii")
+            observed_files_during_summary: dict = {}
+
+            def _fake_summary(self_copilot, timeout_sec: float = 10.0):
+                rec_path = os.path.join(tmpdir, "recording.wav")
+                sess_path = os.path.join(tmpdir, "session.json")
+                observed_files_during_summary["wav_exists"] = os.path.isfile(rec_path)
+                observed_files_during_summary["wav_size"] = os.path.getsize(rec_path) if os.path.isfile(rec_path) else 0
+                observed_files_during_summary["session_exists"] = os.path.isfile(sess_path)
+                return {
+                    "overview": "总结完成",
+                    "keyTakeaways": ["要点1"],
+                    "nextSteps": ["行动1"],
+                }
+
+            cmds = [
+                {
+                    "type": "start",
+                    "sessionId": "sess_stop_order",
+                    "outputDir": tmpdir,
+                    "scenario": "interview",
+                    "title": "关停顺序测试",
+                    "audioFormat": "wav",
+                    "llmConfig": {"provider": "deepseek", "apiKey": "dummy-key", "model": "deepseek-chat"},
+                    "speakers": [{"id": "spk_1", "name": "我", "role": "self"}],
+                },
+                {"type": "audio", "pcm": pcm_b64, "seq": 0},
+                {"type": "stop"},
+            ]
+            stdin_buf = io.StringIO("\n".join(json.dumps(c, ensure_ascii=False) for c in cmds) + "\n")
+            stdout_buf = io.StringIO()
+
+            with mock.patch.object(live_session, "AsrRouter", _FakeAsrRouter), \
+                 mock.patch.object(live_session.LiveCopilot, "generate_final_summary", _fake_summary), \
+                 mock.patch.object(live_session.sys, "stdin", stdin_buf), \
+                 mock.patch.object(live_session.sys, "stdout", stdout_buf):
+                live_session.run_live_session()
+
+            self.assertTrue(observed_files_during_summary.get("wav_exists"))
+            self.assertGreater(observed_files_during_summary.get("wav_size", 0), 44)
+            self.assertTrue(observed_files_during_summary.get("session_exists"))
+
+            events = [json.loads(ln) for ln in stdout_buf.getvalue().splitlines() if ln.strip()]
+            stages = [e.get("stage") for e in events if e.get("type") == "stopping_progress"]
+            self.assertEqual(stages, ["audio", "asr", "summary"])
+            self.assertEqual(events[-1].get("type"), "stopped")
+
+
 if __name__ == "__main__":
     unittest.main()

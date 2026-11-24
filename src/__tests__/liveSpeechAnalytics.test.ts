@@ -4,6 +4,7 @@ import {
   computeLiveSpeechAnalytics,
   countSpokenUnits,
   detectLogicRelation,
+  summarizeLogicCardText,
 } from '../engine/liveSpeechAnalytics';
 import { createInitialLiveSnapshot } from '../engine/liveSessionStore';
 import { LiveSessionSnapshot } from '../types/liveSession';
@@ -235,5 +236,93 @@ describe('liveSpeechAnalytics', () => {
     );
     expect(thinkingStatus.progressPct).toBe(100);
     expect(thinkingStatus.statusTone).toBe('thinking');
+  });
+
+  it('summarizes card text by stripping oral fillers and extracting concise headlines', () => {
+    const causal = summarizeLogicCardText(
+      '嗯，就是说因为端侧内存只有2GB，所以最后选择了INT8量化模型，对吧。',
+      { relation: 'causal' }
+    );
+    expect(causal.summary).not.toContain('就是说');
+    expect(causal.summary).not.toContain('对吧');
+    expect(causal.headline.length).toBeLessThanOrEqual(24);
+    expect(causal.headline).toContain('INT8');
+
+    const contrast = summarizeLogicCardText(
+      '其实之前尝试过云端方案，但是实测首字延迟高达900ms，所以体验很差',
+      { relation: 'contrast' }
+    );
+    expect(contrast.headline).toContain('900ms');
+    expect(contrast.headline).not.toMatch(/900m$/);
+
+    const shortClaim = summarizeLogicCardText('本地离线推理保护隐私', {
+      relation: 'viewpoint',
+    });
+    expect(shortClaim.headline).toBe('本地离线推理保护隐私');
+  });
+
+  it('deduplicates multi-connector utterances and prefers AI turnSummaries for card summary', () => {
+    const base = buildSampleSnapshot();
+    const snap: LiveSessionSnapshot = {
+      ...base,
+      utterances: [
+        {
+          id: 'u_multi',
+          text: '嗯，因为延迟偏高，但是通过INT8量化和流式处理，例如在60分钟测试里效果提升明显。',
+          startMs: 12_500,
+          endMs: 28_000,
+          speakerId: 'spk_guest',
+          speakerSource: 'voiceprint',
+        },
+      ],
+      turnSummaries: [
+        {
+          speakerId: 'spk_guest',
+          startMs: 12_500,
+          summary: 'INT8 量化与流式处理显著降低延迟',
+        },
+      ],
+    };
+
+    const res = computeLiveSpeechAnalytics(snap);
+    // 连接词计数仍完整统计三个逻辑维度
+    expect(res.logicMap.connectorCounts.causal).toBe(1);
+    expect(res.logicMap.connectorCounts.contrast).toBe(1);
+    expect(res.logicMap.connectorCounts.example).toBe(1);
+
+    // 同一句只生成 1 张 utterance 节点，不重复复制多张卡片
+    const uttNodes = res.logicMap.nodes.filter((n) => n.kind === 'utterance');
+    expect(uttNodes).toHaveLength(1);
+    expect(uttNodes[0].summary).toContain('INT8 量化与流式处理显著降低延迟');
+    expect(uttNodes[0].rawQuote).toContain('因为延迟偏高');
+  });
+
+  it('filters profile viewpoints and stories by speakerId (with evidenceMs fallback) when a single speaker is selected', () => {
+    const base = buildSampleSnapshot();
+    const snap: LiveSessionSnapshot = {
+      ...base,
+      profile: {
+        background: [
+          { text: '主持人十年播客经验', evidenceMs: 1200 },
+          { text: '嘉宾曾任端侧模型架构师', evidenceMs: 4500, speakerId: 'spk_guest' },
+        ],
+        stories: [
+          { title: '嘉宾压测故事', gist: '60分钟实测', evidenceMs: 4200, speakerId: 'spk_guest' },
+        ],
+        viewpoints: [
+          { claim: '主持人观点', support: '开场引入', evidenceMs: 1200, speakerId: 'spk_host' },
+          { claim: '嘉宾核心观点', support: '量化降低内存', evidenceMs: 4500, speakerId: 'spk_guest' },
+        ],
+      },
+    };
+
+    const guestOnly = computeLiveSpeechAnalytics(snap, 'spk_guest');
+    const vpNodes = guestOnly.logicMap.nodes.filter((n) => n.kind === 'viewpoint');
+    expect(vpNodes).toHaveLength(1);
+    expect(vpNodes[0].speakerId).toBe('spk_guest');
+    expect(vpNodes[0].title).toContain('嘉宾核心观点');
+    const stNodes = guestOnly.logicMap.nodes.filter((n) => n.kind === 'story');
+    expect(stNodes).toHaveLength(1);
+    expect(stNodes[0].speakerId).toBe('spk_guest');
   });
 });

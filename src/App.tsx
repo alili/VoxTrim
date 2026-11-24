@@ -66,6 +66,11 @@ import {
   buildTranscriptBlocksFromImportedTracks,
   inspectBrowserAudioFilesWithProgress,
 } from './engine/transcriptBuilder';
+import {
+  buildPodcastProjectFromLiveSession,
+  buildTrackInputsFromLiveSession,
+} from './engine/liveToProjectBuilder';
+import type { LiveSessionSnapshot } from './types/liveSession';
 import { scanAndCleanMouthClicks } from './engine/mouthClickCleaner';
 import {
   buildAcousticProfileMap,
@@ -1687,6 +1692,93 @@ export const App: React.FC = () => {
       applyLoadedProject(loaded);
     } catch (err) {
       notify(`工程文件解析失败: ${String(err)}`);
+    } finally {
+      setLoadingProgress((p) => ({ ...p, active: false }));
+    }
+  };
+
+  // ==================== Import Live Recording Session to Editor ====================
+
+  const handleImportLiveSessionToEditor = async (liveSnap: LiveSessionSnapshot) => {
+    audioPreview.stopAll();
+    setIsPlaying(false);
+
+    const inputs = buildTrackInputsFromLiveSession(liveSnap);
+    if (inputs.length === 0) {
+      notify('当前录制没有可导入的音频文件');
+      return;
+    }
+
+    try {
+      let alignedTracks: SpeakerTrack[] | null = null;
+      if (isTauriRuntime()) {
+        setLoadingProgress({
+          active: true,
+          title: `正在导入 ${inputs.length} 条录制音轨到剪辑台`,
+          stage: 'live_import',
+          percent: 25,
+          message: '正在读取录制音频、测量响度与生成波形...',
+          subDetail: inputs.map((i) => i.name).join(' · '),
+          startedAtMs: Date.now(),
+        });
+        alignedTracks = await inspectAndAlignNativeTracks('same_room_sync', inputs);
+      }
+
+      const finalTracks: SpeakerTrack[] =
+        alignedTracks && alignedTracks.length > 0
+          ? alignedTracks
+          : inputs.map((inp) => ({
+              id: inp.id,
+              name: inp.name,
+              role: inp.role,
+              roleLabel: inp.role === 'host' ? '主持人 Host' : '飞行嘉宾 Guest',
+              color: inp.color,
+              sourceFileName: inp.filePath.split(/[/\\]/).pop(),
+              sourceFilePath: inp.filePath,
+              filePath: inp.filePath,
+              audioUrl: buildPodAudioUrl(inp.filePath, isTauriRuntime()),
+              durationMs: Math.max(1000, liveSnap.elapsedMs),
+              rawLufs: -18,
+              autoGainDb: 0,
+              syncOffsetMs: 0,
+              roomToneStartMs: 0,
+              roomToneEndMs: 500,
+              peaks: Array.from({ length: 240 }, () => 0.25),
+              solo: false,
+              muted: false,
+              isRef: false,
+            }));
+
+      const built = buildPodcastProjectFromLiveSession(
+        liveSnap,
+        finalTracks,
+        state.glossary
+      );
+
+      playheadRef.current = 0;
+      setPlayheadSec(0);
+      setSelectedIds(new Set());
+      clearUndoHistory();
+      setState((prev) => ({
+        ...prev,
+        projectTitle: built.projectTitle,
+        recordingMode: built.recordingMode,
+        workspaceLayout: 'multitrack',
+        tracks: built.tracks,
+        blocks: built.blocks,
+        highlights: built.highlights,
+        emotionCurve: built.emotionCurve,
+        coldOpenEnabled: built.highlights.length > 0,
+        aiEpisodeSummary: liveSnap.finalSummary?.overview || undefined,
+      }));
+      setIsDirty(true);
+
+      const s = built.summaryStats;
+      notify(
+        `✓ 已导入 ${s.trackCount} 条独立音轨至剪辑台（重说自动剪除 ${s.appliedRetakes} 处，口语词标记 ${s.markedFillers} 处，金句 ${s.goldenQuotes} 条）`
+      );
+    } catch (err) {
+      notify(`导入剪辑台失败: ${String(err)}`);
     } finally {
       setLoadingProgress((p) => ({ ...p, active: false }));
     }
@@ -4309,6 +4401,7 @@ export const App: React.FC = () => {
               onOpenAiPlatform={() => setAiPlatformModalOpen(true)}
               onOpenDepGuide={() => setDepGuideModalOpen(true)}
               onNotify={notify}
+              onImportLiveSessionToEditor={handleImportLiveSessionToEditor}
             />
           </Suspense>
         ) : !hasWorkspaceContent ? (
