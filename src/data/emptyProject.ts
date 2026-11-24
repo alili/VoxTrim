@@ -345,6 +345,7 @@ export function serializeProjectToPodcraftJson(
       ...state,
       projectFilePath: filePath ?? state.projectFilePath,
       lastSavedAt: savedAt,
+      mountedSubtitleInfo: undefined,
       savedPlayheadSec:
         typeof state.savedPlayheadSec === 'number' &&
         Number.isFinite(state.savedPlayheadSec) &&
@@ -480,6 +481,13 @@ export function parsePodcraftProjectJson(
         ? rawProject.pauseCutJumpEnabled
         : base.pauseCutJumpEnabled ?? true,
     projectFilePath: loadedFilePath ?? rawProject.projectFilePath,
+    subtitleFilePath: rawProject.subtitleFilePath,
+    subtitleRelativePath: rawProject.subtitleRelativePath,
+    subtitleContentHash: rawProject.subtitleContentHash,
+    subtitleSyncedAt: rawProject.subtitleSyncedAt,
+    mountedSubtitleInfo: undefined,
+    mergedAudioPath: rawProject.mergedAudioPath,
+    mergedAudioRelativePath: rawProject.mergedAudioRelativePath,
     tracks: rehydratedTracks,
     introVoiceover: rehydrateBgm(rawProject.introVoiceover),
     introBgm: rehydrateBgm(rawProject.introBgm),

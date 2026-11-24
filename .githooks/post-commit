@@ -1,0 +1,31 @@
+#!/bin/sh
+
+if [ "$SKIP_CHANGELOG_HOOK" = "1" ] || [ "$SKIP_CHANGELOG_HOOK" = "true" ]; then
+  exit 0
+fi
+
+REPO_ROOT="$(git rev-parse --show-toplevel 2>/dev/null)"
+if [ -z "$REPO_ROOT" ] || [ ! -f "$REPO_ROOT/scripts/append-changelog.mjs" ]; then
+  exit 0
+fi
+
+NODE_BIN="$(command -v node 2>/dev/null)"
+if [ -z "$NODE_BIN" ]; then
+  for candidate in \
+    /opt/homebrew/bin/node \
+    /usr/local/bin/node \
+    "$HOME/.nvm/current/bin/node"
+  do
+    if [ -x "$candidate" ]; then
+      NODE_BIN="$candidate"
+      break
+    fi
+  done
+fi
+
+if [ -z "$NODE_BIN" ]; then
+  echo "[changelog-hook] 未找到 node 可执行文件，已跳过自动追加 CHANGELOG.md。" >&2
+  exit 0
+fi
+
+exec "$NODE_BIN" "$REPO_ROOT/scripts/append-changelog.mjs"

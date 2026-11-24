@@ -4,9 +4,17 @@ import {
   LiveEditSuggestion,
   LiveEditTextSpan,
   LiveGoldenQuote,
+  LiveScenario,
   LiveSessionSnapshot,
   LiveUtterance,
 } from '../types/liveSession';
+
+/**
+ * 实时剪辑辅助（口语词/口吃标记、重说剪辑建议、手动待剪）与手动金句标注仅在播客模式（dialogue）启用。
+ */
+export function isLiveEditAssistSupported(scenario?: LiveScenario | null): boolean {
+  return scenario === 'dialogue';
+}
 
 export const DEFAULT_RETAKE_KEYWORDS: string[] = [
   '重说',
@@ -985,6 +993,9 @@ export function analyzeNewUtteranceForEdits(
   snap: LiveSessionSnapshot,
   utt: LiveUtterance
 ): LiveEditSuggestion[] {
+  if (!isLiveEditAssistSupported(snap.scenario)) {
+    return snap.editSuggestions ?? [];
+  }
   let base = refinePendingRetakesWithNewUtterance(snap, utt);
   const snapForCheck: LiveSessionSnapshot = { ...snap, editSuggestions: base };
   const retake = detectRetakeInUtterance(snapForCheck, utt);
@@ -1020,6 +1031,9 @@ export function reanalyzeUtteranceAfterCorrection(
   snap: LiveSessionSnapshot,
   utteranceId: string
 ): LiveEditSuggestion[] {
+  if (!isLiveEditAssistSupported(snap.scenario)) {
+    return snap.editSuggestions ?? [];
+  }
   const target = snap.utterances.find((u) => u.id === utteranceId);
   if (!target) return snap.editSuggestions ?? [];
 
@@ -1041,6 +1055,9 @@ export function reanalyzeUtteranceAfterCorrection(
  * 全量重扫当前会话中的所有句子（例如用户修改了自定义口癖词或重说关键词）。
  */
 export function rescanAllLiveEditSuggestions(snap: LiveSessionSnapshot): LiveEditSuggestion[] {
+  if (!isLiveEditAssistSupported(snap.scenario)) {
+    return [];
+  }
   const manualOrLocked = (snap.editSuggestions ?? []).filter(
     (s) => s.kind === 'manual_cut' || s.status === 'accepted' || s.status === 'dismissed'
   );

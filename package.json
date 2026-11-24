@@ -1,7 +1,7 @@
 {
   "name": "tapwave",
   "private": true,
-  "version": "2.2.2",
+  "version": "2.3.0",
   "description": "点波 TapWave",
   "type": "module",
   "scripts": {
@@ -13,7 +13,9 @@
     "package": "node scripts/package.mjs",
     "package:minor": "node scripts/package.mjs --type minor",
     "package:major": "node scripts/package.mjs --type major",
-    "package:no-bump": "node scripts/package.mjs --no-bump"
+    "package:no-bump": "node scripts/package.mjs --no-bump",
+    "hooks:install": "git config core.hooksPath .githooks",
+    "prepare": "git config core.hooksPath .githooks || true"
   },
   "dependencies": {
     "@tauri-apps/api": "^2.2.0",

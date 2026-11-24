@@ -1796,6 +1796,51 @@ function podcraftLocalSidecarPlugin(): Plugin {
       res.end('ok');
     });
 
+    middlewares.use('/api/companion-subtitle', (req, res, next) => {
+      if (req.method !== 'POST') {
+        next();
+        return;
+      }
+      const chunks: Buffer[] = [];
+      req.on('data', (c: Buffer) => chunks.push(c));
+      req.on('end', () => {
+        try {
+          const parsed = JSON.parse(Buffer.concat(chunks).toString('utf-8')) as {
+            candidates?: unknown;
+          };
+          const candidates = Array.isArray(parsed.candidates)
+            ? parsed.candidates.filter((x): x is string => typeof x === 'string' && Boolean(x.trim()))
+            : [];
+          const allowedExt = /\.(srt|vtt|ass|ssa|lrc|txt|md|json|bcc)$/i;
+          for (const raw of candidates) {
+            const p = raw.trim();
+            if (!allowedExt.test(p)) continue;
+            if (fs.existsSync(p) && fs.statSync(p).isFile()) {
+              const content = fs.readFileSync(p, 'utf-8');
+              res.statusCode = 200;
+              res.setHeader('Content-Type', 'application/json; charset=utf-8');
+              res.end(
+                JSON.stringify({
+                  found: true,
+                  filePath: p,
+                  fileName: path.basename(p),
+                  content,
+                })
+              );
+              return;
+            }
+          }
+          res.statusCode = 200;
+          res.setHeader('Content-Type', 'application/json; charset=utf-8');
+          res.end(JSON.stringify({ found: false }));
+        } catch (err) {
+          res.statusCode = 400;
+          res.setHeader('Content-Type', 'application/json; charset=utf-8');
+          res.end(JSON.stringify({ found: false, error: String(err) }));
+        }
+      });
+    });
+
     // 4. Browser-mode Mastered MP3 Export endpoint (FFmpeg multi-track mix + EDL cut + -16 LUFS 192k MP3)
     middlewares.use('/api/export-mp3', (req, res, next) => {
       if (req.method !== 'POST') {

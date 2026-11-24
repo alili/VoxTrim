@@ -69,7 +69,10 @@ import {
 import {
   buildPodcastProjectFromLiveSession,
   buildTrackInputsFromLiveSession,
+  computeRelativePathFromDir,
+  getParentDirPath,
 } from './engine/liveToProjectBuilder';
+import { isLiveEditAssistSupported } from './engine/liveEditAssistant';
 import type { LiveSessionSnapshot } from './types/liveSession';
 import { scanAndCleanMouthClicks } from './engine/mouthClickCleaner';
 import {
@@ -120,6 +123,27 @@ import {
 } from './engine/tauriBridge';
 import { DependencyGuideModal } from './components/DependencyGuideModal';
 import { AiConfigPlatformModal } from './components/AiConfigPlatformModal';
+import { WechatLoginModal } from './components/WechatLoginModal';
+import {
+  areSelectedTokensEffectivelySilent,
+  isEditedRangeEffectivelySilent,
+} from './engine/cutSilenceDetector';
+import { AiUsagePage } from './components/AiUsagePage';
+import { ClientAdminAuthModal } from './components/ClientAdminAuthModal';
+import {
+  ClientAdminConfig,
+  createDefaultClientAdminConfig,
+  loadClientAdminConfig,
+} from './engine/clientAdminAuth';
+import {
+  ENABLE_WECHAT_AUTH_FEATURE,
+  WechatAuthConfig,
+  WechatAuthPersistedState,
+  WechatAuthSession,
+  createDefaultWechatAuthState,
+  loadWechatAuthState,
+  saveWechatAuthState,
+} from './engine/wechatAuth';
 import {
   AiPlatformConfig,
   applyPlatformConfigToProjectState,
@@ -312,6 +336,20 @@ export const App: React.FC = () => {
   const isRetranscribeAbortedRef = useRef(false);
   const [depGuideModalOpen, setDepGuideModalOpen] = useState(false);
   const [aiPlatformModalOpen, setAiPlatformModalOpen] = useState(false);
+  const [wechatLoginModalOpen, setWechatLoginModalOpen] = useState(false);
+  const [wechatAuthState, setWechatAuthState] = useState<WechatAuthPersistedState>(() =>
+    createDefaultWechatAuthState()
+  );
+  const [clientAdminConfig, setClientAdminConfig] = useState<ClientAdminConfig>(() =>
+    createDefaultClientAdminConfig()
+  );
+  const [isClientAdmin, setIsClientAdmin] = useState(false);
+  const [activeAdminPage, setActiveAdminPage] = useState<'none' | 'ai_usage'>('none');
+  const [clientAdminModal, setClientAdminModal] = useState<{
+    open: boolean;
+    mode: 'setup' | 'unlock' | 'manage';
+    openAiUsageAfterUnlock?: boolean;
+  }>({ open: false, mode: 'unlock' });
   const [aiPlatformConfig, setAiPlatformConfig] = useState<AiPlatformConfig>(() =>
     createDefaultAiPlatformConfig()
   );
@@ -397,6 +435,21 @@ export const App: React.FC = () => {
               ...prev,
               savedPlayheadSec: stateToSave.savedPlayheadSec,
               lastSavedAt: res.savedAt,
+              subtitleFilePath: res.subtitleFilePath ?? prev.subtitleFilePath,
+              subtitleRelativePath: res.subtitleRelativePath ?? prev.subtitleRelativePath,
+              subtitleContentHash: res.subtitleContentHash ?? prev.subtitleContentHash,
+              subtitleSyncedAt: res.subtitleSyncedAt ?? prev.subtitleSyncedAt,
+              mountedSubtitleInfo:
+                res.subtitleFilePath && res.subtitleSyncedAt
+                  ? {
+                      filePath: res.subtitleFilePath,
+                      fileName: res.subtitleFilePath.split(/[/\\]/).pop() || res.subtitleFilePath,
+                      cueCount: res.subtitleCueCount ?? prev.mountedSubtitleInfo?.cueCount ?? 0,
+                      syncedChanges: 0,
+                      builtFromSrt: false,
+                      mountedAt: res.subtitleSyncedAt,
+                    }
+                  : prev.mountedSubtitleInfo,
             }));
             setIsDirty(false);
             setLastAutoSavedAt(Date.now());
@@ -649,6 +702,7 @@ export const App: React.FC = () => {
   const wasPlayingBeforeHoverScrubRef = useRef<boolean>(false);
   const preScrubPlayheadRef = useRef<number>(0);
   const lastSkimSecRef = useRef<number>(0);
+  const lastFallbackSeekSecRef = useRef<number>(-1);
   const lastHoverScrubSeekPerfRef = useRef<number>(0);
 
   const handleHoverScrub = useCallback((sec: number, rate: number) => {
@@ -674,6 +728,7 @@ export const App: React.FC = () => {
         safeRate
       );
       if (!handledByWebAudio) {
+        lastFallbackSeekSecRef.current = clamped;
         audioPreview.requestSeek();
         audioPreview.syncMultiTrackPlayback(
           { ...stateRef.current, playbackRate: safeRate },
@@ -682,12 +737,13 @@ export const App: React.FC = () => {
           true
         );
         audioPreview.setLivePlaybackRate(safeRate);
+      } else {
+        lastFallbackSeekSecRef.current = -1;
       }
       return;
     }
 
     if (nowPerf - lastHoverScrubSeekPerfRef.current >= 16) {
-      const prevSkimSec = lastSkimSecRef.current;
       lastHoverScrubSeekPerfRef.current = nowPerf;
       lastSkimSecRef.current = clamped;
       const handledByWebAudio = audioPreview.skimAtTimelineSec(
@@ -696,9 +752,18 @@ export const App: React.FC = () => {
         clamped,
         safeRate
       );
-      if (!handledByWebAudio) {
+      if (handledByWebAudio) {
+        if (lastFallbackSeekSecRef.current >= 0) {
+          audioPreview.pauseMultiTrackPlayback(true);
+          lastFallbackSeekSecRef.current = -1;
+        }
+      } else {
         audioPreview.setLivePlaybackRate(safeRate);
-        if (Math.abs(clamped - prevSkimSec) >= 0.04) {
+        if (
+          lastFallbackSeekSecRef.current < 0 ||
+          Math.abs(clamped - lastFallbackSeekSecRef.current) >= 0.04
+        ) {
+          lastFallbackSeekSecRef.current = clamped;
           audioPreview.requestSeek();
           audioPreview.syncMultiTrackPlayback(
             { ...stateRef.current, playbackRate: safeRate },
@@ -711,9 +776,10 @@ export const App: React.FC = () => {
     }
   }, []);
 
-  const handleHoverScrubStop = useCallback(() => {
+  const handleHoverScrubStop = useCallback((keepPlayhead = false) => {
     if (!hoverScrubActiveRef.current) return;
     hoverScrubActiveRef.current = false;
+    lastFallbackSeekSecRef.current = -1;
     const wasPlayingBefore = wasPlayingBeforeHoverScrubRef.current;
     wasPlayingBeforeHoverScrubRef.current = false;
     audioPreview.stopSkim();
@@ -737,10 +803,20 @@ export const App: React.FC = () => {
       audioPreview.preSeekWhenPaused(
         stateRef.current,
         timelineRef.current,
-        preScrubPlayheadRef.current
+        keepPlayhead ? playheadRef.current : preScrubPlayheadRef.current
       );
     }
   }, []);
+
+  useEffect(() => {
+    if (state.tracks.length === 0) return;
+    audioPreview.warmupTrackBuffersForSkim(
+      state.tracks,
+      state.proxyEditingEnabled !== false,
+      playheadRef.current,
+      state.loudnessAligned
+    );
+  }, [state.tracks, state.proxyEditingEnabled, state.loudnessAligned]);
 
   const applyRemappedPlayhead = useCallback(
     (nextState: PodcastProjectState) => {
@@ -816,13 +892,14 @@ export const App: React.FC = () => {
 
   const handleToggleCutPrerollEnabled = useCallback(() => {
     setState((prev) => {
-      const nextVal = !(prev.cutPrerollEnabled ?? true);
+      const currentEnabled = (prev.cutPrerollEnabled ?? true) && (prev.pauseCutJumpEnabled ?? true);
+      const nextVal = !currentEnabled;
       notify(
         nextVal
-          ? `⏪ 已开启剪辑自动回溯播放 (${prev.cutPrerollSec ?? 3}s)`
-          : '⏹️ 已关闭剪辑自动回溯播放'
+          ? `⏪ 已开启剪辑自动回听 (${prev.cutPrerollSec ?? 1}s)`
+          : '⏹️ 已关闭剪辑自动回听'
       );
-      return { ...prev, cutPrerollEnabled: nextVal };
+      return { ...prev, cutPrerollEnabled: nextVal, pauseCutJumpEnabled: nextVal };
     });
   }, [notify]);
 
@@ -841,7 +918,7 @@ export const App: React.FC = () => {
   const handleChangeCutPrerollSec = useCallback((sec: number) => {
     const clamped = Math.max(0.5, Math.min(15, Number(sec.toFixed(1))));
     setState((prev) => ({ ...prev, cutPrerollSec: clamped }));
-    notify(`⏱️ 剪辑自动回溯时长已设为 ${clamped}s`);
+    notify(`⏱️ 剪辑自动回听时长已设为 ${clamped}s`);
   }, [notify]);
 
   const playFromCutSeamPreroll = useCallback(
@@ -849,7 +926,8 @@ export const App: React.FC = () => {
       nextState: PodcastProjectState,
       nextTimeline: TimelineComputation,
       seamSec: number,
-      fallbackPlayheadSec?: number
+      _fallbackPlayheadSec?: number,
+      options?: { skipPreroll?: boolean }
     ) => {
       stateRef.current = nextState;
       timelineRef.current = nextTimeline;
@@ -859,14 +937,15 @@ export const App: React.FC = () => {
         return;
       }
       const clampedSeam = Math.max(0, Math.min(maxDur, seamSec));
+      const skipPreroll = Boolean(options?.skipPreroll);
 
       // 若当前是暂停状态：
-      // 根据 pauseCutJumpEnabled 配置：
-      // 开启时：删除后往前跳转并播放审听；
-      // 关闭时：删除后没有任何多余行为（保持暂停、游标原位不跳转、不自动起播、不发起 seek）
+      // 根据 pauseCutJumpEnabled 与 skipPreroll 配置：
+      // 开启且非空白剪辑时：删除后往前跳转并播放审听；
+      // 关闭或剪辑内容为空白时：保持暂停、游标原位不跳转、不自动起播
       if (!isPlayingRef.current) {
         const isPauseCutJumpEnabled = nextState.pauseCutJumpEnabled ?? true;
-        if (!isPauseCutJumpEnabled) {
+        if (!isPauseCutJumpEnabled || skipPreroll) {
           const cur = playheadRef.current;
           if (cur > maxDur) {
             playheadRef.current = maxDur;
@@ -899,7 +978,7 @@ export const App: React.FC = () => {
       wasPlayingBeforeHoverScrubRef.current = false;
       audioPreview.stopSkim();
       const isPrerollEnabled = nextState.cutPrerollEnabled ?? true;
-      if (!isPrerollEnabled) {
+      if (!isPrerollEnabled || skipPreroll) {
         playheadRef.current = clampedSeam;
         setPlayheadSec(clampedSeam);
         audioPreview.requestSeek();
@@ -1290,6 +1369,19 @@ export const App: React.FC = () => {
 
     // 折叠区域快捷键: ⌘ [ (折叠/展开左侧音轨栏) / ⌘ ] (折叠/展开右侧AI栏)
     if ((e.metaKey || e.ctrlKey) && !e.altKey) {
+      if (e.shiftKey && e.key.toLowerCase() === 'a') {
+        e.preventDefault();
+        if (isClientAdmin) {
+          setActiveAdminPage((prev) => (prev === 'ai_usage' ? 'none' : 'ai_usage'));
+        } else {
+          setClientAdminModal({
+            open: true,
+            mode: clientAdminConfig.initialized ? 'unlock' : 'setup',
+            openAiUsageAfterUnlock: true,
+          });
+        }
+        return;
+      }
       if (e.key === '[' || e.key === '【') {
         e.preventDefault();
         setLeftPaneCollapsed((v) => !v);
@@ -1392,6 +1484,9 @@ export const App: React.FC = () => {
       const nextMode: WaveformSelectionMode =
         (state.waveformSelectionMode ?? 'snap') === 'snap' ? 'free' : 'snap';
       stableSetWaveformSelectionMode(nextMode);
+    } else if (!e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey && lower === 'r') {
+      e.preventDefault();
+      stableToggleCutPrerollEnabled();
     }
   });
 
@@ -1439,6 +1534,60 @@ export const App: React.FC = () => {
     [notify]
   );
 
+  useEffect(() => {
+    let cancelled = false;
+    loadWechatAuthState().then((loaded) => {
+      if (!cancelled) {
+        setWechatAuthState(loaded);
+      }
+    });
+    loadClientAdminConfig().then((loadedAdmin) => {
+      if (!cancelled) {
+        setClientAdminConfig(loadedAdmin);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const handleSaveWechatConfig = useCallback(
+    async (nextConfig: WechatAuthConfig) => {
+      const nextState: WechatAuthPersistedState = {
+        ...wechatAuthState,
+        config: nextConfig,
+      };
+      await saveWechatAuthState(nextState);
+      setWechatAuthState(nextState);
+      notify('微信登录配置已保存到本地');
+    },
+    [wechatAuthState, notify]
+  );
+
+  const handleWechatLoginSuccess = useCallback(
+    async (nextSession: WechatAuthSession) => {
+      const nextState: WechatAuthPersistedState = {
+        ...wechatAuthState,
+        session: nextSession,
+      };
+      await saveWechatAuthState(nextState);
+      setWechatAuthState(nextState);
+      notify(`微信登录成功：欢迎回来，${nextSession.user.nickname}`);
+    },
+    [wechatAuthState, notify]
+  );
+
+  const handleWechatLogout = useCallback(async () => {
+    const nextState: WechatAuthPersistedState = {
+      ...wechatAuthState,
+      session: null,
+    };
+    await saveWechatAuthState(nextState);
+    setWechatAuthState(nextState);
+    setWechatLoginModalOpen(false);
+    notify('已退出微信登录');
+  }, [wechatAuthState, notify]);
+
   // ==================== Project File Management (New / Open / Save / Save As) ====================
 
   const applyLoadedProject = useCallback(
@@ -1466,12 +1615,20 @@ export const App: React.FC = () => {
           : loaded;
       setState(applyPlatformConfigToProjectState(normalizedLoaded, aiPlatformConfigRef.current));
       setIsDirty(false);
+      const subInfo = loaded.mountedSubtitleInfo;
+      const subMsg = subInfo
+        ? subInfo.builtFromSrt
+          ? `，已自动挂载字幕 ${subInfo.fileName}（构建 ${subInfo.cueCount} 条文稿）`
+          : subInfo.syncedChanges > 0
+          ? `，已自动挂载并同步字幕 ${subInfo.fileName}（更新 ${subInfo.syncedChanges} 处）`
+          : `，已自动挂载字幕 ${subInfo.fileName}（${subInfo.cueCount} 条）`
+        : '';
       if (clampedTarget > 0) {
         notify(
-          `📂 已打开工程「${loaded.projectTitle}」（共 ${loaded.tracks.length} 轨，游标已重定位至 ${clampedTarget.toFixed(2)}s）`
+          `📂 已打开工程「${loaded.projectTitle}」（共 ${loaded.tracks.length} 轨${subMsg}，游标已重定位至 ${clampedTarget.toFixed(2)}s）`
         );
       } else {
-        notify(`📂 已打开工程「${loaded.projectTitle}」（共 ${loaded.tracks.length} 轨）`);
+        notify(`📂 已打开工程「${loaded.projectTitle}」（共 ${loaded.tracks.length} 轨${subMsg}）`);
       }
     },
     [clearUndoHistory, notify]
@@ -1515,6 +1672,21 @@ export const App: React.FC = () => {
         savedPlayheadSec: stateToSave.savedPlayheadSec,
         projectFilePath: res.savedPath,
         lastSavedAt: res.savedAt,
+        subtitleFilePath: res.subtitleFilePath ?? prev.subtitleFilePath,
+        subtitleRelativePath: res.subtitleRelativePath ?? prev.subtitleRelativePath,
+        subtitleContentHash: res.subtitleContentHash ?? prev.subtitleContentHash,
+        subtitleSyncedAt: res.subtitleSyncedAt ?? prev.subtitleSyncedAt,
+        mountedSubtitleInfo:
+          res.subtitleFilePath && res.subtitleSyncedAt
+            ? {
+                filePath: res.subtitleFilePath,
+                fileName: res.subtitleFilePath.split(/[/\\]/).pop() || res.subtitleFilePath,
+                cueCount: res.subtitleCueCount ?? prev.mountedSubtitleInfo?.cueCount ?? 0,
+                syncedChanges: 0,
+                builtFromSrt: false,
+                mountedAt: res.subtitleSyncedAt,
+              }
+            : prev.mountedSubtitleInfo,
       }));
       recordRecentProject(
         res.savedPath,
@@ -1523,10 +1695,13 @@ export const App: React.FC = () => {
       );
       setRecentProjects(loadRecentProjects());
       setIsDirty(false);
+      const srtNote = res.subtitleFilePath
+        ? `（已同步字幕 ${res.subtitleFilePath.split(/[/\\]/).pop()}）`
+        : '';
       notify(
         currentPlayhead > 0
-          ? `💾 工程已保存: ${res.savedPath}（游标已记录在 ${currentPlayhead.toFixed(2)}s）`
-          : `💾 工程已保存: ${res.savedPath}`
+          ? `💾 工程已保存: ${res.savedPath}${srtNote}（游标已记录在 ${currentPlayhead.toFixed(2)}s）`
+          : `💾 工程已保存: ${res.savedPath}${srtNote}`
       );
     } catch (err) {
       notify(`保存工程失败: ${String(err)}`);
@@ -1561,7 +1736,6 @@ export const App: React.FC = () => {
           loaded.tracks?.length
         );
         setRecentProjects(loadRecentProjects());
-        notify(`📂 已成功载入工程: ${loaded.projectTitle || filePath.split(/[/\\]/).pop()}`);
       } catch (err) {
         notify(`打开工程失败: ${String(err)}`);
       } finally {
@@ -1759,23 +1933,50 @@ export const App: React.FC = () => {
       setPlayheadSec(0);
       setSelectedIds(new Set());
       clearUndoHistory();
+      const podcastSessionLinked = isLiveEditAssistSupported(liveSnap.scenario);
+      const linkedProjPath = podcastSessionLinked ? liveSnap.projectFilePath ?? undefined : undefined;
+      const linkedSrtPath = podcastSessionLinked ? liveSnap.srtPath ?? undefined : undefined;
+      const linkedProjDir = linkedProjPath
+        ? getParentDirPath(linkedProjPath)
+        : liveSnap.outputDir ?? undefined;
+      const linkedTracks = built.tracks.map((tr) => ({
+        ...tr,
+        relativeFilePath:
+          tr.relativeFilePath ??
+          computeRelativePathFromDir(linkedProjDir, tr.filePath || tr.sourceFilePath),
+      }));
+
       setState((prev) => ({
         ...prev,
         projectTitle: built.projectTitle,
+        projectFilePath: linkedProjPath ?? prev.projectFilePath,
         recordingMode: built.recordingMode,
         workspaceLayout: 'multitrack',
-        tracks: built.tracks,
+        tracks: linkedTracks,
         blocks: built.blocks,
         highlights: built.highlights,
         emotionCurve: built.emotionCurve,
         coldOpenEnabled: built.highlights.length > 0,
         aiEpisodeSummary: liveSnap.finalSummary?.overview || undefined,
+        mergedAudioPath: liveSnap.wavPath ?? prev.mergedAudioPath,
+        mergedAudioRelativePath:
+          computeRelativePathFromDir(linkedProjDir, liveSnap.wavPath) ??
+          prev.mergedAudioRelativePath,
+        subtitleFilePath: linkedSrtPath ?? prev.subtitleFilePath,
+        subtitleRelativePath:
+          computeRelativePathFromDir(linkedProjDir, linkedSrtPath) ?? prev.subtitleRelativePath,
       }));
-      setIsDirty(true);
+      if (linkedProjPath) {
+        recordRecentProject(linkedProjPath, built.projectTitle, linkedTracks.length);
+        setRecentProjects(loadRecentProjects());
+      }
+      setIsDirty(!linkedProjPath);
 
       const s = built.summaryStats;
       notify(
-        `✓ 已导入 ${s.trackCount} 条独立音轨至剪辑台（重说自动剪除 ${s.appliedRetakes} 处，口语词标记 ${s.markedFillers} 处，金句 ${s.goldenQuotes} 条）`
+        isLiveEditAssistSupported(liveSnap.scenario)
+          ? `✓ 已导入 ${s.trackCount} 条独立音轨至剪辑台（重说自动剪除 ${s.appliedRetakes} 处，口语词标记 ${s.markedFillers} 处，金句 ${s.goldenQuotes} 条）`
+          : `✓ 已导入 ${s.trackCount} 条音轨至剪辑台`
       );
     } catch (err) {
       notify(`导入剪辑台失败: ${String(err)}`);
@@ -2359,13 +2560,22 @@ export const App: React.FC = () => {
       ? earliestStartSec
       : remapPlayheadAfterTimelineEdit(timelineRef.current, nextTimeline, playheadRef.current);
 
+    const isSilentCut = areSelectedTokensEffectivelySilent(
+      state,
+      timelineRef.current,
+      selectedIds
+    );
     const wasPlaying = isPlayingRef.current;
     mutateProject(() => nextState, true);
     setSelectedIds(new Set());
-    playFromCutSeamPreroll(nextState, nextTimeline, seamSec);
-    const shouldPrerollPlay = wasPlaying
-      ? (nextState.cutPrerollEnabled ?? true)
-      : (nextState.pauseCutJumpEnabled ?? true);
+    playFromCutSeamPreroll(nextState, nextTimeline, seamSec, undefined, {
+      skipPreroll: isSilentCut,
+    });
+    const shouldPrerollPlay =
+      !isSilentCut &&
+      (wasPlaying
+        ? (nextState.cutPrerollEnabled ?? true)
+        : (nextState.pauseCutJumpEnabled ?? true));
     const backSec = nextState.cutPrerollSec ?? 3;
     notify(
       shouldPrerollPlay
@@ -2803,7 +3013,7 @@ export const App: React.FC = () => {
     }
   );
 
-  const handleOpenCutReportModal = useLatestCallback((tab: CutModalTab = 'cuts') => {
+  const handleOpenCutReportModal = useLatestCallback((tab: CutModalTab = 'report') => {
     setCutReportModal({ open: true, tab });
   });
 
@@ -3215,12 +3425,17 @@ export const App: React.FC = () => {
     const nextTotalSec = nextTimeline.totalEditedDurationSec;
     const removedSec = Math.max(0, Number((prevTotalSec - nextTotalSec).toFixed(3)));
 
+    const isSilentCut = isEditedRangeEffectivelySilent(state, timeline, startSec, endSec);
     const wasPlaying = isPlayingRef.current;
     mutateProject(() => nextState, true);
-    playFromCutSeamPreroll(nextState, nextTimeline, startSec);
-    const shouldPrerollPlay = wasPlaying
-      ? (nextState.cutPrerollEnabled ?? true)
-      : (nextState.pauseCutJumpEnabled ?? true);
+    playFromCutSeamPreroll(nextState, nextTimeline, startSec, undefined, {
+      skipPreroll: isSilentCut,
+    });
+    const shouldPrerollPlay =
+      !isSilentCut &&
+      (wasPlaying
+        ? (nextState.cutPrerollEnabled ?? true)
+        : (nextState.pauseCutJumpEnabled ?? true));
     const backSec = nextState.cutPrerollSec ?? 3;
     notify(
       shouldPrerollPlay
@@ -4103,12 +4318,17 @@ export const App: React.FC = () => {
   );
   const stableStepPlayhead = useLatestCallback(stepPlayhead);
   const stableWaveformCutAction = useLatestCallback(handleWaveformCutAction);
-  const stableSetWorkspaceLayout = useLatestCallback((mode: WorkspaceLayoutMode) =>
-    mutateProject((p) => ({ ...p, workspaceLayout: mode }))
-  );
-  const stableSwitchToIntroView = useLatestCallback(() =>
-    mutateProject((p) => ({ ...p, workspaceLayout: 'intro' }))
-  );
+  const stableSetWorkspaceLayout = useLatestCallback((mode: WorkspaceLayoutMode) => {
+    setActiveAdminPage('none');
+    if (mode !== 'record' && stateRef.current.workspaceLayout === 'record') {
+      setRecentProjects(loadRecentProjects());
+    }
+    mutateProject((p) => ({ ...p, workspaceLayout: mode }));
+  });
+  const stableSwitchToIntroView = useLatestCallback(() => {
+    setActiveAdminPage('none');
+    mutateProject((p) => ({ ...p, workspaceLayout: 'intro' }));
+  });
   const stableSetWaveformSelectionMode = useLatestCallback((mode: WaveformSelectionMode) => {
     mutateProject((p) => ({ ...p, waveformSelectionMode: mode }));
     notify(
@@ -4119,9 +4339,10 @@ export const App: React.FC = () => {
   });
   const stableToggleLeftPane = useLatestCallback(() => setLeftPaneCollapsed((v) => !v));
   const stableToggleRightPane = useLatestCallback(() => setRightPaneCollapsed((v) => !v));
-  const stableSwitchToTranscriptView = useLatestCallback(() =>
-    mutateProject((p) => ({ ...p, workspaceLayout: 'transcript' }))
-  );
+  const stableSwitchToTranscriptView = useLatestCallback(() => {
+    setActiveAdminPage('none');
+    mutateProject((p) => ({ ...p, workspaceLayout: 'transcript' }));
+  });
   const stableCleanFillersAll = useLatestCallback(() => handleCleanSpeakerFillers('all'));
   const stableCleanMouthClicksAll = useLatestCallback(() => handleCleanMouthClicks('all'));
   const stableDeleteTokenIds = useLatestCallback((tokenIds: string[]) => {
@@ -4154,11 +4375,20 @@ export const App: React.FC = () => {
       idSet.forEach((id) => next.delete(id));
       return next;
     });
+    const isSilentCut = areSelectedTokensEffectivelySilent(
+      state,
+      timelineRef.current,
+      idSet
+    );
     const wasPlaying = isPlayingRef.current;
-    playFromCutSeamPreroll(nextState, nextTimeline, seamSec);
-    const shouldPrerollPlay = wasPlaying
-      ? (nextState.cutPrerollEnabled ?? true)
-      : (nextState.pauseCutJumpEnabled ?? true);
+    playFromCutSeamPreroll(nextState, nextTimeline, seamSec, undefined, {
+      skipPreroll: isSilentCut,
+    });
+    const shouldPrerollPlay =
+      !isSilentCut &&
+      (wasPlaying
+        ? (nextState.cutPrerollEnabled ?? true)
+        : (nextState.pauseCutJumpEnabled ?? true));
     const backSec = nextState.cutPrerollSec ?? 3;
     notify(
       shouldPrerollPlay
@@ -4301,9 +4531,40 @@ export const App: React.FC = () => {
         onOpenGlobalAuxLibrary={(slot) => setAuxLibraryModal({ open: true, slot: slot || 'intro' })}
         onOpenDepGuide={() => setDepGuideModalOpen(true)}
         onOpenAiPlatform={() => setAiPlatformModalOpen(true)}
+        isClientAdmin={isClientAdmin}
+        isAiUsagePageOpen={activeAdminPage === 'ai_usage'}
+        onOpenAiUsagePage={() => {
+          if (isClientAdmin) {
+            setActiveAdminPage('ai_usage');
+          } else {
+            setClientAdminModal({
+              open: true,
+              mode: clientAdminConfig.initialized ? 'unlock' : 'setup',
+              openAiUsageAfterUnlock: true,
+            });
+          }
+        }}
+        onOpenClientAdminModal={() => {
+          if (isClientAdmin) {
+            setClientAdminModal({ open: true, mode: 'manage' });
+          } else {
+            setClientAdminModal({
+              open: true,
+              mode: clientAdminConfig.initialized ? 'unlock' : 'setup',
+              openAiUsageAfterUnlock: false,
+            });
+          }
+        }}
+        onLockClientAdmin={() => {
+          setIsClientAdmin(false);
+          setActiveAdminPage('none');
+          notify('🔒 已退出客户端管理员模式');
+        }}
         aiPlatformConfig={aiPlatformConfig}
         onSaveAiPlatformConfig={handleSaveAiPlatformConfig}
         aiConfiguredCount={countConfiguredProviders(aiPlatformConfig)}
+        wechatSession={ENABLE_WECHAT_AUTH_FEATURE ? wechatAuthState.session : null}
+        onOpenWechatLogin={ENABLE_WECHAT_AUTH_FEATURE ? () => setWechatLoginModalOpen(true) : undefined}
         onImportBgm={stableImportBgm}
         onToggleBgmEnabled={stableToggleBgmEnabled}
         onRemoveBgm={stableRemoveBgm}
@@ -4313,8 +4574,9 @@ export const App: React.FC = () => {
       />
 
       <div ref={workspaceRowRef} className="flex flex-1 min-h-0 min-w-0 overflow-hidden">
-        {/* 左侧音轨与素材栏（仅在音轨视图展示；文稿/录制视图全宽替换左右侧边栏） */}
-        {hasWorkspaceContent &&
+        {/* 左侧音轨与素材栏（仅在音轨视图展示；文稿/录制/管理员页面全宽替换左右侧边栏） */}
+        {activeAdminPage !== 'ai_usage' &&
+          hasWorkspaceContent &&
           (state.workspaceLayout ?? 'multitrack') !== 'transcript' &&
           (state.workspaceLayout ?? 'multitrack') !== 'record' &&
           (leftPaneCollapsed ? (
@@ -4394,7 +4656,27 @@ export const App: React.FC = () => {
             </>
           ))}
 
-        {(state.workspaceLayout ?? 'multitrack') === 'record' ? (
+        {activeAdminPage === 'ai_usage' ? (
+          <AiUsagePage
+            isClientAdmin={isClientAdmin}
+            adminName={clientAdminConfig.adminName}
+            onBackToStudio={() => setActiveAdminPage('none')}
+            onRequestAdminUnlock={() =>
+              setClientAdminModal({
+                open: true,
+                mode: clientAdminConfig.initialized ? 'unlock' : 'setup',
+                openAiUsageAfterUnlock: true,
+              })
+            }
+            onOpenAdminManage={() => setClientAdminModal({ open: true, mode: 'manage' })}
+            onLockAdmin={() => {
+              setIsClientAdmin(false);
+              setActiveAdminPage('none');
+              notify('🔒 已退出客户端管理员模式');
+            }}
+            onNotify={notify}
+          />
+        ) : (state.workspaceLayout ?? 'multitrack') === 'record' ? (
           <Suspense fallback={null}>
             <LazyRecordingWorkspace
               state={state}
@@ -4402,6 +4684,8 @@ export const App: React.FC = () => {
               onOpenDepGuide={() => setDepGuideModalOpen(true)}
               onNotify={notify}
               onImportLiveSessionToEditor={handleImportLiveSessionToEditor}
+              onOpenProjectFilePath={handleOpenProjectFilePath}
+              onRecentProjectsChanged={() => setRecentProjects(loadRecentProjects())}
             />
           </Suspense>
         ) : !hasWorkspaceContent ? (
@@ -4620,6 +4904,8 @@ export const App: React.FC = () => {
             onCopyQuotes={stableCopyQuotes}
             onNotify={notify}
             onOpenHighlightEditModal={setGlobalEditingHighlight}
+            wechatSession={ENABLE_WECHAT_AUTH_FEATURE ? wechatAuthState.session : null}
+            onOpenWechatLogin={ENABLE_WECHAT_AUTH_FEATURE ? () => setWechatLoginModalOpen(true) : undefined}
             isPlaying={isPlaying}
             onTogglePlay={stableTogglePlay}
             onSeekAndPlay={stableSeekAndPlay}
@@ -4699,6 +4985,8 @@ export const App: React.FC = () => {
             onToggleOverlapKeepFull={stableToggleOverlapKeepFull}
             onCancelDuckingSelected={stableCancelDuckingSelected}
             onSetWaveformSelectionMode={stableSetWaveformSelectionMode}
+            onToggleCutPrerollEnabled={stableToggleCutPrerollEnabled}
+            onChangeCutPrerollSec={stableChangeCutPrerollSec}
             onUpdateBgmAsset={handleUpdateBgmAsset}
             onUpdateHighlight={stableSaveHighlight}
             onOpenIntroEditor={stableSwitchToIntroView}
@@ -4712,8 +5000,9 @@ export const App: React.FC = () => {
           />
         )}
 
-        {/* 右侧 AI 栏（仅在音轨视图展示；文稿/录制视图全宽替换左右侧边栏） */}
-        {hasWorkspaceContent &&
+        {/* 右侧 AI 栏（仅在音轨视图展示；文稿/录制/管理员页面全宽替换左右侧边栏） */}
+        {activeAdminPage !== 'ai_usage' &&
+          hasWorkspaceContent &&
           (state.workspaceLayout ?? 'multitrack') !== 'transcript' &&
           (state.workspaceLayout ?? 'multitrack') !== 'record' &&
           (rightPaneCollapsed ? (
@@ -4796,7 +5085,9 @@ export const App: React.FC = () => {
           ))}
       </div>
 
-      {hasWorkspaceContent && (state.workspaceLayout ?? 'multitrack') === 'transcript' && (
+      {activeAdminPage !== 'ai_usage' &&
+        hasWorkspaceContent &&
+        (state.workspaceLayout ?? 'multitrack') === 'transcript' && (
         <WaveformEditorBar
           state={state}
           timeline={timeline}
@@ -4906,6 +5197,48 @@ export const App: React.FC = () => {
         onClose={() => setAiPlatformModalOpen(false)}
         onSaveConfig={handleSaveAiPlatformConfig}
         onOpenDepGuide={() => setDepGuideModalOpen(true)}
+      />
+
+      {ENABLE_WECHAT_AUTH_FEATURE && (
+        <WechatLoginModal
+          open={wechatLoginModalOpen}
+          config={wechatAuthState.config}
+          session={wechatAuthState.session}
+          onClose={() => setWechatLoginModalOpen(false)}
+          onSaveConfig={handleSaveWechatConfig}
+          onLoginSuccess={handleWechatLoginSuccess}
+          onLogout={handleWechatLogout}
+        />
+      )}
+
+      <ClientAdminAuthModal
+        open={clientAdminModal.open}
+        mode={clientAdminModal.mode}
+        config={clientAdminConfig}
+        currentWechatOpenId={wechatAuthState.session?.user.openId}
+        currentWechatNickname={wechatAuthState.session?.user.nickname}
+        onClose={() => setClientAdminModal((prev) => ({ ...prev, open: false }))}
+        onSetupSuccess={(nextCfg) => {
+          setClientAdminConfig(nextCfg);
+          setIsClientAdmin(true);
+          setClientAdminModal((prev) => ({ ...prev, open: false }));
+          if (clientAdminModal.openAiUsageAfterUnlock) {
+            setActiveAdminPage('ai_usage');
+          }
+          notify('🛡️ 已设置并进入客户端管理员模式');
+        }}
+        onUnlockSuccess={() => {
+          setIsClientAdmin(true);
+          setClientAdminModal((prev) => ({ ...prev, open: false }));
+          if (clientAdminModal.openAiUsageAfterUnlock) {
+            setActiveAdminPage('ai_usage');
+          }
+          notify('🛡️ 客户端管理员身份验证通过');
+        }}
+        onUpdateConfig={(nextCfg) => {
+          setClientAdminConfig(nextCfg);
+          notify('管理员设置已更新');
+        }}
       />
 
       <SmartCutConfirmModal

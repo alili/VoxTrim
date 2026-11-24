@@ -2432,6 +2432,9 @@ def handle_transcribe_stems(payload: Dict[str, Any]) -> Dict[str, Any]:
     fallback_reason = ""
     recognizer = None
     punct_model = None
+    asr_t0 = time.monotonic()
+    total_audio_sec = sum(len(buf) / 16000.0 for buf in clean_buffers.values())
+    asr_feature = "speaker_separation" if (total == 1 and enable_single_sep) else "asr_transcribe"
 
     if use_volcengine:
         emit_progress(62, "正在启动火山引擎豆包语音说话人分离 (SSD)...")
@@ -2494,6 +2497,16 @@ def handle_transcribe_stems(payload: Dict[str, Any]) -> Dict[str, Any]:
             engine_name = "volcengine_doubao"
         except Exception as volc_err:
             reason = str(volc_err)
+            record_ai_usage(
+                category="asr",
+                feature=asr_feature,
+                provider="volcengine_doubao",
+                model=f"ssd-{asr_config.get('volcSsdVersion') or '200'}",
+                audio_duration_sec=total_audio_sec,
+                latency_ms=int((time.monotonic() - asr_t0) * 1000),
+                status="error",
+                error_message=reason,
+            )
             if not fallback_to_local:
                 return {"ok": False, "error": reason}
             fallback_used = True
@@ -2541,6 +2554,16 @@ def handle_transcribe_stems(payload: Dict[str, Any]) -> Dict[str, Any]:
             engine_name = "deepseek_asr"
         except Exception as ds_err:
             reason = str(ds_err)
+            record_ai_usage(
+                category="asr",
+                feature=asr_feature,
+                provider="deepseek",
+                model=deepseek_model or "deepseek-asr",
+                audio_duration_sec=total_audio_sec,
+                latency_ms=int((time.monotonic() - asr_t0) * 1000),
+                status="error",
+                error_message=reason,
+            )
             if not fallback_to_local:
                 return {"ok": False, "error": reason}
             fallback_used = True
@@ -2604,6 +2627,30 @@ def handle_transcribe_stems(payload: Dict[str, Any]) -> Dict[str, Any]:
                 if separated_tracks_meta:
                     results_by_track = sep_results
 
+    resolved_asr_provider = (
+        "volcengine_doubao"
+        if engine_name == "volcengine_doubao"
+        else "deepseek"
+        if engine_name == "deepseek_asr"
+        else "local_sensevoice"
+    )
+    resolved_asr_model = (
+        f"ssd-{asr_config.get('volcSsdVersion') or '200'}"
+        if resolved_asr_provider == "volcengine_doubao"
+        else (deepseek_model or "deepseek-asr")
+        if resolved_asr_provider == "deepseek"
+        else engine_name
+    )
+    record_ai_usage(
+        category="asr",
+        feature=asr_feature,
+        provider=resolved_asr_provider,
+        model=resolved_asr_model,
+        audio_duration_sec=total_audio_sec,
+        latency_ms=int((time.monotonic() - asr_t0) * 1000),
+        status="success",
+    )
+
     emit_progress(91, "语音文字与逐字时间戳识别完成，正在组装多轨精剪文稿...")
     out: Dict[str, Any] = {
         "ok": True,
@@ -2620,12 +2667,82 @@ def handle_transcribe_stems(payload: Dict[str, Any]) -> Dict[str, Any]:
     return out
 
 
+def _resolve_ai_usage_path() -> str:
+    env_path = (os.environ.get("TAPWAVE_AI_USAGE_PATH") or "").strip()
+    if env_path:
+        return os.path.expanduser(env_path)
+    return os.path.expanduser("~/.tapwave/ai_usage.jsonl")
+
+
+_AI_USAGE_WRITE_LOCK = threading.Lock()
+
+
+def estimate_text_tokens(text: str) -> int:
+    if not text:
+        return 0
+    s = str(text)
+    cjk_count = sum(1 for ch in s if "\u4e00" <= ch <= "\u9fff")
+    other_count = len(s) - cjk_count
+    est = math.ceil(cjk_count / 1.5) + math.ceil(other_count / 4.0)
+    return max(1 if s.strip() else 0, int(est))
+
+
+def record_ai_usage(
+    *,
+    category: str,
+    feature: str,
+    provider: str,
+    model: str = "",
+    prompt_tokens: int = 0,
+    completion_tokens: int = 0,
+    total_tokens: int = 0,
+    audio_duration_sec: float = 0.0,
+    latency_ms: int = 0,
+    status: str = "success",
+    error_message: str = "",
+    estimated: bool = False,
+) -> None:
+    try:
+        p_tok = max(0, int(prompt_tokens or 0))
+        c_tok = max(0, int(completion_tokens or 0))
+        t_tok = max(0, int(total_tokens or (p_tok + c_tok)))
+        if t_tok == 0 and (p_tok > 0 or c_tok > 0):
+            t_tok = p_tok + c_tok
+        entry = {
+            "id": f"u_{int(time.time() * 1000)}_{uuid.uuid4().hex[:6]}",
+            "timestampMs": int(time.time() * 1000),
+            "category": "asr" if category == "asr" else "llm",
+            "feature": str(feature or "llm_call"),
+            "provider": str(provider or "local_sensevoice"),
+            "model": str(model or ""),
+            "promptTokens": p_tok,
+            "completionTokens": c_tok,
+            "totalTokens": t_tok,
+            "audioDurationSec": round(max(0.0, float(audio_duration_sec or 0.0)), 3),
+            "latencyMs": max(0, int(latency_ms or 0)),
+            "status": "error" if status == "error" else "success",
+            "errorMessage": str(error_message or "")[:240],
+            "estimated": bool(estimated),
+        }
+        usage_path = _resolve_ai_usage_path()
+        parent = os.path.dirname(usage_path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        line = json.dumps(entry, ensure_ascii=False) + "\n"
+        with _AI_USAGE_WRITE_LOCK:
+            with open(usage_path, "a", encoding="utf-8") as fh:
+                fh.write(line)
+    except Exception:
+        pass
+
+
 def call_cloud_llm(
     prompt: str,
     llm_config: Dict[str, Any],
     system_prompt: Optional[str] = None,
     timeout: int = 30,
     temperature: float = 0.2,
+    feature: str = "llm_call",
 ) -> str:
     provider = llm_config.get("provider", "gemini")
     api_key = (
@@ -2638,63 +2755,129 @@ def call_cloud_llm(
     if not api_key:
         raise RuntimeError("NO_API_KEY")
 
-    if provider == "gemini":
-        model = llm_config.get("model") or "gemini-2.5-flash"
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
-        payload: Dict[str, Any] = {
-            "contents": [{"parts": [{"text": prompt}]}],
-            "generationConfig": {"responseMimeType": "application/json", "temperature": temperature},
-        }
-        if system_prompt:
-            payload["systemInstruction"] = {"parts": [{"text": system_prompt}]}
-        req = urllib.request.Request(
-            url,
-            data=json.dumps(payload).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            body = json.loads(resp.read().decode("utf-8"))
-            return body["candidates"][0]["content"]["parts"][0]["text"]
-    else:
-        default_base = (
-            "https://api.deepseek.com/v1"
-            if provider == "deepseek"
-            else "https://api.openai.com/v1"
-        )
-        default_model = "deepseek-chat" if provider == "deepseek" else "gpt-4o-mini"
-        base_url = (llm_config.get("baseUrl") or default_base).rstrip("/")
-        model = llm_config.get("model") or default_model
-        url = f"{base_url}/chat/completions"
-        sys_msg = (
-            system_prompt
-            if system_prompt
-            else "你是一位专业的中文播客精剪师与语言表达教练，请严格输出合法 JSON。"
-        )
-        payload = {
-            "model": model,
-            "messages": [
-                {
-                    "role": "system",
-                    "content": sys_msg,
+    t0 = time.monotonic()
+    resolved_model = ""
+    try:
+        if provider == "gemini":
+            model = llm_config.get("model") or "gemini-2.5-flash"
+            resolved_model = str(model)
+            url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
+            payload: Dict[str, Any] = {
+                "contents": [{"parts": [{"text": prompt}]}],
+                "generationConfig": {"responseMimeType": "application/json", "temperature": temperature},
+            }
+            if system_prompt:
+                payload["systemInstruction"] = {"parts": [{"text": system_prompt}]}
+            req = urllib.request.Request(
+                url,
+                data=json.dumps(payload).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                body = json.loads(resp.read().decode("utf-8"))
+                out_text = body["candidates"][0]["content"]["parts"][0]["text"]
+                usage_meta = body.get("usageMetadata") if isinstance(body.get("usageMetadata"), dict) else {}
+                p_tok = int(usage_meta.get("promptTokenCount") or 0)
+                c_tok = int(usage_meta.get("candidatesTokenCount") or 0)
+                t_tok = int(usage_meta.get("totalTokenCount") or (p_tok + c_tok))
+                is_est = False
+                if p_tok == 0 and c_tok == 0 and t_tok == 0:
+                    p_tok = estimate_text_tokens(f"{system_prompt or ''}\n{prompt}")
+                    c_tok = estimate_text_tokens(out_text)
+                    t_tok = p_tok + c_tok
+                    is_est = True
+                record_ai_usage(
+                    category="llm",
+                    feature=feature,
+                    provider=provider,
+                    model=resolved_model,
+                    prompt_tokens=p_tok,
+                    completion_tokens=c_tok,
+                    total_tokens=t_tok,
+                    latency_ms=int((time.monotonic() - t0) * 1000),
+                    status="success",
+                    estimated=is_est,
+                )
+                return out_text
+        else:
+            default_base = (
+                "https://api.deepseek.com/v1"
+                if provider == "deepseek"
+                else "https://api.openai.com/v1"
+            )
+            default_model = "deepseek-chat" if provider == "deepseek" else "gpt-4o-mini"
+            base_url = (llm_config.get("baseUrl") or default_base).rstrip("/")
+            model = llm_config.get("model") or default_model
+            resolved_model = str(model)
+            url = f"{base_url}/chat/completions"
+            sys_msg = (
+                system_prompt
+                if system_prompt
+                else "你是一位专业的中文播客精剪师与语言表达教练，请严格输出合法 JSON。"
+            )
+            payload = {
+                "model": model,
+                "messages": [
+                    {
+                        "role": "system",
+                        "content": sys_msg,
+                    },
+                    {"role": "user", "content": prompt},
+                ],
+                "response_format": {"type": "json_object"},
+                "temperature": temperature,
+            }
+            req = urllib.request.Request(
+                url,
+                data=json.dumps(payload).encode("utf-8"),
+                headers={
+                    "Content-Type": "application/json",
+                    "Authorization": f"Bearer {api_key}",
                 },
-                {"role": "user", "content": prompt},
-            ],
-            "response_format": {"type": "json_object"},
-            "temperature": temperature,
-        }
-        req = urllib.request.Request(
-            url,
-            data=json.dumps(payload).encode("utf-8"),
-            headers={
-                "Content-Type": "application/json",
-                "Authorization": f"Bearer {api_key}",
-            },
-            method="POST",
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                body = json.loads(resp.read().decode("utf-8"))
+                out_text = body["choices"][0]["message"]["content"]
+                usage = body.get("usage") if isinstance(body.get("usage"), dict) else {}
+                p_tok = int(usage.get("prompt_tokens") or 0)
+                c_tok = int(usage.get("completion_tokens") or 0)
+                t_tok = int(usage.get("total_tokens") or (p_tok + c_tok))
+                is_est = False
+                if p_tok == 0 and c_tok == 0 and t_tok == 0:
+                    p_tok = estimate_text_tokens(f"{sys_msg}\n{prompt}")
+                    c_tok = estimate_text_tokens(out_text)
+                    t_tok = p_tok + c_tok
+                    is_est = True
+                record_ai_usage(
+                    category="llm",
+                    feature=feature,
+                    provider=provider,
+                    model=resolved_model,
+                    prompt_tokens=p_tok,
+                    completion_tokens=c_tok,
+                    total_tokens=t_tok,
+                    latency_ms=int((time.monotonic() - t0) * 1000),
+                    status="success",
+                    estimated=is_est,
+                )
+                return out_text
+    except Exception as exc:
+        record_ai_usage(
+            category="llm",
+            feature=feature,
+            provider=provider,
+            model=resolved_model or str(llm_config.get("model") or ""),
+            prompt_tokens=estimate_text_tokens(f"{system_prompt or ''}\n{prompt}"),
+            completion_tokens=0,
+            total_tokens=estimate_text_tokens(f"{system_prompt or ''}\n{prompt}"),
+            latency_ms=int((time.monotonic() - t0) * 1000),
+            status="error",
+            error_message=str(exc),
+            estimated=True,
         )
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            body = json.loads(resp.read().decode("utf-8"))
-            return body["choices"][0]["message"]["content"]
+        raise
 
 
 def local_analyze_fallback(payload: Dict[str, Any]) -> Dict[str, Any]:
@@ -2991,7 +3174,7 @@ def handle_analyze_transcript(payload: Dict[str, Any]) -> Dict[str, Any]:
                     "输出 JSON 包含字段: titleCandidates (3个高点击率标题数组), summary (200-300字节目概要), "
                     "hostDiagnosis (一句主客控场评价)。\n\n文稿：\n" + "\n".join(plain_lines[:80])
                 )
-                llm_raw = call_cloud_llm(prompt, llm_cfg)
+                llm_raw = call_cloud_llm(prompt, llm_cfg, feature="transcript_analysis")
                 llm_json = json.loads(llm_raw)
                 base_result["engine"] = f"cloud_llm_{llm_cfg.get('provider', 'deepseek')}"
                 base_result["llmSummary"] = llm_json
@@ -3207,6 +3390,7 @@ def handle_generate_shownotes(payload: Dict[str, Any]) -> Dict[str, Any]:
             system_prompt="你是一位严谨的播客内容编辑。你只能基于用户提供的 SRT 录音转文字稿进行归纳总结，绝不允许编造任何文字稿中未出现的内容，严格输出合法 JSON。",
             timeout=90,
             temperature=0.1,
+            feature="shownotes_generate",
         )
         llm_json = _unwrap_shownotes_json(_extract_json_object(llm_raw))
         if isinstance(llm_json, dict):

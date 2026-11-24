@@ -27,6 +27,7 @@ import {
   VolumeX,
 } from 'lucide-react';
 import { TextEditorModeWorkspace } from './TextEditorModeWorkspace';
+import { WechatAuthSession } from '../engine/wechatAuth';
 import {
   EditInteractionMode,
   HighlightClip,
@@ -131,6 +132,8 @@ interface TranscriptWorkspaceProps {
   isPlaying?: boolean;
   onTogglePlay?: () => void;
   onSeekAndPlay?: (sec: number) => void;
+  wechatSession?: WechatAuthSession | null;
+  onOpenWechatLogin?: () => void;
 }
 
 const EMPTY_TOKEN_SET = new Set<string>();
@@ -595,6 +598,8 @@ export const TranscriptWorkspace: React.FC<TranscriptWorkspaceProps> = React.mem
     isPlaying = false,
     onTogglePlay,
     onSeekAndPlay,
+    wechatSession = null,
+    onOpenWechatLogin,
   }) => {
     const storeActiveBlockId = useActiveBlockId();
     const storeActiveTokenId = useActiveTokenId();
@@ -1253,6 +1258,8 @@ export const TranscriptWorkspace: React.FC<TranscriptWorkspaceProps> = React.mem
           isPlaying={isPlaying}
           onTogglePlay={onTogglePlay}
           onSeekAndPlay={onSeekAndPlay}
+          wechatSession={wechatSession}
+          onOpenWechatLogin={onOpenWechatLogin}
         />
       </main>
     );

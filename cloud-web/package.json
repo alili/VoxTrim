@@ -1,0 +1,31 @@
+{
+  "name": "tapwave-cloud-web",
+  "private": true,
+  "version": "1.0.0",
+  "description": "点波 TapWave 云端文稿批注与 AI 成本统计控制台 (Cloudflare Pages + D1)",
+  "type": "module",
+  "scripts": {
+    "dev": "vite --port 5178",
+    "build": "tsc && vite build",
+    "preview": "vite preview --port 5178",
+    "cf:dev": "npm run build && wrangler pages dev dist --port 8788",
+    "cf:deploy": "npm run build && wrangler pages deploy dist",
+    "db:init:local": "wrangler d1 execute tapwave-cloud-db --local --file=./schema.sql",
+    "db:init:remote": "wrangler d1 execute tapwave-cloud-db --remote --file=./schema.sql"
+  },
+  "dependencies": {
+    "lucide-react": "^0.469.0",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^4.20250214.0",
+    "@tailwindcss/vite": "^4.0.6",
+    "@types/react": "^19.0.2",
+    "@types/react-dom": "^19.0.2",
+    "@vitejs/plugin-react": "^4.3.4",
+    "tailwindcss": "^4.0.6",
+    "typescript": "^5.7.2",
+    "vite": "^6.0.5"
+  }
+}

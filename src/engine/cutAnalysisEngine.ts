@@ -991,3 +991,15 @@ export function applyEditingHabitProfileConfig(
 
   return { nextState, appliedProfile };
 }
+
+export type CutMarkerRenderMode = 'hidden' | 'overview' | 'standard';
+
+export function resolveCutMarkerRenderMode(
+  showCutMarkers: boolean,
+  _cutOverviewActive: boolean,
+  cutPointCount: number
+): CutMarkerRenderMode {
+  if (!showCutMarkers) return 'hidden';
+  if (cutPointCount > 0) return 'overview';
+  return 'standard';
+}

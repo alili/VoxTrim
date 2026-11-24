@@ -291,4 +291,15 @@ describe('cutAnalysisEngine', () => {
     expect(hostSumCount).toBe(host!.cutCount);
     expect(guestSumCount).toBe(guest!.cutCount);
   });
+
+  it('respects showCutMarkers toggle and renders full cutPoints whenever lit', async () => {
+    const { resolveCutMarkerRenderMode } = await import('../engine/cutAnalysisEngine');
+    expect(resolveCutMarkerRenderMode(false, true, 10)).toBe('hidden');
+    expect(resolveCutMarkerRenderMode(false, false, 10)).toBe('hidden');
+    expect(resolveCutMarkerRenderMode(false, true, 0)).toBe('hidden');
+    expect(resolveCutMarkerRenderMode(true, true, 5)).toBe('overview');
+    expect(resolveCutMarkerRenderMode(true, false, 5)).toBe('overview');
+    expect(resolveCutMarkerRenderMode(true, true, 0)).toBe('standard');
+    expect(resolveCutMarkerRenderMode(true, false, 0)).toBe('standard');
+  });
 });

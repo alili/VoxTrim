@@ -2,6 +2,7 @@ import {
   EmotionMarker,
   GlossaryItem,
   HighlightClip,
+  PodcastProjectState,
   RecordingMode,
   RetakeAttempt,
   SpeakerTrack,
@@ -14,7 +15,9 @@ import {
   LiveUtterance,
   LiveUtteranceWord,
 } from '../types/liveSession';
+import { buildPodAudioUrl, createEmptyProjectState } from '../data/emptyProject';
 import { demoteSentenceFinalModalAFillers } from './fillerRules';
+import { isLiveEditAssistSupported } from './liveEditAssistant';
 import { computeEmotionCurveFromTracks } from './transcriptBuilder';
 
 const TRACK_COLORS = ['#3b82f6', '#10b981', '#a855f7', '#f59e0b', '#ec4899', '#06b6d4'];
@@ -248,7 +251,8 @@ export function buildPodcastProjectFromLiveSession(
     return trackBySpeakerId.get(utt.speakerId) ?? fallbackTrack;
   };
 
-  const suggestions = snap.editSuggestions ?? [];
+  const editAssistEnabled = isLiveEditAssistSupported(snap.scenario);
+  const suggestions = editAssistEnabled ? (snap.editSuggestions ?? []) : [];
   const fillerSpansByUtt = new Map<
     string,
     Array<{ startMs: number; endMs: number; accepted: boolean }>
@@ -405,26 +409,28 @@ export function buildPodcastProjectFromLiveSession(
     });
   });
 
-  const highlights: HighlightClip[] = (snap.goldenQuotes ?? [])
-    .filter((gq) => !gq.pendingBind && gq.text.trim().length > 0 && gq.endMs > gq.startMs)
-    .map((gq, idx) => {
-      const tr =
-        (typeof gq.trackChannelIndex === 'number'
-          ? trackByChannel.get(gq.trackChannelIndex)
-          : undefined) ??
-        trackBySpeakerId.get(gq.speakerId) ??
-        fallbackTrack;
-      return {
-        id: gq.id || `hl_live_${idx + 1}`,
-        speakerId: tr?.id ?? gq.speakerId,
-        speakerName: tr?.name || gq.speakerName,
-        text: gq.note ? `${gq.text}（备注：${gq.note}）` : gq.text,
-        sourceStartMs: gq.startMs,
-        sourceEndMs: gq.endMs,
-        durationSec: Math.max(0.5, Number(((gq.endMs - gq.startMs) / 1000).toFixed(2))),
-        selectionSource: 'manual_pick',
-      };
-    });
+  const highlights: HighlightClip[] = editAssistEnabled
+    ? (snap.goldenQuotes ?? [])
+        .filter((gq) => !gq.pendingBind && gq.text.trim().length > 0 && gq.endMs > gq.startMs)
+        .map((gq, idx) => {
+          const tr =
+            (typeof gq.trackChannelIndex === 'number'
+              ? trackByChannel.get(gq.trackChannelIndex)
+              : undefined) ??
+            trackBySpeakerId.get(gq.speakerId) ??
+            fallbackTrack;
+          return {
+            id: gq.id || `hl_live_${idx + 1}`,
+            speakerId: tr?.id ?? gq.speakerId,
+            speakerName: tr?.name || gq.speakerName,
+            text: gq.note ? `${gq.text}（备注：${gq.note}）` : gq.text,
+            sourceStartMs: gq.startMs,
+            sourceEndMs: gq.endMs,
+            durationSec: Math.max(0.5, Number(((gq.endMs - gq.startMs) / 1000).toFixed(2))),
+            selectionSource: 'manual_pick',
+          };
+        })
+    : [];
 
   const cleanBlocks = demoteSentenceFinalModalAFillers(blocks);
   const emotionCurve = computeEmotionCurveFromTracks(inspectedTracks, cleanBlocks);
@@ -443,5 +449,207 @@ export function buildPodcastProjectFromLiveSession(
       markedFillers,
       goldenQuotes: highlights.length,
     },
+  };
+}
+
+export function sanitizeLiveProjectBaseName(title?: string | null): string {
+  const cleaned = String(title ?? '')
+    .trim()
+    .replace(/[/\\?%*:|"<>]/g, '_')
+    .replace(/\.+$/g, '')
+    .trim();
+  return cleaned || '未命名播客工程';
+}
+
+export function getParentDirPath(filePath: string): string {
+  const trimmed = filePath.replace(/[\\/]+$/, '');
+  const lastSlash = Math.max(trimmed.lastIndexOf('/'), trimmed.lastIndexOf('\\'));
+  if (lastSlash <= 0) return '';
+  return trimmed.slice(0, lastSlash);
+}
+
+export function getBaseNameWithoutExt(filePath: string): string {
+  const base = filePath.split(/[/\\]/).pop() ?? filePath;
+  return base.replace(/\.[^.]+$/, '');
+}
+
+export function joinPathCrossPlatform(dir: string, rel: string): string {
+  const sep = dir.includes('\\') && !dir.includes('/') ? '\\' : '/';
+  const cleanDir = dir.replace(/[\\/]+$/, '');
+  const cleanRel = rel.replace(/^[\\/]+/, '').replace(/[\\/]+/g, sep);
+  return cleanDir ? `${cleanDir}${sep}${cleanRel}` : cleanRel;
+}
+
+export function computeRelativePathFromDir(
+  baseDir?: string | null,
+  targetPath?: string | null
+): string | undefined {
+  if (!baseDir || !targetPath) return undefined;
+  const normBase = baseDir.replace(/\\/g, '/').replace(/\/+$/, '');
+  const normTarget = targetPath.replace(/\\/g, '/');
+  if (!normBase || !normTarget) return undefined;
+  if (normTarget === normBase) return '';
+  if (normTarget.startsWith(`${normBase}/`)) {
+    return normTarget.slice(normBase.length + 1);
+  }
+  return undefined;
+}
+
+function formatLiveSrtTimestampMs(ms: number): string {
+  const safeMs = Math.max(0, Math.round(ms));
+  const hrs = Math.floor(safeMs / 3_600_000);
+  const mins = Math.floor((safeMs % 3_600_000) / 60_000);
+  const secs = Math.floor((safeMs % 60_000) / 1000);
+  const remMs = safeMs % 1000;
+  return `${String(hrs).padStart(2, '0')}:${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')},${String(remMs).padStart(3, '0')}`;
+}
+
+/**
+ * 从实时录制会话生成标准 UTF-8 SRT 字幕（按原始录音毫秒时间轴对齐，带 `[发言人]: 文本` 标识）。
+ */
+export function buildSrtFromLiveSession(snap: LiveSessionSnapshot): string {
+  const speakerNameById = new Map(snap.speakers.map((s) => [s.id, s.name]));
+  const speakerNameByCh = new Map<number, string>();
+  for (const tf of snap.trackFiles ?? []) {
+    if (tf.speakerName) speakerNameByCh.set(tf.channelIndex, tf.speakerName);
+  }
+  for (const tm of snap.trackMappings ?? []) {
+    if (tm.speakerName && !speakerNameByCh.has(tm.channelIndex)) {
+      speakerNameByCh.set(tm.channelIndex, tm.speakerName);
+    }
+  }
+
+  const ordered = [...snap.utterances]
+    .filter((u) => Boolean(u.text && u.text.trim()))
+    .sort((a, b) => a.startMs - b.startMs || a.endMs - b.endMs);
+
+  if (ordered.length === 0) return '';
+
+  const cues = ordered.map((u, idx) => {
+    const startMs = Math.max(0, Math.round(u.startMs));
+    const endMs = Math.max(startMs + 120, Math.round(u.endMs));
+    const spkName =
+      speakerNameById.get(u.speakerId) ||
+      (typeof u.trackChannelIndex === 'number'
+        ? speakerNameByCh.get(u.trackChannelIndex)
+        : undefined) ||
+      '发言人';
+    const cleanText = u.text.replace(/\r?\n+/g, ' ').trim();
+    return `${idx + 1}\n${formatLiveSrtTimestampMs(startMs)} --> ${formatLiveSrtTimestampMs(endMs)}\n[${spkName}]: ${cleanText}`;
+  });
+
+  return `${cues.join('\n\n')}\n`;
+}
+
+/**
+ * 从实时录制快照快速构建兜底 SpeakerTrack[]（供未执行 DSP 波形提取前立即落盘 .podcraft）。
+ */
+export function buildFallbackSpeakerTracksFromLiveSession(
+  snap: LiveSessionSnapshot,
+  isTauri = false
+): SpeakerTrack[] {
+  const inputs = buildTrackInputsFromLiveSession(snap);
+  const projectDir = snap.projectFilePath
+    ? getParentDirPath(snap.projectFilePath)
+    : snap.outputDir ?? undefined;
+  return inputs.map((inp) => ({
+    id: inp.id,
+    name: inp.name,
+    role: inp.role,
+    roleLabel: inp.role === 'host' ? '主持人 Host' : '飞行嘉宾 Guest',
+    color: inp.color,
+    sourceFileName: inp.filePath.split(/[/\\]/).pop(),
+    sourceFilePath: inp.filePath,
+    filePath: inp.filePath,
+    relativeFilePath: computeRelativePathFromDir(projectDir, inp.filePath),
+    audioUrl: buildPodAudioUrl(inp.filePath, isTauri),
+    durationMs: Math.max(1000, snap.elapsedMs || 0),
+    rawLufs: -18,
+    autoGainDb: 0,
+    syncOffsetMs: 0,
+    roomToneStartMs: 0,
+    roomToneEndMs: 500,
+    peaks: [],
+    solo: false,
+    muted: false,
+    isRef: inp.isRef,
+  }));
+}
+
+export interface BuildCompletePodcastProjectOptions {
+  snap: LiveSessionSnapshot;
+  inspectedTracks: SpeakerTrack[];
+  glossary?: GlossaryItem[];
+  projectFilePath?: string;
+  srtFilePath?: string;
+  srtContentHash?: string;
+  srtCueCount?: number;
+  syncedAt?: string;
+}
+
+/**
+ * 基于实时录制快照构建完整的 `PodcastProjectState`（含相对路径、合并音频路径与伴随 SRT 元数据）。
+ */
+export function buildCompletePodcastProjectStateFromLiveSession(
+  opts: BuildCompletePodcastProjectOptions
+): PodcastProjectState {
+  const {
+    snap,
+    inspectedTracks,
+    glossary = [],
+    projectFilePath,
+    srtFilePath,
+    srtContentHash,
+    srtCueCount = 0,
+    syncedAt,
+  } = opts;
+  const base = createEmptyProjectState();
+  const built = buildPodcastProjectFromLiveSession(snap, inspectedTracks, glossary);
+  const projectDir = projectFilePath
+    ? getParentDirPath(projectFilePath)
+    : snap.outputDir ?? undefined;
+
+  const tracksWithRel: SpeakerTrack[] = built.tracks.map((tr) => ({
+    ...tr,
+    relativeFilePath:
+      tr.relativeFilePath ??
+      computeRelativePathFromDir(projectDir, tr.filePath || tr.sourceFilePath),
+  }));
+
+  const mergedAudioPath = snap.wavPath || undefined;
+  const mergedAudioRelativePath = computeRelativePathFromDir(projectDir, mergedAudioPath);
+  const effectiveSrtPath = srtFilePath || snap.srtPath || undefined;
+  const subtitleRelativePath = computeRelativePathFromDir(projectDir, effectiveSrtPath);
+  const nowIso = syncedAt || new Date().toISOString();
+
+  return {
+    ...base,
+    projectTitle: built.projectTitle,
+    projectFilePath: projectFilePath || snap.projectFilePath || undefined,
+    recordingMode: built.recordingMode,
+    workspaceLayout: 'multitrack',
+    tracks: tracksWithRel,
+    blocks: built.blocks,
+    highlights: built.highlights,
+    emotionCurve: built.emotionCurve,
+    glossary,
+    coldOpenEnabled: built.highlights.length > 0,
+    aiEpisodeSummary: snap.finalSummary?.overview || undefined,
+    mergedAudioPath,
+    mergedAudioRelativePath,
+    subtitleFilePath: effectiveSrtPath,
+    subtitleRelativePath,
+    subtitleContentHash: srtContentHash,
+    subtitleSyncedAt: effectiveSrtPath ? nowIso : undefined,
+    mountedSubtitleInfo: effectiveSrtPath
+      ? {
+          filePath: effectiveSrtPath,
+          fileName: effectiveSrtPath.split(/[/\\]/).pop() || effectiveSrtPath,
+          cueCount: srtCueCount,
+          syncedChanges: 0,
+          builtFromSrt: false,
+          mountedAt: nowIso,
+        }
+      : undefined,
   };
 }

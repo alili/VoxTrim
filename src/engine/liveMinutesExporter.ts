@@ -1,5 +1,5 @@
 import { LiveScenario, LiveSessionSnapshot } from '../types/liveSession';
-import { summarizeLiveEditStats } from './liveEditAssistant';
+import { isLiveEditAssistSupported, summarizeLiveEditStats } from './liveEditAssistant';
 
 export function formatLiveMmSs(ms: number): string {
   const totalSec = Math.max(0, Math.floor(ms / 1000));
@@ -53,6 +53,12 @@ export function buildLiveSessionMarkdown(snap: LiveSessionSnapshot): string {
   lines.push(`- **识别引擎**：${engineLabel}`);
   if (snap.wavPath) {
     lines.push(`- **录音文件**：\`${snap.wavPath}\``);
+  }
+  if (snap.projectFilePath) {
+    lines.push(`- **剪辑工程文件**：\`${snap.projectFilePath}\``);
+  }
+  if (snap.srtPath) {
+    lines.push(`- **字幕文件 (SRT)**：\`${snap.srtPath}\``);
   }
   if (snap.trackFiles && snap.trackFiles.length > 0) {
     lines.push('- **独立分轨文件**：');
@@ -208,6 +214,18 @@ export function buildLiveSessionMarkdown(snap: LiveSessionSnapshot): string {
   }
   lines.push('');
 
+  if (snap.scenario === 'listen' && snap.prep?.speechSlides && snap.prep.speechSlides.length > 0) {
+    lines.push('## 演讲 PPT / 提词大纲');
+    if (snap.prep.speechSourceFileName) {
+      lines.push(`- **来源文件**：\`${snap.prep.speechSourceFileName}\``);
+    }
+    for (const sl of snap.prep.speechSlides) {
+      const bText = sl.bullets.length > 0 ? `（${sl.bullets.slice(0, 4).join('；')}）` : '';
+      lines.push(`- **P${sl.pageNumber} ${sl.title}**${bText}`);
+    }
+    lines.push('');
+  }
+
   // 6. 已采纳的提问
   const adopted = snap.questions.filter((q) => q.status === 'adopted');
   lines.push(isListen ? '## 已记录/采纳的提问' : '## 已采纳的提问');
@@ -243,43 +261,45 @@ export function buildLiveSessionMarkdown(snap: LiveSessionSnapshot): string {
   }
   lines.push('');
 
-  // 8.5 手动标注金句与实时剪辑建议清单
-  const quotes = (snap.goldenQuotes ?? []).filter((q) => !q.pendingBind && q.text.trim());
-  if (quotes.length > 0) {
-    lines.push('## 手动标注金句');
-    const tagMap: Record<string, string> = {
-      golden: '金句',
-      opening: '开场',
-      insight: '观点',
-      story: '案例',
-      funny: '笑点',
-    };
-    for (const q of quotes) {
-      const tLabel = tagMap[q.tag ?? 'golden'] ?? '金句';
-      const notePart = q.note ? `（备注：${q.note}）` : '';
-      lines.push(
-        `- [${formatLiveMmSs(q.startMs)} - ${formatLiveMmSs(q.endMs)}] 【${tLabel}】**${q.speakerName}**：${q.text}${notePart}`
-      );
+  // 8.5 手动标注金句与实时剪辑建议清单（仅播客模式）
+  if (isLiveEditAssistSupported(snap.scenario)) {
+    const quotes = (snap.goldenQuotes ?? []).filter((q) => !q.pendingBind && q.text.trim());
+    if (quotes.length > 0) {
+      lines.push('## 手动标注金句');
+      const tagMap: Record<string, string> = {
+        golden: '金句',
+        opening: '开场',
+        insight: '观点',
+        story: '案例',
+        funny: '笑点',
+      };
+      for (const q of quotes) {
+        const tLabel = tagMap[q.tag ?? 'golden'] ?? '金句';
+        const notePart = q.note ? `（备注：${q.note}）` : '';
+        lines.push(
+          `- [${formatLiveMmSs(q.startMs)} - ${formatLiveMmSs(q.endMs)}] 【${tLabel}】**${q.speakerName}**：${q.text}${notePart}`
+        );
+      }
+      lines.push('');
     }
-    lines.push('');
-  }
 
-  const suggestions = snap.editSuggestions ?? [];
-  if (suggestions.length > 0) {
-    const stats = summarizeLiveEditStats(suggestions, quotes);
-    lines.push('## 实时剪辑建议清单');
-    lines.push(
-      `- **预计可精简时长**：约 ${(stats.totalSavedMs / 1000).toFixed(1)} 秒（重说建议 ${stats.activeRetakeCount} 处，口语词标记 ${stats.totalFillerCount} 处 / 已采纳建议 ${stats.acceptedFillerCount} 处；仅做剪辑建议，未对原始音频执行实际剪辑）`
-    );
-    const retakes = suggestions.filter((s) => s.kind === 'retake' && s.status !== 'dismissed');
-    for (const r of retakes) {
-      const spk = r.speakerName || speakerNameMap.get(r.speakerId) || '发言人';
-      const repPart = r.replacementPreview ? ` → 保留：「${r.replacementPreview}」` : '';
+    const suggestions = snap.editSuggestions ?? [];
+    if (suggestions.length > 0) {
+      const stats = summarizeLiveEditStats(suggestions, quotes);
+      lines.push('## 实时剪辑建议清单');
       lines.push(
-        `- [${formatLiveMmSs(r.startMs)} - ${formatLiveMmSs(r.endMs)}] **重说剪辑**（${spk} · ${r.triggerWord ?? '重说'}）：~~${r.cutPreview}~~${repPart}`
+        `- **预计可精简时长**：约 ${(stats.totalSavedMs / 1000).toFixed(1)} 秒（重说建议 ${stats.activeRetakeCount} 处，口语词标记 ${stats.totalFillerCount} 处 / 已采纳建议 ${stats.acceptedFillerCount} 处；仅做剪辑建议，未对原始音频执行实际剪辑）`
       );
+      const retakes = suggestions.filter((s) => s.kind === 'retake' && s.status !== 'dismissed');
+      for (const r of retakes) {
+        const spk = r.speakerName || speakerNameMap.get(r.speakerId) || '发言人';
+        const repPart = r.replacementPreview ? ` → 保留：「${r.replacementPreview}」` : '';
+        lines.push(
+          `- [${formatLiveMmSs(r.startMs)} - ${formatLiveMmSs(r.endMs)}] **重说剪辑**（${spk} · ${r.triggerWord ?? '重说'}）：~~${r.cutPreview}~~${repPart}`
+        );
+      }
+      lines.push('');
     }
-    lines.push('');
   }
 
   // 9. 完整逐字稿

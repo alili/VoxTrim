@@ -37,7 +37,27 @@ import {
   ArrowUp,
   ArrowDown,
   Copy,
+  Share2,
+  Cloud,
+  ExternalLink,
+  ShieldCheck,
+  UserCheck,
+  Ban,
 } from 'lucide-react';
+import {
+  getCloudBaseUrl,
+  setCloudBaseUrl,
+  getSavedShareRecord,
+  shareTranscriptToCloud,
+  syncCommentsFromCloud,
+  resolveCloudComment,
+  testCloudConnection,
+  fetchShareAccessRequests,
+  decideShareAccessRequest,
+  CloudShareRecord,
+  ShareAccessRequestDto,
+} from '../engine/cloudSyncClient';
+import { ENABLE_WECHAT_AUTH_FEATURE, WechatAuthSession, maskOpenId } from '../engine/wechatAuth';
 
 export interface TextEditorReviewComment {
   id: string;
@@ -49,6 +69,9 @@ export interface TextEditorReviewComment {
   content: string;
   createdAt: string;
   resolved: boolean;
+  startSec?: number;
+  noteType?: string;
+  source?: 'web' | 'desktop';
 }
 
 export interface TextEditorSuggestion {
@@ -144,6 +167,8 @@ interface TextEditorModeWorkspaceProps {
   onCopyQuotes?: () => void;
   onNotify?: (msg: string) => void;
   onOpenHighlightEditModal?: (hl: HighlightClip) => void;
+  wechatSession?: WechatAuthSession | null;
+  onOpenWechatLogin?: () => void;
 }
 
 export const TextEditorModeWorkspace: React.FC<TextEditorModeWorkspaceProps> = React.memo(({
@@ -170,6 +195,8 @@ export const TextEditorModeWorkspace: React.FC<TextEditorModeWorkspaceProps> = R
   onCopyQuotes,
   onNotify,
   onOpenHighlightEditModal,
+  wechatSession = null,
+  onOpenWechatLogin,
 }) => {
   const storeActiveTokenId = useActiveTokenId();
   const activeTokenId = activeTokenIdProp ?? storeActiveTokenId;
@@ -243,6 +270,21 @@ export const TextEditorModeWorkspace: React.FC<TextEditorModeWorkspaceProps> = R
   // 批注输入框弹窗状态
   const [draftCommentText, setDraftCommentText] = useState('');
   const [showCommentInput, setShowCommentInput] = useState(false);
+
+  // 云端分享与备注同步状态
+  const projectShareKey = state.projectTitle?.trim() || state.tracks[0]?.name || 'default-project';
+  const [showShareModal, setShowShareModal] = useState(false);
+  const [cloudUrlDraft, setCloudUrlDraft] = useState(() => getCloudBaseUrl());
+  const [shareRecord, setShareRecord] = useState<CloudShareRecord | null>(() =>
+    getSavedShareRecord(projectShareKey)
+  );
+  const [isSharingToCloud, setIsSharingToCloud] = useState(false);
+  const [isSyncingComments, setIsSyncingComments] = useState(false);
+  const [shareStatusMsg, setShareStatusMsg] = useState<string | null>(null);
+  const [shareErrorMsg, setShareErrorMsg] = useState<string | null>(null);
+  const [accessRequests, setAccessRequests] = useState<ShareAccessRequestDto[]>([]);
+  const [loadingAccessRequests, setLoadingAccessRequests] = useState(false);
+  const [decidingVisitorId, setDecidingVisitorId] = useState<string | null>(null);
 
   // 发言人映射表
   const speakerMap = useMemo(() => {
@@ -650,9 +692,225 @@ export const TextEditorModeWorkspace: React.FC<TextEditorModeWorkspaceProps> = R
 
   // 解决批注
   const handleResolveComment = (cmtId: string) => {
+    const target = comments.find((c) => c.id === cmtId);
+    const nextResolved = target ? !target.resolved : true;
     setComments(
-      comments.map((c) => (c.id === cmtId ? { ...c, resolved: !c.resolved } : c))
+      comments.map((c) => (c.id === cmtId ? { ...c, resolved: nextResolved } : c))
     );
+    void resolveCloudComment(projectShareKey, cmtId, nextResolved);
+  };
+
+  // 分享文稿到 Cloudflare 网页端
+  const handlePublishToCloud = async () => {
+    setShareErrorMsg(null);
+    setShareStatusMsg(null);
+    if (cloudUrlDraft.trim()) {
+      setCloudBaseUrl(cloudUrlDraft.trim());
+    }
+    setIsSharingToCloud(true);
+    try {
+      const speakers = state.tracks.map((tr) => ({
+        id: tr.id,
+        name: tr.name || '发言人',
+        color: tr.color || '#4f46e5',
+        role: tr.role,
+      }));
+      const totalDurationSec =
+        documentSections.length > 0
+          ? documentSections[documentSections.length - 1].endSec
+          : 0;
+      const wordCount = documentSections.reduce((sum, sec) => sum + sec.wordCount, 0);
+
+      const serializedSections = documentSections.map((sec) => ({
+        id: sec.id,
+        title: sec.title,
+        summary: sec.summary || '',
+        startSec: sec.startSec,
+        endSec: sec.endSec,
+        wordCount: sec.wordCount,
+        paragraphs: sec.paragraphs.map((p) => ({
+          id: p.id,
+          sectionId: p.sectionId,
+          startSec: p.startSec,
+          endSec: p.endSec,
+          charCount: p.charCount,
+          spans: p.spans.map((sp) => ({
+            id: sp.id,
+            speakerId: sp.speakerId,
+            speakerName: sp.speakerName,
+            speakerColor: sp.speakerColor,
+            text: sp.text,
+            isFiller: sp.isFiller,
+            startSec: sp.startSec,
+            endSec: sp.endSec,
+          })),
+        })),
+      }));
+
+      const rec = await shareTranscriptToCloud({
+        projectKey: projectShareKey,
+        title: state.projectTitle || '未命名播客文稿',
+        projectName: state.projectTitle || '未命名播客文稿',
+        ownerOpenId: ENABLE_WECHAT_AUTH_FEATURE ? wechatSession?.user.openId || '' : '',
+        ownerNickname: ENABLE_WECHAT_AUTH_FEATURE ? wechatSession?.user.nickname || '' : '',
+        requireWechatAuth: ENABLE_WECHAT_AUTH_FEATURE,
+        speakers,
+        sections: serializedSections,
+        totalDurationSec,
+        wordCount,
+        initialComments: comments.map((c) => ({
+          id: c.id,
+          authorName: c.authorName,
+          authorAvatar: c.authorAvatar,
+          authorColor: c.authorColor,
+          targetParagraphId: c.targetParagraphId,
+          targetQuote: c.targetQuote,
+          content: c.content,
+          resolved: c.resolved,
+        })),
+      });
+
+      setShareRecord(rec);
+      setShareStatusMsg(
+        ENABLE_WECHAT_AUTH_FEATURE
+          ? '已自动上传文稿到 Cloudflare 网页端！访客需微信登录并经您授权后方可阅读和修改。'
+          : '已自动上传文稿到 Cloudflare 网页端！可将下方链接发给嘉宾或制作人在线查看与修改。'
+      );
+      onNotify?.('文稿已自动上传到 Cloudflare 网页端');
+    } catch (err) {
+      setShareErrorMsg(err instanceof Error ? err.message : '分享失败');
+    } finally {
+      setIsSharingToCloud(false);
+    }
+  };
+
+  const refreshAccessRequests = React.useCallback(async () => {
+    if (!shareRecord) return;
+    setLoadingAccessRequests(true);
+    try {
+      const list = await fetchShareAccessRequests(projectShareKey);
+      setAccessRequests(list);
+    } catch {
+      // 静默忽略轮询期间的偶发错误
+    } finally {
+      setLoadingAccessRequests(false);
+    }
+  }, [shareRecord, projectShareKey]);
+
+  useEffect(() => {
+    if (!ENABLE_WECHAT_AUTH_FEATURE || !showShareModal || !shareRecord) return;
+    void refreshAccessRequests();
+    const timer = window.setInterval(() => {
+      void refreshAccessRequests();
+    }, 4000);
+    return () => window.clearInterval(timer);
+  }, [showShareModal, shareRecord, refreshAccessRequests]);
+
+  const handleDecideVisitor = async (
+    visitorOpenId: string,
+    status: 'approved' | 'rejected',
+  ) => {
+    setDecidingVisitorId(visitorOpenId);
+    setShareErrorMsg(null);
+    try {
+      await decideShareAccessRequest({
+        projectKey: projectShareKey,
+        visitorOpenId,
+        status,
+        canEdit: status === 'approved',
+      });
+      await refreshAccessRequests();
+      onNotify?.(status === 'approved' ? '已批准该微信用户阅读和修改文稿' : '已拒绝该微信用户的访问请求');
+    } catch (err) {
+      setShareErrorMsg(err instanceof Error ? err.message : '更新授权状态失败');
+    } finally {
+      setDecidingVisitorId(null);
+    }
+  };
+
+  // 从网页端拉取最新备注同步回剪辑师
+  const handleSyncCloudComments = async () => {
+    setShareErrorMsg(null);
+    setShareStatusMsg(null);
+    setIsSyncingComments(true);
+    try {
+      const { comments: remoteComments, sections: remoteSections } = await syncCommentsFromCloud(projectShareKey);
+      let editedTextCount = 0;
+      if (Array.isArray(remoteSections) && onApplyManualCorrection) {
+        const localSpanTextMap = new Map<string, string>();
+        for (const sec of documentSections) {
+          for (const p of sec.paragraphs) {
+            for (const sp of p.spans) {
+              localSpanTextMap.set(sp.id, sp.text);
+            }
+          }
+        }
+        for (const rSec of remoteSections as Array<{ paragraphs?: Array<{ spans?: Array<{ id?: string; text?: string }> }> }>) {
+          for (const rPara of rSec.paragraphs || []) {
+            for (const rSpan of rPara.spans || []) {
+              if (rSpan.id && typeof rSpan.text === 'string') {
+                const oldText = localSpanTextMap.get(rSpan.id);
+                if (oldText !== undefined && oldText !== rSpan.text) {
+                  onApplyManualCorrection(rSpan.id, rSpan.text, false);
+                  editedTextCount += 1;
+                }
+              }
+            }
+          }
+        }
+      }
+      const noteTypeLabel: Record<string, string> = {
+        cut: '[建议删减] ',
+        typo: '[错字修正] ',
+        highlight: '[保留金句] ',
+        comment: '',
+      };
+
+      setComments((prev) => {
+        const existingMap = new Map(prev.map((c) => [c.id, c]));
+        let addedCount = 0;
+
+        for (const rc of remoteComments) {
+          const prefix = rc.source === 'web' ? noteTypeLabel[rc.noteType] || '' : '';
+          const mapped: TextEditorReviewComment = {
+            id: rc.id,
+            authorName: rc.authorName,
+            authorAvatar: rc.authorAvatar,
+            authorColor: rc.authorColor,
+            targetQuote: rc.targetQuote,
+            targetParagraphId: rc.targetParagraphId,
+            content: `${prefix}${rc.content}`,
+            createdAt: rc.createdAt.replace('T', ' ').slice(5, 16),
+            resolved: rc.resolved,
+            startSec: rc.startSec,
+            noteType: rc.noteType,
+            source: rc.source,
+          };
+          if (!existingMap.has(rc.id)) {
+            addedCount += 1;
+          }
+          existingMap.set(rc.id, mapped);
+        }
+
+        const merged = Array.from(existingMap.values());
+        const parts: string[] = [];
+        if (editedTextCount > 0) parts.push(`同步网页端文本修改 ${editedTextCount} 处`);
+        if (addedCount > 0) parts.push(`新增备注 ${addedCount} 条`);
+        onNotify?.(
+          parts.length > 0
+            ? `已同步网页端最新内容：${parts.join('，')}（共 ${merged.length} 条备注）`
+            : `网页端文稿与备注已是最新（共 ${merged.length} 条）`
+        );
+        return merged;
+      });
+      setShowComments(true);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '同步备注失败';
+      setShareErrorMsg(msg);
+      onNotify?.(msg);
+    } finally {
+      setIsSyncingComments(false);
+    }
   };
 
   // 平滑定位到指定章节
@@ -1187,6 +1445,36 @@ export const TextEditorModeWorkspace: React.FC<TextEditorModeWorkspaceProps> = R
               <span>批注 {comments.length > 0 ? `(${comments.length})` : ''}</span>
             </button>
 
+            <button
+              type="button"
+              onClick={() => {
+                setShareErrorMsg(null);
+                setShareStatusMsg(null);
+                setShowShareModal(true);
+                if (getCloudBaseUrl() || cloudUrlDraft.trim()) {
+                  void handlePublishToCloud();
+                }
+              }}
+              className="px-2.5 py-1 rounded-md text-xs font-medium bg-sky-600/20 hover:bg-sky-600/35 text-sky-300 border border-sky-500/40 flex items-center gap-1.5 cursor-pointer transition"
+              title="点击后自动上传文稿到 Cloudflare 网页端并生成分享链接"
+            >
+              <Share2 className="w-3.5 h-3.5 text-sky-400" />
+              <span>分享网页</span>
+            </button>
+
+            {shareRecord && (
+              <button
+                type="button"
+                onClick={() => void handleSyncCloudComments()}
+                disabled={isSyncingComments}
+                className="px-2.5 py-1 rounded-md text-xs font-medium bg-emerald-600/20 hover:bg-emerald-600/35 text-emerald-300 border border-emerald-500/40 flex items-center gap-1.5 cursor-pointer transition disabled:opacity-50"
+                title="从网页端拉取最新备注同步回剪辑师"
+              >
+                <Cloud className={`w-3.5 h-3.5 text-emerald-400 ${isSyncingComments ? 'animate-pulse' : ''}`} />
+                <span>{isSyncingComments ? '同步中...' : '同步备注'}</span>
+              </button>
+            )}
+
             {onRetranscribe && (
               <button
                 type="button"
@@ -1475,7 +1763,14 @@ export const TextEditorModeWorkspace: React.FC<TextEditorModeWorkspaceProps> = R
           {comments.map((cmt) => (
             <div
               key={cmt.id}
+              onClick={() => {
+                if (typeof cmt.startSec === 'number' && cmt.startSec > 0) {
+                  onSeekToSec(cmt.startSec);
+                }
+              }}
               className={`p-3 rounded-xl border transition-all ${
+                typeof cmt.startSec === 'number' && cmt.startSec > 0 ? 'cursor-pointer hover:border-indigo-500/50' : ''
+              } ${
                 cmt.resolved
                   ? 'border-zinc-800 bg-zinc-950/30 opacity-60'
                   : 'border-zinc-700 bg-zinc-900/90 shadow-xs'
@@ -1612,6 +1907,272 @@ export const TextEditorModeWorkspace: React.FC<TextEditorModeWorkspaceProps> = R
             setLocalEditingHighlight(null);
           }}
         />
+      )}
+
+      {/* 云端文稿分享与同步弹窗 */}
+      {showShareModal && (
+        <div
+          className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-center justify-center p-4"
+          onClick={() => setShowShareModal(false)}
+        >
+          <div
+            className="w-full max-w-lg rounded-2xl border border-zinc-700 bg-zinc-900 shadow-2xl p-5 space-y-4 text-xs"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between border-b border-zinc-800 pb-3">
+              <div className="flex items-center gap-2">
+                <Share2 className="w-4 h-4 text-sky-400" />
+                <span className="text-sm font-bold text-zinc-100">分享文稿到 Cloudflare 网页端</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowShareModal(false)}
+                className="text-zinc-500 hover:text-zinc-200 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="space-y-1.5">
+              <label className="block text-zinc-400 font-medium">
+                Cloudflare 部署地址（同时用于 AI 成本上报）
+              </label>
+              <div className="flex gap-2">
+                <input
+                  type="url"
+                  value={cloudUrlDraft}
+                  onChange={(e) => setCloudUrlDraft(e.target.value)}
+                  placeholder="例如 https://tapwave-cloud.pages.dev 或 http://127.0.0.1:8788"
+                  className="flex-1 px-3 py-2 rounded-lg bg-zinc-950 border border-zinc-700 text-zinc-200 outline-none focus:border-sky-500"
+                />
+                <button
+                  type="button"
+                  onClick={async () => {
+                    setCloudBaseUrl(cloudUrlDraft);
+                    const res = await testCloudConnection(cloudUrlDraft);
+                    if (res.ok) {
+                      setShareErrorMsg(null);
+                      setShareStatusMsg(
+                        res.d1Bound
+                          ? '连接成功，D1 数据库已就绪'
+                          : '服务可达，但 D1 数据库尚未绑定'
+                      );
+                    } else {
+                      setShareStatusMsg(null);
+                      setShareErrorMsg(res.message || '连接失败');
+                    }
+                  }}
+                  className="px-3 py-2 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-zinc-200 border border-zinc-700 cursor-pointer shrink-0"
+                >
+                  测试连接
+                </button>
+              </div>
+            </div>
+
+            {shareRecord && (
+              <div className="p-3 rounded-xl bg-zinc-950 border border-zinc-800 space-y-2.5">
+                <div className="flex items-center justify-between">
+                  <div className="text-zinc-400">当前文稿分享链接：</div>
+                  {ENABLE_WECHAT_AUTH_FEATURE && (
+                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-500/15 border border-emerald-500/30 text-[10px] text-emerald-300">
+                      <ShieldCheck className="w-3 h-3" />
+                      需微信登录 + 客户端授权
+                    </span>
+                  )}
+                </div>
+                <div className="flex items-center gap-2">
+                  <input
+                    type="text"
+                    readOnly
+                    value={shareRecord.shareUrl}
+                    className="flex-1 px-2.5 py-1.5 rounded-lg bg-zinc-900 border border-zinc-700 text-sky-300 font-mono text-[11px]"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => {
+                      void navigator.clipboard.writeText(shareRecord.shareUrl);
+                      onNotify?.('已复制文稿分享链接');
+                    }}
+                    className="px-2.5 py-1.5 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-zinc-200 flex items-center gap-1 cursor-pointer"
+                  >
+                    <Copy className="w-3.5 h-3.5" />
+                    复制
+                  </button>
+                  <a
+                    href={shareRecord.shareUrl}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="px-2.5 py-1.5 rounded-lg bg-sky-600/20 hover:bg-sky-600/35 text-sky-300 border border-sky-500/30 flex items-center gap-1"
+                  >
+                    <ExternalLink className="w-3.5 h-3.5" />
+                    打开
+                  </a>
+                </div>
+              </div>
+            )}
+
+            {/* 微信访客授权管理（按开关控制展示） */}
+            {ENABLE_WECHAT_AUTH_FEATURE && (
+              <div className="p-3 rounded-xl bg-zinc-950 border border-zinc-800 space-y-2.5">
+              <div className="flex items-center justify-between">
+                <div className="flex items-center gap-1.5 font-semibold text-zinc-200">
+                  <UserCheck className="w-3.5 h-3.5 text-emerald-400" />
+                  <span>微信访客授权管理</span>
+                </div>
+                <div className="flex items-center gap-2">
+                  {wechatSession ? (
+                    <span className="text-[11px] text-emerald-300">
+                      发布者：{wechatSession.user.nickname}
+                    </span>
+                  ) : (
+                    onOpenWechatLogin && (
+                      <button
+                        type="button"
+                        onClick={onOpenWechatLogin}
+                        className="text-[11px] text-emerald-400 hover:underline cursor-pointer"
+                      >
+                        登录客户端微信
+                      </button>
+                    )
+                  )}
+                  {shareRecord && (
+                    <button
+                      type="button"
+                      onClick={() => void refreshAccessRequests()}
+                      disabled={loadingAccessRequests}
+                      className="p-1 rounded bg-zinc-800 hover:bg-zinc-700 text-zinc-300 cursor-pointer"
+                      title="刷新微信访客申请列表"
+                    >
+                      <RefreshCw className={`w-3 h-3 ${loadingAccessRequests ? 'animate-spin' : ''}`} />
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {!shareRecord ? (
+                <p className="text-[11px] text-zinc-500">
+                  上传文稿生成分享链接后，访客在网页端登录微信并申请访问时，将在此显示待授权列表。
+                </p>
+              ) : accessRequests.length === 0 ? (
+                <p className="text-[11px] text-zinc-500">
+                  暂无微信访客申请。访客打开链接并登录微信后，您可在此点击「批准」授权其阅读和修改。
+                </p>
+              ) : (
+                <div className="space-y-1.5 max-h-40 overflow-y-auto pr-1">
+                  {accessRequests.map((req) => (
+                    <div
+                      key={req.id}
+                      className="flex items-center justify-between gap-2 p-2 rounded-lg bg-zinc-900 border border-zinc-800"
+                    >
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center gap-1.5">
+                          <span className="font-medium text-zinc-200 truncate">
+                            {req.visitorNickname}
+                          </span>
+                          <span
+                            className={`px-1.5 py-0.5 rounded text-[10px] ${
+                              req.status === 'approved'
+                                ? 'bg-emerald-500/15 text-emerald-300'
+                                : req.status === 'rejected'
+                                  ? 'bg-rose-500/15 text-rose-300'
+                                  : 'bg-amber-500/15 text-amber-300'
+                            }`}
+                          >
+                            {req.status === 'approved'
+                              ? '已授权读写'
+                              : req.status === 'rejected'
+                                ? '已拒绝'
+                                : '待授权'}
+                          </span>
+                        </div>
+                        <div className="text-[10px] font-mono text-zinc-500">
+                          {maskOpenId(req.visitorOpenId)}
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-1 shrink-0">
+                        {req.status !== 'approved' && (
+                          <button
+                            type="button"
+                            disabled={decidingVisitorId === req.visitorOpenId}
+                            onClick={() => void handleDecideVisitor(req.visitorOpenId, 'approved')}
+                            className="px-2 py-1 rounded bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-medium cursor-pointer disabled:opacity-50"
+                          >
+                            批准读写
+                          </button>
+                        )}
+                        {req.status !== 'rejected' && (
+                          <button
+                            type="button"
+                            disabled={decidingVisitorId === req.visitorOpenId}
+                            onClick={() => void handleDecideVisitor(req.visitorOpenId, 'rejected')}
+                            className="px-2 py-1 rounded bg-zinc-800 hover:bg-rose-600/30 text-zinc-300 hover:text-rose-200 border border-zinc-700 text-[11px] flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                          >
+                            <Ban className="w-3 h-3" />
+                            <span>{req.status === 'approved' ? '撤销' : '拒绝'}</span>
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+              </div>
+            )}
+
+            {shareStatusMsg && (
+              <div className="px-3 py-2 rounded-lg bg-emerald-500/10 border border-emerald-500/30 text-emerald-300">
+                {shareStatusMsg}
+              </div>
+            )}
+
+            {shareErrorMsg && (
+              <div className="px-3 py-2 rounded-lg bg-rose-500/10 border border-rose-500/30 text-rose-300">
+                {shareErrorMsg}
+              </div>
+            )}
+
+            <div className="flex items-center justify-between pt-2 border-t border-zinc-800">
+              {cloudUrlDraft.trim() ? (
+                <a
+                  href={`${cloudUrlDraft.trim().replace(/\/+$/, '')}/admin`}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="text-zinc-400 hover:text-indigo-300 flex items-center gap-1"
+                >
+                  <ExternalLink className="w-3.5 h-3.5" />
+                  打开 AI 成本管理员控制台
+                </a>
+              ) : (
+                <span />
+              )}
+
+              <div className="flex items-center gap-2">
+                {shareRecord && (
+                  <button
+                    type="button"
+                    onClick={() => void handleSyncCloudComments()}
+                    disabled={isSyncingComments}
+                    className="px-3 py-2 rounded-lg bg-emerald-600/20 hover:bg-emerald-600/35 text-emerald-300 border border-emerald-500/40 font-medium cursor-pointer disabled:opacity-50"
+                  >
+                    {isSyncingComments ? '同步中...' : '拉取网页端备注'}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => void handlePublishToCloud()}
+                  disabled={isSharingToCloud}
+                  className="px-4 py-2 rounded-lg bg-sky-600 hover:bg-sky-500 text-white font-semibold cursor-pointer disabled:opacity-50"
+                >
+                  {isSharingToCloud
+                    ? '发布中...'
+                    : shareRecord
+                      ? '更新云端文稿'
+                      : '生成分享链接'}
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
       )}
     </div>
   );

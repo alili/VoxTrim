@@ -2575,7 +2575,7 @@ dependencies = [
 
 [[package]]
 name = "podcraft-studio"
-version = "2.2.2"
+version = "2.3.0"
 dependencies = [
  "base64 0.22.1",
  "cpal",

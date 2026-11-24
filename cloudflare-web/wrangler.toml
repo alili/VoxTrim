@@ -1,0 +1,13 @@
+name = "tapwave-cloud-share"
+compatibility_date = "2024-11-01"
+pages_build_output_dir = "./public"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "tapwave-share-db"
+database_id = "REPLACE_WITH_YOUR_D1_DATABASE_ID"
+
+[vars]
+# 可选：配置微信开放平台网站应用 AppID，AppSecret 请通过 `wrangler pages secret put WECHAT_APP_SECRET` 设置
+# WECHAT_APP_ID = "wx..."
+# SESSION_SECRET = "replace-with-random-secret"

@@ -1,7 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import {
+  computeChatDynamics,
+  computeCurrentSpeakerTiming,
   computeInsightUpdateStatus,
   computeLiveSpeechAnalytics,
+  computeOutlineProgress,
+  computeSpeechCoachReport,
   countSpokenUnits,
   detectLogicRelation,
   summarizeLogicCardText,
@@ -324,5 +328,150 @@ describe('liveSpeechAnalytics', () => {
     const stNodes = guestOnly.logicMap.nodes.filter((n) => n.kind === 'story');
     expect(stNodes).toHaveLength(1);
     expect(stNodes[0].speakerId).toBe('spk_guest');
+  });
+
+  it('computes current speaker continuous/cumulative timing and outline progress for podcast mode', () => {
+    const base = buildSampleSnapshot();
+    const snap: LiveSessionSnapshot = {
+      ...base,
+      scenario: 'dialogue',
+      elapsedMs: 30_000,
+      outline: [
+        { id: 'ol_1', text: '问题一', status: 'covered' },
+        { id: 'ol_2', text: '问题二', status: 'partial' },
+        { id: 'ol_3', text: '问题三', status: 'not_started' },
+      ],
+      utterances: [
+        {
+          id: 'u1',
+          text: '开场引入话题',
+          startMs: 1000,
+          endMs: 5000,
+          speakerId: 'spk_self',
+          speakerSource: 'manual',
+        },
+        {
+          id: 'u2',
+          text: '嘉宾第一段连续回答',
+          startMs: 6000,
+          endMs: 14_000,
+          speakerId: 'spk_guest',
+          speakerSource: 'voiceprint',
+        },
+        {
+          id: 'u3',
+          text: '嘉宾第二段紧接着回答',
+          startMs: 15_500,
+          endMs: 28_000,
+          speakerId: 'spk_guest',
+          speakerSource: 'voiceprint',
+        },
+      ],
+    };
+
+    const timing = computeCurrentSpeakerTiming(snap, { nowElapsedMs: 30_000 });
+    expect(timing.currentSpeakerId).toBe('spk_guest');
+    expect(timing.cumulativeMs).toBe(20_500); // 8000 + 12500
+    expect(timing.continuousMs).toBe(24_000); // 28000 - 6000 + (30000 - 28000)
+    expect(timing.speakers[0].speakerId).toBe('spk_guest');
+    expect(timing.speakers[0].sharePct).toBeGreaterThan(80);
+
+    const progress = computeOutlineProgress(snap.outline);
+    expect(progress.total).toBe(3);
+    expect(progress.coveredCount).toBe(1);
+    expect(progress.partialCount).toBe(1);
+    expect(progress.completionPct).toBe(50);
+  });
+
+  it('generates speech coach summary and actionable advice for listen mode', () => {
+    const base = buildSampleSnapshot();
+    const snap: LiveSessionSnapshot = {
+      ...base,
+      scenario: 'listen',
+      elapsedMs: 30_000,
+      utterances: [
+        {
+          id: 'u1',
+          text: '那个就是说我们今天主要看架构演进，然后然后延迟非常快因为做了量化处理。'.repeat(2),
+          startMs: 0,
+          endMs: 8000,
+          speakerId: 'spk_guest',
+          speakerSource: 'voiceprint',
+        },
+        {
+          id: 'u2',
+          text: '对的，那个其实这里面成本降低了很多，但是部署还是有一些细节需要注意的。',
+          startMs: 9000,
+          endMs: 16_000,
+          speakerId: 'spk_guest',
+          speakerSource: 'voiceprint',
+        },
+      ],
+    };
+    const analytics = computeLiveSpeechAnalytics(snap);
+    const coach = computeSpeechCoachReport(analytics, snap);
+    expect(coach.summary).toContain('风格');
+    expect(coach.strengths.length).toBeGreaterThan(0);
+    expect(coach.coachingAdvice.some((a) => a.id === 'filler_control')).toBe(true);
+  });
+
+  it('computes chat four-dimensional dynamics and blends AI overrides', () => {
+    const base = buildSampleSnapshot();
+    const snap: LiveSessionSnapshot = {
+      ...base,
+      scenario: 'chat',
+      prep: {
+        scenario: 'chat',
+        title: '产品规划闲聊',
+        topic: 'Q4 AI 功能规划',
+        goals: '',
+        counterpartName: '',
+        counterpartBackground: '',
+        selfName: '我',
+        speakerCount: 2,
+        firstSpeakerId: 'spk_self',
+        asrEngine: 'auto',
+        outline: [],
+      },
+      utterances: [
+        {
+          id: 'c1',
+          text: '老实说我非常认同你关于 Q4 AI 功能规划的判断，确实很实在',
+          startMs: 1000,
+          endMs: 6000,
+          speakerId: 'spk_self',
+          speakerSource: 'manual',
+        },
+        {
+          id: 'c2',
+          text: '必须赶紧上线！不然死线来不及了，为什么不马上改',
+          startMs: 6200,
+          endMs: 9500,
+          speakerId: 'spk_guest',
+          speakerSource: 'voiceprint',
+        },
+      ],
+    };
+    const analytics = computeLiveSpeechAnalytics(snap);
+    const dyn = computeChatDynamics(snap, analytics);
+    expect(dyn.source).toBe('heuristic');
+    expect(dyn.trust.score).toBeGreaterThanOrEqual(50);
+    expect(dyn.stress.score).toBeGreaterThanOrEqual(30);
+    expect(dyn.timeline.length).toBeGreaterThan(0);
+
+    const withAi: LiveSessionSnapshot = {
+      ...snap,
+      chatDynamics: {
+        trust: { score: 88, reason: '双方坦诚交流' },
+        relevance: { score: 92, reason: '紧扣 Q4 AI 规划' },
+        dominance: { score: 60, dominantSpeaker: '主持人', reason: '主持人略微引导' },
+        stress: { score: 45, reason: '对排期有一定紧迫感' },
+        summary: '整体互信且高效推进',
+      },
+    };
+    const blended = computeChatDynamics(withAi, analytics);
+    expect(blended.source).toBe('ai_blended');
+    expect(blended.summary).toBe('整体互信且高效推进');
+    expect(blended.trust.reason).toBe('双方坦诚交流');
   });
 });

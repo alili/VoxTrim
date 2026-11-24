@@ -22,6 +22,8 @@ export interface SpeakerTrack {
   sourceFileName?: string;
   sourceFilePath?: string;
   filePath?: string;
+  /** 相对于 .podcraft 工程文件所在目录的路径（统一使用 '/' 分隔符） */
+  relativeFilePath?: string;
   audioUrl?: string; // Runtime streaming URL (podaudio:// in Tauri or blob: in Browser)
   durationMs?: number;
   rawLufs: number;
@@ -339,6 +341,15 @@ export interface PodcastShownotes {
   benefits: ListenerBenefitItem[];
 }
 
+export interface MountedSubtitleInfo {
+  filePath: string;
+  fileName: string;
+  cueCount: number;
+  syncedChanges: number;
+  builtFromSrt: boolean;
+  mountedAt: string;
+}
+
 export interface PodcastProjectState {
   projectTitle: string;
   projectFilePath?: string;
@@ -346,6 +357,13 @@ export interface PodcastProjectState {
   savedPlayheadSec?: number;
   workDir?: string;
   bgmWavPath?: string;
+  subtitleFilePath?: string;
+  subtitleRelativePath?: string;
+  subtitleContentHash?: string;
+  subtitleSyncedAt?: string;
+  mountedSubtitleInfo?: MountedSubtitleInfo;
+  mergedAudioPath?: string;
+  mergedAudioRelativePath?: string;
   introVoiceover?: BgmTrackAsset | null;
   introBgm?: BgmTrackAsset | null;
   outroBgm?: BgmTrackAsset | null;

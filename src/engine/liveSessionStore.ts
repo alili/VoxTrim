@@ -30,6 +30,7 @@ import {
   DEFAULT_LIVE_EDIT_CONFIG,
   DEFAULT_RETAKE_KEYWORDS,
   expandRetakeSuggestionScope,
+  isLiveEditAssistSupported,
   reanalyzeUtteranceAfterCorrection,
   rescanAllLiveEditSuggestions,
 } from './liveEditAssistant';
@@ -48,13 +49,23 @@ import type { TrackSpeakerMapping } from './audioHardwareProfiles';
 import { LiveTransportHandle, startLiveSessionTransport } from './liveSessionBridge';
 import { buildLiveSessionMarkdown } from './liveMinutesExporter';
 import { computeLiveSpeechAnalytics } from './liveSpeechAnalytics';
-import { analyzeLiveSpeakersByContent, isTauriRuntime } from './tauriBridge';
+import { analyzeLiveSpeakersByContent, inspectAndAlignNativeTracks, isTauriRuntime } from './tauriBridge';
+import { serializeProjectToPodcraftJson } from '../data/emptyProject';
+import {
+  buildCompletePodcastProjectStateFromLiveSession,
+  buildFallbackSpeakerTracksFromLiveSession,
+  buildSrtFromLiveSession,
+  buildTrackInputsFromLiveSession,
+  sanitizeLiveProjectBaseName,
+} from './liveToProjectBuilder';
+import { computeSubtitleContentHash, parseSubtitleDocument } from './subtitleAligner';
+import { recordRecentProject } from './recentProjects';
 
 export function createInitialLiveSnapshot(): LiveSessionSnapshot {
   return {
     sessionId: null,
     phase: 'idle',
-    scenario: 'interview',
+    scenario: 'dialogue',
     title: '',
     prep: null,
     speakers: [],
@@ -68,6 +79,8 @@ export function createInitialLiveSnapshot(): LiveSessionSnapshot {
     sessionJsonPath: null,
     minutesPath: null,
     reportPath: null,
+    projectFilePath: null,
+    srtPath: null,
     asrEngine: null,
     engineNotice: null,
     asrStatus: 'idle',
@@ -88,6 +101,7 @@ export function createInitialLiveSnapshot(): LiveSessionSnapshot {
     targetFields: [],
     currentTopic: '',
     topicFlow: [],
+    chatDynamics: null,
     lastInsightAt: null,
     analyzingUpToUtteranceId: null,
     analyzedUpToUtteranceId: null,
@@ -208,6 +222,18 @@ export function applyLiveEvent(
         ev.utterance.startMs < snap.utterances[snap.utterances.length - 1].startMs
       ) {
         nextUtterances.sort((a, b) => a.startMs - b.startMs || a.endMs - b.endMs);
+      }
+
+      const editAssistEnabled = isLiveEditAssistSupported(snap.scenario);
+      if (!editAssistEnabled) {
+        return {
+          ...snap,
+          speakers: nextSpeakers,
+          partial: null,
+          utterances: nextUtterances,
+          goldenQuotes: snap.goldenQuotes ?? [],
+          editSuggestions: snap.editSuggestions ?? [],
+        };
       }
 
       // 若存在 partial 期间打标的 pendingBind 金句，自动绑定到该刚定稿语句
@@ -364,6 +390,9 @@ export function applyLiveEvent(
       if (ev.status !== 'done') {
         return { ...snap, utterances: updatedUtts };
       }
+      if (!isLiveEditAssistSupported(snap.scenario)) {
+        return { ...snap, utterances: updatedUtts };
+      }
       const uttMap = new Map(updatedUtts.map((u) => [u.id, u]));
       const nextQuotes = (snap.goldenQuotes ?? []).map((gq) => {
         if (!gq.utteranceIds.includes(ev.utteranceId)) return gq;
@@ -500,6 +529,10 @@ export function applyLiveEvent(
         currentTopic:
           typeof ev.currentTopic === 'string' ? ev.currentTopic : snap.currentTopic,
         topicFlow: Array.isArray(ev.topicFlow) ? ev.topicFlow : snap.topicFlow,
+        chatDynamics:
+          ev.chatDynamics && typeof ev.chatDynamics === 'object'
+            ? ev.chatDynamics
+            : snap.chatDynamics ?? null,
         lastInsightAt: ev.generatedAt ?? Date.now(),
         analyzedUpToUtteranceId: ev.basedOnUtteranceId ?? snap.analyzedUpToUtteranceId,
         analyzingUpToUtteranceId: null,
@@ -549,6 +582,8 @@ export function applyLiveEvent(
         trackWavPaths: ev.trackWavPaths ?? snap.trackWavPaths ?? null,
         trackFiles: nextTrackFiles,
         sessionJsonPath: ev.sessionJsonPath || snap.sessionJsonPath,
+        projectFilePath: ev.projectFilePath ?? snap.projectFilePath ?? null,
+        srtPath: ev.srtPath ?? snap.srtPath ?? null,
         elapsedMs: ev.durationMs > 0 ? ev.durationMs : snap.elapsedMs,
         partial: null,
         stoppingMessage: null,
@@ -781,6 +816,8 @@ export function recordRecentLiveSession(snap: LiveSessionSnapshot, reportPath: s
       reportPath: cleanPath,
       wavPath: snap.wavPath,
       minutesPath: snap.minutesPath,
+      projectFilePath: snap.projectFilePath ?? null,
+      srtPath: snap.srtPath ?? null,
       durationMs: snap.elapsedMs,
       utteranceCount: snap.utterances.length,
       speakerCount: snap.speakers.length,
@@ -843,9 +880,12 @@ export function parseAndRestoreLiveSession(
   // Case 1: analysis-report.json ({ version: 1, snapshot: { ... } })
   if (parsed && typeof parsed === 'object' && parsed.snapshot && typeof parsed.snapshot === 'object') {
     const s = parsed.snapshot as Partial<LiveSessionSnapshot>;
+    const restoredScenario = s.scenario ?? base.scenario;
+    const editEnabled = isLiveEditAssistSupported(restoredScenario);
     return {
       ...base,
       ...s,
+      scenario: restoredScenario,
       phase: 'stopped',
       partial: null,
       asrStatus: 'idle',
@@ -863,6 +903,7 @@ export function parseAndRestoreLiveSession(
       outline: Array.isArray(s.outline) ? s.outline : [],
       targetFields: Array.isArray(s.targetFields) ? s.targetFields : [],
       topicFlow: Array.isArray(s.topicFlow) ? s.topicFlow : [],
+      chatDynamics: s.chatDynamics ?? null,
       speakerAnalysisMode: s.speakerAnalysisMode ?? 'hybrid',
       contentDuplicateHints: Array.isArray(s.contentDuplicateHints)
         ? s.contentDuplicateHints
@@ -871,9 +912,16 @@ export function parseAndRestoreLiveSession(
       trackMappings: Array.isArray(s.trackMappings) ? s.trackMappings : undefined,
       trackWavPaths: s.trackWavPaths ?? null,
       trackFiles: Array.isArray(s.trackFiles) ? s.trackFiles : [],
-      editConfig: s.editConfig ?? { ...DEFAULT_LIVE_EDIT_CONFIG },
-      editSuggestions: Array.isArray(s.editSuggestions) ? s.editSuggestions : [],
-      goldenQuotes: Array.isArray(s.goldenQuotes) ? s.goldenQuotes : [],
+      editConfig: editEnabled
+        ? (s.editConfig ?? { ...DEFAULT_LIVE_EDIT_CONFIG })
+        : {
+            enableFillerSuggestions: false,
+            enableRetakeAutoCut: false,
+            retakeKeywords: [],
+            customHabitWords: [],
+          },
+      editSuggestions: editEnabled && Array.isArray(s.editSuggestions) ? s.editSuggestions : [],
+      goldenQuotes: editEnabled && Array.isArray(s.goldenQuotes) ? s.goldenQuotes : [],
     };
   }
 
@@ -924,11 +972,15 @@ export function parseAndRestoreLiveSession(
     ? (latestInsight!.questions as Array<Omit<LiveQuestion, 'status'>>)
     : [];
 
+  const restoredScenario =
+    (parsed.scenario as LiveSessionSnapshot['scenario']) || prep?.scenario || 'dialogue';
+  const editEnabled = isLiveEditAssistSupported(restoredScenario);
+
   return {
     ...base,
     sessionId: typeof parsed.sessionId === 'string' ? parsed.sessionId : `restored_${Date.now()}`,
     phase: 'stopped',
-    scenario: (parsed.scenario as LiveSessionSnapshot['scenario']) || prep?.scenario || 'interview',
+    scenario: restoredScenario,
     title: typeof parsed.title === 'string' ? parsed.title : prep?.title || '已保存的录制',
     prep,
     speakers: Array.isArray(parsed.speakers) ? (parsed.speakers as LiveSpeaker[]) : [],
@@ -953,23 +1005,34 @@ export function parseAndRestoreLiveSession(
     trackMappings: Array.isArray(parsed.trackMappings)
       ? (parsed.trackMappings as LiveSessionSnapshot['trackMappings'])
       : undefined,
-    editConfig: {
-      ...DEFAULT_LIVE_EDIT_CONFIG,
-      enableFillerSuggestions: prep?.enableRealtimeEditSuggestions ?? true,
-      enableRetakeAutoCut: prep?.enableRetakeAutoCut ?? true,
-      retakeKeywords:
-        prep?.retakeKeywords && prep.retakeKeywords.length > 0
-          ? prep.retakeKeywords
-          : [...DEFAULT_RETAKE_KEYWORDS],
-    },
-    editSuggestions: Array.isArray(parsed.editSuggestions)
-      ? (parsed.editSuggestions as LiveEditSuggestion[])
-      : [],
-    goldenQuotes: Array.isArray(parsed.goldenQuotes)
-      ? (parsed.goldenQuotes as LiveGoldenQuote[])
-      : [],
+    editConfig: editEnabled
+      ? {
+          ...DEFAULT_LIVE_EDIT_CONFIG,
+          enableFillerSuggestions: prep?.enableRealtimeEditSuggestions ?? true,
+          enableRetakeAutoCut: prep?.enableRetakeAutoCut ?? true,
+          retakeKeywords:
+            prep?.retakeKeywords && prep.retakeKeywords.length > 0
+              ? prep.retakeKeywords
+              : [...DEFAULT_RETAKE_KEYWORDS],
+        }
+      : {
+          enableFillerSuggestions: false,
+          enableRetakeAutoCut: false,
+          retakeKeywords: [],
+          customHabitWords: [],
+        },
+    editSuggestions:
+      editEnabled && Array.isArray(parsed.editSuggestions)
+        ? (parsed.editSuggestions as LiveEditSuggestion[])
+        : [],
+    goldenQuotes:
+      editEnabled && Array.isArray(parsed.goldenQuotes)
+        ? (parsed.goldenQuotes as LiveGoldenQuote[])
+        : [],
     sessionJsonPath: sourcePath || null,
     reportPath: sourcePath || null,
+    projectFilePath: typeof parsed.projectFilePath === 'string' ? parsed.projectFilePath : null,
+    srtPath: typeof parsed.srtPath === 'string' ? parsed.srtPath : null,
     elapsedMs: typeof parsed.durationMs === 'number' ? parsed.durationMs : 0,
     utterances: Array.isArray(parsed.utterances) ? (parsed.utterances as LiveUtterance[]) : [],
     profile:
@@ -1001,30 +1064,147 @@ export function parseAndRestoreLiveSession(
 
 export async function saveLiveReportAndMinutes(
   snap: LiveSessionSnapshot = snapshot
-): Promise<{ minutesPath: string | null; reportPath: string | null }> {
+): Promise<{
+  minutesPath: string | null;
+  reportPath: string | null;
+  projectFilePath: string | null;
+  srtPath: string | null;
+}> {
   if (!isTauriRuntime() || !snap.outputDir) {
-    return { minutesPath: snap.minutesPath, reportPath: snap.reportPath ?? null };
+    return {
+      minutesPath: snap.minutesPath,
+      reportPath: snap.reportPath ?? null,
+      projectFilePath: snap.projectFilePath ?? null,
+      srtPath: snap.srtPath ?? null,
+    };
   }
+
+  const targetSessionId = snap.sessionId;
   const sep = snap.outputDir.includes('\\') ? '\\' : '/';
   const baseDir = snap.outputDir.replace(/[\\/]+$/, '');
   const minutesPath = `${baseDir}${sep}纪要.md`;
   const reportPath = `${baseDir}${sep}analysis-report.json`;
 
-  const md = buildLiveSessionMarkdown(snap);
-  const reportDoc = buildLiveAnalysisReportDoc({ ...snap, minutesPath, reportPath });
+  let projectFilePath: string | null = snap.projectFilePath ?? null;
+  let srtPath: string | null = snap.srtPath ?? null;
+
+  const hasAudio = Boolean(
+    snap.wavPath ||
+      (snap.trackFiles && snap.trackFiles.length > 0) ||
+      (snap.trackWavPaths && Object.keys(snap.trackWavPaths).length > 0)
+  );
+  const shouldSavePodcastArtifacts = isLiveEditAssistSupported(snap.scenario) && hasAudio;
+
+  let srtContent = '';
+  let srtHash = '';
+  let srtCueCount = 0;
+
+  if (shouldSavePodcastArtifacts) {
+    const safeBase = sanitizeLiveProjectBaseName(snap.title || snap.prep?.title);
+    srtPath = `${baseDir}${sep}${safeBase}.srt`;
+    projectFilePath = `${baseDir}${sep}${safeBase}.podcraft`;
+
+    srtContent = buildSrtFromLiveSession(snap);
+    srtHash = computeSubtitleContentHash(srtContent);
+    srtCueCount = srtContent.trim()
+      ? parseSubtitleDocument(srtContent, `${safeBase}.srt`).cues.length
+      : 0;
+
+    try {
+      await invoke<string>('save_project_file', {
+        filePath: srtPath,
+        contentJson: srtContent,
+      });
+    } catch (err) {
+      console.warn('保存实时录制 SRT 字幕失败:', err);
+    }
+
+    try {
+      const fallbackTracks = buildFallbackSpeakerTracksFromLiveSession(
+        { ...snap, projectFilePath, srtPath },
+        true
+      );
+      const initialProject = buildCompletePodcastProjectStateFromLiveSession({
+        snap: { ...snap, projectFilePath, srtPath },
+        inspectedTracks: fallbackTracks,
+        projectFilePath,
+        srtFilePath: srtPath,
+        srtContentHash: srtHash,
+        srtCueCount,
+      });
+      await invoke<string>('save_project_file', {
+        filePath: projectFilePath,
+        contentJson: serializeProjectToPodcraftJson(initialProject, projectFilePath),
+      });
+      recordRecentProject(
+        projectFilePath,
+        initialProject.projectTitle,
+        initialProject.tracks.length
+      );
+    } catch (err) {
+      console.warn('保存实时录制 .podcraft 工程失败:', err);
+    }
+  }
+
+  const enrichedSnap: LiveSessionSnapshot = {
+    ...snap,
+    minutesPath,
+    reportPath,
+    projectFilePath,
+    srtPath,
+  };
+  const md = buildLiveSessionMarkdown(enrichedSnap);
+  const reportDoc = buildLiveAnalysisReportDoc(enrichedSnap);
   const reportJson = JSON.stringify(reportDoc);
 
   await invoke<string>('save_project_file', { filePath: minutesPath, contentJson: md });
   await invoke<string>('save_project_file', { filePath: reportPath, contentJson: reportJson });
 
-  const nextSnap: LiveSessionSnapshot = {
-    ...snapshot,
-    minutesPath,
-    reportPath,
-  };
-  emitSnap(nextSnap);
-  recordRecentLiveSession(nextSnap, reportPath);
-  return { minutesPath, reportPath };
+  if (snapshot.sessionId === targetSessionId) {
+    const nextSnap: LiveSessionSnapshot = {
+      ...snapshot,
+      minutesPath,
+      reportPath,
+      projectFilePath,
+      srtPath,
+    };
+    emitSnap(nextSnap);
+    recordRecentLiveSession(nextSnap, reportPath);
+  } else {
+    recordRecentLiveSession(enrichedSnap, reportPath);
+  }
+
+  if (shouldSavePodcastArtifacts && projectFilePath && srtPath) {
+    const inputs = buildTrackInputsFromLiveSession(enrichedSnap);
+    if (inputs.length > 0) {
+      try {
+        const alignedTracks = await inspectAndAlignNativeTracks('same_room_sync', inputs);
+        if (alignedTracks && alignedTracks.length > 0) {
+          const upgradedProject = buildCompletePodcastProjectStateFromLiveSession({
+            snap: enrichedSnap,
+            inspectedTracks: alignedTracks,
+            projectFilePath,
+            srtFilePath: srtPath,
+            srtContentHash: srtHash,
+            srtCueCount,
+          });
+          await invoke<string>('save_project_file', {
+            filePath: projectFilePath,
+            contentJson: serializeProjectToPodcraftJson(upgradedProject, projectFilePath),
+          });
+          recordRecentProject(
+            projectFilePath,
+            upgradedProject.projectTitle,
+            upgradedProject.tracks.length
+          );
+        }
+      } catch (err) {
+        console.warn('升级录制工程波形峰值失败（已保留基础工程文件）:', err);
+      }
+    }
+  }
+
+  return { minutesPath, reportPath, projectFilePath, srtPath };
 }
 
 export async function openLiveSessionFromPath(filePath: string): Promise<LiveSessionSnapshot> {
@@ -1129,18 +1309,28 @@ export async function startLiveSession(opts: {
   const useNativeMultitrack = isTauriRuntime() && isMultitrack;
   const audioFormat: LiveAudioFormat = opts.prep.audioFormat ?? 'm4a';
 
-  const customHabitWords = opts.projectState.glossary
-    .filter((g) => g.type === 'habit' && g.word.trim())
-    .map((g) => g.word.trim());
-  const editConfig: LiveEditConfig = {
-    enableFillerSuggestions: opts.prep.enableRealtimeEditSuggestions ?? true,
-    enableRetakeAutoCut: opts.prep.enableRetakeAutoCut ?? true,
-    retakeKeywords:
-      opts.prep.retakeKeywords && opts.prep.retakeKeywords.length > 0
-        ? opts.prep.retakeKeywords
-        : [...DEFAULT_RETAKE_KEYWORDS],
-    customHabitWords,
-  };
+  const editAssistEnabled = isLiveEditAssistSupported(opts.prep.scenario);
+  const customHabitWords = editAssistEnabled
+    ? opts.projectState.glossary
+        .filter((g) => g.type === 'habit' && g.word.trim())
+        .map((g) => g.word.trim())
+    : [];
+  const editConfig: LiveEditConfig = editAssistEnabled
+    ? {
+        enableFillerSuggestions: opts.prep.enableRealtimeEditSuggestions ?? true,
+        enableRetakeAutoCut: opts.prep.enableRetakeAutoCut ?? true,
+        retakeKeywords:
+          opts.prep.retakeKeywords && opts.prep.retakeKeywords.length > 0
+            ? opts.prep.retakeKeywords
+            : [...DEFAULT_RETAKE_KEYWORDS],
+        customHabitWords,
+      }
+    : {
+        enableFillerSuggestions: false,
+        enableRetakeAutoCut: false,
+        retakeKeywords: [],
+        customHabitWords: [],
+      };
 
   emitSnap({
     ...createInitialLiveSnapshot(),
@@ -1190,6 +1380,16 @@ export async function startLiveSession(opts: {
       counterpartBackground: opts.prep.counterpartBackground,
       hasHost: opts.prep.hasHost,
       captureAudience: opts.prep.captureAudience,
+      chatParticipantMode: opts.prep.chatParticipantMode,
+      presetSpeakerNames: opts.prep.presetSpeakerNames,
+      speechAssistMode: opts.prep.speechAssistMode,
+      speechSourceFileName: opts.prep.speechSourceFileName,
+      speechSlides: opts.prep.speechSlides?.map((sl) => ({
+        pageNumber: sl.pageNumber,
+        title: sl.title,
+        bullets: sl.bullets,
+        speakerNotes: sl.speakerNotes,
+      })),
       outline: opts.prep.outline,
       targetFields: opts.prep.targetFields ?? [],
     },
@@ -2127,6 +2327,38 @@ export function addAndAssignLiveSpeaker(
   return speaker;
 }
 
+export function batchAddAndAssignLiveSpeaker(
+  utteranceIds: string[],
+  name: string,
+  role: LiveSpeakerRole = 'counterpart',
+  applyToLabel = true
+): LiveSpeaker {
+  const cleanName = name.trim() || `发言人 ${snapshot.speakers.length + 1}`;
+  const speaker: LiveSpeaker = {
+    id: `spk_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+    name: cleanName,
+    role,
+  };
+  const idSet = new Set(utteranceIds);
+  emitSnap({
+    ...snapshot,
+    speakers: [...snapshot.speakers, speaker],
+    utterances: snapshot.utterances.map((u) =>
+      idSet.has(u.id) ? { ...u, speakerId: speaker.id, speakerSource: 'manual' } : u
+    ),
+  });
+  activeTransport?.send([
+    { type: 'add_speaker', speaker },
+    ...utteranceIds.map((utteranceId) => ({
+      type: 'assign_speaker',
+      utteranceId,
+      speakerId: speaker.id,
+      applyToLabel,
+    })),
+  ]);
+  return speaker;
+}
+
 function findRecentUtteranceForPartial(startMs?: number): LiveUtterance | undefined {
   if (typeof startMs !== 'number' || snapshot.utterances.length === 0) return undefined;
   for (let i = snapshot.utterances.length - 1; i >= 0; i -= 1) {
@@ -2386,6 +2618,7 @@ export async function resetLiveSession(): Promise<void> {
 }
 
 function syncEditStateToSidecar(): void {
+  if (!isLiveEditAssistSupported(snapshot.scenario)) return;
   activeTransport?.send([
     {
       type: 'sync_edit_state',
@@ -2407,6 +2640,7 @@ export function setLiveEditSuggestionStatus(
   suggestionId: string,
   status: LiveEditSuggestionStatus
 ): void {
+  if (!isLiveEditAssistSupported(snapshot.scenario)) return;
   const nextSuggestions = (snapshot.editSuggestions ?? []).map((s) =>
     s.id === suggestionId ? { ...s, status } : s
   );
@@ -2417,6 +2651,7 @@ export function batchSetLiveFillerSuggestionsStatus(
   status: LiveEditSuggestionStatus,
   wordFilter?: string
 ): void {
+  if (!isLiveEditAssistSupported(snapshot.scenario)) return;
   const cleanWord = wordFilter?.trim();
   const nextSuggestions = (snapshot.editSuggestions ?? []).map((s) => {
     if (s.kind !== 'filler' && s.kind !== 'stutter') return s;
@@ -2427,11 +2662,13 @@ export function batchSetLiveFillerSuggestionsStatus(
 }
 
 export function adjustLiveRetakeScope(suggestionId: string, delta: 1 | -1): void {
+  if (!isLiveEditAssistSupported(snapshot.scenario)) return;
   const nextSuggestions = expandRetakeSuggestionScope(snapshot, suggestionId, delta);
   persistEditStateChange({ ...snapshot, editSuggestions: nextSuggestions });
 }
 
 export function addManualCutSuggestion(utteranceId: string): LiveEditSuggestion | null {
+  if (!isLiveEditAssistSupported(snapshot.scenario)) return null;
   const utt = snapshot.utterances.find((u) => u.id === utteranceId);
   if (!utt) return null;
   const spkName = snapshot.speakers.find((s) => s.id === utt.speakerId)?.name ?? '发言人';
@@ -2471,6 +2708,7 @@ export function addManualCutSuggestion(utteranceId: string): LiveEditSuggestion 
 }
 
 export function updateLiveEditConfig(patch: Partial<LiveEditConfig>): void {
+  if (!isLiveEditAssistSupported(snapshot.scenario)) return;
   const current = snapshot.editConfig ?? { ...DEFAULT_LIVE_EDIT_CONFIG };
   const nextConfig: LiveEditConfig = {
     ...current,
@@ -2485,6 +2723,7 @@ export function updateLiveEditConfig(patch: Partial<LiveEditConfig>): void {
 }
 
 export function rescanLiveEditSuggestions(): void {
+  if (!isLiveEditAssistSupported(snapshot.scenario)) return;
   const nextSuggestions = rescanAllLiveEditSuggestions(snapshot);
   persistEditStateChange({ ...snapshot, editSuggestions: nextSuggestions });
 }
@@ -2493,7 +2732,10 @@ export function markLiveGoldenQuote(opts?: {
   utteranceId?: string;
   note?: string;
   tag?: LiveGoldenQuote['tag'];
-}): { action: 'added' | 'removed' | 'pending'; quote?: LiveGoldenQuote } {
+}): { action: 'added' | 'removed' | 'pending' | 'ignored'; quote?: LiveGoldenQuote } {
+  if (!isLiveEditAssistSupported(snapshot.scenario)) {
+    return { action: 'ignored' };
+  }
   const quotes = snapshot.goldenQuotes ?? [];
   const targetUtt = opts?.utteranceId
     ? snapshot.utterances.find((u) => u.id === opts.utteranceId)
@@ -2627,6 +2869,7 @@ export function updateLiveGoldenQuote(
   quoteId: string,
   patch: Partial<Pick<LiveGoldenQuote, 'note' | 'tag' | 'text'>>
 ): void {
+  if (!isLiveEditAssistSupported(snapshot.scenario)) return;
   const nextQuotes = (snapshot.goldenQuotes ?? []).map((q) =>
     q.id === quoteId ? { ...q, ...patch } : q
   );
@@ -2637,6 +2880,7 @@ export function expandLiveGoldenQuote(
   quoteId: string,
   direction: 'prev' | 'next'
 ): boolean {
+  if (!isLiveEditAssistSupported(snapshot.scenario)) return false;
   const quotes = snapshot.goldenQuotes ?? [];
   const target = quotes.find((q) => q.id === quoteId);
   if (!target || target.utteranceIds.length === 0) return false;
@@ -2680,6 +2924,7 @@ export function expandLiveGoldenQuote(
 }
 
 export function removeLiveGoldenQuote(quoteId: string): void {
+  if (!isLiveEditAssistSupported(snapshot.scenario)) return;
   const nextQuotes = (snapshot.goldenQuotes ?? []).filter((q) => q.id !== quoteId);
   persistEditStateChange({ ...snapshot, goldenQuotes: nextQuotes });
 }

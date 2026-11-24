@@ -38,6 +38,7 @@ const SHORTCUT_GROUPS: ShortcutGroup[] = [
     title: '波形框选与剪辑',
     items: [
       { keys: ['N'], desc: '切换 吸附模式（吸附文字间隙）↔ 自由模式（严格按选区删除）' },
+      { keys: ['R'], desc: '开启 / 关闭剪辑自动回听（剪辑后自动倒退回听接缝）' },
       { keys: ['Delete', 'Backspace'], desc: '静音当前悬停轨框选区间，或删除选中文字（删后自动从 3s 前播放）' },
       { keys: ['⌘ ⇧ Delete'], desc: '全轨切除框选区间并后续吸附（删后自动从 3s 前播放）' },
       { keys: ['B'], desc: '将当前波形选区或选中文字替换为「哔——」消音（字幕同步打码）' },

@@ -1958,3 +1958,658 @@ export function computeLiveSpeechAnalytics(
     logicMap,
   };
 }
+
+// ---------------- 播客模式：当前发言人连续/累计计时与大纲完成度 ----------------
+
+export interface SpeakerTimingEntry {
+  speakerId: string;
+  speakerName: string;
+  role: LiveSpeaker['role'];
+  cumulativeMs: number;
+  sharePct: number;
+  utteranceCount: number;
+}
+
+export interface CurrentSpeakerTimingResult {
+  currentSpeakerId: string | null;
+  currentSpeakerName: string;
+  currentSpeakerRole: LiveSpeaker['role'] | null;
+  continuousMs: number;
+  cumulativeMs: number;
+  isLongTurn: boolean;
+  totalActiveMs: number;
+  speakers: SpeakerTimingEntry[];
+}
+
+export interface OutlineProgressSummary {
+  total: number;
+  coveredCount: number;
+  partialCount: number;
+  notStartedCount: number;
+  completionPct: number;
+}
+
+export function computeOutlineProgress(outline: LiveOutlineItem[]): OutlineProgressSummary {
+  const total = outline.length;
+  if (total === 0) {
+    return { total: 0, coveredCount: 0, partialCount: 0, notStartedCount: 0, completionPct: 0 };
+  }
+  let coveredCount = 0;
+  let partialCount = 0;
+  let notStartedCount = 0;
+  for (const item of outline) {
+    if (item.status === 'covered') coveredCount += 1;
+    else if (item.status === 'partial') partialCount += 1;
+    else notStartedCount += 1;
+  }
+  const completionPct = Math.round(((coveredCount + partialCount * 0.5) / total) * 100);
+  return { total, coveredCount, partialCount, notStartedCount, completionPct };
+}
+
+export function computeCurrentSpeakerTiming(
+  snap: LiveSessionSnapshot,
+  options?: {
+    dominantChannel?: number | null;
+    nowElapsedMs?: number;
+  }
+): CurrentSpeakerTimingResult {
+  const utterances = snap.utterances ?? [];
+  const speakerById = new Map(snap.speakers.map((s) => [s.id, s]));
+  const statsById = new Map<string, { ms: number; count: number }>();
+
+  for (const sp of snap.speakers) {
+    statsById.set(sp.id, { ms: 0, count: 0 });
+  }
+
+  for (const utt of utterances) {
+    const dur = Math.max(400, (utt.endMs || 0) - (utt.startMs || 0));
+    const prev = statsById.get(utt.speakerId) ?? { ms: 0, count: 0 };
+    prev.ms += dur;
+    prev.count += 1;
+    statsById.set(utt.speakerId, prev);
+  }
+
+  // 解析当前发言人：优先硬件主导通道映射 -> partial -> 末句发言人
+  let currentSpeakerId: string | null = null;
+  if (typeof options?.dominantChannel === 'number' && snap.trackMappings) {
+    const mapped = snap.trackMappings.find(
+      (tm) => tm.enabled && tm.channelIndex === options.dominantChannel
+    );
+    if (mapped?.speakerId) {
+      currentSpeakerId = mapped.speakerId;
+    }
+  }
+  if (!currentSpeakerId && snap.partial?.speakerId) {
+    currentSpeakerId = snap.partial.speakerId;
+  }
+  if (!currentSpeakerId && utterances.length > 0) {
+    currentSpeakerId = utterances[utterances.length - 1].speakerId;
+  }
+  if (!currentSpeakerId && snap.speakers.length > 0) {
+    currentSpeakerId = snap.speakers[0].id;
+  }
+
+  // 计算连续发言时间（向前合并同发言人且间隔 <= 4000ms 的片段）
+  let continuousMs = 0;
+  const liveNowMs = Math.max(snap.elapsedMs || 0, options?.nowElapsedMs ?? 0);
+  if (currentSpeakerId) {
+    const lastUtt = utterances[utterances.length - 1];
+    if (lastUtt && lastUtt.speakerId === currentSpeakerId) {
+      let blockStart = lastUtt.startMs;
+      let blockEnd = lastUtt.endMs;
+      for (let i = utterances.length - 2; i >= 0; i -= 1) {
+        const cur = utterances[i];
+        if (cur.speakerId !== currentSpeakerId) break;
+        const gap = blockStart - cur.endMs;
+        if (gap > 4000) break;
+        blockStart = Math.min(blockStart, cur.startMs);
+      }
+      const ongoingExtra =
+        snap.phase === 'recording' && liveNowMs > blockEnd && liveNowMs - blockEnd <= 6000
+          ? liveNowMs - blockEnd
+          : 0;
+      continuousMs = Math.max(0, blockEnd - blockStart + ongoingExtra);
+    } else if (snap.partial && snap.partial.speakerId === currentSpeakerId) {
+      const pStart = snap.partial.startMs || liveNowMs;
+      const pEnd = Math.max(snap.partial.endMs || pStart, liveNowMs);
+      continuousMs = Math.max(0, pEnd - pStart);
+    }
+  }
+
+  let totalActiveMs = 0;
+  for (const val of statsById.values()) {
+    totalActiveMs += val.ms;
+  }
+
+  const speakers: SpeakerTimingEntry[] = Array.from(statsById.entries())
+    .map(([id, st]) => {
+      const sp = speakerById.get(id);
+      return {
+        speakerId: id,
+        speakerName: sp?.name || id,
+        role: sp?.role ?? 'counterpart',
+        cumulativeMs: st.ms,
+        sharePct: totalActiveMs > 0 ? Math.round((st.ms / totalActiveMs) * 100) : 0,
+        utteranceCount: st.count,
+      };
+    })
+    .sort((a, b) => b.cumulativeMs - a.cumulativeMs);
+
+  const curSp = currentSpeakerId ? speakerById.get(currentSpeakerId) : undefined;
+  const curStats = currentSpeakerId ? statsById.get(currentSpeakerId) : undefined;
+  const cumulativeMs = curStats?.ms ?? 0;
+
+  return {
+    currentSpeakerId,
+    currentSpeakerName: curSp?.name || (currentSpeakerId ?? '待识别'),
+    currentSpeakerRole: curSp?.role ?? null,
+    continuousMs,
+    cumulativeMs,
+    isLongTurn: continuousMs >= 180_000,
+    totalActiveMs,
+    speakers,
+  };
+}
+
+// ---------------- 演讲模式：演讲习惯总结与教练建议 ----------------
+
+export interface SpeechCoachAdviceItem {
+  id: string;
+  area: string;
+  priority: 'high' | 'medium' | 'low';
+  observation: string;
+  action: string;
+  drill: string;
+}
+
+export interface SpeechCoachReport {
+  summary: string;
+  strengths: string[];
+  coachingAdvice: SpeechCoachAdviceItem[];
+}
+
+export function computeSpeechCoachReport(
+  analytics: LiveSpeechAnalyticsResult,
+  snap: LiveSessionSnapshot
+): SpeechCoachReport {
+  if (analytics.utteranceCount === 0) {
+    return {
+      summary: '开始演讲后，将实时总结您的语速节奏、口语词习惯与结构表达，并生成针对性教练建议。',
+      strengths: [],
+      coachingAdvice: [],
+    };
+  }
+
+  const strengths: string[] = [];
+  const advice: SpeechCoachAdviceItem[] = [];
+
+  // 1. 语速与停顿节奏
+  const { overallCpm, paceStatus, paceStdCpm } = analytics.pace;
+  if (paceStatus === 'moderate' && paceStdCpm <= 45) {
+    strengths.push(`语速稳健（${overallCpm} 字/分），节奏张弛有度`);
+  } else if (paceStatus === 'fast') {
+    advice.push({
+      id: 'pace_fast',
+      area: '语速控制',
+      priority: overallCpm >= 330 ? 'high' : 'medium',
+      observation: `当前平均语速 ${overallCpm} 字/分，偏快容易让听众来不及消化重点。`,
+      action: '在核心结论与转折词前刻意停顿 0.8~1 秒，给听众留出吸收窗口。',
+      drill: '每讲完一个完整论点后默数“1-2”，再开启下一句。',
+    });
+  } else if (paceStatus === 'slow') {
+    advice.push({
+      id: 'pace_slow',
+      area: '节奏紧凑度',
+      priority: 'low',
+      observation: `当前语速约 ${overallCpm} 字/分，整体偏舒缓。`,
+      action: '在背景铺垫与过渡段可适当加快推进，将慢速留给最核心的金句结论。',
+      drill: '用“结论先行 + 1-2 个案例”替代长时间平铺直叙。',
+    });
+  }
+  if (paceStdCpm > 55 && analytics.pace.trendPoints.length >= 4) {
+    advice.push({
+      id: 'pace_variance',
+      area: '语速稳定性',
+      priority: 'medium',
+      observation: `语速波动标准差达 ${paceStdCpm} 字/分，部分段落忽快忽慢。`,
+      action: '遇到复杂概念时先给出一句短定义，再展开解释，避免临时组织语言导致加速或卡顿。',
+      drill: '用“核心是……具体分两点……”作为稳速锚点。',
+    });
+  }
+
+  // 2. 口语冗余词
+  const { perMin, topWords, charRatioPct } = analytics.fillers;
+  if (perMin < 2 && analytics.activeMs >= 20_000) {
+    strengths.push(`表达干净利落（口语词仅 ${perMin} 次/分）`);
+  } else if (perMin >= 3.5 || charRatioPct >= 6) {
+    const topHint = topWords.length > 0 ? `「${topWords[0].word}」(${topWords[0].count}次)` : '口语连接词';
+    advice.push({
+      id: 'filler_control',
+      area: '口语词控制',
+      priority: perMin >= 6 ? 'high' : 'medium',
+      observation: `口语冗余词频率约 ${perMin} 次/分，最高频为 ${topHint}。`,
+      action: '当需要思考下一句时，用闭嘴静默 0.5 秒替代“就是/然后/那个”填充空白。',
+      drill: '接下来 2 分钟内，有意识地把每次“然后”替换为短停顿。',
+    });
+  }
+
+  // 3. 逻辑衔接与结构
+  const { totalConnectors } = analytics.logicMap;
+  if (totalConnectors >= 3) {
+    strengths.push(`逻辑脉络清晰（使用 ${totalConnectors} 处因果/转折/递进连接）`);
+  } else if (analytics.utteranceCount >= 4) {
+    advice.push({
+      id: 'logic_structure',
+      area: '逻辑骨架',
+      priority: 'medium',
+      observation: '显性逻辑连接词较少，思维导图分支间可能显得偏平铺。',
+      action: '多使用“核心原因在于… / 但现实是… / 因此下一步…”串联论点。',
+      drill: '每阐述一个观点，明确补一句“这背后的原因是…”或“举个具体例子…”。',
+    });
+  }
+
+  // 4. 信息密度与单句精炼度
+  if (analytics.density.score >= 70) {
+    strengths.push(`信息密度高（${analytics.density.score}/100，观点与数据扎实）`);
+  } else if (analytics.utteranceCount >= 4 && analytics.density.score < 50) {
+    advice.push({
+      id: 'info_density',
+      area: '信息密度',
+      priority: 'medium',
+      observation: `当前信息密度 ${analytics.density.score}/100，抽象表述较多、事实支点偏少。`,
+      action: '为每个主要观点补充 1 个具体数字、对比结果或真实案例细节。',
+      drill: '采用“观点一句话 + 一个真实数据/场景”的黄金二元组。',
+    });
+  }
+
+  if (analytics.habits.avgUtteranceChars >= 55) {
+    advice.push({
+      id: 'sentence_length',
+      area: '单句精炼度',
+      priority: 'low',
+      observation: `平均单句 ${analytics.habits.avgUtteranceChars} 字，长句偏多易增加听众理解负担。`,
+      action: '将超过 40 字的长句拆分为“先抛结论 + 再补条件”的短句群。',
+      drill: '每句话尽量不超过 20~25 字就自然落音收尾。',
+    });
+  }
+
+  if (strengths.length === 0) {
+    strengths.push(`已连续输出 ${analytics.utteranceCount} 段内容，表达主线逐步成形`);
+  }
+
+  const paceSummary =
+    paceStatus === 'moderate'
+      ? `整体语速适中（${overallCpm} 字/分）`
+      : paceStatus === 'fast'
+        ? `整体语速偏快（${overallCpm} 字/分）`
+        : paceStatus === 'slow'
+          ? `整体语速偏缓（${overallCpm} 字/分）`
+          : '语速采集刚刚开始';
+  const fillerSummary =
+    perMin >= 4
+      ? `，口语词偏多（${perMin} 次/分，需注意停顿替代）`
+      : `，口语词控制良好（${perMin} 次/分）`;
+  const logicSummary =
+    totalConnectors >= 3 || (snap.profile?.viewpoints?.length ?? 0) >= 2
+      ? '，核心论点与逻辑连接较清晰。'
+      : '，建议增加因果/递进提示词强化听众记忆。';
+
+  const summary = `本次演讲呈现「${analytics.habits.dominantPattern}」风格：${paceSummary}${fillerSummary}${logicSummary}`;
+
+  return {
+    summary,
+    strengths: strengths.slice(0, 3),
+    coachingAdvice: advice.slice(0, 4),
+  };
+}
+
+// ---------------- 聊天模式：信任度 / 相关度 / 主导权 / 压力值 动态分析 ----------------
+
+export interface ChatDimensionMetric {
+  score: number; // 0..100
+  level: 'low' | 'medium' | 'high';
+  label: string;
+  reason: string;
+}
+
+export interface ChatDominanceMetric extends ChatDimensionMetric {
+  dominantSpeakerId: string | null;
+  dominantSpeakerName: string;
+  dominantSharePct: number;
+  balanceLabel: string;
+}
+
+export interface ChatDynamicsTimelinePoint {
+  timeMs: number;
+  trust: number;
+  relevance: number;
+  dominance: number;
+  stress: number;
+}
+
+export interface ChatDynamicsResult {
+  trust: ChatDimensionMetric;
+  relevance: ChatDimensionMetric;
+  dominance: ChatDominanceMetric;
+  stress: ChatDimensionMetric;
+  timeline: ChatDynamicsTimelinePoint[];
+  summary: string;
+  source: 'heuristic' | 'ai_blended';
+}
+
+const TRUST_POSITIVE_WORDS = [
+  '认同', '同意', '理解', '支持', '坦白说', '老实说', '说实话', '确实', '有道理',
+  '感谢', '信任', '放心', '愿意', '分享', '其实我', '不瞒你说', '挺好的', '一起', '共赢',
+];
+const TRUST_NEGATIVE_WORDS = [
+  '怀疑', '不信', '敷衍', '回避', '别问', '不方便', '算了', '不可能', '没意思', '防备', '扯淡',
+];
+const STRESS_WORDS = [
+  '压力', '焦虑', '来不及', '完蛋', '担心', '必须', '赶紧', '马上', '糟糕', '风险',
+  '冲突', '责怪', '质疑', '为什么不', '怎么搞的', '不行', '卡住', '死线', 'ddl', '崩溃',
+];
+
+function extractTopicKeywords(snap: LiveSessionSnapshot): string[] {
+  const raw = [
+    snap.prep?.topic || '',
+    snap.prep?.goals || '',
+    snap.prep?.counterpartBackground || '',
+    snap.currentTopic || '',
+    ...(snap.outline ?? []).map((o) => o.text),
+    ...(snap.targetFields ?? []).map((t) => t.label),
+  ]
+    .join(' ')
+    .trim();
+  if (!raw) return [];
+  const tokens = raw
+    .split(/[\s,，。；;、：:！？!?/()（）【】[\]「」]+/)
+    .map((t) => t.trim())
+    .filter((t) => t.length >= 2);
+  return Array.from(new Set(tokens)).slice(0, 30);
+}
+
+function countOccurrences(text: string, words: string[]): number {
+  let count = 0;
+  const lower = text.toLowerCase();
+  for (const w of words) {
+    if (!w) continue;
+    const wl = w.toLowerCase();
+    let idx = 0;
+    while ((idx = lower.indexOf(wl, idx)) !== -1) {
+      count += 1;
+      idx += wl.length;
+    }
+  }
+  return count;
+}
+
+const FILLER_WORDS = FILLER_PATTERNS.map((f) => f.word);
+
+function computeWindowChatScores(
+  utterances: LiveUtterance[],
+  snap: LiveSessionSnapshot,
+  keywords: string[]
+): {
+  trust: number;
+  relevance: number;
+  dominance: number;
+  stress: number;
+  dominantSpeakerId: string | null;
+  dominantSharePct: number;
+} {
+  if (utterances.length === 0) {
+    return {
+      trust: 50,
+      relevance: 50,
+      dominance: 50,
+      stress: 20,
+      dominantSpeakerId: null,
+      dominantSharePct: 0,
+    };
+  }
+
+  let trustPos = 0;
+  let trustNeg = 0;
+  let stressHits = 0;
+  let fillerHits = 0;
+  let fastShortInterrupts = 0;
+  let keywordMatchedUtts = 0;
+  let totalChars = 0;
+  let totalDurMs = 0;
+  let turnSwitches = 0;
+  const charsBySpeaker = new Map<string, number>();
+
+  for (let i = 0; i < utterances.length; i += 1) {
+    const u = utterances[i];
+    const txt = (u.text || '').trim();
+    const cLen = txt.replace(/\s+/g, '').length;
+    totalChars += cLen;
+    totalDurMs += Math.max(400, (u.endMs || 0) - (u.startMs || 0));
+    charsBySpeaker.set(u.speakerId, (charsBySpeaker.get(u.speakerId) ?? 0) + Math.max(1, cLen));
+
+    trustPos += countOccurrences(txt, TRUST_POSITIVE_WORDS);
+    trustNeg += countOccurrences(txt, TRUST_NEGATIVE_WORDS);
+    stressHits += countOccurrences(txt, STRESS_WORDS);
+    fillerHits += countOccurrences(txt, FILLER_WORDS);
+
+    if (keywords.length > 0 && keywords.some((kw) => txt.toLowerCase().includes(kw.toLowerCase()))) {
+      keywordMatchedUtts += 1;
+    }
+
+    if (i > 0) {
+      const prev = utterances[i - 1];
+      if (prev.speakerId !== u.speakerId) {
+        turnSwitches += 1;
+        const gapMs = (u.startMs || 0) - (prev.endMs || 0);
+        if (gapMs <= 600 && cLen <= 14) {
+          fastShortInterrupts += 1;
+        }
+      }
+    }
+  }
+
+  // 1. 信任度
+  const switchRatio = utterances.length > 1 ? turnSwitches / (utterances.length - 1) : 0.4;
+  const storiesBonus = Math.min(14, (snap.profile?.stories?.length ?? 0) * 5);
+  const trustScore = clampScore(
+    52 +
+      Math.min(26, trustPos * 6) +
+      Math.round(switchRatio * 14) +
+      storiesBonus -
+      trustNeg * 12
+  );
+
+  // 2. 相关度
+  const flow = snap.topicFlow ?? [];
+  let relevanceScore = 65;
+  if (flow.length > 0) {
+    const flowAvg =
+      flow.reduce((acc, f) => {
+        if (f.relevance === 'high') return acc + 90;
+        if (f.relevance === 'medium') return acc + 65;
+        return acc + 28;
+      }, 0) / flow.length;
+    const kwRatio = keywords.length > 0 ? keywordMatchedUtts / utterances.length : 0.5;
+    relevanceScore = clampScore(flowAvg * 0.72 + (45 + kwRatio * 55) * 0.28);
+  } else if (keywords.length > 0) {
+    const kwRatio = keywordMatchedUtts / utterances.length;
+    relevanceScore = clampScore(42 + kwRatio * 58);
+  }
+
+  // 3. 主导权（单人占比越高，主导权越集中）
+  const speakerEntries = Array.from(charsBySpeaker.entries()).sort((a, b) => b[1] - a[1]);
+  const totalSpkChars = speakerEntries.reduce((s, e) => s + e[1], 0);
+  const dominantSpeakerId = speakerEntries[0]?.[0] ?? null;
+  const dominantSharePct =
+    totalSpkChars > 0 && speakerEntries[0]
+      ? Math.round((speakerEntries[0][1] / totalSpkChars) * 100)
+      : 50;
+  const dominanceScore =
+    speakerEntries.length <= 1 ? 85 : clampScore(dominantSharePct);
+
+  // 4. 压力值
+  const cpm = totalDurMs > 0 ? (totalChars / (totalDurMs / 60_000)) : 0;
+  const paceTension = cpm > 260 ? Math.min(24, Math.round((cpm - 260) * 0.22)) : 0;
+  const fillerRate = utterances.length > 0 ? fillerHits / utterances.length : 0;
+  const interruptRate = utterances.length > 1 ? fastShortInterrupts / utterances.length : 0;
+  const stressScore = clampScore(
+    18 +
+      stressHits * 11 +
+      paceTension +
+      Math.min(18, Math.round(fillerRate * 8)) +
+      Math.min(20, Math.round(interruptRate * 40)) -
+      Math.min(10, trustPos * 2)
+  );
+
+  return {
+    trust: trustScore,
+    relevance: relevanceScore,
+    dominance: dominanceScore,
+    stress: stressScore,
+    dominantSpeakerId,
+    dominantSharePct,
+  };
+}
+
+function toLevel(score: number): 'low' | 'medium' | 'high' {
+  if (score >= 70) return 'high';
+  if (score >= 42) return 'medium';
+  return 'low';
+}
+
+export function computeChatDynamics(
+  snap: LiveSessionSnapshot,
+  analytics?: LiveSpeechAnalyticsResult
+): ChatDynamicsResult {
+  const utterances = snap.utterances ?? [];
+  const keywords = extractTopicKeywords(snap);
+  const base = computeWindowChatScores(utterances, snap, keywords);
+  const ai = snap.chatDynamics;
+  const hasAi = Boolean(
+    ai &&
+      (ai.trust?.score !== undefined ||
+        ai.relevance?.score !== undefined ||
+        ai.dominance?.score !== undefined ||
+        ai.stress?.score !== undefined)
+  );
+
+  const blend = (heuristic: number, aiScore?: number) =>
+    typeof aiScore === 'number' && Number.isFinite(aiScore)
+      ? clampScore(heuristic * 0.4 + clampScore(aiScore) * 0.6)
+      : heuristic;
+
+  const trustScore = blend(base.trust, ai?.trust?.score);
+  const relevanceScore = blend(base.relevance, ai?.relevance?.score);
+  const dominanceScore = blend(base.dominance, ai?.dominance?.score);
+  const stressScore = blend(base.stress, ai?.stress?.score);
+
+  const speakerNameMap = new Map(snap.speakers.map((s) => [s.id, s.name]));
+  const domSpkName =
+    ai?.dominance?.dominantSpeaker?.trim() ||
+    (base.dominantSpeakerId ? speakerNameMap.get(base.dominantSpeakerId) : undefined) ||
+    '均衡';
+
+  const balanceLabel =
+    dominanceScore >= 72
+      ? '单方强主导'
+      : dominanceScore >= 55
+        ? '轻度主导'
+        : '互动均衡';
+
+  // 构建最多 8 个时间窗口的趋势线
+  const timeline: ChatDynamicsTimelinePoint[] = [];
+  if (utterances.length > 0) {
+    const bucketCount = Math.min(8, Math.max(2, Math.ceil(utterances.length / 2)));
+    const chunkSize = Math.max(1, Math.ceil(utterances.length / bucketCount));
+    for (let i = 0; i < utterances.length; i += chunkSize) {
+      const slice = utterances.slice(i, i + chunkSize);
+      const w = computeWindowChatScores(slice, snap, keywords);
+      timeline.push({
+        timeMs: slice[slice.length - 1].endMs || slice[slice.length - 1].startMs || 0,
+        trust: w.trust,
+        relevance: w.relevance,
+        dominance: w.dominance,
+        stress: w.stress,
+      });
+    }
+  }
+
+  const trustLevel = toLevel(trustScore);
+  const relevanceLevel = toLevel(relevanceScore);
+  const dominanceLevel = toLevel(dominanceScore);
+  const stressLevel = toLevel(stressScore);
+
+  const trustReason =
+    ai?.trust?.reason?.trim() ||
+    (trustLevel === 'high'
+      ? '表达开放、相互呼应积极，信任氛围较好'
+      : trustLevel === 'medium'
+        ? '沟通礼貌平稳，可适当分享具体经历深化信任'
+        : '存在一定防备或保留信号，建议放缓节奏多倾听');
+
+  const relevanceReason =
+    ai?.relevance?.reason?.trim() ||
+    (relevanceLevel === 'high'
+      ? '讨论紧扣核心主题与预设关注方向'
+      : relevanceLevel === 'medium'
+        ? '存在自然延伸话题，整体仍围绕主线展开'
+        : '话题已明显偏离核心主题，可适时引导拉回');
+
+  const dominanceReason =
+    ai?.dominance?.reason?.trim() ||
+    (base.dominantSpeakerId
+      ? `${domSpkName} 占当前表达约 ${base.dominantSharePct}%（${balanceLabel}）`
+      : '多人尚未形成明显话语集中');
+
+  const stressReason =
+    ai?.stress?.reason?.trim() ||
+    (stressLevel === 'high'
+      ? '语速偏紧或出现连续打断/紧迫词，对话张力较高'
+      : stressLevel === 'medium'
+        ? '存在适度讨论张力，整体处于可控区间'
+        : '语速与轮转松弛自然，心理压力较低');
+
+  const summary =
+    ai?.summary?.trim() ||
+    (utterances.length === 0
+      ? '等待发言开始后实时评估聊天氛围与四维指标。'
+      : `当前对话${trustLevel === 'high' ? '信任感较高' : '氛围平稳'}、${
+          relevanceLevel === 'high' ? '紧扣主题' : relevanceLevel === 'low' ? '略有跑题' : '主题适度延伸'
+        }，由「${domSpkName}」呈${balanceLabel}态势，压力值处于${
+          stressLevel === 'high' ? '偏高' : stressLevel === 'medium' ? '中等' : '低位'
+        }水平${analytics && analytics.utteranceCount > 0 ? `（累计 ${analytics.utteranceCount} 段发言）` : ''}。`);
+
+  return {
+    trust: {
+      score: trustScore,
+      level: trustLevel,
+      label: trustLevel === 'high' ? '信任充沛' : trustLevel === 'medium' ? '平稳建立' : '谨慎防备',
+      reason: trustReason,
+    },
+    relevance: {
+      score: relevanceScore,
+      level: relevanceLevel,
+      label: relevanceLevel === 'high' ? '高度聚焦' : relevanceLevel === 'medium' ? '适度延伸' : '偏离主线',
+      reason: relevanceReason,
+    },
+    dominance: {
+      score: dominanceScore,
+      level: dominanceLevel,
+      label: balanceLabel,
+      reason: dominanceReason,
+      dominantSpeakerId: base.dominantSpeakerId,
+      dominantSpeakerName: domSpkName,
+      dominantSharePct: base.dominantSharePct,
+      balanceLabel,
+    },
+    stress: {
+      score: stressScore,
+      level: stressLevel,
+      label: stressLevel === 'high' ? '张力偏高' : stressLevel === 'medium' ? '适度紧张' : '松弛自然',
+      reason: stressReason,
+    },
+    timeline,
+    summary,
+    source: hasAi ? 'ai_blended' : 'heuristic',
+  };
+}

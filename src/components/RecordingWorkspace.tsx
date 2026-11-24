@@ -16,9 +16,11 @@ import {
   GitMerge,
   History,
   Loader2,
+  MessageSquare,
   Mic,
   Pause,
   Play,
+  Presentation,
   RefreshCw,
   Scissors,
   Settings2,
@@ -26,6 +28,7 @@ import {
   Square,
   Star,
   Trash2,
+  Upload,
   UserCheck,
   UserPlus,
   Volume2,
@@ -45,6 +48,8 @@ import {
   LiveSpeaker,
   LiveSpeakerAnalysisMode,
   LiveSpeakerRole,
+  LiveSpeechAssistMode,
+  LiveSpeechSlide,
   LiveUtterance,
   RecentLiveSessionItem,
 } from '../types/liveSession';
@@ -74,6 +79,7 @@ import {
   applyInferredSpeakerName,
   assignLivePartialSpeaker,
   assignLiveSpeaker,
+  batchAddAndAssignLiveSpeaker,
   batchAssignLiveSpeaker,
   batchSetLiveFillerSuggestionsStatus,
   computeUtteranceUploadStates,
@@ -115,14 +121,22 @@ import {
 import {
   buildUtteranceRenderSegments,
   DEFAULT_RETAKE_KEYWORDS,
+  isLiveEditAssistSupported,
   summarizeLiveEditStats,
 } from '../engine/liveEditAssistant';
 import {
   checkSidecarCapabilities,
+  decodeSubtitleBytes,
   getDependenciesStatus,
   isTauriRuntime,
+  openSpeechMaterialFileNative,
   saveTextOrJsonFile,
 } from '../engine/tauriBridge';
+import {
+  formatSpeechSlidesToEditableText,
+  parsePptxBytesToSlides,
+  parseSpeechOutlineToSlides,
+} from '../engine/speechSlidesParser';
 import { LiveAnalyticsCenterPane } from './LiveAnalyticsCenterPane';
 import { computeLiveSpeechAnalytics, resolveEvidenceSpeakerId } from '../engine/liveSpeechAnalytics';
 import {
@@ -140,6 +154,8 @@ interface RecordingWorkspaceProps {
   onOpenDepGuide: () => void;
   onNotify: (msg: string) => void;
   onImportLiveSessionToEditor?: (snap: LiveSessionSnapshot) => Promise<void> | void;
+  onOpenProjectFilePath?: (filePath: string) => Promise<void> | void;
+  onRecentProjectsChanged?: () => void;
 }
 
 interface StoredPrepForm {
@@ -149,6 +165,10 @@ interface StoredPrepForm {
   goals: string;
   counterpartName: string;
   counterpartBackground: string;
+  referenceMaterials: string;
+  chatParticipantMode: 'fixed' | 'open';
+  chatParticipantNames: string[];
+  chatOpenPresetCount: number;
   selfName: string;
   speakerCount: number;
   hasHost: boolean;
@@ -163,15 +183,22 @@ interface StoredPrepForm {
   outlineText: string;
   targetFieldsText: string;
   volcStreamResourceId: string;
+  speechAssistMode: LiveSpeechAssistMode;
+  speechMaterialText: string;
+  speechSourceFileName: string;
 }
 
 const DEFAULT_PREP_FORM: StoredPrepForm = {
-  scenario: 'chat',
+  scenario: 'dialogue',
   title: '',
   topic: '',
   goals: '',
   counterpartName: '',
   counterpartBackground: '',
+  referenceMaterials: '',
+  chatParticipantMode: 'open',
+  chatParticipantNames: ['', ''],
+  chatOpenPresetCount: 0,
   selfName: '我',
   speakerCount: 2,
   hasHost: true,
@@ -186,6 +213,9 @@ const DEFAULT_PREP_FORM: StoredPrepForm = {
   outlineText: '',
   targetFieldsText: '',
   volcStreamResourceId: '',
+  speechAssistMode: 'both',
+  speechMaterialText: '',
+  speechSourceFileName: '',
 };
 
 function loadStoredPrep(): StoredPrepForm {
@@ -194,12 +224,25 @@ function loadStoredPrep(): StoredPrepForm {
     if (!raw) return DEFAULT_PREP_FORM;
     const obj = JSON.parse(raw) as Partial<StoredPrepForm>;
     const scenario: LiveScenario =
-      obj.scenario === 'dialogue' || obj.scenario === 'listen' ? obj.scenario : 'chat';
+      obj.scenario === 'dialogue' || obj.scenario === 'listen' || obj.scenario === 'chat'
+        ? obj.scenario
+        : 'dialogue';
     const rawCount = Math.max(1, Math.min(6, Number(obj.speakerCount) || 2));
+    const rawChatNames = Array.isArray(obj.chatParticipantNames)
+      ? obj.chatParticipantNames.map((n) => (typeof n === 'string' ? n : ''))
+      : [];
+    const rawOpenPresetCount = Math.max(
+      0,
+      Math.min(6, Number.isFinite(Number(obj.chatOpenPresetCount)) ? Number(obj.chatOpenPresetCount) : 0)
+    );
     return {
       ...DEFAULT_PREP_FORM,
       ...obj,
       scenario,
+      chatParticipantMode: obj.chatParticipantMode === 'fixed' ? 'fixed' : 'open',
+      chatParticipantNames: rawChatNames.length > 0 ? rawChatNames : ['', ''],
+      chatOpenPresetCount: rawOpenPresetCount === 1 ? 2 : rawOpenPresetCount,
+      referenceMaterials: typeof obj.referenceMaterials === 'string' ? obj.referenceMaterials : '',
       hasHost: typeof obj.hasHost === 'boolean' ? obj.hasHost : true,
       captureAudience: typeof obj.captureAudience === 'boolean' ? obj.captureAudience : true,
       asrEngine:
@@ -210,6 +253,13 @@ function loadStoredPrep(): StoredPrepForm {
         obj.speakerAnalysisMode === 'voiceprint' || obj.speakerAnalysisMode === 'content'
           ? obj.speakerAnalysisMode
           : 'hybrid',
+      speechAssistMode:
+        obj.speechAssistMode === 'teleprompter' || obj.speechAssistMode === 'summary'
+          ? obj.speechAssistMode
+          : 'both',
+      speechMaterialText: typeof obj.speechMaterialText === 'string' ? obj.speechMaterialText : '',
+      speechSourceFileName:
+        typeof obj.speechSourceFileName === 'string' ? obj.speechSourceFileName : '',
       speakerCount: scenario === 'listen' ? 1 : Math.max(2, rawCount),
     };
   } catch {
@@ -265,6 +315,8 @@ export const RecordingWorkspace: React.FC<RecordingWorkspaceProps> = ({
   onOpenDepGuide,
   onNotify,
   onImportLiveSessionToEditor,
+  onOpenProjectFilePath,
+  onRecentProjectsChanged,
 }) => {
   const snap = useLiveSession();
   const micLevel = useLiveMicLevel();
@@ -272,6 +324,9 @@ export const RecordingWorkspace: React.FC<RecordingWorkspaceProps> = ({
   const liveTrackStatus = useLiveTrackStatus();
 
   const [form, setForm] = useState<StoredPrepForm>(loadStoredPrep);
+  const [prepStep, setPrepStep] = useState<'pick_type' | 'configure'>('pick_type');
+  const [importingSpeechFile, setImportingSpeechFile] = useState(false);
+  const speechFileInputRef = useRef<HTMLInputElement | null>(null);
   const [showAdvanced, setShowAdvanced] = useState(false);
   const [showEditMarks, setShowEditMarks] = useState(true);
   const [auditionTrackPath, setAuditionTrackPath] = useState<string | null>(null);
@@ -401,7 +456,18 @@ export const RecordingWorkspace: React.FC<RecordingWorkspaceProps> = ({
     setAuditionTrackPath(null);
   }, [snap.sessionId]);
 
+  const isPodcastSession = isLiveEditAssistSupported(snap.scenario);
+  const quickPresetNames = useMemo(() => {
+    const raw = snap.prep?.presetSpeakerNames ?? [];
+    return Array.from(new Set(raw.map((n) => n.trim()).filter(Boolean)));
+  }, [snap.prep?.presetSpeakerNames]);
+  const unusedPresetNames = useMemo(() => {
+    const existingNames = new Set(snap.speakers.map((s) => s.name.trim()));
+    return quickPresetNames.filter((n) => !existingNames.has(n));
+  }, [quickPresetNames, snap.speakers]);
+
   const handleQuickMarkGoldenQuote = (utteranceId?: string) => {
+    if (!isPodcastSession) return;
     const res = markLiveGoldenQuote({ utteranceId });
     if (res.action === 'removed') {
       onNotify('已取消该句金句标注');
@@ -418,6 +484,7 @@ export const RecordingWorkspace: React.FC<RecordingWorkspaceProps> = ({
   };
 
   useEffect(() => {
+    if (!isPodcastSession) return;
     if (snap.phase !== 'recording' && snap.phase !== 'paused') return;
     const onKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
@@ -434,7 +501,7 @@ export const RecordingWorkspace: React.FC<RecordingWorkspaceProps> = ({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [snap.phase]);
+  }, [snap.phase, isPodcastSession]);
   const [speakerCtxMenu, setSpeakerCtxMenu] = useState<
     | { kind: 'utterance'; utteranceId: string; x: number; y: number }
     | { kind: 'partial'; startMs: number; x: number; y: number }
@@ -814,24 +881,61 @@ export const RecordingWorkspace: React.FC<RecordingWorkspaceProps> = ({
         firstSpeakerId = 'spk_other_1';
       }
     } else {
-      // 聊天模式：自由发言讨论，无需预先指定人数与称呼，录制中自动识别发言人
-      effectiveSpeakerCount = 0;
-      speakers = [
-        {
-          id: 'spk_1',
-          name: '发言人 1',
-          role: 'counterpart',
+      // 聊天模式：支持固定人数或不确定人数（自由闲聊）
+      if (form.chatParticipantMode === 'fixed') {
+        const fixedCount = Math.max(2, Math.min(6, form.speakerCount));
+        effectiveSpeakerCount = fixedCount;
+        const myChatName =
+          form.chatParticipantNames[0]?.trim() || form.selfName.trim() || '我';
+        speakers.push({
+          id: 'spk_self',
+          name: myChatName,
+          role: 'self',
           speakerKind: 'guest',
-        },
-      ];
-      firstSpeakerId = 'spk_1';
+        });
+        for (let i = 1; i < fixedCount; i++) {
+          const guestName =
+            form.chatParticipantNames[i]?.trim() ||
+            parsedCounterparts[i - 1] ||
+            `参与者${i}`;
+          speakers.push({
+            id: `spk_other_${i}`,
+            name: guestName,
+            role: 'counterpart',
+            speakerKind: 'guest',
+          });
+        }
+        firstSpeakerId = 'spk_self';
+      } else {
+        effectiveSpeakerCount = 0;
+        speakers = [
+          {
+            id: 'spk_1',
+            name: '发言人 1',
+            role: 'counterpart',
+            speakerKind: 'guest',
+          },
+        ];
+        firstSpeakerId = 'spk_1';
+      }
     }
 
-    const outline = form.outlineText
+    const rawSpeechOutlineText = form.speechMaterialText.trim() || form.outlineText.trim();
+    const speechSlides: LiveSpeechSlide[] | undefined =
+      form.scenario === 'listen' && rawSpeechOutlineText
+        ? parseSpeechOutlineToSlides(rawSpeechOutlineText)
+        : undefined;
+
+    const baseOutline = form.outlineText
       .split(/\r?\n/)
       .map((s) => s.trim())
       .filter(Boolean)
       .map((text, idx) => ({ id: `ol_${idx + 1}`, text }));
+
+    const outline =
+      form.scenario === 'listen' && baseOutline.length === 0 && speechSlides && speechSlides.length > 0
+        ? speechSlides.map((sl, idx) => ({ id: `ol_${idx + 1}`, text: sl.title }))
+        : baseOutline;
 
     const targetFields =
       form.scenario === 'chat' || form.scenario === 'interview'
@@ -848,15 +952,47 @@ export const RecordingWorkspace: React.FC<RecordingWorkspaceProps> = ({
       .map((s) => s.name);
 
     const isChatScenario = form.scenario === 'chat';
+    const isOpenChat = isChatScenario && form.chatParticipantMode === 'open';
+    const isPodcastForm = isLiveEditAssistSupported(form.scenario);
+
+    const presetSpeakerNames = isChatScenario
+      ? (() => {
+          const countLimit =
+            form.chatParticipantMode === 'fixed'
+              ? Math.max(2, Math.min(6, form.speakerCount))
+              : Math.max(0, Math.min(6, form.chatOpenPresetCount));
+          const rawList: string[] = [];
+          for (let i = 0; i < countLimit; i += 1) {
+            const v = form.chatParticipantNames[i]?.trim();
+            if (v) rawList.push(v);
+          }
+          if (form.chatParticipantMode === 'fixed') {
+            if (form.selfName.trim()) rawList.push(form.selfName.trim());
+            parsedCounterparts.forEach((n) => rawList.push(n));
+            speakers.forEach((s) => {
+              if (s.name.trim()) rawList.push(s.name.trim());
+            });
+          }
+          return Array.from(new Set(rawList.map((s) => s.trim()).filter(Boolean)));
+        })()
+      : undefined;
+
     const prep: LiveSessionPrep = {
       scenario: form.scenario,
       title: form.title.trim() || form.topic.trim() || '未命名录制',
       topic: form.topic.trim(),
       goals: form.goals.trim(),
-      counterpartName: isChatScenario ? '' : primaryCounterpartName,
-      counterpartNames: isChatScenario ? [] : counterpartNames,
+      counterpartName: isOpenChat ? '' : primaryCounterpartName,
+      counterpartNames: isOpenChat ? [] : counterpartNames,
       counterpartBackground: form.counterpartBackground.trim(),
-      selfName: isChatScenario ? '' : selfName,
+      referenceMaterials:
+        form.scenario === 'dialogue' && form.referenceMaterials.trim()
+          ? form.referenceMaterials.trim()
+          : undefined,
+      chatParticipantMode: isChatScenario ? form.chatParticipantMode : undefined,
+      presetSpeakerNames:
+        presetSpeakerNames && presetSpeakerNames.length > 0 ? presetSpeakerNames : undefined,
+      selfName: isOpenChat ? '' : selfName,
       speakerCount: effectiveSpeakerCount,
       firstSpeakerId,
       hasHost: form.scenario === 'dialogue' ? form.hasHost : undefined,
@@ -864,13 +1000,21 @@ export const RecordingWorkspace: React.FC<RecordingWorkspaceProps> = ({
       asrEngine: form.asrEngine,
       audioFormat: form.audioFormat,
       enableStreamCorrection: form.enableStreamCorrection,
-      enableRealtimeEditSuggestions: form.enableRealtimeEditSuggestions,
-      enableRetakeAutoCut: form.enableRetakeAutoCut,
-      retakeKeywords: form.retakeKeywordsText
-        .split(/[,，、\s]+/)
-        .map((s) => s.trim())
-        .filter((s) => s.length >= 2),
+      enableRealtimeEditSuggestions: isPodcastForm ? form.enableRealtimeEditSuggestions : false,
+      enableRetakeAutoCut: isPodcastForm ? form.enableRetakeAutoCut : false,
+      retakeKeywords: isPodcastForm
+        ? form.retakeKeywordsText
+            .split(/[,，、\s]+/)
+            .map((s) => s.trim())
+            .filter((s) => s.length >= 2)
+        : [],
       speakerAnalysisMode: form.speakerAnalysisMode,
+      speechAssistMode: form.scenario === 'listen' ? form.speechAssistMode : undefined,
+      speechSlides: speechSlides && speechSlides.length > 0 ? speechSlides : undefined,
+      speechSourceFileName:
+        form.scenario === 'listen' && form.speechSourceFileName.trim()
+          ? form.speechSourceFileName.trim()
+          : undefined,
       outline,
       targetFields: targetFields && targetFields.length > 0 ? targetFields : undefined,
     };
@@ -910,6 +1054,60 @@ export const RecordingWorkspace: React.FC<RecordingWorkspaceProps> = ({
     window.setTimeout(() => {
       setHighlightedUttId((cur) => (cur === hit.id ? null : cur));
     }, 1600);
+  };
+
+  const applySpeechMaterialBytes = async (
+    fileName: string,
+    ext: string,
+    bytes: Uint8Array
+  ) => {
+    setImportingSpeechFile(true);
+    try {
+      let slides: LiveSpeechSlide[] = [];
+      let editableText = '';
+      if (ext === 'pptx') {
+        slides = await parsePptxBytesToSlides(bytes, fileName);
+        editableText = formatSpeechSlidesToEditableText(slides);
+      } else {
+        const text = decodeSubtitleBytes(bytes);
+        slides = parseSpeechOutlineToSlides(text);
+        editableText = text.trim();
+      }
+      setForm((f) => ({
+        ...f,
+        speechMaterialText: editableText,
+        speechSourceFileName: fileName,
+        title: f.title.trim() ? f.title : fileName.replace(/\.[^.]+$/, ''),
+      }));
+      onNotify(`已导入「${fileName}」，解析出 ${slides.length} 页演讲内容`);
+    } catch (err) {
+      onNotify(`导入失败：${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setImportingSpeechFile(false);
+    }
+  };
+
+  const handleImportSpeechMaterial = async () => {
+    if (isTauriRuntime()) {
+      try {
+        const picked = await openSpeechMaterialFileNative();
+        if (!picked) return;
+        await applySpeechMaterialBytes(picked.fileName, picked.ext, picked.bytes);
+      } catch (err) {
+        onNotify(`导入失败：${err instanceof Error ? err.message : String(err)}`);
+      }
+    } else {
+      speechFileInputRef.current?.click();
+    }
+  };
+
+  const handleBrowserSpeechFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    const ext = file.name.split('.').pop()?.toLowerCase() || '';
+    const buf = await file.arrayBuffer();
+    await applySpeechMaterialBytes(file.name, ext, new Uint8Array(buf));
   };
 
   const handleOpenReportFile = async () => {
@@ -1045,35 +1243,294 @@ export const RecordingWorkspace: React.FC<RecordingWorkspaceProps> = ({
     const isListenForm = form.scenario === 'listen';
     const isDialogueForm = form.scenario === 'dialogue';
     const isChatForm = form.scenario === 'chat';
+    const parsedSpeechSlidesPreview =
+      isListenForm && form.speechMaterialText.trim()
+        ? parseSpeechOutlineToSlides(form.speechMaterialText)
+        : [];
     const counterpartLabel = isListenForm
-      ? '主讲人 / 分享嘉宾'
+      ? '主讲人 / 演讲者'
       : isDialogueForm
         ? form.hasHost
           ? '对谈嘉宾称呼（多位用逗号分隔）'
           : '对谈参与者称呼（多位用逗号分隔）'
         : '参与人称呼（多位用逗号分隔）';
     const bgPlaceholder = isListenForm
-      ? '例如：某公司技术负责人，我想重点关注成本控制与工程落地难点'
+      ? '例如：面向技术团队的年度架构分享，希望突出成本控制与落地难点'
       : isChatForm
         ? '例如：产品、研发与设计同事一起脑暴 Q4 AI 功能优先级'
         : '例如：前某大厂架构师，目前创业做开源音视频工具';
+
+    const selectScenarioAndContinue = (target: 'dialogue' | 'chat' | 'listen') => {
+      setForm((f) => ({
+        ...f,
+        scenario: target,
+        speakerCount:
+          target === 'listen' ? 1 : Math.max(2, f.speakerCount <= 1 ? 2 : f.speakerCount),
+      }));
+      setPrepStep('configure');
+    };
+
+    const recentSessionsSection = recentSessions.length > 0 && (
+      <div className="pt-4 border-t border-zinc-800 space-y-2.5">
+        <div className="flex items-center justify-between">
+          <h3 className="text-xs font-semibold text-zinc-300 flex items-center gap-1.5">
+            <History className="w-3.5 h-3.5 text-blue-400" />
+            <span>最近录制与分析报告</span>
+          </h3>
+          <span className="text-[11px] text-zinc-500">
+            点击可直接重新打开录音与分析报告
+          </span>
+        </div>
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5 max-h-48 overflow-y-auto pr-0.5">
+          {recentSessions.map((item) => {
+            const scLabel =
+              item.scenario === 'listen'
+                ? '演讲'
+                : item.scenario === 'dialogue'
+                  ? '播客'
+                  : item.scenario === 'chat'
+                    ? '聊天'
+                    : '采访';
+            return (
+              <div
+                key={item.reportPath}
+                className="group rounded-xl border border-zinc-800 bg-zinc-950/70 hover:border-blue-500/45 hover:bg-zinc-900/90 p-2.5 flex items-start justify-between gap-2 transition"
+              >
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (!isTauriRuntime()) {
+                      onNotify('浏览器预览模式请通过「打开已有录音/报告」选择本地 JSON 文件');
+                      return;
+                    }
+                    void openLiveSessionFromPath(item.reportPath)
+                      .then((restored) => {
+                        onNotify(`已打开录制报告：${restored.title}`);
+                      })
+                      .catch((err) => {
+                        onNotify(
+                          `打开失败（文件可能已移动）：${err instanceof Error ? err.message : String(err)}`
+                        );
+                      });
+                  }}
+                  className="min-w-0 flex-1 text-left space-y-1 cursor-pointer"
+                >
+                  <div className="flex items-center gap-1.5 min-w-0">
+                    <span className="px-1.5 py-0.5 rounded bg-blue-500/15 border border-blue-500/30 text-[10px] text-blue-300 shrink-0">
+                      {scLabel}
+                    </span>
+                    <span className="text-xs font-semibold text-zinc-100 truncate">
+                      {item.title}
+                    </span>
+                  </div>
+                  <div className="text-[11px] text-zinc-400 flex flex-wrap items-center gap-2 font-mono">
+                    <span>{formatLiveMmSs(item.durationMs)}</span>
+                    <span>·</span>
+                    <span>{item.utteranceCount} 段</span>
+                    <span>·</span>
+                    <span>{item.speakerCount} 人</span>
+                    <span>·</span>
+                    <span className="text-zinc-500">
+                      {new Date(item.updatedAt).toLocaleDateString('zh-CN')}
+                    </span>
+                  </div>
+                </button>
+                <button
+                  type="button"
+                  title="从最近列表移除"
+                  onClick={() => {
+                    setRecentSessions(removeRecentLiveSession(item.reportPath));
+                  }}
+                  className="p-1 rounded text-zinc-500 hover:text-rose-400 hover:bg-zinc-800 opacity-0 group-hover:opacity-100 transition cursor-pointer shrink-0"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            );
+          })}
+        </div>
+      </div>
+    );
+
+    if (prepStep === 'pick_type') {
+      const MODE_CARDS = [
+        {
+          id: 'dialogue' as const,
+          title: '播客模式',
+          subtitle: '多人深度对谈 · 独立分轨与剪辑工程',
+          icon: Mic,
+          accentBorder: 'hover:border-rose-500/60 border-rose-500/25',
+          accentBg: 'from-rose-950/35 via-zinc-900/80 to-zinc-950/90',
+          iconCls: 'bg-rose-500/15 border-rose-500/35 text-rose-400',
+          badgeCls: 'bg-rose-500/15 text-rose-300 border-rose-500/30',
+          badgeText: '自动保存 .podcraft + .srt',
+          features: [
+            '支持多麦克风 / 硬件多轨分角色录音与防串音',
+            '停录同步保存分轨、合并音频、剪辑工程与 SRT 字幕',
+            '实时采访大纲追踪、口语词/重说剪辑建议与金句标星',
+          ],
+        },
+        {
+          id: 'chat' as const,
+          title: '聊天模式',
+          subtitle: '自由闲聊 / 会议脑暴 · 信息收集',
+          icon: MessageSquare,
+          accentBorder: 'hover:border-cyan-500/60 border-cyan-500/25',
+          accentBg: 'from-cyan-950/30 via-zinc-900/80 to-zinc-950/90',
+          iconCls: 'bg-cyan-500/15 border-cyan-500/35 text-cyan-400',
+          badgeCls: 'bg-cyan-500/15 text-cyan-300 border-cyan-500/30',
+          badgeText: '自由人数 / 固定人数',
+          features: [
+            '支持不确定人数自由闲聊或固定人数讨论',
+            '预设参与人姓名，录制中一键快速切换发言人',
+            '实时收集关键信息与待确认事项，评估四维对话动态',
+          ],
+        },
+        {
+          id: 'listen' as const,
+          title: '演讲模式',
+          subtitle: 'PPT 提词 · 实时总结 · 思维导图',
+          icon: Presentation,
+          accentBorder: 'hover:border-purple-500/60 border-purple-500/25',
+          accentBg: 'from-purple-950/35 via-zinc-900/80 to-zinc-950/90',
+          iconCls: 'bg-purple-500/15 border-purple-500/35 text-purple-400',
+          badgeCls: 'bg-purple-500/15 text-purple-300 border-purple-500/30',
+          badgeText: '支持导入 .pptx / 大纲',
+          features: [
+            '创建时导入 PPT (.pptx) 或演讲大纲，自动分页提取备注',
+            '录制中提供智能提词器（语音自动跟随 + 大字号提词）',
+            '实时分节与全场总结、结构化思维导图与演讲教练建议',
+          ],
+        },
+      ];
+
+      return (
+        <div className="flex-1 min-w-0 h-full overflow-y-auto bg-zinc-950 p-4 lg:p-6 flex items-start justify-center">
+          <div className="w-full max-w-5xl rounded-2xl border border-zinc-800 bg-zinc-900/75 p-6 shadow-2xl space-y-6 my-auto">
+            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-zinc-800 pb-4">
+              <div className="flex items-center gap-3 min-w-0">
+                <div className="w-10 h-10 shrink-0 rounded-xl bg-rose-500/15 border border-rose-500/30 text-rose-400 flex items-center justify-center">
+                  <Mic className="w-5 h-5" />
+                </div>
+                <div className="min-w-0">
+                  <h2 className="text-base font-bold text-zinc-100">创建实时录制 · 选择录制模式</h2>
+                  <p className="text-xs text-zinc-400">
+                    请先选择本次录制分类，下一步将进入该模式专属的准备与设备配置流程
+                  </p>
+                </div>
+              </div>
+
+              <div className="flex items-center gap-2">
+                <input
+                  ref={reportFileInputRef}
+                  type="file"
+                  accept=".json"
+                  onChange={(e) => void handleWebReportFileChange(e)}
+                  className="hidden"
+                />
+                <button
+                  type="button"
+                  onClick={() => void handleOpenReportFile()}
+                  className="px-3.5 py-2 rounded-xl border border-zinc-700 bg-zinc-800/80 hover:bg-zinc-700 text-xs font-medium text-zinc-200 inline-flex items-center gap-1.5 cursor-pointer transition"
+                >
+                  <FolderOpen className="w-3.5 h-3.5 text-blue-400" />
+                  <span>打开已有录音/报告</span>
+                </button>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+              {MODE_CARDS.map((card) => {
+                const Icon = card.icon;
+                const isLastSelected = form.scenario === card.id;
+                return (
+                  <button
+                    key={card.id}
+                    type="button"
+                    onClick={() => selectScenarioAndContinue(card.id)}
+                    className={`group text-left rounded-2xl border bg-gradient-to-b ${card.accentBg} ${card.accentBorder} p-5 flex flex-col justify-between gap-4 transition-all cursor-pointer shadow-lg hover:-translate-y-0.5 ${
+                      isLastSelected ? 'ring-1 ring-white/15' : ''
+                    }`}
+                  >
+                    <div className="space-y-3">
+                      <div className="flex items-start justify-between gap-2">
+                        <div
+                          className={`w-10 h-10 rounded-xl border flex items-center justify-center shrink-0 ${card.iconCls}`}
+                        >
+                          <Icon className="w-5 h-5" />
+                        </div>
+                        <span
+                          className={`px-2 py-0.5 rounded-full border text-[10.5px] font-medium ${card.badgeCls}`}
+                        >
+                          {card.badgeText}
+                        </span>
+                      </div>
+
+                      <div>
+                        <div className="flex items-center gap-2">
+                          <h3 className="text-sm font-bold text-zinc-100">{card.title}</h3>
+                          {isLastSelected && (
+                            <span className="text-[10px] px-1.5 py-0.2 rounded bg-zinc-800 text-zinc-400">
+                              上次使用
+                            </span>
+                          )}
+                        </div>
+                        <p className="text-xs text-zinc-400 mt-0.5">{card.subtitle}</p>
+                      </div>
+
+                      <ul className="space-y-1.5 text-[11.5px] text-zinc-300 pt-1">
+                        {card.features.map((ft, idx) => (
+                          <li key={idx} className="flex items-start gap-1.5 leading-snug">
+                            <Check className="w-3.5 h-3.5 text-emerald-400 shrink-0 mt-0.5" />
+                            <span>{ft}</span>
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+
+                    <div className="pt-3 border-t border-zinc-800/80 flex items-center justify-between text-xs font-semibold text-zinc-200 group-hover:text-white">
+                      <span>进入{card.title}配置</span>
+                      <ChevronRight className="w-4 h-4 text-zinc-400 group-hover:translate-x-0.5 group-hover:text-white transition" />
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+
+            {recentSessionsSection}
+          </div>
+        </div>
+      );
+    }
 
     return (
       <div className="flex-1 min-w-0 h-full overflow-y-auto bg-zinc-950 p-4 lg:p-6 flex items-start justify-center">
         <div className="w-full max-w-6xl rounded-2xl border border-zinc-800 bg-zinc-900/75 p-5 lg:p-6 shadow-2xl space-y-5 my-auto">
           <div className="flex flex-wrap items-center justify-between gap-3 border-b border-zinc-800 pb-4">
             <div className="flex items-center gap-3 min-w-0">
-              <div className="w-10 h-10 shrink-0 rounded-xl bg-rose-500/15 border border-rose-500/30 text-rose-400 flex items-center justify-center">
-                <Mic className="w-5 h-5" />
-              </div>
+              <button
+                type="button"
+                onClick={() => setPrepStep('pick_type')}
+                className="h-9 px-2.5 rounded-xl border border-zinc-700 bg-zinc-800/80 hover:bg-zinc-700 text-xs font-medium text-zinc-200 inline-flex items-center gap-1 cursor-pointer shrink-0 transition"
+                title="返回选择录制模式"
+              >
+                <ChevronLeft className="w-4 h-4" />
+                <span>切换类型</span>
+              </button>
               <div className="min-w-0">
-                <h2 className="text-base font-bold text-zinc-100">实时录制与 AI 对话助手</h2>
+                <h2 className="text-base font-bold text-zinc-100">
+                  {isListenForm
+                    ? '演讲模式 · PPT 提词与实时总结配置'
+                    : isDialogueForm
+                      ? '播客模式 · 多轨录制与大纲配置'
+                      : '聊天模式 · 讨论与信息收集配置'}
+                </h2>
                 <p className="text-xs text-zinc-400">
                   {isListenForm
-                    ? '演讲模式：主讲人核心信息提炼（议题相对固定），自动分离并过滤旁听私下讨论与现场提问'
+                    ? '导入 PPT 或编写演讲大纲，录制中提供智能提词器、实时总结与思维导图'
                     : isDialogueForm
-                      ? '对谈模式：固定人数多方对话（可选有/无主持人），议题相对固定，持续提炼观点碰撞'
-                      : '聊天模式：自由发言讨论，无需预设人数与称呼，自动识别发言人并追踪议题流转'}
+                      ? '多麦克风分角色录制，停录同步保存分轨、剪辑工程 (.podcraft) 与 SRT 字幕'
+                      : '支持固定或不确定人数闲聊，收集关键信息与待确认事项，实时评估四维动态'}
                 </p>
               </div>
             </div>
@@ -1081,8 +1538,8 @@ export const RecordingWorkspace: React.FC<RecordingWorkspaceProps> = ({
             <div className="flex items-center bg-zinc-950 p-1 rounded-lg border border-zinc-800 shrink-0">
               {(
                 [
+                  { id: 'dialogue', label: '播客' },
                   { id: 'chat', label: '聊天' },
-                  { id: 'dialogue', label: '对谈' },
                   { id: 'listen', label: '演讲' },
                 ] as const
               ).map((item) => (
@@ -1141,7 +1598,7 @@ export const RecordingWorkspace: React.FC<RecordingWorkspaceProps> = ({
                 </div>
                 <div className="space-y-1">
                   <label className="text-xs text-zinc-400">
-                    {isListenForm ? '讲座主题 / 关注目标' : isChatForm ? '核心主题 / 讨论主线' : '本次话题 / 目标'}
+                    {isListenForm ? '演讲主题 / 关注目标' : isChatForm ? '核心主题 / 讨论主线' : '核心主题'}
                   </label>
                   <input
                     type="text"
@@ -1151,13 +1608,149 @@ export const RecordingWorkspace: React.FC<RecordingWorkspaceProps> = ({
                       isListenForm
                         ? '例如：2026 年度架构演进、了解成本控制与落地难点'
                         : isChatForm
-                          ? '例如：Q4 产品规划与 AI 功能落地（用于评估议题相关性）'
-                          : '例如：复盘创业转折点、技术选型与经验总结'
+                          ? '例如：Q4 产品规划与 AI 功能落地（用于评估相关度）'
+                          : '例如：复盘创业转折点、技术选型与行业观察'
                     }
                     className={FORM_INPUT_CLS}
                   />
                 </div>
               </div>
+
+              {isChatForm && (
+                <div className="rounded-lg border border-zinc-800/80 bg-zinc-950/60 p-2.5 space-y-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-xs text-zinc-300 font-medium">参与人数与预设名字</span>
+                    <div className="inline-flex rounded-lg border border-zinc-800 bg-zinc-900 p-0.5 text-[11px]">
+                      <button
+                        type="button"
+                        onClick={() => setForm((f) => ({ ...f, chatParticipantMode: 'open' }))}
+                        className={`px-2.5 py-0.5 rounded-md cursor-pointer transition ${
+                          form.chatParticipantMode === 'open'
+                            ? 'bg-rose-600 text-white font-medium'
+                            : 'text-zinc-400 hover:text-zinc-200'
+                        }`}
+                      >
+                        不确定人数（自由闲聊）
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setForm((f) => ({ ...f, chatParticipantMode: 'fixed' }))}
+                        className={`px-2.5 py-0.5 rounded-md cursor-pointer transition ${
+                          form.chatParticipantMode === 'fixed'
+                            ? 'bg-rose-600 text-white font-medium'
+                            : 'text-zinc-400 hover:text-zinc-200'
+                        }`}
+                      >
+                        固定人数
+                      </button>
+                    </div>
+                  </div>
+
+                  {(() => {
+                    const isFixedChat = form.chatParticipantMode === 'fixed';
+                    const activeCount = isFixedChat
+                      ? Math.max(2, Math.min(6, form.speakerCount))
+                      : Math.max(0, Math.min(6, form.chatOpenPresetCount));
+                    const updateCount = (nextCount: number) => {
+                      setForm((f) => {
+                        const nextNames = [...f.chatParticipantNames];
+                        while (nextNames.length < nextCount) nextNames.push('');
+                        if (isFixedChat) {
+                          return {
+                            ...f,
+                            speakerCount: nextCount,
+                            chatParticipantNames: nextNames,
+                          };
+                        }
+                        return {
+                          ...f,
+                          chatOpenPresetCount: nextCount,
+                          chatParticipantNames: nextNames,
+                        };
+                      });
+                    };
+                    const updateNameAt = (idx: number, val: string) => {
+                      setForm((f) => {
+                        const nextNames = [...f.chatParticipantNames];
+                        while (nextNames.length <= idx) nextNames.push('');
+                        nextNames[idx] = val;
+                        const firstSelf = nextNames[0]?.trim() || f.selfName;
+                        const others = nextNames
+                          .slice(1, Math.max(2, activeCount))
+                          .map((s) => s.trim())
+                          .filter(Boolean);
+                        return {
+                          ...f,
+                          chatParticipantNames: nextNames,
+                          selfName: idx === 0 && val.trim() ? val : firstSelf,
+                          counterpartName: others.join(', '),
+                        };
+                      });
+                    };
+
+                    return (
+                      <div className="space-y-2">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="text-[11px] text-zinc-400">
+                            {isFixedChat
+                              ? '修改参与人数并指定不同名字（录制中同步作为发言人及快捷备选）'
+                              : '可预先指定人数与名字，开始录制后放入快捷备选以便一键切换'}
+                          </span>
+                          <div className="relative w-28 shrink-0">
+                            <select
+                              value={activeCount}
+                              onChange={(e) => updateCount(Number(e.target.value))}
+                              className={FORM_SELECT_CLS}
+                            >
+                              {!isFixedChat && <option value={0}>不预设名字</option>}
+                              <option value={2}>2 人</option>
+                              <option value={3}>3 人</option>
+                              <option value={4}>4 人</option>
+                              <option value={5}>5 人</option>
+                              <option value={6}>6 人</option>
+                            </select>
+                            <ChevronDown className="w-3.5 h-3.5 text-zinc-400 pointer-events-none absolute right-2 top-1/2 -translate-y-1/2" />
+                          </div>
+                        </div>
+
+                        {activeCount > 0 && (
+                          <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+                            {Array.from({ length: activeCount }).map((_, idx) => {
+                              const rawVal = form.chatParticipantNames[idx] ?? '';
+                              const label =
+                                isFixedChat && idx === 0
+                                  ? '第 1 位（我）'
+                                  : isFixedChat
+                                    ? `参与人 ${idx}`
+                                    : `备选人 ${idx + 1}`;
+                              const ph =
+                                isFixedChat && idx === 0
+                                  ? form.selfName.trim() || '我'
+                                  : isFixedChat
+                                    ? `例如：${['小张', '老王', '小李', '小陈', '小周'][idx - 1] ?? `参与者${idx}`}`
+                                    : `例如：${['我', '小张', '老王', '小李', '小陈', '小周'][idx] ?? `参与者${idx + 1}`}`;
+                              return (
+                                <div key={idx} className="space-y-1">
+                                  <label className="text-[10.5px] text-zinc-400 block truncate">
+                                    {label}
+                                  </label>
+                                  <input
+                                    type="text"
+                                    value={rawVal}
+                                    onChange={(e) => updateNameAt(idx, e.target.value)}
+                                    placeholder={ph}
+                                    className="w-full h-8 px-2.5 rounded-lg bg-zinc-950 border border-zinc-800 text-xs text-zinc-100 placeholder:text-zinc-600 focus:outline-none focus:border-blue-500"
+                                  />
+                                </div>
+                              );
+                            })}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })()}
+                </div>
+              )}
 
               {!isChatForm &&
                 (isListenForm ? (
@@ -1274,47 +1867,179 @@ export const RecordingWorkspace: React.FC<RecordingWorkspaceProps> = ({
                   </div>
                 ))}
 
-              <div className="flex-1 flex flex-col gap-1">
-                <label className="text-xs text-zinc-400">
-                  {isListenForm
-                    ? '主讲人背景 / 关注重点（帮助 AI 总结与推荐提问）'
-                    : isChatForm
-                      ? '参与方背景 / 讨论上下文（帮助 AI 评估议题相关性）'
-                      : '对方背景资料（帮助 AI 更好追问）'}
-                </label>
-                <textarea
-                  rows={3}
-                  value={form.counterpartBackground}
-                  onChange={(e) =>
-                    setForm((f) => ({ ...f, counterpartBackground: e.target.value }))
-                  }
-                  placeholder={bgPlaceholder}
-                  className="w-full flex-1 min-h-[76px] px-3 py-2 rounded-lg bg-zinc-950 border border-zinc-800 text-xs text-zinc-100 focus:outline-none focus:border-blue-500 resize-none"
-                />
-              </div>
+              {isListenForm ? (
+                <>
+                  <div className="rounded-lg border border-purple-500/25 bg-purple-950/15 p-2.5 space-y-2">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-xs font-medium text-purple-200">演讲辅助方式</span>
+                      <div className="inline-flex rounded-lg border border-zinc-800 bg-zinc-950 p-0.5 text-[11px]">
+                        {(
+                          [
+                            { id: 'both', label: '提词 + 总结（推荐）' },
+                            { id: 'teleprompter', label: '专注提词' },
+                            { id: 'summary', label: '专注总结' },
+                          ] as const
+                        ).map((opt) => (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            onClick={() => setForm((f) => ({ ...f, speechAssistMode: opt.id }))}
+                            className={`px-2.5 py-0.5 rounded-md cursor-pointer transition ${
+                              form.speechAssistMode === opt.id
+                                ? 'bg-purple-600 text-white font-medium'
+                                : 'text-zinc-400 hover:text-zinc-200'
+                            }`}
+                          >
+                            {opt.label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  </div>
 
-              <div className="flex-1 flex flex-col gap-1">
-                <label className="text-xs text-zinc-400">
-                  {isListenForm
-                    ? '关注议程 / 想弄懂的问题（可选，每行一条）'
-                    : isChatForm
-                      ? '参考议题 / 关注方向（可选，每行一条，用于对照流转）'
-                      : '沟通提纲（每行一个问题，实时跟踪覆盖）'}
-                </label>
-                <textarea
-                  rows={3}
-                  value={form.outlineText}
-                  onChange={(e) => setForm((f) => ({ ...f, outlineText: e.target.value }))}
-                  placeholder={
-                    isListenForm
-                      ? '核心架构是如何演进的？\n相比传统方案成本下降了多少？\n落地时最大的坑是什么？'
-                      : isChatForm
-                        ? '目前最大的卡点在哪里？\n各自对方案优先级的看法？\n下一步分工与时间节点？'
-                        : '为什么决定做这件事？\n当时遇到的最大阻力是什么？\n接下来的规划？'
-                  }
-                  className="w-full flex-1 min-h-[76px] px-3 py-2 rounded-lg bg-zinc-950 border border-zinc-800 text-xs text-zinc-100 focus:outline-none focus:border-blue-500 resize-none"
-                />
-              </div>
+                  <div className="flex-1 flex flex-col gap-1.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <label className="text-xs text-zinc-300 font-medium">
+                        PPT 内容 / 演讲提词大纲（支持导入 .pptx / .md / .txt）
+                      </label>
+                      <div className="flex items-center gap-1.5">
+                        <input
+                          ref={speechFileInputRef}
+                          type="file"
+                          accept=".pptx,.md,.txt"
+                          onChange={(e) => void handleBrowserSpeechFileChange(e)}
+                          className="hidden"
+                        />
+                        {parsedSpeechSlidesPreview.length > 0 && (
+                          <span className="px-2 py-0.5 rounded-md bg-purple-500/15 border border-purple-500/35 text-[10.5px] text-purple-200 font-mono">
+                            已解析 {parsedSpeechSlidesPreview.length} 页
+                          </span>
+                        )}
+                        {form.speechMaterialText.trim() && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setForm((f) => ({
+                                ...f,
+                                speechMaterialText: '',
+                                speechSourceFileName: '',
+                              }))
+                            }
+                            className="px-2 py-1 rounded-md border border-zinc-700 bg-zinc-900 hover:bg-zinc-800 text-[11px] text-zinc-400 hover:text-zinc-200 cursor-pointer"
+                          >
+                            清空
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          disabled={importingSpeechFile}
+                          onClick={() => void handleImportSpeechMaterial()}
+                          className="px-2.5 py-1 rounded-md border border-purple-500/45 bg-purple-600/20 hover:bg-purple-600/35 disabled:opacity-50 text-[11px] font-medium text-purple-200 inline-flex items-center gap-1 cursor-pointer transition"
+                        >
+                          {importingSpeechFile ? (
+                            <Loader2 className="w-3 h-3 animate-spin" />
+                          ) : (
+                            <Upload className="w-3 h-3" />
+                          )}
+                          <span>导入 PPT / 大纲</span>
+                        </button>
+                      </div>
+                    </div>
+                    {form.speechSourceFileName && (
+                      <div className="text-[11px] text-zinc-400 flex items-center gap-1.5">
+                        <FileText className="w-3 h-3 text-purple-400 shrink-0" />
+                        <span className="truncate">已载入：{form.speechSourceFileName}</span>
+                      </div>
+                    )}
+                    <textarea
+                      rows={6}
+                      value={form.speechMaterialText}
+                      onChange={(e) =>
+                        setForm((f) => ({ ...f, speechMaterialText: e.target.value }))
+                      }
+                      placeholder={
+                        '支持三种方式输入，也可直接点击右上角导入 .pptx 文件：\n# 第1页：开场与背景\n- 为什么要做这件事\n备注：这里放开场金句或数字提醒\n\n# 第2页：核心架构与成果\n- 延迟降低 40%\n- 成本下降一半'
+                      }
+                      className="w-full flex-1 min-h-[140px] px-3 py-2 rounded-lg bg-zinc-950 border border-zinc-800 text-xs text-zinc-100 focus:outline-none focus:border-purple-500 resize-none font-mono leading-relaxed"
+                    />
+                  </div>
+
+                  <div className="flex flex-col gap-1">
+                    <label className="text-xs text-zinc-400">
+                      演讲备注 / 听众关注重点（可选，帮助 AI 提炼总结与提问）
+                    </label>
+                    <textarea
+                      rows={2}
+                      value={form.counterpartBackground}
+                      onChange={(e) =>
+                        setForm((f) => ({ ...f, counterpartBackground: e.target.value }))
+                      }
+                      placeholder={bgPlaceholder}
+                      className="w-full min-h-[58px] px-3 py-2 rounded-lg bg-zinc-950 border border-zinc-800 text-xs text-zinc-100 focus:outline-none focus:border-blue-500 resize-none"
+                    />
+                  </div>
+                </>
+              ) : (
+                <>
+                  <div className="flex-1 flex flex-col gap-1">
+                    <label className="text-xs text-zinc-400">
+                      {isChatForm
+                        ? '参与方背景 / 讨论上下文（帮助 AI 评估议题相关性）'
+                        : '对方背景资料（帮助 AI 更好追问）'}
+                    </label>
+                    <textarea
+                      rows={3}
+                      value={form.counterpartBackground}
+                      onChange={(e) =>
+                        setForm((f) => ({ ...f, counterpartBackground: e.target.value }))
+                      }
+                      placeholder={bgPlaceholder}
+                      className="w-full flex-1 min-h-[76px] px-3 py-2 rounded-lg bg-zinc-950 border border-zinc-800 text-xs text-zinc-100 focus:outline-none focus:border-blue-500 resize-none"
+                    />
+                  </div>
+
+                  <div className="flex-1 flex flex-col gap-1">
+                    <label className="text-xs text-zinc-400">
+                      {isChatForm
+                        ? '参考议题 / 关注方向（可选，每行一条，用于对照流转）'
+                        : '采访大纲（每行一个问题，实时追踪完成度）'}
+                    </label>
+                    <textarea
+                      rows={3}
+                      value={form.outlineText}
+                      onChange={(e) => setForm((f) => ({ ...f, outlineText: e.target.value }))}
+                      placeholder={
+                        isChatForm
+                          ? '目前最大的卡点在哪里？\n各自对方案优先级的看法？\n下一步分工与时间节点？'
+                          : '为什么决定做这件事？\n当时遇到的最大阻力是什么？\n接下来的规划？'
+                      }
+                      className="w-full flex-1 min-h-[72px] px-3 py-2 rounded-lg bg-zinc-950 border border-zinc-800 text-xs text-zinc-100 focus:outline-none focus:border-blue-500 resize-none"
+                    />
+                  </div>
+                </>
+              )}
+
+              {isDialogueForm && (
+                <div className="flex flex-col gap-1">
+                  <div className="flex items-center justify-between gap-2">
+                    <label className="text-xs text-zinc-400">
+                      参考资料（可选，如嘉宾简介、数据事实或背景笔记）
+                    </label>
+                    <span className="text-[11px] text-emerald-400/90">
+                      AI 追问与总结时实时参考
+                    </span>
+                  </div>
+                  <textarea
+                    rows={2}
+                    value={form.referenceMaterials}
+                    onChange={(e) =>
+                      setForm((f) => ({ ...f, referenceMaterials: e.target.value }))
+                    }
+                    placeholder="粘贴节目参考资料、嘉宾文章摘要、关键时间线或想核对的事实细节…"
+                    className="w-full min-h-[60px] px-3 py-2 rounded-lg bg-zinc-950 border border-zinc-800 text-xs text-zinc-100 focus:outline-none focus:border-emerald-500 resize-none"
+                  />
+                </div>
+              )}
 
               {isChatForm && (
                 <div className="space-y-1">
@@ -1699,36 +2424,38 @@ export const RecordingWorkspace: React.FC<RecordingWorkspaceProps> = ({
                     </label>
                   </div>
 
-                  <div className="space-y-1.5 pt-1.5 border-t border-zinc-800/80">
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <span className="text-xs font-medium text-zinc-300">发言人分析方式</span>
-                      <div className="flex items-center bg-zinc-900 p-0.5 rounded-lg border border-zinc-800">
-                        {(
-                          [
-                            { id: 'hybrid', label: '声纹 + 内容（推荐）' },
-                            { id: 'voiceprint', label: '仅声纹' },
-                            { id: 'content', label: '内容优先' },
-                          ] as const
-                        ).map((m) => (
-                          <button
-                            key={m.id}
-                            type="button"
-                            onClick={() => setForm((f) => ({ ...f, speakerAnalysisMode: m.id }))}
-                            className={`px-2.5 py-1 rounded text-xs font-medium transition cursor-pointer ${
-                              form.speakerAnalysisMode === m.id
-                                ? 'bg-emerald-600 text-white'
-                                : 'text-zinc-400 hover:text-zinc-200'
-                            }`}
-                          >
-                            {m.label}
-                          </button>
-                        ))}
+                  {!isListenForm && (
+                    <div className="space-y-1.5 pt-1.5 border-t border-zinc-800/80">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="text-xs font-medium text-zinc-300">发言人分析方式</span>
+                        <div className="flex items-center bg-zinc-900 p-0.5 rounded-lg border border-zinc-800">
+                          {(
+                            [
+                              { id: 'hybrid', label: '声纹 + 内容（推荐）' },
+                              { id: 'voiceprint', label: '仅声纹' },
+                              { id: 'content', label: '内容优先' },
+                            ] as const
+                          ).map((m) => (
+                            <button
+                              key={m.id}
+                              type="button"
+                              onClick={() => setForm((f) => ({ ...f, speakerAnalysisMode: m.id }))}
+                              className={`px-2.5 py-1 rounded text-xs font-medium transition cursor-pointer ${
+                                form.speakerAnalysisMode === m.id
+                                  ? 'bg-emerald-600 text-white'
+                                  : 'text-zinc-400 hover:text-zinc-200'
+                              }`}
+                            >
+                              {m.label}
+                            </button>
+                          ))}
+                        </div>
                       </div>
+                      <p className="text-[11px] text-zinc-400">
+                        结合声纹特征与对话上下文（问答逻辑、称呼点名、角色视角）辨别与纠偏发言人，并推断身份姓名
+                      </p>
                     </div>
-                    <p className="text-[11px] text-zinc-400">
-                      结合声纹特征与对话上下文（问答逻辑、称呼点名、角色视角）辨别与纠偏发言人，并推断身份姓名
-                    </p>
-                  </div>
+                  )}
 
                   <div className="flex flex-wrap items-center gap-x-3 gap-y-1 pt-2 border-t border-zinc-800/80 text-[11px]">
                     <span
@@ -1793,71 +2520,75 @@ export const RecordingWorkspace: React.FC<RecordingWorkspaceProps> = ({
                   )}
                 </div>
 
-                {/* 实时剪辑辅助与金句设置 */}
-                <div className="rounded-xl border border-zinc-800 bg-zinc-950/70 p-3.5 space-y-2.5">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-xs font-semibold text-zinc-200 flex items-center gap-1.5">
-                      <Scissors className="w-3.5 h-3.5 text-amber-400" />
-                      <span>实时剪辑辅助与金句</span>
-                    </span>
-                    <span className="text-[10.5px] text-zinc-500">
-                      多轨模式下各通道独立保存分轨音频
-                    </span>
-                  </div>
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs">
-                    <label className="flex items-start gap-2 rounded-lg border border-zinc-800/80 bg-zinc-900/50 p-2 cursor-pointer">
-                      <input
-                        type="checkbox"
-                        checked={form.enableRealtimeEditSuggestions}
-                        onChange={(e) =>
-                          setForm((f) => ({
-                            ...f,
-                            enableRealtimeEditSuggestions: e.target.checked,
-                          }))
-                        }
-                        className="mt-0.5 rounded border-zinc-600 bg-zinc-900 text-amber-500 shrink-0"
-                      />
-                      <span className="leading-snug text-zinc-200">
-                        实时标记口语词与口吃
-                        <span className="block text-[10.5px] text-zinc-500 mt-0.5">
-                          自动标注「嗯/呃/那个/就是说」等口癖，保护句尾语气词
-                        </span>
+                {/* 实时剪辑辅助与金句设置（仅播客模式） */}
+                {isDialogueForm && (
+                  <div className="rounded-xl border border-zinc-800 bg-zinc-950/70 p-3.5 space-y-2.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-semibold text-zinc-200 flex items-center gap-1.5">
+                        <Scissors className="w-3.5 h-3.5 text-amber-400" />
+                        <span>实时剪辑辅助与金句</span>
                       </span>
-                    </label>
-                    <label className="flex items-start gap-2 rounded-lg border border-zinc-800/80 bg-zinc-900/50 p-2 cursor-pointer">
-                      <input
-                        type="checkbox"
-                        checked={form.enableRetakeAutoCut}
-                        onChange={(e) =>
-                          setForm((f) => ({ ...f, enableRetakeAutoCut: e.target.checked }))
-                        }
-                        className="mt-0.5 rounded border-zinc-600 bg-zinc-900 text-rose-500 shrink-0"
-                      />
-                      <span className="leading-snug text-zinc-200">
-                        「重说」实时剪辑建议
-                        <span className="block text-[10.5px] text-zinc-500 mt-0.5">
-                          按发言人隔离回溯，说出触发词自动标记前序错句（仅做建议，不执行实际剪辑）
-                        </span>
+                      <span className="text-[10.5px] text-zinc-500">
+                        {isDialogueForm
+                          ? '多轨各通道独立保存 · 停录同步生成剪辑工程 (.podcraft) 与 SRT 字幕'
+                          : '多轨模式下各通道独立保存分轨音频'}
                       </span>
-                    </label>
-                  </div>
-                  {form.enableRetakeAutoCut && (
-                    <div className="space-y-1">
-                      <label className="text-[11px] text-zinc-400">
-                        重说触发口令词（逗号分隔，录制中随时可调整）
-                      </label>
-                      <input
-                        type="text"
-                        value={form.retakeKeywordsText}
-                        onChange={(e) =>
-                          setForm((f) => ({ ...f, retakeKeywordsText: e.target.value }))
-                        }
-                        placeholder="重说, 重来, 重新说, 重录, 刚才说错了"
-                        className="w-full h-8 px-2.5 rounded-lg bg-zinc-900 border border-zinc-800 text-xs text-zinc-200 focus:outline-none focus:border-amber-500"
-                      />
                     </div>
-                  )}
-                </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs">
+                      <label className="flex items-start gap-2 rounded-lg border border-zinc-800/80 bg-zinc-900/50 p-2 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={form.enableRealtimeEditSuggestions}
+                          onChange={(e) =>
+                            setForm((f) => ({
+                              ...f,
+                              enableRealtimeEditSuggestions: e.target.checked,
+                            }))
+                          }
+                          className="mt-0.5 rounded border-zinc-600 bg-zinc-900 text-amber-500 shrink-0"
+                        />
+                        <span className="leading-snug text-zinc-200">
+                          实时标记口语词与口吃
+                          <span className="block text-[10.5px] text-zinc-500 mt-0.5">
+                            自动标注「嗯/呃/那个/就是说」等口癖，保护句尾语气词
+                          </span>
+                        </span>
+                      </label>
+                      <label className="flex items-start gap-2 rounded-lg border border-zinc-800/80 bg-zinc-900/50 p-2 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={form.enableRetakeAutoCut}
+                          onChange={(e) =>
+                            setForm((f) => ({ ...f, enableRetakeAutoCut: e.target.checked }))
+                          }
+                          className="mt-0.5 rounded border-zinc-600 bg-zinc-900 text-rose-500 shrink-0"
+                        />
+                        <span className="leading-snug text-zinc-200">
+                          「重说」实时剪辑建议
+                          <span className="block text-[10.5px] text-zinc-500 mt-0.5">
+                            按发言人隔离回溯，说出触发词自动标记前序错句（仅做建议，不执行实际剪辑）
+                          </span>
+                        </span>
+                      </label>
+                    </div>
+                    {form.enableRetakeAutoCut && (
+                      <div className="space-y-1">
+                        <label className="text-[11px] text-zinc-400">
+                          重说触发口令词（逗号分隔，录制中随时可调整）
+                        </label>
+                        <input
+                          type="text"
+                          value={form.retakeKeywordsText}
+                          onChange={(e) =>
+                            setForm((f) => ({ ...f, retakeKeywordsText: e.target.value }))
+                          }
+                          placeholder="重说, 重来, 重新说, 重录, 刚才说错了"
+                          className="w-full h-8 px-2.5 rounded-lg bg-zinc-900 border border-zinc-800 text-xs text-zinc-200 focus:outline-none focus:border-amber-500"
+                        />
+                      </div>
+                    )}
+                  </div>
+                )}
               </div>
             </div>
           </div>
@@ -1898,88 +2629,6 @@ export const RecordingWorkspace: React.FC<RecordingWorkspaceProps> = ({
               </button>
             </div>
           </div>
-
-          {recentSessions.length > 0 && (
-            <div className="pt-4 border-t border-zinc-800 space-y-2.5">
-              <div className="flex items-center justify-between">
-                <h3 className="text-xs font-semibold text-zinc-300 flex items-center gap-1.5">
-                  <History className="w-3.5 h-3.5 text-blue-400" />
-                  <span>最近录制与分析报告</span>
-                </h3>
-                <span className="text-[11px] text-zinc-500">
-                  点击可直接重新打开录音与分析报告
-                </span>
-              </div>
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5 max-h-48 overflow-y-auto pr-0.5">
-                {recentSessions.map((item) => {
-                  const scLabel =
-                    item.scenario === 'listen'
-                      ? '演讲'
-                      : item.scenario === 'dialogue'
-                        ? '对谈'
-                        : item.scenario === 'chat'
-                          ? '聊天'
-                          : '采访';
-                  return (
-                    <div
-                      key={item.reportPath}
-                      className="group rounded-xl border border-zinc-800 bg-zinc-950/70 hover:border-blue-500/45 hover:bg-zinc-900/90 p-2.5 flex items-start justify-between gap-2 transition"
-                    >
-                      <button
-                        type="button"
-                        onClick={() => {
-                          if (!isTauriRuntime()) {
-                            onNotify('浏览器预览模式请通过「打开已有录音/报告」选择本地 JSON 文件');
-                            return;
-                          }
-                          void openLiveSessionFromPath(item.reportPath)
-                            .then((restored) => {
-                              onNotify(`已打开录制报告：${restored.title}`);
-                            })
-                            .catch((err) => {
-                              onNotify(
-                                `打开失败（文件可能已移动）：${err instanceof Error ? err.message : String(err)}`
-                              );
-                            });
-                        }}
-                        className="min-w-0 flex-1 text-left space-y-1 cursor-pointer"
-                      >
-                        <div className="flex items-center gap-1.5 min-w-0">
-                          <span className="px-1.5 py-0.5 rounded bg-blue-500/15 border border-blue-500/30 text-[10px] text-blue-300 shrink-0">
-                            {scLabel}
-                          </span>
-                          <span className="text-xs font-semibold text-zinc-100 truncate">
-                            {item.title}
-                          </span>
-                        </div>
-                        <div className="text-[11px] text-zinc-400 flex flex-wrap items-center gap-2 font-mono">
-                          <span>{formatLiveMmSs(item.durationMs)}</span>
-                          <span>·</span>
-                          <span>{item.utteranceCount} 段</span>
-                          <span>·</span>
-                          <span>{item.speakerCount} 人</span>
-                          <span>·</span>
-                          <span className="text-zinc-500">
-                            {new Date(item.updatedAt).toLocaleDateString('zh-CN')}
-                          </span>
-                        </div>
-                      </button>
-                      <button
-                        type="button"
-                        title="从最近列表移除"
-                        onClick={() => {
-                          setRecentSessions(removeRecentLiveSession(item.reportPath));
-                        }}
-                        className="p-1 rounded text-zinc-500 hover:text-rose-400 hover:bg-zinc-800 opacity-0 group-hover:opacity-100 transition cursor-pointer shrink-0"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                      </button>
-                    </div>
-                  );
-                })}
-              </div>
-            </div>
-          )}
         </div>
       </div>
     );
@@ -2016,11 +2665,24 @@ export const RecordingWorkspace: React.FC<RecordingWorkspaceProps> = ({
                   已自动保存纪要：{snap.minutesPath}
                 </p>
               )}
+              {snap.projectFilePath && (
+                <p className="text-[11px] text-teal-400 font-mono break-all">
+                  已同步保存剪辑工程：{snap.projectFilePath}
+                </p>
+              )}
+              {snap.srtPath && (
+                <p className="text-[11px] text-blue-400 font-mono break-all">
+                  已同步保存字幕文件：{snap.srtPath}
+                </p>
+              )}
             </div>
 
             <button
               type="button"
-              onClick={() => void resetLiveSession()}
+              onClick={() => {
+                setPrepStep('pick_type');
+                void resetLiveSession();
+              }}
               className="px-3.5 py-2 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-xs font-medium text-zinc-200 inline-flex items-center gap-1.5 cursor-pointer shrink-0"
             >
               <RefreshCw className="w-3.5 h-3.5" />
@@ -2125,9 +2787,9 @@ export const RecordingWorkspace: React.FC<RecordingWorkspaceProps> = ({
         ? '演讲 · 主讲+提问分离'
         : '演讲 · 单主讲人'
       : snap.scenario === 'dialogue'
-        ? `${snap.prep?.hasHost === false ? '对谈 · 无主持' : '对谈 · 有主持'} · ${snap.speakers.length}人`
+        ? `${snap.prep?.hasHost === false ? '播客 · 无主持' : '播客 · 有主持'} · ${snap.speakers.length}人`
         : snap.scenario === 'chat'
-          ? `聊天 · ${snap.speakers.length}人自由讨论`
+          ? `聊天 · ${snap.prep?.chatParticipantMode === 'fixed' ? '固定' : '自由'}${snap.speakers.length}人`
           : `采访 · 1问${Math.max(1, snap.speakers.length - 1)}答`;
 
   return (
@@ -2170,7 +2832,7 @@ export const RecordingWorkspace: React.FC<RecordingWorkspaceProps> = ({
           : undefined;
         const effectiveDurationMs =
           audioDurationMs > 0 ? audioDurationMs : snap.elapsedMs;
-        const goldenCount = (snap.goldenQuotes ?? []).length;
+        const goldenCount = isPodcastSession ? (snap.goldenQuotes ?? []).length : 0;
         const trackChoices =
           snap.trackFiles && snap.trackFiles.length > 0
             ? snap.trackFiles.map((tf) => ({
@@ -2229,15 +2891,17 @@ export const RecordingWorkspace: React.FC<RecordingWorkspaceProps> = ({
                           : 'REC'}
                     </span>
                     {snap.phase !== 'starting' && (
-                      <span className="font-mono">{formatLiveMmSs(snap.elapsedMs)}</span>
+                      <span className="font-mono tabular-nums">{formatLiveMmSs(snap.elapsedMs)}</span>
                     )}
                   </span>
 
-                  {/* 音量条 */}
+                  {/* 音量条（固定宽度 + scaleX 防止布局跳动） */}
                   <div className="w-20 h-2 rounded-full bg-zinc-800 overflow-hidden shrink-0" title="麦克风输入电平">
                     <div
-                      className="h-full bg-emerald-400 transition-all duration-75"
-                      style={{ width: `${Math.min(100, Math.round(micLevel * 450))}%` }}
+                      className="w-full h-full bg-emerald-400 origin-left transition-transform duration-75"
+                      style={{
+                        transform: `scaleX(${Math.min(1, Math.max(0.02, micLevel * 4.5)).toFixed(3)})`,
+                      }}
                     />
                   </div>
                 </>
@@ -2377,20 +3041,22 @@ export const RecordingWorkspace: React.FC<RecordingWorkspaceProps> = ({
                     </span>
                   </span>
 
-                  <button
-                    type="button"
-                    onClick={() => handleQuickMarkGoldenQuote()}
-                    className="px-2.5 py-1.5 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/45 text-xs font-semibold text-amber-200 inline-flex items-center gap-1.5 cursor-pointer transition"
-                    title="快捷键 ⌘⇧G / ⌥M：快速标注当前金句"
-                  >
-                    <Star className="w-3.5 h-3.5 fill-amber-400 text-amber-400" />
-                    <span>标金句</span>
-                    {goldenCount > 0 && (
-                      <span className="px-1 rounded bg-amber-500/30 text-[10px] font-mono text-amber-100">
-                        {goldenCount}
-                      </span>
-                    )}
-                  </button>
+                  {isPodcastSession && (
+                    <button
+                      type="button"
+                      onClick={() => handleQuickMarkGoldenQuote()}
+                      className="px-2.5 py-1.5 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/45 text-xs font-semibold text-amber-200 inline-flex items-center gap-1.5 cursor-pointer transition"
+                      title="快捷键 ⌘⇧G / ⌥M：快速标注当前金句"
+                    >
+                      <Star className="w-3.5 h-3.5 fill-amber-400 text-amber-400" />
+                      <span>标金句</span>
+                      {goldenCount > 0 && (
+                        <span className="px-1 rounded bg-amber-500/30 text-[10px] font-mono text-amber-100">
+                          {goldenCount}
+                        </span>
+                      )}
+                    </button>
+                  )}
 
                   {snap.phase === 'recording' ? (
                     <button
@@ -2435,7 +3101,11 @@ export const RecordingWorkspace: React.FC<RecordingWorkspaceProps> = ({
                           );
                         }}
                         className="px-2.5 py-1.5 rounded-lg bg-teal-600 hover:bg-teal-500 disabled:opacity-50 text-xs font-semibold text-white inline-flex items-center gap-1 cursor-pointer shadow"
-                        title="将独立分轨音频、重说剪辑、口语词标记与金句直接导入主剪辑台精剪"
+                        title={
+                          isPodcastSession
+                            ? '将独立分轨音频、重说剪辑、口语词标记与金句直接导入主剪辑台精剪'
+                            : '将录音音频与逐字稿直接导入主剪辑台精剪'
+                        }
                       >
                         {importingToEditor ? (
                           <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -2456,8 +3126,17 @@ export const RecordingWorkspace: React.FC<RecordingWorkspaceProps> = ({
                         setSavingReport(true);
                         void saveLiveReportAndMinutes(snap)
                           .then((res) => {
+                            onRecentProjectsChanged?.();
+                            const extras: string[] = [];
+                            if (res.projectFilePath) {
+                              extras.push(`工程 ${res.projectFilePath.split(/[/\\]/).pop()}`);
+                            }
+                            if (res.srtPath) {
+                              extras.push(`字幕 ${res.srtPath.split(/[/\\]/).pop()}`);
+                            }
+                            const extraText = extras.length > 0 ? `（含 ${extras.join('、')}）` : '';
                             onNotify(
-                              `已保存报告与纪要：${res.reportPath || res.minutesPath || snap.outputDir}`
+                              `已保存${isPodcastSession ? '工程与报告' : '报告与纪要'}：${res.reportPath || res.minutesPath || snap.outputDir}${extraText}`
                             );
                           })
                           .catch((err) => {
@@ -2477,7 +3156,13 @@ export const RecordingWorkspace: React.FC<RecordingWorkspaceProps> = ({
                       ) : (
                         <FileText className="w-3.5 h-3.5" />
                       )}
-                      <span>{savingReport ? '保存中…' : '保存报告'}</span>
+                      <span>
+                        {savingReport
+                          ? '保存中…'
+                          : isPodcastSession
+                            ? '保存工程与报告'
+                            : '保存报告'}
+                      </span>
                     </button>
                   )}
                   <button
@@ -2498,7 +3183,10 @@ export const RecordingWorkspace: React.FC<RecordingWorkspaceProps> = ({
                   </button>
                   <button
                     type="button"
-                    onClick={() => void resetLiveSession()}
+                    onClick={() => {
+                      setPrepStep('pick_type');
+                      void resetLiveSession();
+                    }}
                     className="px-2.5 py-1.5 rounded-lg bg-zinc-800 hover:bg-zinc-700 border border-zinc-700 text-xs font-medium text-zinc-200 inline-flex items-center gap-1 cursor-pointer"
                   >
                     <RefreshCw className="w-3.5 h-3.5" />
@@ -2553,7 +3241,7 @@ export const RecordingWorkspace: React.FC<RecordingWorkspaceProps> = ({
                 return (
                   <div
                     key={m.channelIndex}
-                    className={`relative flex items-center gap-2 px-2 py-1 rounded-lg border text-[11px] transition ${
+                    className={`relative w-[240px] shrink-0 flex items-center gap-2 px-2 py-1 rounded-lg border text-[11px] transition-colors ${
                       isDom
                         ? 'border-emerald-500/60 bg-emerald-950/40 text-emerald-100'
                         : isOverlap
@@ -2568,41 +3256,43 @@ export const RecordingWorkspace: React.FC<RecordingWorkspaceProps> = ({
                       onClick={() =>
                         setEditingLiveTrackCh(isEditing ? null : m.channelIndex)
                       }
-                      className="inline-flex items-center gap-1.5 cursor-pointer"
+                      className="inline-flex items-center gap-1.5 cursor-pointer min-w-0 flex-1"
                       title="点击现场切换该音轨对应的发言人"
                     >
-                      <span className="font-mono text-[10px] text-zinc-400">
+                      <span className="font-mono text-[10px] text-zinc-400 shrink-0">
                         {m.channelLabel}
                       </span>
-                      <span className="font-semibold max-w-[90px] truncate">{spkName}</span>
+                      <span className="font-semibold truncate">{spkName}</span>
                     </button>
                     <div className="w-12 h-1.5 rounded-full bg-zinc-800 overflow-hidden shrink-0">
                       <div
-                        className={`h-full transition-all duration-75 ${
+                        className={`w-full h-full origin-left transition-transform duration-75 ${
                           isBleed ? 'bg-amber-400' : 'bg-emerald-400'
                         }`}
-                        style={{ width: `${Math.min(100, Math.round(rms * 450))}%` }}
+                        style={{
+                          transform: `scaleX(${Math.min(1, Math.max(0.02, rms * 4.5)).toFixed(3)})`,
+                        }}
                       />
                     </div>
-                    {isDom ? (
-                      <span className="px-1 py-0.2 rounded bg-emerald-500/25 text-emerald-200 text-[9.5px] font-medium animate-pulse">
-                        发言中
-                      </span>
-                    ) : isOverlap ? (
-                      <span className="px-1 py-0.2 rounded bg-cyan-500/20 text-cyan-200 text-[9.5px]">
-                        重叠发言
-                      </span>
-                    ) : isBleed ? (
-                      <span className="px-1 py-0.2 rounded bg-amber-500/20 text-amber-300 text-[9.5px]">
-                        防串音
-                      </span>
-                    ) : null}
+                    <span
+                      className={`w-12 text-center py-0.2 rounded text-[9.5px] font-medium shrink-0 ${
+                        isDom
+                          ? 'bg-emerald-500/25 text-emerald-200'
+                          : isOverlap
+                            ? 'bg-cyan-500/20 text-cyan-200'
+                            : isBleed
+                              ? 'bg-amber-500/20 text-amber-300'
+                              : 'bg-zinc-900/80 text-zinc-500'
+                      }`}
+                    >
+                      {isDom ? '发言中' : isOverlap ? '重叠' : isBleed ? '防串音' : '待机'}
+                    </span>
                     {trackFile && (
                       <span
-                        className="hidden sm:inline-flex items-center gap-1 px-1 py-0.2 rounded bg-zinc-900/90 border border-zinc-700/80 text-[9px] font-mono text-zinc-400 max-w-[140px] truncate"
+                        className="hidden 2xl:inline-flex items-center gap-1 px-1 py-0.2 rounded bg-zinc-900/90 border border-zinc-700/80 text-[9px] font-mono text-zinc-400 max-w-[100px] truncate shrink-0"
                         title={`独立记录文件：${trackFile.filePath}`}
                       >
-                        REC · {trackFile.fileName} · {Math.round(trackFile.sampleRate / 1000)}k
+                        {Math.round(trackFile.sampleRate / 1000)}k
                       </span>
                     )}
 
@@ -3062,6 +3752,25 @@ export const RecordingWorkspace: React.FC<RecordingWorkspaceProps> = ({
                             </span>
                           )}
                         </div>
+                        {activeSpeaker && unusedPresetNames.length > 0 && (
+                          <div className="flex items-center gap-1 flex-wrap pt-0.5">
+                            <span className="text-[10px] text-zinc-500">快捷备选：</span>
+                            {unusedPresetNames.map((pname) => (
+                              <button
+                                key={pname}
+                                type="button"
+                                onClick={() => {
+                                  renameLiveSpeaker(activeSpeaker.id, pname);
+                                  onNotify(`已将「${activeSpeaker.name}」更名为「${pname}」`);
+                                }}
+                                title={`点击将当前发言人更名为「${pname}」`}
+                                className="px-1.5 py-0.2 rounded border border-cyan-500/35 bg-cyan-500/10 hover:bg-cyan-500/20 text-[10px] text-cyan-200 cursor-pointer transition"
+                              >
+                                {pname}
+                              </button>
+                            ))}
+                          </div>
+                        )}
                         {activeSpeaker?.inferredName &&
                           activeSpeaker.inferredName !== activeSpeaker.name && (
                             <div className="flex items-center gap-1.5 flex-wrap text-[10px] text-cyan-300">
@@ -3447,20 +4156,32 @@ export const RecordingWorkspace: React.FC<RecordingWorkspaceProps> = ({
         <LiveAnalyticsCenterPane
           snap={snap}
           isListenMode={isListenMode}
+          micLevel={micLevel}
+          liveChannelLevels={liveChannelLevels}
+          liveTrackStatus={liveTrackStatus}
+          onRequestInsight={requestLiveInsight}
+          onNotify={onNotify}
           onJumpToMs={scrollToUtteranceMs}
           onOverrideOutline={overrideLiveOutline}
           onQuestionAction={setLiveQuestionStatus}
           selectedTopicId={selectedTopicId}
           onSelectTopicId={setSelectedTopicId}
-          onMarkGoldenQuote={() => handleQuickMarkGoldenQuote()}
-          onSetSuggestionStatus={setLiveEditSuggestionStatus}
-          onBatchFillers={batchSetLiveFillerSuggestionsStatus}
-          onAdjustRetakeScope={adjustLiveRetakeScope}
-          onUpdateGoldenQuote={updateLiveGoldenQuote}
-          onExpandGoldenQuote={expandLiveGoldenQuote}
-          onRemoveGoldenQuote={removeLiveGoldenQuote}
-          onUpdateEditConfig={updateLiveEditConfig}
+          onMarkGoldenQuote={isPodcastSession ? () => handleQuickMarkGoldenQuote() : undefined}
+          onSetSuggestionStatus={isPodcastSession ? setLiveEditSuggestionStatus : undefined}
+          onBatchFillers={isPodcastSession ? batchSetLiveFillerSuggestionsStatus : undefined}
+          onAdjustRetakeScope={isPodcastSession ? adjustLiveRetakeScope : undefined}
+          onUpdateGoldenQuote={isPodcastSession ? updateLiveGoldenQuote : undefined}
+          onExpandGoldenQuote={isPodcastSession ? expandLiveGoldenQuote : undefined}
+          onRemoveGoldenQuote={isPodcastSession ? removeLiveGoldenQuote : undefined}
+          onUpdateEditConfig={isPodcastSession ? updateLiveEditConfig : undefined}
           auditioningTrackPath={auditionTrackPath}
+          onOpenProjectFile={
+            onOpenProjectFilePath
+              ? (fp) => {
+                  void onOpenProjectFilePath(fp);
+                }
+              : undefined
+          }
           onAuditionTrack={(filePath) => {
             const prevTime = audioRef.current?.currentTime ?? 0;
             setAuditionTrackPath((cur) => (cur === filePath ? null : filePath));
@@ -3476,10 +4197,12 @@ export const RecordingWorkspace: React.FC<RecordingWorkspaceProps> = ({
         {/* 右栏：流式文本原文 */}
         <aside className="relative w-[360px] xl:w-[400px] shrink-0 border-l border-zinc-800 flex flex-col bg-zinc-950 overflow-hidden">
           {(() => {
-            const editStats = summarizeLiveEditStats(
-              snap.editSuggestions ?? [],
-              snap.goldenQuotes ?? []
-            );
+            const editStats = isPodcastSession
+              ? summarizeLiveEditStats(
+                  snap.editSuggestions ?? [],
+                  snap.goldenQuotes ?? []
+                )
+              : null;
             return (
               <div className="shrink-0 px-3 py-1.5 border-b border-zinc-800 bg-zinc-900/60 flex flex-wrap items-center gap-2 text-[11px]">
                 <span className="inline-flex items-center gap-1 text-zinc-400">
@@ -3494,35 +4217,37 @@ export const RecordingWorkspace: React.FC<RecordingWorkspaceProps> = ({
                   <span className="w-2 h-2 rounded-full bg-emerald-400" />
                   <span>已上传</span>
                 </span>
-                {editStats.activeRetakeCount > 0 && (
+                {editStats && editStats.activeRetakeCount > 0 && (
                   <span className="px-1.5 py-0.2 rounded bg-rose-500/15 border border-rose-500/35 text-[10px] text-rose-200">
                     ✂️ 重说 {editStats.activeRetakeCount}
                   </span>
                 )}
-                {editStats.totalFillerCount > 0 && (
+                {editStats && editStats.totalFillerCount > 0 && (
                   <span className="px-1.5 py-0.2 rounded bg-amber-500/15 border border-amber-500/35 text-[10px] text-amber-200">
                     口语 {editStats.totalFillerCount}
                   </span>
                 )}
-                {editStats.goldenQuoteCount > 0 && (
+                {editStats && editStats.goldenQuoteCount > 0 && (
                   <span className="px-1.5 py-0.2 rounded bg-yellow-500/15 border border-yellow-500/35 text-[10px] text-yellow-200">
                     ⭐ {editStats.goldenQuoteCount}
                   </span>
                 )}
 
                 <div className="ml-auto flex items-center gap-1.5">
-                  <button
-                    type="button"
-                    onClick={() => setShowEditMarks((v) => !v)}
-                    className={`px-1.5 py-0.5 rounded border text-[10px] cursor-pointer transition ${
-                      showEditMarks
-                        ? 'bg-amber-500/15 border-amber-500/40 text-amber-200 font-medium'
-                        : 'bg-zinc-900 border-zinc-700 text-zinc-400 hover:text-zinc-200'
-                    }`}
-                    title="显示/隐藏口语词高亮与重说剪辑删除线"
-                  >
-                    {showEditMarks ? '剪辑标记' : '纯原文'}
-                  </button>
+                  {isPodcastSession && (
+                    <button
+                      type="button"
+                      onClick={() => setShowEditMarks((v) => !v)}
+                      className={`px-1.5 py-0.5 rounded border text-[10px] cursor-pointer transition ${
+                        showEditMarks
+                          ? 'bg-amber-500/15 border-amber-500/40 text-amber-200 font-medium'
+                          : 'bg-zinc-900 border-zinc-700 text-zinc-400 hover:text-zinc-200'
+                      }`}
+                      title="显示/隐藏口语词高亮与重说剪辑删除线"
+                    >
+                      {showEditMarks ? '剪辑标记' : '纯原文'}
+                    </button>
+                  )}
               {(() => {
                 const isMultitrackSnap = snap.captureMode === 'multitrack';
                 const curMode = snap.speakerAnalysisMode ?? 'hybrid';
@@ -3767,18 +4492,22 @@ export const RecordingWorkspace: React.FC<RecordingWorkspaceProps> = ({
               const streamingUtt = block.utterances.find(
                 (u) => u.correctionStatus === 'streaming'
               );
-              const blockQuotes = (snap.goldenQuotes ?? []).filter(
-                (gq) =>
-                  !gq.pendingBind &&
-                  gq.utteranceIds.some((id) => block.utteranceIds.includes(id))
-              );
+              const blockQuotes = isPodcastSession
+                ? (snap.goldenQuotes ?? []).filter(
+                    (gq) =>
+                      !gq.pendingBind &&
+                      gq.utteranceIds.some((id) => block.utteranceIds.includes(id))
+                  )
+                : [];
               const isBlockGolden = blockQuotes.length > 0;
-              const blockActiveRetakes = (snap.editSuggestions ?? []).filter(
-                (s) =>
-                  s.kind === 'retake' &&
-                  s.status !== 'dismissed' &&
-                  s.affectedUtteranceIds.some((id) => block.utteranceIds.includes(id))
-              );
+              const blockActiveRetakes = isPodcastSession
+                ? (snap.editSuggestions ?? []).filter(
+                    (s) =>
+                      s.kind === 'retake' &&
+                      s.status !== 'dismissed' &&
+                      s.affectedUtteranceIds.some((id) => block.utteranceIds.includes(id))
+                  )
+                : [];
 
               const cardStyle = isBlockGolden
                 ? 'border border-amber-400/65 bg-amber-950/15 shadow-[0_0_0_1px_rgba(251,191,36,0.18)]'
@@ -3892,7 +4621,7 @@ export const RecordingWorkspace: React.FC<RecordingWorkspaceProps> = ({
                       )}
 
                       <div className="ml-auto flex items-center gap-1.5">
-                        {blockActiveRetakes.length > 0 && (
+                        {isPodcastSession && blockActiveRetakes.length > 0 && (
                           <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-rose-500/15 border border-rose-500/40 text-rose-200 text-[10px]">
                             <span>✂️ 重说已剪</span>
                             <button
@@ -3908,23 +4637,25 @@ export const RecordingWorkspace: React.FC<RecordingWorkspaceProps> = ({
                             </button>
                           </span>
                         )}
-                        <button
-                          type="button"
-                          onClick={() => handleQuickMarkGoldenQuote(firstUtt.id)}
-                          title={isBlockGolden ? '取消金句标注' : '标注为金句'}
-                          className={`inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded border text-[10px] cursor-pointer transition ${
-                            isBlockGolden
-                              ? 'bg-amber-500/25 border-amber-400/60 text-amber-200 font-semibold'
-                              : 'bg-zinc-900/80 hover:bg-amber-500/15 border-zinc-700/80 text-zinc-400 hover:text-amber-300'
-                          }`}
-                        >
-                          <Star
-                            className={`w-2.5 h-2.5 ${
-                              isBlockGolden ? 'fill-amber-400 text-amber-400' : ''
+                        {isPodcastSession && (
+                          <button
+                            type="button"
+                            onClick={() => handleQuickMarkGoldenQuote(firstUtt.id)}
+                            title={isBlockGolden ? '取消金句标注' : '标注为金句'}
+                            className={`inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded border text-[10px] cursor-pointer transition ${
+                              isBlockGolden
+                                ? 'bg-amber-500/25 border-amber-400/60 text-amber-200 font-semibold'
+                                : 'bg-zinc-900/80 hover:bg-amber-500/15 border-zinc-700/80 text-zinc-400 hover:text-amber-300'
                             }`}
-                          />
-                          <span>{isBlockGolden ? '金句' : '标星'}</span>
-                        </button>
+                          >
+                            <Star
+                              className={`w-2.5 h-2.5 ${
+                                isBlockGolden ? 'fill-amber-400 text-amber-400' : ''
+                              }`}
+                            />
+                            <span>{isBlockGolden ? '金句' : '标星'}</span>
+                          </button>
+                        )}
                         {streamingUtt && (
                           <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-cyan-500/15 border border-cyan-500/30 text-cyan-300 text-[10px]">
                             <Sparkles className="w-2.5 h-2.5 animate-pulse" />
@@ -4023,6 +4754,41 @@ export const RecordingWorkspace: React.FC<RecordingWorkspaceProps> = ({
                                   >
                                     保存
                                   </button>
+                                  {unusedPresetNames.length > 0 && (
+                                    <div className="flex flex-wrap items-center gap-1 ml-1">
+                                      {unusedPresetNames.map((pname) => (
+                                        <button
+                                          key={pname}
+                                          type="button"
+                                          onClick={() => {
+                                            renameLiveSpeaker(sp.id, pname);
+                                            if (block.speakerId !== sp.id) {
+                                              if (block.utterances.length > 1) {
+                                                batchAssignLiveSpeaker(
+                                                  block.utteranceIds,
+                                                  sp.id,
+                                                  applyToLabel
+                                                );
+                                              } else {
+                                                assignLiveSpeaker(
+                                                  firstUtt.id,
+                                                  sp.id,
+                                                  applyToLabel
+                                                );
+                                              }
+                                            }
+                                            triggerSpeakerSuggestion(firstUtt.id, sp.id, pname);
+                                            onNotify(`已将发言人更名为「${pname}」`);
+                                            setRenamingSpeakerId(null);
+                                            setEditingUttId(null);
+                                          }}
+                                          className="px-1.5 py-0.5 rounded border border-cyan-500/35 bg-cyan-500/10 hover:bg-cyan-500/20 text-[10px] text-cyan-200 cursor-pointer"
+                                        >
+                                          {pname}
+                                        </button>
+                                      ))}
+                                    </div>
+                                  )}
                                 </form>
                               ) : (
                                 <>
@@ -4073,6 +4839,45 @@ export const RecordingWorkspace: React.FC<RecordingWorkspaceProps> = ({
                             </div>
                           ))}
                         </div>
+                        {unusedPresetNames.length > 0 && (
+                          <div className="pt-1 border-t border-zinc-800/80 space-y-1">
+                            <div className="text-[10px] text-zinc-400">快捷备选（点击新建并切换）</div>
+                            <div className="flex flex-wrap gap-1.5">
+                              {unusedPresetNames.map((pname) => (
+                                <button
+                                  key={pname}
+                                  type="button"
+                                  onClick={() => {
+                                    const roleGuess: LiveSpeakerRole =
+                                      pname === '我' || pname === form.selfName.trim()
+                                        ? 'self'
+                                        : 'counterpart';
+                                    const added =
+                                      block.utterances.length > 1
+                                        ? batchAddAndAssignLiveSpeaker(
+                                            block.utteranceIds,
+                                            pname,
+                                            roleGuess,
+                                            applyToLabel
+                                          )
+                                        : addAndAssignLiveSpeaker(
+                                            firstUtt.id,
+                                            pname,
+                                            roleGuess,
+                                            applyToLabel
+                                          );
+                                    triggerSpeakerSuggestion(firstUtt.id, added.id, added.name);
+                                    onNotify(`已选择「${added.name}」并切换当前发言`);
+                                    setEditingUttId(null);
+                                  }}
+                                  className="px-2 py-0.5 rounded border border-cyan-500/40 bg-cyan-500/10 hover:bg-cyan-500/20 text-[11px] text-cyan-200 cursor-pointer transition"
+                                >
+                                  + {pname}
+                                </button>
+                              ))}
+                            </div>
+                          </div>
+                        )}
                         <label className="flex items-center gap-1.5 text-[11px] text-zinc-400 cursor-pointer">
                           <input
                             type="checkbox"
@@ -4107,9 +4912,13 @@ export const RecordingWorkspace: React.FC<RecordingWorkspaceProps> = ({
                                 })
                               }
                               title={
-                                block.utterances.length > 1
-                                  ? `右键可单独拆分修改此句发言人或标金句 [${formatLiveMmSs(u.startMs)}]`
-                                  : '右键可切换发言人、标金句或标记剪辑'
+                                isPodcastSession
+                                  ? block.utterances.length > 1
+                                    ? `右键可单独拆分修改此句发言人或标金句 [${formatLiveMmSs(u.startMs)}]`
+                                    : '右键可切换发言人、标金句或标记剪辑'
+                                  : block.utterances.length > 1
+                                    ? `右键可单独拆分修改此句发言人 [${formatLiveMmSs(u.startMs)}]`
+                                    : '右键可切换或新建发言人'
                               }
                               className={
                                 isUttHighlighted
@@ -4117,7 +4926,7 @@ export const RecordingWorkspace: React.FC<RecordingWorkspaceProps> = ({
                                   : undefined
                               }
                             >
-                              {showEditMarks
+                              {isPodcastSession && showEditMarks
                                 ? buildUtteranceRenderSegments(u, snap.editSuggestions ?? []).map(
                                     (seg, sIdx) => {
                                       if (
@@ -4237,15 +5046,17 @@ export const RecordingWorkspace: React.FC<RecordingWorkspaceProps> = ({
                     <span className="w-1.5 h-1.5 rounded-full bg-cyan-400 animate-pulse" />
                     <span>实时听写中…</span>
                   </span>
-                  <button
-                    type="button"
-                    onClick={() => handleQuickMarkGoldenQuote()}
-                    className="ml-auto inline-flex items-center gap-1 px-1.5 py-0.5 rounded border border-amber-500/45 bg-amber-500/15 hover:bg-amber-500/25 text-[10px] text-amber-200 cursor-pointer"
-                    title="实时打点标金句，说完本句后自动锁定完整文本"
-                  >
-                    <Star className="w-2.5 h-2.5 fill-amber-400 text-amber-400" />
-                    <span>标金句</span>
-                  </button>
+                  {isPodcastSession && (
+                    <button
+                      type="button"
+                      onClick={() => handleQuickMarkGoldenQuote()}
+                      className="ml-auto inline-flex items-center gap-1 px-1.5 py-0.5 rounded border border-amber-500/45 bg-amber-500/15 hover:bg-amber-500/25 text-[10px] text-amber-200 cursor-pointer"
+                      title="实时打点标金句，说完本句后自动锁定完整文本"
+                    >
+                      <Star className="w-2.5 h-2.5 fill-amber-400 text-amber-400" />
+                      <span>标金句</span>
+                    </button>
+                  )}
                 </div>
                 <p className="text-[13px] text-zinc-100 leading-relaxed">
                   {snap.partial.text}
@@ -4370,6 +5181,55 @@ export const RecordingWorkspace: React.FC<RecordingWorkspaceProps> = ({
                   })}
                 </div>
 
+                {unusedPresetNames.length > 0 && (
+                  <>
+                    <div className="my-1 border-t border-zinc-800" />
+                    <div className="px-2 py-1 text-[10px] font-bold uppercase tracking-wider text-cyan-400/90">
+                      快捷备选
+                    </div>
+                    <div className="flex flex-wrap gap-1 px-1.5 pb-1">
+                      {unusedPresetNames.map((pname) => (
+                        <button
+                          key={pname}
+                          type="button"
+                          onClick={() => {
+                            const roleGuess: LiveSpeakerRole =
+                              pname === '我' || pname === form.selfName.trim()
+                                ? 'self'
+                                : 'counterpart';
+                            if (speakerCtxMenu.kind === 'utterance') {
+                              const added = addAndAssignLiveSpeaker(
+                                targetUtt!.id,
+                                pname,
+                                roleGuess,
+                                applyToLabel
+                              );
+                              triggerSpeakerSuggestion(targetUtt!.id, added.id, added.name);
+                              onNotify(`已选择备选「${added.name}」并切换当前语句`);
+                            } else {
+                              const { speaker: added, assignedUtteranceId } =
+                                addAndAssignLivePartialSpeaker(
+                                  pname,
+                                  roleGuess,
+                                  applyToLabel,
+                                  speakerCtxMenu.startMs
+                                );
+                              if (assignedUtteranceId) {
+                                triggerSpeakerSuggestion(assignedUtteranceId, added.id, added.name);
+                              }
+                              onNotify(`已选择备选「${added.name}」并切换当前听写`);
+                            }
+                            setSpeakerCtxMenu(null);
+                          }}
+                          className="px-2 py-1 rounded-md border border-cyan-500/35 bg-cyan-500/10 hover:bg-cyan-500/20 text-[11px] text-cyan-200 cursor-pointer transition"
+                        >
+                          + {pname}
+                        </button>
+                      ))}
+                    </div>
+                  </>
+                )}
+
                 <div className="my-1 border-t border-zinc-800" />
 
                 <label className="px-2 py-1 flex items-center gap-1.5 text-[11px] text-zinc-400 cursor-pointer">
@@ -4383,7 +5243,7 @@ export const RecordingWorkspace: React.FC<RecordingWorkspaceProps> = ({
 
                 <div className="my-1 border-t border-zinc-800" />
 
-                {speakerCtxMenu.kind === 'utterance' && targetUtt && (
+                {isPodcastSession && speakerCtxMenu.kind === 'utterance' && targetUtt && (
                   <>
                     <button
                       type="button"

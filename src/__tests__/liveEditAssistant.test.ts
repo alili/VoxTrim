@@ -6,10 +6,12 @@ import {
   detectFillersInUtterance,
   expandRetakeSuggestionScope,
   findRetakeCueInText,
+  isLiveEditAssistSupported,
   summarizeLiveEditStats,
 } from '../engine/liveEditAssistant';
 import { buildLiveSessionMarkdown } from '../engine/liveMinutesExporter';
 import {
+  addManualCutSuggestion,
   applyLiveEvent,
   buildLiveAnalysisReportDoc,
   createInitialLiveSnapshot,
@@ -17,6 +19,7 @@ import {
   getLiveSnapshot,
   markLiveGoldenQuote,
   openLiveSessionFromJsonText,
+  parseAndRestoreLiveSession,
   resetLiveSession,
   setLiveEditSuggestionStatus,
   updateLiveGoldenQuote,
@@ -243,7 +246,7 @@ describe('liveEditAssistant & golden quotes & multitrack import', () => {
     await openLiveSessionFromJsonText(
       JSON.stringify({
         sessionId: 'sess_gq',
-        scenario: 'interview',
+        scenario: 'dialogue',
         title: '金句测试',
         speakers: [{ id: 'sp_1', name: '主播A', role: 'self' }],
         utterances: [
@@ -343,7 +346,7 @@ describe('liveEditAssistant & golden quotes & multitrack import', () => {
       JSON.stringify({
         sessionId: 'sess_export',
         title: 'AI 播客工作流',
-        scenario: 'interview',
+        scenario: 'dialogue',
         outputDir: '/tmp/sess_export',
         tracksDir: '/tmp/sess_export/tracks',
         speakers: [
@@ -552,5 +555,192 @@ describe('liveEditAssistant & golden quotes & multitrack import', () => {
     expect(restored.trackFiles).toHaveLength(2);
     expect(restored.goldenQuotes).toHaveLength(1);
     expect((restored.editSuggestions ?? []).length).toBeGreaterThanOrEqual(2);
+  });
+
+  it('restricts live edit assistance and golden quotes strictly to podcast (dialogue) scenario', async () => {
+    expect(isLiveEditAssistSupported('dialogue')).toBe(true);
+    expect(isLiveEditAssistSupported('listen')).toBe(false);
+    expect(isLiveEditAssistSupported('chat')).toBe(false);
+    expect(isLiveEditAssistSupported('interview')).toBe(false);
+    expect(isLiveEditAssistSupported('sales')).toBe(false);
+
+    for (const nonPodcastScenario of ['listen', 'chat'] as const) {
+      let snap: LiveSessionSnapshot = {
+        ...createInitialLiveSnapshot(),
+        phase: 'recording',
+        scenario: nonPodcastScenario,
+        speakers: [{ id: 'sp_1', name: '发言人1', role: 'counterpart' }],
+        goldenQuotes: [
+          {
+            id: 'gq_pending',
+            utteranceIds: [],
+            speakerId: 'sp_1',
+            speakerName: '发言人1',
+            text: '待绑定',
+            startMs: 1000,
+            endMs: 2000,
+            pendingBind: true,
+            markedAtMs: 1000,
+            createdAt: 1000,
+          },
+        ],
+      };
+
+      snap = applyLiveEvent(snap, {
+        type: 'final',
+        utterance: makeUtterance({
+          id: 'u_1',
+          speakerId: 'sp_1',
+          startMs: 1000,
+          endMs: 4000,
+          text: '嗯，这个方案其实重说一下，核心结论非常关键。',
+        }),
+      });
+      expect(snap.editSuggestions ?? []).toEqual([]);
+      expect(snap.goldenQuotes?.[0]?.pendingBind).toBe(true);
+
+      snap = applyLiveEvent(snap, {
+        type: 'utterance_correction',
+        utteranceId: 'u_1',
+        status: 'done',
+        correctedText: '嗯，重说，核心结论非常关键。',
+        rawText: '嗯，这个方案其实重说一下，核心结论非常关键。',
+      });
+      expect(snap.editSuggestions ?? []).toEqual([]);
+
+      await openLiveSessionFromJsonText(
+        JSON.stringify({
+          sessionId: `sess_${nonPodcastScenario}`,
+          scenario: nonPodcastScenario,
+          title: '非播客模式测试',
+          speakers: [{ id: 'sp_1', name: '发言人1', role: 'counterpart' }],
+          utterances: [
+            {
+              id: 'u_1',
+              speakerId: 'sp_1',
+              speakerSource: 'voiceprint',
+              startMs: 1000,
+              endMs: 4000,
+              text: '嗯，重说，核心结论非常关键。',
+            },
+          ],
+          editSuggestions: [
+            {
+              id: 'legacy_sug',
+              kind: 'retake',
+              status: 'suggested',
+              speakerId: 'sp_1',
+              utteranceId: 'u_1',
+              affectedUtteranceIds: ['u_1'],
+              spans: [],
+              startMs: 1000,
+              endMs: 2000,
+              savedMs: 1000,
+              title: '旧建议',
+              reason: '旧建议',
+              cutPreview: '嗯',
+              createdAt: 1000,
+            },
+          ],
+          goldenQuotes: [
+            {
+              id: 'legacy_gq',
+              utteranceIds: ['u_1'],
+              speakerId: 'sp_1',
+              speakerName: '发言人1',
+              text: '核心结论非常关键。',
+              startMs: 1000,
+              endMs: 4000,
+              pendingBind: false,
+              markedAtMs: 1000,
+              createdAt: 1000,
+            },
+          ],
+        })
+      );
+
+      const restoredSnap = getLiveSnapshot();
+      expect(restoredSnap.editSuggestions).toEqual([]);
+      expect(restoredSnap.goldenQuotes).toEqual([]);
+      expect(restoredSnap.editConfig?.enableFillerSuggestions).toBe(false);
+      expect(restoredSnap.editConfig?.enableRetakeAutoCut).toBe(false);
+
+      expect(markLiveGoldenQuote({ utteranceId: 'u_1' })).toEqual({ action: 'ignored' });
+      expect(addManualCutSuggestion('u_1')).toBeNull();
+      expect(expandLiveGoldenQuote('legacy_gq', 'prev')).toBe(false);
+      expect(getLiveSnapshot().goldenQuotes).toEqual([]);
+      expect(getLiveSnapshot().editSuggestions).toEqual([]);
+
+      const pollutedSnap: LiveSessionSnapshot = {
+        ...restoredSnap,
+        editSuggestions: [
+          {
+            id: 'polluted_retake',
+            kind: 'retake',
+            status: 'suggested',
+            speakerId: 'sp_1',
+            utteranceId: 'u_1',
+            affectedUtteranceIds: ['u_1'],
+            spans: [],
+            startMs: 1000,
+            endMs: 2000,
+            savedMs: 1000,
+            title: '重说剪辑',
+            reason: '重说',
+            cutPreview: '嗯',
+            createdAt: 1000,
+          },
+        ],
+        goldenQuotes: [
+          {
+            id: 'polluted_gq',
+            utteranceIds: ['u_1'],
+            speakerId: 'sp_1',
+            speakerName: '发言人1',
+            text: '核心结论非常关键。',
+            startMs: 1000,
+            endMs: 4000,
+            pendingBind: false,
+            markedAtMs: 1000,
+            createdAt: 1000,
+          },
+        ],
+      };
+
+      const md = buildLiveSessionMarkdown(pollutedSnap);
+      expect(md).not.toContain('## 手动标注金句');
+      expect(md).not.toContain('## 实时剪辑建议清单');
+
+      const restoredFromParse = parseAndRestoreLiveSession(
+        JSON.stringify(pollutedSnap),
+        '/tmp/non_podcast/session.json'
+      );
+      expect(restoredFromParse.editSuggestions).toEqual([]);
+      expect(restoredFromParse.goldenQuotes).toEqual([]);
+
+      const built = buildPodcastProjectFromLiveSession(pollutedSnap, [
+        {
+          id: 'trk_1',
+          name: '发言人1',
+          role: 'guest',
+          roleLabel: '嘉宾',
+          color: '#3b82f6',
+          filePath: '/tmp/rec.wav',
+          durationMs: 5000,
+          rawLufs: -18,
+          autoGainDb: 0,
+          syncOffsetMs: 0,
+          roomToneStartMs: 0,
+          roomToneEndMs: 500,
+          peaks: [],
+          solo: false,
+          muted: false,
+        },
+      ]);
+      expect(built.highlights).toEqual([]);
+      expect(built.summaryStats.appliedRetakes).toBe(0);
+      expect(built.summaryStats.goldenQuotes).toBe(0);
+      expect(built.blocks.every((b) => !b.retakeAttempts || b.retakeAttempts.length === 0)).toBe(true);
+    }
   });
 });

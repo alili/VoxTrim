@@ -14,7 +14,24 @@ import {
   serializeProjectToPodcraftJson,
   setNativeAudioServerPort,
 } from '../data/emptyProject';
-import { SidecarTrackTranscribeDto } from './transcriptBuilder';
+import {
+  computeEmotionCurveFromTracks,
+  SidecarTrackTranscribeDto,
+} from './transcriptBuilder';
+import { refineProjectBlocksWithWaveform } from './waveformAligner';
+import {
+  computeRelativePathFromDir,
+  getBaseNameWithoutExt,
+  getParentDirPath,
+  joinPathCrossPlatform,
+} from './liveToProjectBuilder';
+import {
+  buildCompanionSrtFromProjectState,
+  buildCompanionSubtitleCandidates,
+  computeSubtitleContentHash,
+  mountCompanionSrtOntoProject,
+  parseSubtitleDocument,
+} from './subtitleAligner';
 import {
   LiveContentDuplicateHint,
   LiveScenario,
@@ -27,6 +44,10 @@ import {
   buildLlmConfigForFeature,
   getCachedAiPlatformConfig,
 } from './aiPlatformConfig';
+import {
+  estimateTokensFromText,
+  reportAiTelemetry,
+} from './cloudSyncClient';
 
 export function isTauriRuntime(): boolean {
   return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
@@ -319,6 +340,13 @@ export async function runPythonSidecarTranscribe(
     })),
   };
   const payloadJson = JSON.stringify(payload);
+  const startedAt = Date.now();
+  const asrProvider = asrConfig?.provider || 'local_sensevoice';
+  const asrModel = asrConfig?.model || asrProvider;
+  const totalAudioDurationSec = tracksWithPaths.reduce(
+    (sum, t) => sum + Math.max(0, Number(t.durationMs || 0)) / 1000,
+    0
+  );
 
   let rawJson = '';
   try {
@@ -386,7 +414,28 @@ export async function runPythonSidecarTranscribe(
   if (parsed.ok === false) {
     throw new Error(parsed.error || '语音识别服务执行失败');
   }
+  reportAiTelemetry({
+    projectName: tracksWithPaths[0]?.name || '播客转写',
+    feature: 'asr_transcribe',
+    provider: asrProvider,
+    model: asrModel,
+    audioDurationSec: totalAudioDurationSec,
+    latencyMs: Date.now() - startedAt,
+    status: 'success',
+  });
   return parsed;
+  } catch (err) {
+    reportAiTelemetry({
+      projectName: tracksWithPaths[0]?.name || '播客转写',
+      feature: 'asr_transcribe',
+      provider: asrProvider,
+      model: asrModel,
+      audioDurationSec: totalAudioDurationSec,
+      latencyMs: Date.now() - startedAt,
+      status: 'error',
+      errorMessage: err instanceof Error ? err.message : String(err),
+    });
+    throw err;
   } finally {
     if (activeSidecarAbortController?.signal === currentSignal) {
       activeSidecarAbortController = null;
@@ -435,19 +484,67 @@ export async function runPythonSidecarAnalysis(
     })),
   };
   const payloadJson = JSON.stringify(payload);
+  const startedAt = Date.now();
+  const provider =
+    'forceLocalOnly' in effectiveLlm && effectiveLlm.forceLocalOnly
+      ? 'local_sensevoice'
+      : effectiveLlm.provider || 'deepseek';
+  const model = effectiveLlm.model || provider;
+  const inputTokens = estimateTokensFromText(payloadJson);
 
-  if (isTauriRuntime()) {
-    const rawJson = await invoke<string>('run_ai_sidecar', { payloadJson });
-    return JSON.parse(rawJson) as Record<string, unknown>;
+  try {
+    let result: Record<string, unknown> | null = null;
+    if (isTauriRuntime()) {
+      const rawJson = await invoke<string>('run_ai_sidecar', { payloadJson });
+      result = JSON.parse(rawJson) as Record<string, unknown>;
+    } else {
+      const resp = await fetch('/api/sidecar', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: payloadJson,
+      });
+      if (!resp.ok) {
+        reportAiTelemetry({
+          projectName: state.projectTitle,
+          feature: 'transcript_analysis',
+          provider,
+          model,
+          inputTokens,
+          outputTokens: 0,
+          latencyMs: Date.now() - startedAt,
+          status: 'error',
+          errorMessage: `HTTP_${resp.status}`,
+        });
+        return null;
+      }
+      result = (await resp.json()) as Record<string, unknown>;
+    }
+
+    reportAiTelemetry({
+      projectName: state.projectTitle,
+      feature: 'transcript_analysis',
+      provider,
+      model,
+      inputTokens,
+      outputTokens: estimateTokensFromText(JSON.stringify(result || {})),
+      latencyMs: Date.now() - startedAt,
+      status: 'success',
+    });
+    return result;
+  } catch (err) {
+    reportAiTelemetry({
+      projectName: state.projectTitle,
+      feature: 'transcript_analysis',
+      provider,
+      model,
+      inputTokens,
+      outputTokens: 0,
+      latencyMs: Date.now() - startedAt,
+      status: 'error',
+      errorMessage: err instanceof Error ? err.message : String(err),
+    });
+    throw err;
   }
-
-  const resp = await fetch('/api/sidecar', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: payloadJson,
-  });
-  if (!resp.ok) return null;
-  return (await resp.json()) as Record<string, unknown>;
 }
 
 export interface SidecarShownotesPayload {
@@ -493,25 +590,71 @@ export async function runPythonSidecarShownotes(
     llmConfig: effectiveLlm,
   };
   const payloadJson = JSON.stringify(payload);
+  const startedAt = Date.now();
+  const provider =
+    'forceLocalOnly' in effectiveLlm && effectiveLlm.forceLocalOnly
+      ? 'local_sensevoice'
+      : effectiveLlm.provider || 'deepseek';
+  const model = effectiveLlm.model || provider;
+  const inputTokens = estimateTokensFromText(srtTranscript);
 
-  if (isTauriRuntime()) {
-    const rawJson = await invoke<string>('run_ai_sidecar', { payloadJson });
-    return JSON.parse(rawJson) as SidecarShownotesResponse;
-  }
+  try {
+    let result: SidecarShownotesResponse;
+    if (isTauriRuntime()) {
+      const rawJson = await invoke<string>('run_ai_sidecar', { payloadJson });
+      result = JSON.parse(rawJson) as SidecarShownotesResponse;
+    } else {
+      const resp = await fetch('/api/sidecar', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: payloadJson,
+      });
+      if (!resp.ok) {
+        reportAiTelemetry({
+          projectName: state.projectTitle,
+          feature: 'shownotes_generate',
+          provider,
+          model,
+          inputTokens,
+          outputTokens: 0,
+          latencyMs: Date.now() - startedAt,
+          status: 'error',
+          errorMessage: `HTTP_${resp.status}`,
+        });
+        return {
+          engine: 'local_fallback',
+          shownotes: null,
+          fallbackReason: `HTTP_${resp.status}`,
+        };
+      }
+      result = (await resp.json()) as SidecarShownotesResponse;
+    }
 
-  const resp = await fetch('/api/sidecar', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: payloadJson,
-  });
-  if (!resp.ok) {
-    return {
-      engine: 'local_fallback',
-      shownotes: null,
-      fallbackReason: `HTTP_${resp.status}`,
-    };
+    reportAiTelemetry({
+      projectName: state.projectTitle,
+      feature: 'shownotes_generate',
+      provider,
+      model,
+      inputTokens,
+      outputTokens: estimateTokensFromText(JSON.stringify(result.shownotes || {})),
+      latencyMs: Date.now() - startedAt,
+      status: 'success',
+    });
+    return result;
+  } catch (err) {
+    reportAiTelemetry({
+      projectName: state.projectTitle,
+      feature: 'shownotes_generate',
+      provider,
+      model,
+      inputTokens,
+      outputTokens: 0,
+      latencyMs: Date.now() - startedAt,
+      status: 'error',
+      errorMessage: err instanceof Error ? err.message : String(err),
+    });
+    throw err;
   }
-  return (await resp.json()) as SidecarShownotesResponse;
 }
 
 export interface SidecarLiveSpeakerAnalysisResponseDto {
@@ -582,21 +725,57 @@ export async function analyzeLiveSpeakersByContent(params: {
     llmConfig: effectiveLlm,
   };
   const payloadJson = JSON.stringify(payload);
+  const startedAt = Date.now();
+  const provider =
+    'forceLocalOnly' in effectiveLlm && effectiveLlm.forceLocalOnly
+      ? 'local_sensevoice'
+      : effectiveLlm.provider || 'deepseek';
+  const model = effectiveLlm.model || provider;
+  const inputTokens = estimateTokensFromText(payloadJson);
 
-  if (isTauriRuntime()) {
-    const rawJson = await invoke<string>('run_ai_sidecar', { payloadJson });
-    return JSON.parse(rawJson) as SidecarLiveSpeakerAnalysisResponseDto;
-  }
+  try {
+    let result: SidecarLiveSpeakerAnalysisResponseDto;
+    if (isTauriRuntime()) {
+      const rawJson = await invoke<string>('run_ai_sidecar', { payloadJson });
+      result = JSON.parse(rawJson) as SidecarLiveSpeakerAnalysisResponseDto;
+    } else {
+      const resp = await fetch('/api/sidecar', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: payloadJson,
+      });
+      if (!resp.ok) {
+        throw new Error(`内容发言人分析请求失败 (HTTP_${resp.status})`);
+      }
+      result = (await resp.json()) as SidecarLiveSpeakerAnalysisResponseDto;
+    }
 
-  const resp = await fetch('/api/sidecar', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: payloadJson,
-  });
-  if (!resp.ok) {
-    throw new Error(`内容发言人分析请求失败 (HTTP_${resp.status})`);
+    reportAiTelemetry({
+      projectName: params.projectState.projectTitle || '录制模式分析',
+      feature: 'live_speaker_analysis',
+      provider,
+      model,
+      inputTokens,
+      outputTokens: estimateTokensFromText(JSON.stringify(result)),
+      latencyMs: Date.now() - startedAt,
+      status: result.ok === false ? 'error' : 'success',
+      errorMessage: result.error,
+    });
+    return result;
+  } catch (err) {
+    reportAiTelemetry({
+      projectName: params.projectState.projectTitle || '录制模式分析',
+      feature: 'live_speaker_analysis',
+      provider,
+      model,
+      inputTokens,
+      outputTokens: 0,
+      latencyMs: Date.now() - startedAt,
+      status: 'error',
+      errorMessage: err instanceof Error ? err.message : String(err),
+    });
+    throw err;
   }
-  return (await resp.json()) as SidecarLiveSpeakerAnalysisResponseDto;
 }
 
 function triggerBrowserBlobDownload(filename: string, blob: Blob): void {
@@ -704,6 +883,16 @@ export async function openJsonConfigFileNative(): Promise<string | null> {
   return await readTextFile(selected);
 }
 
+export interface SavePodcraftProjectResult {
+  savedPath: string;
+  savedAt: string;
+  subtitleFilePath?: string;
+  subtitleRelativePath?: string;
+  subtitleContentHash?: string;
+  subtitleSyncedAt?: string;
+  subtitleCueCount?: number;
+}
+
 /**
  * Saves current project as a .podcraft file (supports Save in-place & Save As in Tauri,
  * or .podcraft file download in Browser). Returns saved path/filename, or null if user cancelled.
@@ -711,7 +900,7 @@ export async function openJsonConfigFileNative(): Promise<string | null> {
 export async function savePodcraftProject(
   state: PodcastProjectState,
   forceSaveAs = false
-): Promise<{ savedPath: string; savedAt: string } | null> {
+): Promise<SavePodcraftProjectResult | null> {
   const safeBase = (state.projectTitle || '未命名播客工程').replace(/[/\\?%*:|"<>]/g, '_');
 
   if (isTauriRuntime()) {
@@ -726,12 +915,83 @@ export async function savePodcraftProject(
       targetPath = chosen.endsWith('.podcraft') ? chosen : `${chosen}.podcraft`;
     }
 
-    const contentJson = serializeProjectToPodcraftJson(state, targetPath);
+    const nowIso = new Date().toISOString();
+    const targetDir = getParentDirPath(targetPath);
+    let nextSubPath = state.subtitleFilePath;
+    let nextSubRel = state.subtitleRelativePath;
+    let nextSubHash = state.subtitleContentHash;
+    let nextSubSyncedAt = state.subtitleSyncedAt;
+    let subtitleCueCount: number | undefined;
+
+    if (state.subtitleFilePath || state.subtitleRelativePath) {
+      let targetSrtPath = '';
+      if (forceSaveAs && targetDir) {
+        const baseName = getBaseNameWithoutExt(targetPath) || safeBase;
+        targetSrtPath = joinPathCrossPlatform(targetDir, `${baseName}.srt`);
+      } else if (targetDir && state.subtitleRelativePath) {
+        targetSrtPath = joinPathCrossPlatform(targetDir, state.subtitleRelativePath);
+      } else if (state.subtitleFilePath) {
+        targetSrtPath = state.subtitleFilePath;
+      }
+
+      if (targetSrtPath) {
+        const srtContent = buildCompanionSrtFromProjectState(state);
+        if (srtContent.trim()) {
+          try {
+            await invoke<string>('save_project_file', {
+              filePath: targetSrtPath,
+              contentJson: srtContent,
+            });
+            nextSubPath = targetSrtPath;
+            nextSubRel = computeRelativePathFromDir(targetDir, targetSrtPath);
+            nextSubHash = computeSubtitleContentHash(srtContent);
+            nextSubSyncedAt = nowIso;
+            subtitleCueCount = parseSubtitleDocument(
+              srtContent,
+              targetSrtPath.split(/[/\\]/).pop() || 'subtitles.srt'
+            ).cues.length;
+          } catch (err) {
+            console.warn('同步保存伴随 SRT 字幕失败:', err);
+          }
+        }
+      }
+    }
+
+    const tracksWithRel = targetDir
+      ? state.tracks.map((tr) => ({
+          ...tr,
+          relativeFilePath:
+            tr.relativeFilePath ??
+            computeRelativePathFromDir(targetDir, tr.filePath || tr.sourceFilePath),
+        }))
+      : state.tracks;
+
+    const stateToWrite: PodcastProjectState = {
+      ...state,
+      tracks: tracksWithRel,
+      subtitleFilePath: nextSubPath,
+      subtitleRelativePath: nextSubRel,
+      subtitleContentHash: nextSubHash,
+      subtitleSyncedAt: nextSubSyncedAt,
+      mergedAudioRelativePath:
+        state.mergedAudioRelativePath ??
+        computeRelativePathFromDir(targetDir, state.mergedAudioPath),
+    };
+
+    const contentJson = serializeProjectToPodcraftJson(stateToWrite, targetPath);
     const savedPath = await invoke<string>('save_project_file', {
       filePath: targetPath,
       contentJson,
     });
-    return { savedPath, savedAt: new Date().toISOString() };
+    return {
+      savedPath,
+      savedAt: nowIso,
+      subtitleFilePath: nextSubPath,
+      subtitleRelativePath: nextSubRel,
+      subtitleContentHash: nextSubHash,
+      subtitleSyncedAt: nextSubSyncedAt,
+      subtitleCueCount,
+    };
   }
 
   // Browser environment: download .podcraft JSON directly
@@ -742,6 +1002,153 @@ export async function savePodcraftProject(
     new Blob([contentJson], { type: 'application/json;charset=utf-8' })
   );
   return { savedPath: filename, savedAt: new Date().toISOString() };
+}
+
+interface CompanionSubtitleDto {
+  filePath: string;
+  fileName: string;
+  bytes: number[];
+}
+
+async function hydrateOpenedPodcraftProjectNative(
+  project: PodcastProjectState,
+  filePath: string
+): Promise<PodcastProjectState> {
+  const projectDir = getParentDirPath(filePath);
+  let working: PodcastProjectState = {
+    ...project,
+    projectFilePath: filePath,
+  };
+
+  // 1. 通过相对路径优先找回便携移动后的分轨 / 合并音频文件
+  if (projectDir && working.tracks.length > 0) {
+    const candidateGroups: string[][] = working.tracks.map((tr) => {
+      const list: string[] = [];
+      if (tr.relativeFilePath) {
+        list.push(joinPathCrossPlatform(projectDir, tr.relativeFilePath));
+      }
+      if (tr.filePath) list.push(tr.filePath);
+      if (tr.sourceFilePath && tr.sourceFilePath !== tr.filePath) {
+        list.push(tr.sourceFilePath);
+      }
+      return list;
+    });
+    const hasMerged = Boolean(working.mergedAudioPath || working.mergedAudioRelativePath);
+    if (hasMerged) {
+      const mList: string[] = [];
+      if (working.mergedAudioRelativePath) {
+        mList.push(joinPathCrossPlatform(projectDir, working.mergedAudioRelativePath));
+      }
+      if (working.mergedAudioPath) mList.push(working.mergedAudioPath);
+      candidateGroups.push(mList);
+    }
+
+    try {
+      const resolved = await invoke<Array<string | null>>('resolve_existing_file_paths', {
+        candidateGroups,
+      });
+      if (Array.isArray(resolved)) {
+        const nextTracks = working.tracks.map((tr, idx) => {
+          const hit = resolved[idx];
+          if (!hit) return tr;
+          const rel = tr.relativeFilePath ?? computeRelativePathFromDir(projectDir, hit);
+          if (hit === tr.filePath && tr.audioUrl) {
+            return rel !== tr.relativeFilePath ? { ...tr, relativeFilePath: rel } : tr;
+          }
+          return {
+            ...tr,
+            filePath: hit,
+            sourceFilePath: hit,
+            sourceFileName: hit.split(/[/\\]/).pop() || tr.sourceFileName,
+            relativeFilePath: rel,
+            audioUrl: buildPodAudioUrl(hit, true),
+          };
+        });
+        let nextMerged = working.mergedAudioPath;
+        if (hasMerged) {
+          const mergedHit = resolved[working.tracks.length];
+          if (mergedHit) nextMerged = mergedHit;
+        }
+        working = {
+          ...working,
+          tracks: nextTracks,
+          mergedAudioPath: nextMerged,
+          mergedAudioRelativePath:
+            working.mergedAudioRelativePath ?? computeRelativePathFromDir(projectDir, nextMerged),
+        };
+      }
+    } catch (err) {
+      console.warn('解析工程相对路径失败，保留原路径:', err);
+    }
+  }
+
+  // 2. 若音轨缺少波形峰值 peaks（例如由 Sidecar 兜底写入），在打开时自动完成 DSP 水合
+  const tracksNeedingPeaks = working.tracks.filter(
+    (tr) => !tr.isRef && Boolean(tr.filePath) && (!tr.peaks || tr.peaks.length === 0)
+  );
+  if (tracksNeedingPeaks.length > 0) {
+    try {
+      const inspected = await inspectAndAlignNativeTracks(
+        working.recordingMode,
+        tracksNeedingPeaks.map((tr) => ({
+          id: tr.id,
+          name: tr.name,
+          role: tr.role,
+          color: tr.color,
+          filePath: tr.filePath!,
+          isRef: Boolean(tr.isRef),
+        }))
+      );
+      if (inspected && inspected.length > 0) {
+        const inspectedById = new Map(inspected.map((t) => [t.id, t]));
+        const hydratedTracks = working.tracks.map((tr) => {
+          const hit = inspectedById.get(tr.id);
+          if (!hit) return tr;
+          return {
+            ...tr,
+            durationMs: hit.durationMs || tr.durationMs,
+            rawLufs: hit.rawLufs,
+            autoGainDb: hit.autoGainDb,
+            roomToneStartMs: hit.roomToneStartMs,
+            roomToneEndMs: hit.roomToneEndMs,
+            peaks: hit.peaks,
+            detectedSegments: hit.detectedSegments,
+            audioUrl: hit.audioUrl || tr.audioUrl,
+          };
+        });
+        const refinedBlocks =
+          working.blocks.length > 0
+            ? refineProjectBlocksWithWaveform(working.blocks, hydratedTracks, working.recordingMode)
+            : working.blocks;
+        working = {
+          ...working,
+          tracks: hydratedTracks,
+          blocks: refinedBlocks,
+          emotionCurve: computeEmotionCurveFromTracks(hydratedTracks, refinedBlocks),
+        };
+      }
+    } catch (err) {
+      console.warn('打开工程时波形水合失败（继续打开工程）:', err);
+    }
+  }
+
+  // 3. 自动探测并挂载关联 .srt 字幕文件
+  const srtCandidates = buildCompanionSubtitleCandidates(working, filePath);
+  if (srtCandidates.length > 0) {
+    try {
+      const dto = await invoke<CompanionSubtitleDto | null>('read_companion_subtitle', {
+        candidates: srtCandidates,
+      });
+      if (dto && Array.isArray(dto.bytes)) {
+        const srtText = decodeSubtitleBytes(new Uint8Array(dto.bytes));
+        working = mountCompanionSrtOntoProject(working, srtText, dto.filePath);
+      }
+    } catch (err) {
+      console.warn('自动挂载伴随 SRT 字幕失败:', err);
+    }
+  }
+
+  return working;
 }
 
 /**
@@ -760,7 +1167,8 @@ export async function openPodcraftProjectNative(): Promise<PodcastProjectState |
   const rawJson = await invoke<string>('load_project_file', {
     filePath: selected,
   });
-  return parsePodcraftProjectJson(rawJson, selected, true);
+  const parsed = parsePodcraftProjectJson(rawJson, selected, true);
+  return await hydrateOpenedPodcraftProjectNative(parsed, selected);
 }
 
 /**
@@ -771,7 +1179,8 @@ export async function loadPodcraftProjectFromPath(filePath: string): Promise<Pod
   const rawJson = await invoke<string>('load_project_file', {
     filePath,
   });
-  return parsePodcraftProjectJson(rawJson, filePath, true);
+  const parsed = parsePodcraftProjectJson(rawJson, filePath, true);
+  return await hydrateOpenedPodcraftProjectNative(parsed, filePath);
 }
 
 /**
@@ -844,6 +1253,35 @@ export async function openSubtitleFileNative(): Promise<{
 }
 
 /**
+ * Opens a speech PPT (.pptx) or outline/teleprompter (.md/.txt) file via native macOS dialog.
+ */
+export async function openSpeechMaterialFileNative(): Promise<{
+  fileName: string;
+  ext: string;
+  bytes: Uint8Array;
+} | null> {
+  if (!isTauriRuntime()) return null;
+  const { open: openDialog } = await import('@tauri-apps/plugin-dialog');
+  const selected = await openDialog({
+    multiple: false,
+    title: '导入演讲 PPT 或大纲文件',
+    filters: [
+      {
+        name: 'PPT 与大纲文件 (.pptx / .md / .txt)',
+        extensions: ['pptx', 'md', 'txt'],
+      },
+    ],
+  });
+  if (!selected || Array.isArray(selected)) return null;
+  const fileName = selected.split(/[/\\]/).pop() || selected;
+  const ext = fileName.split('.').pop()?.toLowerCase() || '';
+  const rawBytes = await invoke<number[]>('read_subtitle_bytes', {
+    filePath: selected,
+  });
+  return { fileName, ext, bytes: new Uint8Array(rawBytes) };
+}
+
+/**
  * Reads a browser File object for third-party subtitle alignment with automatic UTF-8/UTF-16/GB18030 decoding.
  */
 export async function readSubtitleBrowserFile(
@@ -875,6 +1313,31 @@ export function readPodcraftProjectBrowserFile(
         onProgress(90, '正在解析音轨峰值、文稿切片与剪辑状态...');
         const raw = String(reader.result ?? '');
         const parsed = parsePodcraftProjectJson(raw, file.name, isTauriRuntime());
+        const isLocalDev =
+          typeof window !== 'undefined' &&
+          (window.location?.hostname === 'localhost' || window.location?.hostname === '127.0.0.1');
+        if (isLocalDev && parsed.subtitleFilePath) {
+          const candidates = buildCompanionSubtitleCandidates(parsed);
+          fetch('/api/companion-subtitle', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ candidates }),
+          })
+            .then((r) => (r.ok ? r.json() : null))
+            .then((data: { found?: boolean; filePath?: string; content?: string } | null) => {
+              onProgress(100, '工程加载完成');
+              if (data?.found && data.filePath && typeof data.content === 'string') {
+                resolve(mountCompanionSrtOntoProject(parsed, data.content, data.filePath));
+              } else {
+                resolve(parsed);
+              }
+            })
+            .catch(() => {
+              onProgress(100, '工程加载完成');
+              resolve(parsed);
+            });
+          return;
+        }
         onProgress(100, '工程加载完成');
         resolve(parsed);
       } catch (err) {

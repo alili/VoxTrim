@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import { formatLiveMmSs } from '../engine/liveMinutesExporter';
 import { useLiveSession } from '../engine/liveSessionStore';
 import {
+  Activity,
   Check,
   CheckCircle2,
   ChevronDown,
@@ -22,6 +23,7 @@ import {
   KeyRound,
   Library,
   LocateFixed,
+  MessageCircle,
   Music,
   PanelBottom,
   PanelLeft,
@@ -33,11 +35,13 @@ import {
   RotateCcw,
   Save,
   Settings2,
+  ShieldCheck,
   Sliders,
   Sparkles,
   Volume2,
 } from 'lucide-react';
 import { AuxAudioSlot, PodcastProjectState, WorkspaceLayoutMode } from '../types/podcast';
+import { WechatAuthSession } from '../engine/wechatAuth';
 import { AuxBgmConfigMenu } from './AuxBgmConfigMenu';
 import { RecentProjectItem, formatRecentTime } from '../engine/recentProjects';
 import {
@@ -101,9 +105,16 @@ interface TopStudioBarProps {
   onOpenIntroEditor?: () => void;
   onOpenDepGuide?: () => void;
   onOpenAiPlatform?: () => void;
+  isClientAdmin?: boolean;
+  isAiUsagePageOpen?: boolean;
+  onOpenAiUsagePage?: () => void;
+  onOpenClientAdminModal?: () => void;
+  onLockClientAdmin?: () => void;
   aiPlatformConfig?: AiPlatformConfig;
   onSaveAiPlatformConfig?: (nextConfig: AiPlatformConfig) => void | Promise<void>;
   aiConfiguredCount?: number;
+  wechatSession?: WechatAuthSession | null;
+  onOpenWechatLogin?: () => void;
   onImportBgm?: (slot: AuxAudioSlot) => void;
   onToggleBgmEnabled?: (slot: AuxAudioSlot) => void;
   onRemoveBgm?: (slot: AuxAudioSlot) => void;
@@ -155,9 +166,16 @@ export const TopStudioBar: React.FC<TopStudioBarProps> = React.memo(({
   onOpenIntroEditor,
   onOpenDepGuide,
   onOpenAiPlatform,
+  isClientAdmin = false,
+  isAiUsagePageOpen = false,
+  onOpenAiUsagePage,
+  onOpenClientAdminModal,
+  onLockClientAdmin,
   aiPlatformConfig,
   onSaveAiPlatformConfig,
   aiConfiguredCount = 0,
+  wechatSession = null,
+  onOpenWechatLogin,
   onImportBgm,
   onToggleBgmEnabled,
   onRemoveBgm,
@@ -532,84 +550,64 @@ export const TopStudioBar: React.FC<TopStudioBarProps> = React.memo(({
                       </span>
                     </button>
 
-                    {onToggleCutPrerollEnabled && (
-                      <div className="w-full px-2 py-1.5 rounded-lg bg-zinc-950/40 border border-zinc-800/80 text-xs text-zinc-200 space-y-1.5">
-                        <div className="flex items-center justify-between gap-2">
-                          <button
-                            type="button"
-                            onClick={onToggleCutPrerollEnabled}
-                            title="删除/切除区间后，游标自动倒退指定秒数并开始播放，方便审听接缝是否平滑"
-                            className="flex items-center gap-2 cursor-pointer flex-1 text-left"
-                          >
-                            <RotateCcw
-                              className={`w-3.5 h-3.5 ${
-                                (state.cutPrerollEnabled ?? true) ? 'text-amber-400' : 'text-zinc-500'
+                    {onToggleCutPrerollEnabled && (() => {
+                      const autoListenEnabled =
+                        (state.cutPrerollEnabled ?? true) && (state.pauseCutJumpEnabled ?? true);
+                      return (
+                        <div className="w-full px-2 py-1.5 rounded-lg bg-zinc-950/40 border border-zinc-800/80 text-xs text-zinc-200 space-y-1.5">
+                          <div className="flex items-center justify-between gap-2">
+                            <button
+                              type="button"
+                              onClick={onToggleCutPrerollEnabled}
+                              title="剪辑/删除后自动向前倒退指定秒数并播放接缝；关闭后删除保持游标原位（快捷键: R）"
+                              className="flex items-center gap-2 cursor-pointer flex-1 text-left"
+                            >
+                              <RotateCcw
+                                className={`w-3.5 h-3.5 ${
+                                  autoListenEnabled ? 'text-amber-400' : 'text-zinc-500'
+                                }`}
+                              />
+                              <span>剪辑自动回听</span>
+                              <kbd className="px-1 py-0.2 rounded bg-zinc-800 border border-zinc-700 text-[10px] font-mono text-zinc-400">
+                                R
+                              </kbd>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={onToggleCutPrerollEnabled}
+                              className={`px-1.5 py-0.5 rounded border text-[10px] cursor-pointer transition ${
+                                autoListenEnabled
+                                  ? 'border-amber-500/45 bg-amber-500/15 text-amber-300'
+                                  : 'border-zinc-700 bg-zinc-800 text-zinc-400'
                               }`}
-                            />
-                            <span>剪辑自动回溯审听</span>
-                          </button>
-                          <button
-                            type="button"
-                            onClick={onToggleCutPrerollEnabled}
-                            className={`px-1.5 py-0.5 rounded border text-[10px] cursor-pointer transition ${
-                              (state.cutPrerollEnabled ?? true)
-                                ? 'border-amber-500/45 bg-amber-500/15 text-amber-300'
-                                : 'border-zinc-700 bg-zinc-800 text-zinc-400'
-                            }`}
-                          >
-                            {(state.cutPrerollEnabled ?? true) ? `${state.cutPrerollSec ?? 3}s 开启` : '已关闭'}
-                          </button>
-                        </div>
-                        {(state.cutPrerollEnabled ?? true) && onChangeCutPrerollSec && (
-                          <div className="flex items-center justify-between text-[10px] text-zinc-400 pt-1 border-t border-zinc-800/60">
-                            <span>回溯时长:</span>
-                            <div className="flex items-center gap-1">
-                              {[1, 2, 3, 5].map((sec) => (
-                                <button
-                                  key={sec}
-                                  type="button"
-                                  onClick={() => onChangeCutPrerollSec(sec)}
-                                  className={`px-1.5 py-0.5 rounded cursor-pointer transition ${
-                                    Math.abs((state.cutPrerollSec ?? 3) - sec) < 0.1
-                                      ? 'bg-amber-500/25 border border-amber-500/60 text-amber-200 font-medium'
-                                      : 'bg-zinc-800 border border-zinc-700 text-zinc-400 hover:text-zinc-200'
-                                  }`}
-                                >
-                                  {sec}s
-                                </button>
-                              ))}
-                            </div>
+                            >
+                              {autoListenEnabled ? `${state.cutPrerollSec ?? 1}s 开启` : '已关闭'}
+                            </button>
                           </div>
-                        )}
-                      </div>
-                    )}
-
-                    {onTogglePauseCutJumpEnabled && (
-                      <button
-                        type="button"
-                        onClick={onTogglePauseCutJumpEnabled}
-                        title="开启时暂停剪辑删除会往前跳转并自动播放审听接缝；关闭时删除后游标保持原位无多余行为"
-                        className="w-full px-2 py-1.5 rounded-lg hover:bg-zinc-800/90 flex items-center justify-between gap-2 text-xs text-zinc-200 cursor-pointer transition"
-                      >
-                        <span className="flex items-center gap-2">
-                          <LocateFixed
-                            className={`w-3.5 h-3.5 ${
-                              (state.pauseCutJumpEnabled ?? true) ? 'text-cyan-400' : 'text-zinc-500'
-                            }`}
-                          />
-                          <span>暂停剪辑定位接缝</span>
-                        </span>
-                        <span
-                          className={`px-1.5 py-0.5 rounded border text-[11px] ${
-                            (state.pauseCutJumpEnabled ?? true)
-                              ? 'border-cyan-500/45 bg-cyan-500/15 text-cyan-300'
-                              : 'border-zinc-700 bg-zinc-800 text-zinc-400'
-                          }`}
-                        >
-                          {(state.pauseCutJumpEnabled ?? true) ? '开启' : '关闭'}
-                        </span>
-                      </button>
-                    )}
+                          {autoListenEnabled && onChangeCutPrerollSec && (
+                            <div className="flex items-center justify-between text-[10px] text-zinc-400 pt-1 border-t border-zinc-800/60">
+                              <span>回听时长:</span>
+                              <div className="flex items-center gap-1">
+                                {[0.5, 1, 2, 3, 5].map((sec) => (
+                                  <button
+                                    key={sec}
+                                    type="button"
+                                    onClick={() => onChangeCutPrerollSec(sec)}
+                                    className={`px-1.5 py-0.5 rounded cursor-pointer transition ${
+                                      Math.abs((state.cutPrerollSec ?? 1) - sec) < 0.1
+                                        ? 'bg-amber-500/25 border border-amber-500/60 text-amber-200 font-medium'
+                                        : 'bg-zinc-800 border border-zinc-700 text-zinc-400 hover:text-zinc-200'
+                                    }`}
+                                  >
+                                    {sec}s
+                                  </button>
+                                ))}
+                              </div>
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })()}
                   </div>
 
                   <div className="border-t border-zinc-800/80 my-1" />
@@ -765,22 +763,22 @@ export const TopStudioBar: React.FC<TopStudioBarProps> = React.memo(({
                     type="button"
                     onClick={() => {
                       setOpenMenu(null);
-                      onSetWorkspaceLayout('multitrack');
+                      onSetWorkspaceLayout('record');
                     }}
                     className={`w-full px-2.5 py-1.5 rounded-lg text-left flex items-center justify-between cursor-pointer transition ${
-                      layoutMode === 'multitrack'
-                        ? 'bg-emerald-500/15 text-emerald-300 font-medium'
+                      layoutMode === 'record'
+                        ? 'bg-rose-500/15 text-rose-300 font-medium'
                         : 'hover:bg-zinc-800 text-zinc-200'
                     }`}
                   >
                     <span className="flex items-center gap-2">
-                      <span>🎛️</span>
-                      <span>音轨主视图</span>
+                      <span>🎙️</span>
+                      <span>录制视图</span>
                     </span>
                     <div className="flex items-center gap-2">
-                      <span className="text-[10px] font-mono text-zinc-500">⌥ 1</span>
-                      {layoutMode === 'multitrack' && (
-                        <Check className="w-3.5 h-3.5 text-emerald-400" />
+                      <span className="text-[10px] font-mono text-zinc-500">⌥ 5</span>
+                      {layoutMode === 'record' && (
+                        <Check className="w-3.5 h-3.5 text-rose-400" />
                       )}
                     </div>
                   </button>
@@ -805,6 +803,30 @@ export const TopStudioBar: React.FC<TopStudioBarProps> = React.memo(({
                       <span className="text-[10px] font-mono text-zinc-500">⌥ 2</span>
                       {layoutMode === 'transcript' && (
                         <Check className="w-3.5 h-3.5 text-blue-400" />
+                      )}
+                    </div>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setOpenMenu(null);
+                      onSetWorkspaceLayout('multitrack');
+                    }}
+                    className={`w-full px-2.5 py-1.5 rounded-lg text-left flex items-center justify-between cursor-pointer transition ${
+                      layoutMode === 'multitrack'
+                        ? 'bg-emerald-500/15 text-emerald-300 font-medium'
+                        : 'hover:bg-zinc-800 text-zinc-200'
+                    }`}
+                  >
+                    <span className="flex items-center gap-2">
+                      <span>🎛️</span>
+                      <span>音轨主视图</span>
+                    </span>
+                    <div className="flex items-center gap-2">
+                      <span className="text-[10px] font-mono text-zinc-500">⌥ 1</span>
+                      {layoutMode === 'multitrack' && (
+                        <Check className="w-3.5 h-3.5 text-emerald-400" />
                       )}
                     </div>
                   </button>
@@ -1224,7 +1246,23 @@ export const TopStudioBar: React.FC<TopStudioBarProps> = React.memo(({
                             })}
                           </div>
 
-                          {onOpenAiPlatform && (
+                          {isClientAdmin && onOpenAiUsagePage && (
+          <button
+            type="button"
+            onClick={onOpenAiUsagePage}
+            title="打开客户端管理员专属 AI 用量中心 (⌘⇧A)"
+            className={`px-2.5 py-1.5 rounded-lg border text-xs font-medium flex items-center gap-1.5 transition cursor-pointer ${
+              isAiUsagePageOpen
+                ? 'bg-amber-600 border-amber-500 text-white shadow-sm'
+                : 'bg-amber-500/15 hover:bg-amber-500/25 border-amber-500/40 text-amber-200'
+            }`}
+          >
+            <Activity className="w-3.5 h-3.5" />
+            <span>AI 用量</span>
+          </button>
+        )}
+
+        {onOpenAiPlatform && (
                             <div className="pt-1.5 border-t border-zinc-800">
                               <button
                                 type="button"
@@ -1260,6 +1298,75 @@ export const TopStudioBar: React.FC<TopStudioBarProps> = React.memo(({
                       </span>
                       <span className="text-[10px] text-cyan-400/80">检测/下载 →</span>
                     </button>
+                  )}
+
+                  {(onOpenClientAdminModal || onOpenAiUsagePage) && (
+                    <>
+                      <div className="my-1 border-t border-zinc-800/80" />
+                      {isClientAdmin ? (
+                        <>
+                          {onOpenAiUsagePage && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setOpenMenu(null);
+                                onOpenAiUsagePage();
+                              }}
+                              className="w-full px-2.5 py-1.5 rounded-lg hover:bg-amber-500/15 text-amber-200 flex items-center justify-between cursor-pointer transition"
+                            >
+                              <span className="flex items-center gap-2">
+                                <Activity className="w-3.5 h-3.5 text-amber-400" />
+                                <span>AI 用量中心（独立页面）</span>
+                              </span>
+                              <span className="text-[10px] text-amber-400/80">⌘⇧A</span>
+                            </button>
+                          )}
+                          {onOpenClientAdminModal && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setOpenMenu(null);
+                                onOpenClientAdminModal();
+                              }}
+                              className="w-full px-2.5 py-1.5 rounded-lg hover:bg-zinc-800 text-zinc-200 flex items-center gap-2 cursor-pointer transition"
+                            >
+                              <ShieldCheck className="w-3.5 h-3.5 text-amber-400" />
+                              <span>管理员口令与权限设置...</span>
+                            </button>
+                          )}
+                          {onLockClientAdmin && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setOpenMenu(null);
+                                onLockClientAdmin();
+                              }}
+                              className="w-full px-2.5 py-1.5 rounded-lg hover:bg-rose-500/15 text-rose-300 flex items-center gap-2 cursor-pointer transition"
+                            >
+                              <ShieldCheck className="w-3.5 h-3.5 text-rose-400" />
+                              <span>退出管理员模式</span>
+                            </button>
+                          )}
+                        </>
+                      ) : (
+                        onOpenClientAdminModal && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setOpenMenu(null);
+                              onOpenClientAdminModal();
+                            }}
+                            className="w-full px-2.5 py-1.5 rounded-lg hover:bg-amber-500/15 text-zinc-300 hover:text-amber-200 flex items-center justify-between cursor-pointer transition"
+                          >
+                            <span className="flex items-center gap-2">
+                              <ShieldCheck className="w-3.5 h-3.5 text-zinc-400" />
+                              <span>客户端管理员模式...</span>
+                            </span>
+                            <span className="text-[10px] text-zinc-500">⌘⇧A</span>
+                          </button>
+                        )
+                      )}
+                    </>
                   )}
                 </div>
               )}
@@ -1320,6 +1427,26 @@ export const TopStudioBar: React.FC<TopStudioBarProps> = React.memo(({
             </span>
           ) : null}
 
+          {(state.mountedSubtitleInfo || state.subtitleFilePath) && (
+            <span
+              title={
+                state.mountedSubtitleInfo
+                  ? `已挂载同步字幕: ${state.mountedSubtitleInfo.filePath}（${state.mountedSubtitleInfo.cueCount} 条${
+                      state.mountedSubtitleInfo.builtFromSrt
+                        ? ' · 从 SRT 构建文稿'
+                        : state.mountedSubtitleInfo.syncedChanges > 0
+                        ? ` · 同步更新 ${state.mountedSubtitleInfo.syncedChanges} 处`
+                        : ' · 已对齐'
+                    }）`
+                  : `关联字幕: ${state.subtitleFilePath}`
+              }
+              className="px-2 py-0.5 text-[11px] rounded-full bg-teal-500/15 text-teal-300 border border-teal-500/35 font-medium shrink-0 inline-flex items-center gap-1"
+            >
+              <FileText className="w-3 h-3" />
+              <span>SRT 已挂载</span>
+            </span>
+          )}
+
           {hasContent && savedDurationSec > 0 && (
             <span className="px-2 py-0.5 text-[11px] rounded-full bg-emerald-500/15 text-emerald-400 border border-emerald-500/30 font-medium shrink-0">
               已精简 {savedDurationSec.toFixed(1)}s
@@ -1327,9 +1454,38 @@ export const TopStudioBar: React.FC<TopStudioBarProps> = React.memo(({
           )}
         </div>
 
-        {/* 顶部展开的视图控制工具组：音轨主视图 / 文稿视图直接切换与侧边栏开关 */}
+        {/* 顶部展开的视图控制工具组：录制 / 文稿 / 音轨主视图直接切换与侧边栏开关 */}
         <div className="flex items-center gap-1.5 bg-zinc-950/80 p-0.5 rounded-lg border border-zinc-800 shadow-xs">
           <div className="flex items-center p-0.5 rounded-md bg-zinc-900 border border-zinc-700/60 shadow-inner">
+            <button
+              type="button"
+              onClick={() => onSetWorkspaceLayout('record')}
+              className={`relative px-2.5 py-1 rounded text-xs font-semibold flex items-center gap-1.5 transition cursor-pointer ${
+                layoutMode === 'record'
+                  ? 'bg-rose-600 text-white shadow-sm'
+                  : 'text-zinc-400 hover:text-zinc-200 hover:bg-zinc-800/60'
+              }`}
+              title="录制视图：实时转写 + AI 提问助手 (快捷键: ⌥5)"
+            >
+              <span>🎙️</span>
+              <span>录制</span>
+              {isLiveActive && (
+                <span className="w-1.5 h-1.5 rounded-full bg-rose-400 animate-pulse" />
+              )}
+            </button>
+            <button
+              type="button"
+              onClick={() => onSetWorkspaceLayout('transcript')}
+              className={`px-2.5 py-1 rounded text-xs font-semibold flex items-center gap-1.5 transition cursor-pointer ${
+                layoutMode === 'transcript'
+                  ? 'bg-blue-600 text-white shadow-sm'
+                  : 'text-zinc-400 hover:text-zinc-200 hover:bg-zinc-800/60'
+              }`}
+              title="文稿 (快捷键: ⌥2)"
+            >
+              <span>📝</span>
+              <span>文稿</span>
+            </button>
             <div className="inline-flex items-center rounded bg-zinc-950/60 border border-zinc-800/70 p-0.5 gap-0.5">
               <button
                 type="button"
@@ -1375,35 +1531,6 @@ export const TopStudioBar: React.FC<TopStudioBarProps> = React.memo(({
                 )}
               </button>
             </div>
-            <button
-              type="button"
-              onClick={() => onSetWorkspaceLayout('transcript')}
-              className={`px-2.5 py-1 rounded text-xs font-semibold flex items-center gap-1.5 transition cursor-pointer ${
-                layoutMode === 'transcript'
-                  ? 'bg-blue-600 text-white shadow-sm'
-                  : 'text-zinc-400 hover:text-zinc-200 hover:bg-zinc-800/60'
-              }`}
-              title="文稿 (快捷键: ⌥2)"
-            >
-              <span>📝</span>
-              <span>文稿</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => onSetWorkspaceLayout('record')}
-              className={`relative px-2.5 py-1 rounded text-xs font-semibold flex items-center gap-1.5 transition cursor-pointer ${
-                layoutMode === 'record'
-                  ? 'bg-rose-600 text-white shadow-sm'
-                  : 'text-zinc-400 hover:text-zinc-200 hover:bg-zinc-800/60'
-              }`}
-              title="录制视图：实时转写 + AI 提问助手 (快捷键: ⌥5)"
-            >
-              <span>🎙️</span>
-              <span>录制</span>
-              {isLiveActive && (
-                <span className="w-1.5 h-1.5 rounded-full bg-rose-400 animate-pulse" />
-              )}
-            </button>
           </div>
           {isLiveActive && layoutMode !== 'record' && (
             <button
@@ -1482,6 +1609,22 @@ export const TopStudioBar: React.FC<TopStudioBarProps> = React.memo(({
           </select>
         </div>
 
+        {isClientAdmin && onOpenAiUsagePage && (
+          <button
+            type="button"
+            onClick={onOpenAiUsagePage}
+            title="打开客户端管理员专属 AI 用量中心 (⌘⇧A)"
+            className={`px-2.5 py-1.5 rounded-lg border text-xs font-medium flex items-center gap-1.5 transition cursor-pointer ${
+              isAiUsagePageOpen
+                ? 'bg-amber-600 border-amber-500 text-white shadow-sm'
+                : 'bg-amber-500/15 hover:bg-amber-500/25 border-amber-500/40 text-amber-200'
+            }`}
+          >
+            <Activity className="w-3.5 h-3.5" />
+            <span>AI 用量</span>
+          </button>
+        )}
+
         {onOpenAiPlatform && (
           <button
             onClick={onOpenAiPlatform}
@@ -1495,6 +1638,46 @@ export const TopStudioBar: React.FC<TopStudioBarProps> = React.memo(({
                 aiConfiguredCount > 0 ? 'bg-emerald-400' : 'bg-zinc-500'
               }`}
             />
+          </button>
+        )}
+
+        {onOpenWechatLogin && (
+          <button
+            type="button"
+            onClick={onOpenWechatLogin}
+            title={
+              wechatSession
+                ? `已登录微信：${wechatSession.user.nickname}（点击查看或退出）`
+                : '微信扫码登录点波 TapWave 客户端'
+            }
+            className={`px-2.5 py-1.5 rounded-lg border text-xs font-medium flex items-center gap-1.5 transition cursor-pointer ${
+              wechatSession
+                ? 'bg-emerald-500/12 hover:bg-emerald-500/20 border-emerald-500/35 text-emerald-200'
+                : 'bg-zinc-800 hover:bg-zinc-700 border-zinc-700 text-zinc-200'
+            }`}
+          >
+            {wechatSession ? (
+              <>
+                {wechatSession.user.avatarUrl ? (
+                  <img
+                    src={wechatSession.user.avatarUrl}
+                    alt={wechatSession.user.nickname}
+                    className="w-4 h-4 rounded-full object-cover"
+                  />
+                ) : (
+                  <span className="w-4 h-4 rounded-full bg-emerald-500/30 text-emerald-200 text-[10px] font-semibold flex items-center justify-center">
+                    {wechatSession.user.nickname.slice(0, 1)}
+                  </span>
+                )}
+                <span className="max-w-[84px] truncate">{wechatSession.user.nickname}</span>
+                <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
+              </>
+            ) : (
+              <>
+                <MessageCircle className="w-3.5 h-3.5 text-emerald-400" />
+                <span>微信登录</span>
+              </>
+            )}
           </button>
         )}
       </div>

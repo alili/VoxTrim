@@ -33,7 +33,7 @@ import {
   LiveSessionSnapshot,
   LiveTopicFlowItem,
 } from '../types/liveSession';
-import { summarizeLiveEditStats } from '../engine/liveEditAssistant';
+import { isLiveEditAssistSupported, summarizeLiveEditStats } from '../engine/liveEditAssistant';
 import {
   computeInsightUpdateStatus,
   computeLiveSpeechAnalytics,
@@ -42,10 +42,24 @@ import {
 } from '../engine/liveSpeechAnalytics';
 import { formatLiveMmSs } from '../engine/liveMinutesExporter';
 import { LogicConnectionGraph } from './LogicConnectionGraph';
+import {
+  ChatDynamicsAndInfoPanel,
+  PodcastLivePanel,
+  SpeechMindMapCoachPanel,
+} from './LiveScenarioPanels';
 
 interface LiveAnalyticsCenterPaneProps {
   snap: LiveSessionSnapshot;
   isListenMode: boolean;
+  micLevel?: number;
+  liveChannelLevels?: Record<number, number>;
+  liveTrackStatus?: {
+    dominantChannel: number | null;
+    activeChannels: number[];
+    bleedChannels: number[];
+  };
+  onRequestInsight?: () => void;
+  onNotify?: (msg: string) => void;
   onJumpToMs: (ms: number) => void;
   onOverrideOutline: (id: string, status: LiveOutlineItem['status']) => void;
   onQuestionAction?: (questionId: string, action: 'adopted' | 'dismissed') => void;
@@ -64,6 +78,7 @@ interface LiveAnalyticsCenterPaneProps {
   onUpdateEditConfig?: (patch: Partial<LiveEditConfig>) => void;
   onAuditionTrack?: (filePath: string) => void;
   auditioningTrackPath?: string | null;
+  onOpenProjectFile?: (filePath: string) => void;
 }
 
 const RELATION_STYLE: Record<LogicRelationType, string> = {
@@ -124,6 +139,11 @@ function getTopicKey(item: LiveTopicFlowItem, idx: number): string {
 export const LiveAnalyticsCenterPane: React.FC<LiveAnalyticsCenterPaneProps> = ({
   snap,
   isListenMode,
+  micLevel = 0,
+  liveChannelLevels = {},
+  liveTrackStatus = { dominantChannel: null, activeChannels: [], bleedChannels: [] },
+  onRequestInsight,
+  onNotify,
   onJumpToMs,
   onOverrideOutline,
   onQuestionAction,
@@ -139,6 +159,7 @@ export const LiveAnalyticsCenterPane: React.FC<LiveAnalyticsCenterPaneProps> = (
   onUpdateEditConfig,
   onAuditionTrack,
   auditioningTrackPath,
+  onOpenProjectFile,
 }) => {
   const [selectedSpeakerId, setSelectedSpeakerId] = useState<string | null>(null);
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
@@ -482,8 +503,44 @@ export const LiveAnalyticsCenterPane: React.FC<LiveAnalyticsCenterPaneProps> = (
           </section>
         )}
 
-        {/* 实时剪辑建议、口语词标记、重说自动剪辑与手动金句工作台 */}
-        {(() => {
+        {/* 子模式专属主工作台（播客 / 演讲 / 聊天） */}
+        {snap.scenario === 'dialogue' && (
+          <PodcastLivePanel
+            snap={snap}
+            nowMs={nowMs}
+            micLevel={micLevel}
+            liveChannelLevels={liveChannelLevels}
+            liveTrackStatus={liveTrackStatus}
+            onJumpToMs={onJumpToMs}
+            onOverrideOutline={onOverrideOutline}
+            onQuestionAction={onQuestionAction}
+            onRequestInsight={onRequestInsight}
+            onNotify={onNotify}
+          />
+        )}
+
+        {snap.scenario === 'listen' && (
+          <SpeechMindMapCoachPanel
+            snap={snap}
+            analytics={analytics}
+            onJumpToMs={onJumpToMs}
+            onQuestionAction={onQuestionAction}
+            onOverrideOutline={onOverrideOutline}
+            onNotify={onNotify}
+          />
+        )}
+
+        {snap.scenario === 'chat' && (
+          <ChatDynamicsAndInfoPanel
+            snap={snap}
+            analytics={analytics}
+            onJumpToMs={onJumpToMs}
+            onNotify={onNotify}
+          />
+        )}
+
+        {/* 实时剪辑建议、口语词标记、重说自动剪辑与手动金句工作台（仅播客模式） */}
+        {isLiveEditAssistSupported(snap.scenario) && (() => {
           const allSuggestions = snap.editSuggestions ?? [];
           const allQuotes = snap.goldenQuotes ?? [];
           const trackFiles = snap.trackFiles ?? [];
@@ -969,6 +1026,53 @@ export const LiveAnalyticsCenterPane: React.FC<LiveAnalyticsCenterPaneProps> = (
                         </div>
                       );
                     })}
+                  </div>
+                </div>
+              )}
+
+              {/* 5. 播客模式同步生成的剪辑工程与 SRT 字幕 */}
+              {snap.phase === 'stopped' && (snap.projectFilePath || snap.srtPath) && (
+                <div className="space-y-1.5 pt-2 border-t border-zinc-800/70">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="text-[11px] font-medium text-emerald-300 flex items-center gap-1.5">
+                      <Scissors className="w-3.5 h-3.5" />
+                      <span>同步生成的剪辑工程与 SRT 字幕</span>
+                    </div>
+                    {snap.projectFilePath && onOpenProjectFile && (
+                      <button
+                        type="button"
+                        onClick={() => onOpenProjectFile(snap.projectFilePath!)}
+                        className="px-2.5 py-1 rounded-lg bg-emerald-600/25 hover:bg-emerald-600/40 border border-emerald-500/45 text-[11px] font-semibold text-emerald-200 inline-flex items-center gap-1 cursor-pointer transition"
+                        title={`打开剪辑工程（自动挂载 SRT 字幕）：${snap.projectFilePath}`}
+                      >
+                        <Scissors className="w-3 h-3" />
+                        <span>打开剪辑工程</span>
+                      </button>
+                    )}
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-[11px]">
+                    {snap.projectFilePath && (
+                      <div
+                        className="rounded-lg border border-zinc-800 bg-zinc-950/75 px-2.5 py-1.5 flex items-center justify-between gap-2"
+                        title={snap.projectFilePath}
+                      >
+                        <span className="text-zinc-400 shrink-0">剪辑工程</span>
+                        <span className="font-mono text-zinc-200 truncate">
+                          {snap.projectFilePath.split(/[/\\]/).pop()}
+                        </span>
+                      </div>
+                    )}
+                    {snap.srtPath && (
+                      <div
+                        className="rounded-lg border border-zinc-800 bg-zinc-950/75 px-2.5 py-1.5 flex items-center justify-between gap-2"
+                        title={snap.srtPath}
+                      >
+                        <span className="text-zinc-400 shrink-0">同步字幕</span>
+                        <span className="font-mono text-teal-300 truncate">
+                          {snap.srtPath.split(/[/\\]/).pop()}
+                        </span>
+                      </div>
+                    )}
                   </div>
                 </div>
               )}
@@ -1739,49 +1843,51 @@ export const LiveAnalyticsCenterPane: React.FC<LiveAnalyticsCenterPaneProps> = (
           </section>
         </div>
 
-        {/* 3. 逻辑连接导图 */}
-        <section className="rounded-xl border border-zinc-800 bg-zinc-900/60 p-3.5 space-y-3">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-2">
-              <GitBranch className="w-4 h-4 text-purple-400" />
-              <h3 className="text-xs font-bold text-zinc-100">逻辑连接导图</h3>
-              <span className="text-[11px] text-zinc-500">
-                提炼每张卡片核心总结 · 关联论据与案例聚合成脉络
-              </span>
-            </div>
-
-            <div className="flex flex-wrap items-center gap-1.5 text-[10px]">
-              {(
-                [
-                  { label: '因果', count: analytics.logicMap.connectorCounts.causal, cls: RELATION_STYLE.causal },
-                  { label: '转折', count: analytics.logicMap.connectorCounts.contrast, cls: RELATION_STYLE.contrast },
-                  { label: '递进', count: analytics.logicMap.connectorCounts.progression, cls: RELATION_STYLE.progression },
-                  { label: '举例', count: analytics.logicMap.connectorCounts.example, cls: RELATION_STYLE.example },
-                  { label: '总结', count: analytics.logicMap.connectorCounts.conclusion, cls: RELATION_STYLE.conclusion },
-                ] as const
-              ).map((c) => (
-                <span
-                  key={c.label}
-                  className={`px-1.5 py-0.5 rounded border ${c.cls}`}
-                >
-                  {c.label} {c.count}
+        {/* 3. 逻辑连接导图（演讲模式已在顶部专属区域置顶展示，避免重复） */}
+        {snap.scenario !== 'listen' && (
+          <section className="rounded-xl border border-zinc-800 bg-zinc-900/60 p-3.5 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <GitBranch className="w-4 h-4 text-purple-400" />
+                <h3 className="text-xs font-bold text-zinc-100">逻辑连接导图</h3>
+                <span className="text-[11px] text-zinc-500">
+                  提炼每张卡片核心总结 · 关联论据与案例聚合成脉络
                 </span>
-              ))}
-            </div>
-          </div>
+              </div>
 
-          {analytics.logicMap.nodes.length === 0 ? (
-            <div className="rounded-lg border border-dashed border-zinc-800 bg-zinc-950/50 py-6 text-center text-xs text-zinc-500">
-              对话展开后，将自动抽取核心观点、因果/转折/递进逻辑链与论据支点生成逻辑连接图…
+              <div className="flex flex-wrap items-center gap-1.5 text-[10px]">
+                {(
+                  [
+                    { label: '因果', count: analytics.logicMap.connectorCounts.causal, cls: RELATION_STYLE.causal },
+                    { label: '转折', count: analytics.logicMap.connectorCounts.contrast, cls: RELATION_STYLE.contrast },
+                    { label: '递进', count: analytics.logicMap.connectorCounts.progression, cls: RELATION_STYLE.progression },
+                    { label: '举例', count: analytics.logicMap.connectorCounts.example, cls: RELATION_STYLE.example },
+                    { label: '总结', count: analytics.logicMap.connectorCounts.conclusion, cls: RELATION_STYLE.conclusion },
+                  ] as const
+                ).map((c) => (
+                  <span
+                    key={c.label}
+                    className={`px-1.5 py-0.5 rounded border ${c.cls}`}
+                  >
+                    {c.label} {c.count}
+                  </span>
+                ))}
+              </div>
             </div>
-          ) : (
-            <LogicConnectionGraph
-              logicMap={analytics.logicMap}
-              onJumpToMs={onJumpToMs}
-              onQuestionAction={onQuestionAction}
-            />
-          )}
-        </section>
+
+            {analytics.logicMap.nodes.length === 0 ? (
+              <div className="rounded-lg border border-dashed border-zinc-800 bg-zinc-950/50 py-6 text-center text-xs text-zinc-500">
+                对话展开后，将自动抽取核心观点、因果/转折/递进逻辑链与论据支点生成逻辑连接图…
+              </div>
+            ) : (
+              <LogicConnectionGraph
+                logicMap={analytics.logicMap}
+                onJumpToMs={onJumpToMs}
+                onQuestionAction={onQuestionAction}
+              />
+            )}
+          </section>
+        )}
 
         {/* 3. 双列分析区：语速趋势 & 口语词统计 */}
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">

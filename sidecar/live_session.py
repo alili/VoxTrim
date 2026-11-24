@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import base64
 import collections
+from datetime import datetime, timezone
 import difflib
 import hashlib
 import json
@@ -1833,9 +1834,9 @@ def should_trigger_insight(
 
 SCENARIO_SYSTEM_PROMPTS: Dict[str, str] = {
     "chat": (
-        "你是一位资深多人讨论与议题流转观察助手（Live Copilot），正在实时辅助多人自由聊天与研讨。"
-        "聊天讨论中议题会动态演变，你需要重点识别当前正在讨论的议题、追踪议题的流转脉络与转向关系，"
-        "判断各议题与核心主题/参考提纲的相关性（高度相关/延伸相关/偏离主线），并提炼各方观点与促进讨论或拉回主线的提问建议。"
+        "你是一位资深多人讨论与聊天动态分析助手（Live Copilot），正在实时辅助多人闲聊或研讨。"
+        "你需要收集聊天中有用的信息（关键结论、背景事实、分歧与共识、行动项），追踪议题流转与相关性，"
+        "并实时评估聊天过程中的四维动态指标：信任度（trust）、相关度（relevance）、主导权（dominance）与压力值（stress）。"
         "必须严格输出合法 JSON。"
     ),
     "interview": (
@@ -1844,8 +1845,9 @@ SCENARIO_SYSTEM_PROMPTS: Dict[str, str] = {
         "必须严格输出合法 JSON。"
     ),
     "dialogue": (
-        "你是一位专业播客对谈制片人（Live Copilot），正在实时辅助主播与嘉宾进行深度对谈。"
-        "你需要提炼对方分享的背景、故事与核心观点，并给出有助于加深思辨、碰撞观点或自然转场的提问。"
+        "你是一位专业播客节目制片人（Live Copilot），正在实时辅助主播与嘉宾进行播客录制。"
+        "你需要结合核心主题、采访大纲与参考资料，准确跟踪大纲完成度，提炼嘉宾分享的背景、故事与核心观点，"
+        "并给出能引爆深度对谈的追问建议与阶段性内容总结。"
         "必须严格输出合法 JSON。"
     ),
     "sales": (
@@ -1854,8 +1856,8 @@ SCENARIO_SYSTEM_PROMPTS: Dict[str, str] = {
         "必须严格输出合法 JSON。"
     ),
     "listen": (
-        "你是一位资深知识提炼与会议笔记助手（Live Copilot），正在陪同用户聆听一场讲座或分享。"
-        "你需要从主讲人的最新讲述中，持续提炼讲者背景、关键案例故事、核心观点与逻辑论据，汇总全场实时总结要点，"
+        "你是一位资深演讲内容提炼与思维导图教练（Live Copilot），正在陪同用户聆听一场演讲或分享。"
+        "你需要从主讲人的最新讲述中，持续提炼适合构建思维导图的分层论点、案例故事、因果/转折/递进逻辑支点，汇总实时核心总结，"
         "并站在听众视角给出有深度、适合在 Q&A 环节向主讲人请教的提问建议。"
         "必须严格输出合法 JSON。"
     ),
@@ -2050,8 +2052,45 @@ def build_live_insight_prompt(ctx: Dict[str, Any]) -> str:
             ',\n  "currentTopic": "当前正在讨论的具体议题<=30字",'
             '\n  "topicFlow": [{"id": "tf_topic_1", "topic": "议题名称<=30字", "status": "active|ended", '
             '"relevance": "high|medium|off_topic", "relevanceNote": "相关性或转向说明<=50字", '
-            '"transitionFrom": "上一个议题名称(可选)", "startMs": 0, "speakers": ["发言人"]}]'
+            '"transitionFrom": "上一个议题名称(可选)", "startMs": 0, "speakers": ["发言人"]}],'
+            '\n  "chatDynamics": {'
+            '\n    "trust": {"score": 0, "reason": "信任度判断<=40字"},'
+            '\n    "relevance": {"score": 0, "reason": "与主题相关度判断<=40字"},'
+            '\n    "dominance": {"score": 0, "dominantSpeaker": "当前主导者姓名", "reason": "主导权判断<=40字"},'
+            '\n    "stress": {"score": 0, "reason": "压力/紧张度判断<=40字"},'
+            '\n    "summary": "一句话氛围总结<=50字"'
+            '\n  }'
         )
+
+    ref_materials = str(prep.get("referenceMaterials") or "").strip()
+    ref_section = (
+        f"# 参考资料（供核对事实、挖掘深度追问与对照大纲）\n{ref_materials[:1800]}\n\n"
+        if ref_materials
+        else ""
+    )
+
+    speech_slides_section = ""
+    if is_listen and isinstance(prep.get("speechSlides"), list) and prep.get("speechSlides"):
+        slide_lines: List[str] = []
+        for sl in prep.get("speechSlides") or []:
+            if not isinstance(sl, dict):
+                continue
+            pg = sl.get("pageNumber") or (len(slide_lines) + 1)
+            sl_title = str(sl.get("title") or "").strip()
+            bullets = [str(b).strip() for b in (sl.get("bullets") or []) if str(b).strip()]
+            notes = str(sl.get("speakerNotes") or "").strip()
+            line = f"P{pg}. {sl_title}"
+            if bullets:
+                line += " | 要点：" + "；".join(bullets[:5])
+            if notes:
+                line += f" | 备注：{notes[:120]}"
+            slide_lines.append(line)
+        if slide_lines:
+            slides_text = "\n".join(slide_lines)[:2000]
+            speech_slides_section = (
+                "# 演讲 PPT / 提词大纲（供对照进度、生成分节总结与延伸提问）\n"
+                f"{slides_text}\n\n"
+            )
 
     return (
         f"# 会前准备\n"
@@ -2061,6 +2100,8 @@ def build_live_insight_prompt(ctx: Dict[str, Any]) -> str:
         f"- 目标: {prep.get('goals') or '未填写'}\n"
         f"- {counterpart_title}: {', '.join(prep.get('counterpartNames') or []) or prep.get('counterpartName') or ('主讲人' if is_listen else '自由参与（自动识别发言人）' if is_chat else '对方')}\n"
         f"- {background_title}: {prep.get('counterpartBackground') or '无'}\n\n"
+        f"{speech_slides_section}"
+        f"{ref_section}"
         f"{target_fields_section}"
         f"# {outline_title}\n{outline_desc}\n\n"
         f"{prev_topic_flow_section}"
@@ -2398,6 +2439,37 @@ def normalize_live_insight(
 
         result["currentTopic"] = cur_topic
         result["topicFlow"] = norm_flow
+
+        raw_dyn = raw.get("chatDynamics")
+        if isinstance(raw_dyn, dict):
+            def _norm_dim(dim_raw: Any, extra_dom: bool = False) -> Optional[Dict[str, Any]]:
+                if not isinstance(dim_raw, dict):
+                    return None
+                try:
+                    sc = int(round(float(dim_raw.get("score") or 50)))
+                except (TypeError, ValueError):
+                    sc = 50
+                sc = max(0, min(100, sc))
+                out: Dict[str, Any] = {
+                    "score": sc,
+                    "reason": _clip_str(dim_raw.get("reason"), 50),
+                }
+                if extra_dom:
+                    dom_spk = _clip_str(dim_raw.get("dominantSpeaker"), 24)
+                    if dom_spk:
+                        out["dominantSpeaker"] = dom_spk
+                return out
+
+            norm_dyn: Dict[str, Any] = {}
+            for key, is_dom in (("trust", False), ("relevance", False), ("dominance", True), ("stress", False)):
+                dim_val = _norm_dim(raw_dyn.get(key), extra_dom=is_dom)
+                if dim_val is not None:
+                    norm_dyn[key] = dim_val
+            dyn_summary = _clip_str(raw_dyn.get("summary"), 60)
+            if dyn_summary:
+                norm_dyn["summary"] = dyn_summary
+            if norm_dyn:
+                result["chatDynamics"] = norm_dyn
 
     return result
 
@@ -3893,6 +3965,7 @@ class LiveCopilot:
                 system_prompt=sys_prompt,
                 timeout=25,
                 temperature=0.2,
+                feature="live_insight",
             )
             parsed = _extract_json_obj(raw_text)
             norm = normalize_live_insight(
@@ -4007,6 +4080,7 @@ class LiveCopilot:
                 system_prompt="你是一位专业对话总结编辑，请严格输出合法 JSON。",
                 timeout=timeout_sec,
                 temperature=0.2,
+                feature="live_summary",
             )
             obj = _extract_json_obj(raw_text)
             overview = str(obj.get("overview") or "").strip()
@@ -4335,6 +4409,7 @@ def analyze_speakers_by_content(payload: Dict[str, Any]) -> Dict[str, Any]:
                 system_prompt="你是资深对话记录校对与说话人分析专家。请严格输出合法 JSON，绝对不要修改已人工确认锚点。",
                 timeout=35,
                 temperature=0.15,
+                feature="live_minutes",
             )
             parsed = _extract_json_obj(raw_text)
             norm = normalize_speaker_content_analysis(
@@ -4565,6 +4640,7 @@ def stream_cloud_llm(
     llm_config: Dict[str, Any],
     system_prompt: str = "",
     timeout: float = 20.0,
+    feature: str = "live_correction",
 ) -> Iterator[str]:
     """Stream text chunks from Gemini or OpenAI-compatible (DeepSeek/OpenAI) SSE endpoints."""
     provider = str(llm_config.get("provider") or "deepseek").strip()
@@ -4572,21 +4648,91 @@ def stream_cloud_llm(
     if not api_key:
         return
 
-    if provider == "gemini":
-        model = str(llm_config.get("model") or "gemini-2.5-flash").strip()
-        url = (
-            f"https://generativelanguage.googleapis.com/v1beta/models/"
-            f"{model}:streamGenerateContent?alt=sse&key={api_key}"
+    t0 = time.monotonic()
+    resolved_model = ""
+    acc_chunks: List[str] = []
+    usage_p = 0
+    usage_c = 0
+    usage_t = 0
+    has_real_usage = False
+    err_msg = ""
+
+    try:
+        if provider == "gemini":
+            model = str(llm_config.get("model") or "gemini-2.5-flash").strip()
+            resolved_model = model
+            url = (
+                f"https://generativelanguage.googleapis.com/v1beta/models/"
+                f"{model}:streamGenerateContent?alt=sse&key={api_key}"
+            )
+            full_prompt = f"{system_prompt}\n\n{prompt}" if system_prompt else prompt
+            payload: Dict[str, Any] = {
+                "contents": [{"parts": [{"text": full_prompt}]}],
+                "generationConfig": {"temperature": 0.1},
+            }
+            req = urllib.request.Request(
+                url,
+                data=json.dumps(payload).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                for raw_line in resp:
+                    line = raw_line.decode("utf-8", errors="ignore").strip()
+                    if not line.startswith("data:"):
+                        continue
+                    data_str = line[5:].strip()
+                    if not data_str or data_str == "[DONE]":
+                        continue
+                    try:
+                        chunk_obj = json.loads(data_str)
+                        um = chunk_obj.get("usageMetadata")
+                        if isinstance(um, dict):
+                            usage_p = int(um.get("promptTokenCount") or usage_p)
+                            usage_c = int(um.get("candidatesTokenCount") or usage_c)
+                            usage_t = int(um.get("totalTokenCount") or (usage_p + usage_c))
+                            if usage_t > 0 or usage_p > 0 or usage_c > 0:
+                                has_real_usage = True
+                        candidates = chunk_obj.get("candidates") or []
+                        if candidates:
+                            parts = (candidates[0].get("content") or {}).get("parts") or []
+                            for part in parts:
+                                txt = part.get("text")
+                                if txt:
+                                    s_txt = str(txt)
+                                    acc_chunks.append(s_txt)
+                                    yield s_txt
+                    except Exception:
+                        continue
+            return
+
+        default_base = (
+            "https://api.deepseek.com/v1"
+            if provider == "deepseek"
+            else "https://api.openai.com/v1"
         )
-        full_prompt = f"{system_prompt}\n\n{prompt}" if system_prompt else prompt
-        payload: Dict[str, Any] = {
-            "contents": [{"parts": [{"text": full_prompt}]}],
-            "generationConfig": {"temperature": 0.1},
+        default_model = "deepseek-chat" if provider == "deepseek" else "gpt-4o-mini"
+        base_url = str(llm_config.get("baseUrl") or default_base).rstrip("/")
+        model = str(llm_config.get("model") or default_model).strip()
+        resolved_model = model
+        url = f"{base_url}/chat/completions"
+        messages = []
+        if system_prompt:
+            messages.append({"role": "system", "content": system_prompt})
+        messages.append({"role": "user", "content": prompt})
+        payload = {
+            "model": model,
+            "messages": messages,
+            "stream": True,
+            "temperature": 0.1,
         }
         req = urllib.request.Request(
             url,
             data=json.dumps(payload).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
+            headers={
+                "Content-Type": "application/json",
+                "Authorization": f"Bearer {api_key}",
+            },
             method="POST",
         )
         with urllib.request.urlopen(req, timeout=timeout) as resp:
@@ -4596,66 +4742,49 @@ def stream_cloud_llm(
                     continue
                 data_str = line[5:].strip()
                 if not data_str or data_str == "[DONE]":
-                    continue
+                    break
                 try:
                     chunk_obj = json.loads(data_str)
-                    candidates = chunk_obj.get("candidates") or []
-                    if candidates:
-                        parts = (candidates[0].get("content") or {}).get("parts") or []
-                        for part in parts:
-                            txt = part.get("text")
-                            if txt:
-                                yield str(txt)
+                    u = chunk_obj.get("usage")
+                    if isinstance(u, dict):
+                        usage_p = int(u.get("prompt_tokens") or usage_p)
+                        usage_c = int(u.get("completion_tokens") or usage_c)
+                        usage_t = int(u.get("total_tokens") or (usage_p + usage_c))
+                        if usage_t > 0 or usage_p > 0 or usage_c > 0:
+                            has_real_usage = True
+                    choices = chunk_obj.get("choices") or []
+                    if choices:
+                        delta = choices[0].get("delta") or {}
+                        content = delta.get("content")
+                        if content:
+                            s_txt = str(content)
+                            acc_chunks.append(s_txt)
+                            yield s_txt
                 except Exception:
                     continue
-        return
-
-    default_base = (
-        "https://api.deepseek.com/v1"
-        if provider == "deepseek"
-        else "https://api.openai.com/v1"
-    )
-    default_model = "deepseek-chat" if provider == "deepseek" else "gpt-4o-mini"
-    base_url = str(llm_config.get("baseUrl") or default_base).rstrip("/")
-    model = str(llm_config.get("model") or default_model).strip()
-    url = f"{base_url}/chat/completions"
-    messages = []
-    if system_prompt:
-        messages.append({"role": "system", "content": system_prompt})
-    messages.append({"role": "user", "content": prompt})
-    payload = {
-        "model": model,
-        "messages": messages,
-        "stream": True,
-        "temperature": 0.1,
-    }
-    req = urllib.request.Request(
-        url,
-        data=json.dumps(payload).encode("utf-8"),
-        headers={
-            "Content-Type": "application/json",
-            "Authorization": f"Bearer {api_key}",
-        },
-        method="POST",
-    )
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        for raw_line in resp:
-            line = raw_line.decode("utf-8", errors="ignore").strip()
-            if not line.startswith("data:"):
-                continue
-            data_str = line[5:].strip()
-            if not data_str or data_str == "[DONE]":
-                break
-            try:
-                chunk_obj = json.loads(data_str)
-                choices = chunk_obj.get("choices") or []
-                if choices:
-                    delta = choices[0].get("delta") or {}
-                    content = delta.get("content")
-                    if content:
-                        yield str(content)
-            except Exception:
-                continue
+    except Exception as exc:
+        err_msg = str(exc)
+        raise
+    finally:
+        out_str = "".join(acc_chunks)
+        if err_msg or out_str:
+            if not has_real_usage:
+                usage_p = podcraft_ai.estimate_text_tokens(f"{system_prompt}\n{prompt}")
+                usage_c = podcraft_ai.estimate_text_tokens(out_str)
+                usage_t = usage_p + usage_c
+            podcraft_ai.record_ai_usage(
+                category="llm",
+                feature=feature,
+                provider=provider,
+                model=resolved_model,
+                prompt_tokens=usage_p,
+                completion_tokens=usage_c,
+                total_tokens=usage_t,
+                latency_ms=int((time.monotonic() - t0) * 1000),
+                status="error" if err_msg else "success",
+                error_message=err_msg,
+                estimated=not has_real_usage,
+            )
 
 
 class LiveTranscriptCorrector:
@@ -4749,7 +4878,7 @@ class LiveTranscriptCorrector:
         last_emit_ts = 0.0
         try:
             for chunk in stream_cloud_llm(
-                prompt, self.llm_config, system_prompt=system_prompt, timeout=18.0
+                prompt, self.llm_config, system_prompt=system_prompt, timeout=18.0, feature="live_correction"
             ):
                 acc += chunk
                 now = time.monotonic()
@@ -4997,6 +5126,529 @@ class StreamingAudioWriter:
         self.wait_closed(timeout_sec=timeout_sec)
 
 
+_PODCRAFT_TRACK_COLORS = ["#3b82f6", "#10b981", "#a855f7", "#f59e0b", "#ec4899", "#06b6d4"]
+_PODCRAFT_MULTI_CHAR_FILLERS = [
+    "怎么说呢",
+    "怎么讲呢",
+    "就是说",
+    "其实吧",
+    "然后呢",
+    "所以说",
+    "那个",
+    "就是",
+    "其实",
+    "然后",
+]
+_PODCRAFT_PURE_FILLERS = {"呃", "啊", "嗯", "额", "唔", "诶", "嘶", "就是说", "怎么说呢"}
+
+
+def _sanitize_project_base_name(title: str) -> str:
+    cleaned = re.sub(r'[/\\?%*:|"<>]', "_", (title or "").strip()).rstrip(".").strip()
+    return cleaned or "未命名播客工程"
+
+
+def _format_srt_ms(ms: int) -> str:
+    safe_ms = max(0, int(round(ms)))
+    hrs = safe_ms // 3_600_000
+    mins = (safe_ms % 3_600_000) // 60_000
+    secs = (safe_ms % 60_000) // 1000
+    rem = safe_ms % 1000
+    return f"{hrs:02d}:{mins:02d}:{secs:02d},{rem:03d}"
+
+
+def _compute_subtitle_content_hash(raw_text: str) -> str:
+    """Deterministic UTF-8 FNV-1a 32-bit hash matching TypeScript computeSubtitleContentHash."""
+    normalized = (
+        (raw_text or "")
+        .lstrip("\ufeff")
+        .replace("\r\n", "\n")
+        .replace("\r", "\n")
+        .strip()
+    )
+    data = normalized.encode("utf-8")
+    h = 0x811C9DC5
+    for b in data:
+        h = ((h ^ b) * 0x01000193) & 0xFFFFFFFF
+    return f"fnv1a_{h:08x}_{len(data)}"
+
+
+def _atomic_write_text(path: str, content: str) -> None:
+    tmp_path = f"{path}.tmp"
+    with open(tmp_path, "w", encoding="utf-8") as fh:
+        fh.write(content)
+    os.replace(tmp_path, path)
+
+
+def _compute_rel_path(base_dir: str, target_path: Optional[str]) -> Optional[str]:
+    if not base_dir or not target_path:
+        return None
+    try:
+        rel = os.path.relpath(target_path, base_dir)
+    except ValueError:
+        return None
+    if rel.startswith(".."):
+        return None
+    return rel.replace("\\", "/")
+
+
+def _build_srt_from_live_utterances(
+    utterances: List[Dict[str, Any]],
+    speakers: List[Dict[str, Any]],
+    track_files: Optional[List[Dict[str, Any]]] = None,
+    track_mappings: Optional[List[Dict[str, Any]]] = None,
+) -> Tuple[str, int]:
+    spk_name_by_id = {
+        str(s.get("id") or ""): str(s.get("name") or "")
+        for s in (speakers or [])
+        if s.get("id")
+    }
+    spk_name_by_ch: Dict[int, str] = {}
+    for tf in track_files or []:
+        if tf.get("speakerName") and tf.get("channelIndex") is not None:
+            spk_name_by_ch[int(tf["channelIndex"])] = str(tf["speakerName"])
+    for tm in track_mappings or []:
+        if tm.get("speakerName") and tm.get("channelIndex") is not None:
+            ch_i = int(tm["channelIndex"])
+            if ch_i not in spk_name_by_ch:
+                spk_name_by_ch[ch_i] = str(tm["speakerName"])
+
+    ordered = sorted(
+        [u for u in (utterances or []) if str(u.get("text") or "").strip()],
+        key=lambda u: (int(u.get("startMs") or 0), int(u.get("endMs") or 0)),
+    )
+    if not ordered:
+        return "", 0
+
+    cues: List[str] = []
+    for idx, u in enumerate(ordered, start=1):
+        start_ms = max(0, int(round(u.get("startMs") or 0)))
+        end_ms = max(start_ms + 120, int(round(u.get("endMs") or start_ms + 120)))
+        spk_id = str(u.get("speakerId") or "")
+        ch_idx = u.get("trackChannelIndex")
+        spk_name = spk_name_by_id.get(spk_id)
+        if not spk_name and ch_idx is not None:
+            try:
+                spk_name = spk_name_by_ch.get(int(ch_idx))
+            except (TypeError, ValueError):
+                spk_name = None
+        spk_name = (spk_name or "发言人").strip()
+        clean_text = re.sub(r"\r?\n+", " ", str(u.get("text") or "")).strip()
+        cues.append(
+            f"{idx}\n{_format_srt_ms(start_ms)} --> {_format_srt_ms(end_ms)}\n[{spk_name}]: {clean_text}"
+        )
+
+    return "\n\n".join(cues) + "\n", len(cues)
+
+
+def _tokenize_live_text_with_timings(text: str, start_ms: int, end_ms: int) -> List[Dict[str, Any]]:
+    raw = text or ""
+    if not raw.strip():
+        return []
+    pieces: List[str] = []
+    i = 0
+    n = len(raw)
+    punct_set = set("，。？！、；：,.?!;:…~～—）」』”’)]")
+    while i < n:
+        ch = raw[i]
+        if ch.isspace():
+            i += 1
+            continue
+        matched_filler = ""
+        for f in _PODCRAFT_MULTI_CHAR_FILLERS:
+            if raw.startswith(f, i):
+                matched_filler = f
+                break
+        if matched_filler:
+            pieces.append(matched_filler)
+            i += len(matched_filler)
+            continue
+        if re.match(r"[A-Za-z0-9_]", ch):
+            j = i + 1
+            while j < n and re.match(r"[A-Za-z0-9_.-]", raw[j]):
+                j += 1
+            pieces.append(raw[i:j])
+            i = j
+            continue
+        if ch in punct_set and pieces:
+            pieces[-1] += ch
+            i += 1
+            continue
+        pieces.append(ch)
+        i += 1
+
+    if not pieces:
+        return []
+    safe_start = max(0, int(start_ms))
+    safe_end = max(safe_start + len(pieces) * 60, int(end_ms))
+    total_dur = safe_end - safe_start
+    total_weight = sum(max(1, len(p)) for p in pieces) or 1
+    cursor = safe_start
+    out: List[Dict[str, Any]] = []
+    for idx, p in enumerate(pieces):
+        w = max(1, len(p))
+        slice_ms = max(60, int(round((w / total_weight) * total_dur)))
+        t_start = cursor
+        t_end = max(t_start + 60, safe_end) if idx == len(pieces) - 1 else t_start + slice_ms
+        cursor = t_end
+        out.append({"text": p, "startMs": t_start, "endMs": t_end, "type": "word"})
+    return out
+
+
+def _build_podcraft_project_envelope(
+    *,
+    title: str,
+    output_dir: str,
+    project_file_path: str,
+    srt_path: str,
+    srt_hash: str,
+    wav_path: Optional[str],
+    track_files: Optional[List[Dict[str, Any]]],
+    track_wav_paths: Optional[Dict[int, str]],
+    track_mappings: Optional[List[Dict[str, Any]]],
+    speakers: List[Dict[str, Any]],
+    utterances: List[Dict[str, Any]],
+    edit_suggestions: List[Dict[str, Any]],
+    golden_quotes: List[Dict[str, Any]],
+    final_summary: Optional[Dict[str, Any]],
+    duration_ms: int,
+) -> Dict[str, Any]:
+    saved_at = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+    spk_by_id = {str(s.get("id") or ""): s for s in (speakers or []) if s.get("id")}
+
+    tracks: List[Dict[str, Any]] = []
+    track_by_spk_id: Dict[str, Dict[str, Any]] = {}
+    track_by_ch: Dict[int, Dict[str, Any]] = {}
+
+    if track_files:
+        sorted_tf = sorted(track_files, key=lambda x: int(x.get("channelIndex") or 0))
+        for idx, tf in enumerate(sorted_tf):
+            ch_idx = int(tf.get("channelIndex") or idx)
+            spk_id = str(tf.get("speakerId") or f"trk_{ch_idx + 1}")
+            sp = spk_by_id.get(spk_id)
+            role = "host" if (sp or {}).get("role") == "self" else "guest"
+            name = (
+                (sp or {}).get("name")
+                or tf.get("speakerName")
+                or tf.get("channelLabel")
+                or f"音轨 {ch_idx + 1}"
+            )
+            fpath = str(tf.get("filePath") or "")
+            tr_obj = {
+                "id": spk_id,
+                "name": str(name),
+                "role": role,
+                "roleLabel": "主持人 Host" if role == "host" else "飞行嘉宾 Guest",
+                "color": _PODCRAFT_TRACK_COLORS[idx % len(_PODCRAFT_TRACK_COLORS)],
+                "sourceFileName": os.path.basename(fpath) if fpath else None,
+                "sourceFilePath": fpath or None,
+                "filePath": fpath or None,
+                "relativeFilePath": _compute_rel_path(output_dir, fpath),
+                "durationMs": max(1000, int(duration_ms or 0)),
+                "rawLufs": -18,
+                "autoGainDb": 0,
+                "syncOffsetMs": 0,
+                "roomToneStartMs": 0,
+                "roomToneEndMs": 500,
+                "peaks": [],
+                "solo": False,
+                "muted": False,
+                "isRef": False,
+            }
+            tracks.append(tr_obj)
+            track_by_spk_id[spk_id] = tr_obj
+            track_by_ch[ch_idx] = tr_obj
+    elif track_wav_paths:
+        for idx, ch_idx in enumerate(sorted(track_wav_paths.keys())):
+            fpath = track_wav_paths[ch_idx]
+            if not fpath:
+                continue
+            mapping = next(
+                (m for m in (track_mappings or []) if int(m.get("channelIndex", -1)) == ch_idx),
+                None,
+            )
+            spk_id = str((mapping or {}).get("speakerId") or f"trk_{ch_idx + 1}")
+            sp = spk_by_id.get(spk_id)
+            role = "host" if ((sp or {}).get("role") or (mapping or {}).get("role")) == "self" else "guest"
+            name = (
+                (sp or {}).get("name")
+                or (mapping or {}).get("speakerName")
+                or (mapping or {}).get("channelLabel")
+                or f"音轨 {ch_idx + 1}"
+            )
+            tr_obj = {
+                "id": spk_id,
+                "name": str(name),
+                "role": role,
+                "roleLabel": "主持人 Host" if role == "host" else "飞行嘉宾 Guest",
+                "color": _PODCRAFT_TRACK_COLORS[idx % len(_PODCRAFT_TRACK_COLORS)],
+                "sourceFileName": os.path.basename(fpath),
+                "sourceFilePath": fpath,
+                "filePath": fpath,
+                "relativeFilePath": _compute_rel_path(output_dir, fpath),
+                "durationMs": max(1000, int(duration_ms or 0)),
+                "rawLufs": -18,
+                "autoGainDb": 0,
+                "syncOffsetMs": 0,
+                "roomToneStartMs": 0,
+                "roomToneEndMs": 500,
+                "peaks": [],
+                "solo": False,
+                "muted": False,
+                "isRef": False,
+            }
+            tracks.append(tr_obj)
+            track_by_spk_id[spk_id] = tr_obj
+            track_by_ch[ch_idx] = tr_obj
+    elif wav_path:
+        primary_sp = speakers[0] if speakers else None
+        spk_id = str((primary_sp or {}).get("id") or "trk_1")
+        role = "host" if (primary_sp or {}).get("role") == "self" else "guest"
+        tr_obj = {
+            "id": spk_id,
+            "name": str((primary_sp or {}).get("name") or title or "主音轨"),
+            "role": role,
+            "roleLabel": "主持人 Host" if role == "host" else "飞行嘉宾 Guest",
+            "color": _PODCRAFT_TRACK_COLORS[0],
+            "sourceFileName": os.path.basename(wav_path),
+            "sourceFilePath": wav_path,
+            "filePath": wav_path,
+            "relativeFilePath": _compute_rel_path(output_dir, wav_path),
+            "durationMs": max(1000, int(duration_ms or 0)),
+            "rawLufs": -18,
+            "autoGainDb": 0,
+            "syncOffsetMs": 0,
+            "roomToneStartMs": 0,
+            "roomToneEndMs": 500,
+            "peaks": [],
+            "solo": False,
+            "muted": False,
+            "isRef": False,
+        }
+        tracks.append(tr_obj)
+        track_by_spk_id[spk_id] = tr_obj
+
+    fallback_track = tracks[0] if tracks else None
+
+    filler_spans_by_utt: Dict[str, List[Tuple[int, int]]] = {}
+    retake_by_rep_utt: Dict[str, Dict[str, Any]] = {}
+    for sug in edit_suggestions or []:
+        if sug.get("status") == "dismissed":
+            continue
+        kind = sug.get("kind")
+        if kind == "retake" and sug.get("replacementUtteranceId"):
+            retake_by_rep_utt[str(sug["replacementUtteranceId"])] = sug
+        elif kind in ("filler", "stutter"):
+            for sp_item in sug.get("spans") or []:
+                uid = str(sp_item.get("utteranceId") or "")
+                if uid:
+                    filler_spans_by_utt.setdefault(uid, []).append(
+                        (int(sp_item.get("startMs") or 0), int(sp_item.get("endMs") or 0))
+                    )
+
+    ordered_utts = sorted(
+        list(utterances or []),
+        key=lambda u: (int(u.get("startMs") or 0), int(u.get("endMs") or 0)),
+    )
+    blocks: List[Dict[str, Any]] = []
+    token_seq = 1
+    global_cursor_ms = 0
+
+    for u_idx, utt in enumerate(ordered_utts):
+        utt_text = str(utt.get("text") or "").strip()
+        if not utt_text:
+            continue
+        ch_idx = utt.get("trackChannelIndex")
+        tr = None
+        if ch_idx is not None:
+            try:
+                tr = track_by_ch.get(int(ch_idx))
+            except (TypeError, ValueError):
+                tr = None
+        if tr is None:
+            tr = track_by_spk_id.get(str(utt.get("speakerId") or "")) or fallback_track
+
+        track_id = (tr or {}).get("id") or str(utt.get("speakerId") or "trk_1")
+        spk_name = (
+            (tr or {}).get("name")
+            or (spk_by_id.get(str(utt.get("speakerId") or "")) or {}).get("name")
+            or "发言人"
+        )
+
+        raw_words = utt.get("words") or []
+        use_raw = False
+        if raw_words:
+            joined = "".join(str(w.get("text") or "").strip() for w in raw_words)
+            clean_txt = re.sub(r"\s+", "", utt_text)
+            if joined and abs(len(joined) - len(clean_txt)) <= max(3, int(len(clean_txt) * 0.25)):
+                use_raw = True
+        words = (
+            raw_words
+            if use_raw
+            else _tokenize_live_text_with_timings(
+                utt_text, int(utt.get("startMs") or 0), int(utt.get("endMs") or 0)
+            )
+        )
+        if not words:
+            continue
+
+        tokens: List[Dict[str, Any]] = []
+        first_start_ms = max(global_cursor_ms, int(words[0].get("startMs") or 0))
+        if first_start_ms - global_cursor_ms >= 450:
+            sil_dur = round((first_start_ms - global_cursor_ms) / 1000.0, 3)
+            tokens.append(
+                {
+                    "id": f"tok_{token_seq}",
+                    "type": "silence",
+                    "text": "",
+                    "sourceStartMs": global_cursor_ms,
+                    "sourceEndMs": first_start_ms,
+                    "durationSec": sil_dur,
+                    "origDurationSec": sil_dur,
+                }
+            )
+            token_seq += 1
+            global_cursor_ms = first_start_ms
+
+        word_cursor_ms = global_cursor_ms
+        filler_ranges = filler_spans_by_utt.get(str(utt.get("id") or ""), [])
+        for w in words:
+            w_text = str(w.get("text") or "")
+            if not w_text:
+                continue
+            w_start = max(word_cursor_ms, int(w.get("startMs") or word_cursor_ms))
+            w_end = max(w_start + 45, int(w.get("endMs") or w_start + 45))
+            if w_start - word_cursor_ms >= 450:
+                gap_dur = round((w_start - word_cursor_ms) / 1000.0, 3)
+                tokens.append(
+                    {
+                        "id": f"tok_{token_seq}",
+                        "type": "silence",
+                        "text": "",
+                        "sourceStartMs": word_cursor_ms,
+                        "sourceEndMs": w_start,
+                        "durationSec": gap_dur,
+                        "origDurationSec": gap_dur,
+                    }
+                )
+                token_seq += 1
+            dur_sec = max(0.04, round((w_end - w_start) / 1000.0, 3))
+            mid_ms = (w_start + w_end) / 2.0
+            matched_filler = any(s - 25 <= mid_ms <= e + 25 for s, e in filler_ranges)
+            plain_word = re.sub(r"[，。？！、；：,.?!\s]+$", "", w_text)
+            is_filler = matched_filler or (plain_word in _PODCRAFT_PURE_FILLERS)
+            tok_obj: Dict[str, Any] = {
+                "id": f"tok_{token_seq}",
+                "type": "laughter" if w.get("type") == "laughter" else "word",
+                "text": w_text,
+                "origAsrText": w_text,
+                "sourceStartMs": w_start,
+                "sourceEndMs": w_end,
+                "durationSec": dur_sec,
+                "origDurationSec": dur_sec,
+            }
+            if is_filler:
+                tok_obj["fillerTag"] = "pure"
+            tokens.append(tok_obj)
+            token_seq += 1
+            word_cursor_ms = max(word_cursor_ms, w_end)
+
+        global_cursor_ms = max(global_cursor_ms, word_cursor_ms)
+        chapter_title = (
+            f"{spk_name}: {utt_text[:18]}{'…' if len(utt_text) > 18 else ''}"
+            if utt_text
+            else f"{spk_name} 发言 #{u_idx + 1}"
+        )
+        blk_obj: Dict[str, Any] = {
+            "blockId": f"blk_{len(blocks) + 1}",
+            "speakerId": track_id,
+            "chapterTitle": chapter_title,
+            "tokens": tokens,
+        }
+        retake_sug = retake_by_rep_utt.get(str(utt.get("id") or ""))
+        if retake_sug:
+            bad_start = int(retake_sug.get("startMs") or 0)
+            bad_end = int(retake_sug.get("endMs") or bad_start + 200)
+            utt_start = int(utt.get("startMs") or 0)
+            utt_end = int(utt.get("endMs") or utt_start + 200)
+            blk_obj["retakeAttempts"] = [
+                {
+                    "id": f"{retake_sug.get('id')}_bad",
+                    "label": f"误说建议（待剪 · {retake_sug.get('triggerWord') or '重说'}）",
+                    "text": retake_sug.get("cutPreview") or "口误片段",
+                    "durationSec": max(0.2, round((bad_end - bad_start) / 1000.0, 2)),
+                    "sourceStartMs": bad_start,
+                    "sourceEndMs": bad_end,
+                },
+                {
+                    "id": f"{retake_sug.get('id')}_good",
+                    "label": "重说保留版",
+                    "text": retake_sug.get("replacementPreview") or utt_text,
+                    "durationSec": max(0.2, round((utt_end - utt_start) / 1000.0, 2)),
+                    "sourceStartMs": utt_start,
+                    "sourceEndMs": utt_end,
+                },
+            ]
+            blk_obj["selectedRetakeIndex"] = 1
+        blocks.append(blk_obj)
+
+    highlights: List[Dict[str, Any]] = []
+    for idx, gq in enumerate(golden_quotes or []):
+        if gq.get("pendingBind"):
+            continue
+        g_text = str(gq.get("text") or "").strip()
+        g_start = int(gq.get("startMs") or 0)
+        g_end = int(gq.get("endMs") or 0)
+        if not g_text or g_end <= g_start:
+            continue
+        g_ch = gq.get("trackChannelIndex")
+        tr = track_by_ch.get(int(g_ch)) if isinstance(g_ch, int) else None
+        if tr is None:
+            tr = track_by_spk_id.get(str(gq.get("speakerId") or "")) or fallback_track
+        note = str(gq.get("note") or "").strip()
+        highlights.append(
+            {
+                "id": str(gq.get("id") or f"hl_live_{idx + 1}"),
+                "speakerId": (tr or {}).get("id") or str(gq.get("speakerId") or "trk_1"),
+                "speakerName": (tr or {}).get("name") or str(gq.get("speakerName") or "发言人"),
+                "text": f"{g_text}（备注：{note}）" if note else g_text,
+                "sourceStartMs": g_start,
+                "sourceEndMs": g_end,
+                "durationSec": max(0.5, round((g_end - g_start) / 1000.0, 2)),
+                "selectionSource": "manual_pick",
+            }
+        )
+
+    project_obj: Dict[str, Any] = {
+        "projectTitle": (title or "").strip() or "实时录制工程",
+        "projectFilePath": project_file_path,
+        "lastSavedAt": saved_at,
+        "savedPlayheadSec": 0,
+        "recordingMode": "same_room_sync",
+        "workspaceLayout": "multitrack",
+        "subtitleFilePath": srt_path,
+        "subtitleRelativePath": _compute_rel_path(output_dir, srt_path),
+        "subtitleContentHash": srt_hash,
+        "subtitleSyncedAt": saved_at,
+        "mergedAudioPath": wav_path,
+        "mergedAudioRelativePath": _compute_rel_path(output_dir, wav_path),
+        "coldOpenEnabled": len(highlights) > 0,
+        "aiEpisodeSummary": (final_summary or {}).get("overview") or None,
+        "tracks": tracks,
+        "blocks": blocks,
+        "highlights": highlights,
+        "trackMuteRanges": [],
+        "glossary": [],
+        "emotionCurve": [],
+    }
+
+    return {
+        "format": "podcraft-project",
+        "version": "2.2",
+        "savedAt": saved_at,
+        "project": project_obj,
+    }
+
+
 def run_live_session() -> None:
     """Main entry point for `python -u podcraft_ai.py live`."""
     podcraft_ai.load_dotenv_local()
@@ -5162,6 +5814,8 @@ def run_live_session() -> None:
     golden_quotes: List[Dict[str, Any]] = []
     latest_insight: Optional[Dict[str, Any]] = None
     final_summary: Optional[Dict[str, Any]] = None
+    project_file_path: Optional[str] = None
+    srt_path: Optional[str] = None
     utt_counter = 0
 
     is_multitrack_mode = track_tracker.enabled
@@ -5197,6 +5851,8 @@ def run_live_session() -> None:
                 "wavPath": wav_path,
                 "trackWavPaths": {str(k): v for k, v in track_wav_paths.items()} if track_wav_paths else None,
                 "trackFiles": ordered_track_files,
+                "projectFilePath": project_file_path,
+                "srtPath": srt_path,
                 "updatedAt": int(time.time() * 1000),
             }
 
@@ -5750,6 +6406,23 @@ def run_live_session() -> None:
     except Exception:
         pass
 
+    try:
+        live_dur_sec = max(0.0, float(resolver.ring.total_ms) / 1000.0)
+        if live_dur_sec > 0.0:
+            asr_eng = str(getattr(asr, "initial_engine_name", "sense_voice_int8") or "sense_voice_int8")
+            asr_prov = "volcengine_doubao" if "volcengine" in asr_eng else "local_sensevoice"
+            podcraft_ai.record_ai_usage(
+                category="asr",
+                feature="live_asr",
+                provider=asr_prov,
+                model=asr_eng,
+                audio_duration_sec=live_dur_sec,
+                latency_ms=int(live_dur_sec * 1000),
+                status="success",
+            )
+    except Exception:
+        pass
+
     # Signal all background LLM workers simultaneously and wait with a single shared 2.5s budget
     content_analyzer.signal_stop()
     corrector.signal_stop()
@@ -5765,7 +6438,55 @@ def run_live_session() -> None:
     except Exception:
         pass
 
-    # Persist session.json right after ASR teardown so transcript & audio are 100% safe
+    def _persist_podcast_project_and_srt() -> None:
+        nonlocal project_file_path, srt_path
+        if scenario != "dialogue":
+            return
+        if not (wav_path or track_files or track_wav_paths):
+            return
+        safe_base = _sanitize_project_base_name(title)
+        target_srt = os.path.join(output_dir, f"{safe_base}.srt")
+        target_proj = os.path.join(output_dir, f"{safe_base}.podcraft")
+        with state_lock:
+            cur_utts = list(utterances)
+            cur_sugs = list(edit_suggestions)
+            cur_quotes = list(golden_quotes)
+            cur_tf = [track_files[k] for k in sorted(track_files.keys())] if track_files else None
+            cur_twp = dict(track_wav_paths) if track_wav_paths else None
+            cur_spks = list(resolver.speakers)
+            cur_summary = final_summary
+        srt_text, _cue_count = _build_srt_from_live_utterances(
+            cur_utts, cur_spks, cur_tf, track_mappings_cmd if is_multitrack_mode else None
+        )
+        srt_hash = _compute_subtitle_content_hash(srt_text)
+        _atomic_write_text(target_srt, srt_text)
+        env_doc = _build_podcraft_project_envelope(
+            title=title,
+            output_dir=output_dir,
+            project_file_path=target_proj,
+            srt_path=target_srt,
+            srt_hash=srt_hash,
+            wav_path=wav_path,
+            track_files=cur_tf,
+            track_wav_paths=cur_twp,
+            track_mappings=track_mappings_cmd if is_multitrack_mode else None,
+            speakers=cur_spks,
+            utterances=cur_utts,
+            edit_suggestions=cur_sugs,
+            golden_quotes=cur_quotes,
+            final_summary=cur_summary,
+            duration_ms=resolver.ring.total_ms,
+        )
+        _atomic_write_json(target_proj, env_doc)
+        project_file_path = target_proj
+        srt_path = target_srt
+
+    # Persist podcast .podcraft + .srt (when in dialogue mode) and session.json right after ASR teardown
+    try:
+        _persist_podcast_project_and_srt()
+    except Exception as exc:
+        emit({"type": "error", "message": f"保存剪辑工程或 SRT 字幕失败: {exc}", "fatal": False})
+
     try:
         _atomic_write_json(session_json_path, _build_session_doc())
     except Exception as exc:
@@ -5799,6 +6520,10 @@ def run_live_session() -> None:
         if final_summary is not None:
             emit({"type": "final_summary", **final_summary})
             try:
+                _persist_podcast_project_and_srt()
+            except Exception:
+                pass
+            try:
                 _atomic_write_json(session_json_path, _build_session_doc())
             except Exception:
                 pass
@@ -5811,6 +6536,8 @@ def run_live_session() -> None:
             "trackWavPaths": track_paths_map,
             "trackFiles": ordered_track_files,
             "sessionJsonPath": session_json_path,
+            "projectFilePath": project_file_path,
+            "srtPath": srt_path,
             "durationMs": resolver.ring.total_ms,
         }
     )

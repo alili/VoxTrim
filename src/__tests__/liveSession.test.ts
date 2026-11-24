@@ -4,6 +4,7 @@ import { buildLiveSessionMarkdown } from '../engine/liveMinutesExporter';
 import {
   applyInferredSpeakerName,
   applyLiveEvent,
+  batchAddAndAssignLiveSpeaker,
   buildLiveAnalysisReportDoc,
   computeUtteranceUploadStates,
   createInitialLiveSnapshot,
@@ -1092,5 +1093,69 @@ describe('liveSession report persistence, reopen & speaker merge', () => {
       '/tmp/mp3/session.json'
     );
     expect(restoredMp3.audioFormat).toBe('mp3');
+  });
+
+  it('preserves chat presetSpeakerNames across report/session restore and supports batchAddAndAssignLiveSpeaker', async () => {
+    const chatSession = {
+      sessionId: 'sess_chat_preset',
+      scenario: 'chat',
+      title: '三人脑暴',
+      prep: {
+        scenario: 'chat',
+        title: '三人脑暴',
+        topic: 'Q4 规划',
+        goals: '',
+        counterpartName: '',
+        counterpartBackground: '',
+        selfName: '',
+        speakerCount: 0,
+        firstSpeakerId: 'spk_1',
+        chatParticipantMode: 'open',
+        presetSpeakerNames: ['产品小张', '研发老王', '设计小李'],
+        asrEngine: 'auto',
+        outline: [],
+      },
+      speakers: [{ id: 'spk_1', name: '发言人 1', role: 'counterpart' }],
+      utterances: [
+        {
+          id: 'u1',
+          text: '我们先看需求排期',
+          startMs: 1000,
+          endMs: 3000,
+          speakerId: 'spk_1',
+          speakerSource: 'voiceprint',
+        },
+        {
+          id: 'u2',
+          text: '这部分我来跟进',
+          startMs: 3200,
+          endMs: 5000,
+          speakerId: 'spk_1',
+          speakerSource: 'voiceprint',
+        },
+      ],
+    };
+
+    const restored = await openLiveSessionFromJsonText(
+      JSON.stringify(chatSession),
+      '/tmp/chat/session.json'
+    );
+    expect(restored.prep?.presetSpeakerNames).toEqual(['产品小张', '研发老王', '设计小李']);
+
+    const added = batchAddAndAssignLiveSpeaker(['u1', 'u2'], '产品小张', 'counterpart', true);
+    expect(added.name).toBe('产品小张');
+    const after = getLiveSnapshot();
+    expect(after.speakers.some((s) => s.id === added.id && s.name === '产品小张')).toBe(true);
+    expect(after.utterances.every((u) => u.speakerId === added.id && u.speakerSource === 'manual')).toBe(
+      true
+    );
+
+    const doc = buildLiveAnalysisReportDoc(after);
+    const restoredReport = parseAndRestoreLiveSession(
+      JSON.stringify(doc),
+      '/tmp/chat/analysis-report.json'
+    );
+    expect(restoredReport.prep?.presetSpeakerNames).toEqual(['产品小张', '研发老王', '设计小李']);
+    await resetLiveSession();
   });
 });

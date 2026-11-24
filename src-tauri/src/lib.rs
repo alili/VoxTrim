@@ -4,6 +4,7 @@ pub mod live_session;
 pub mod models;
 pub mod native_audio;
 pub mod video_export;
+pub mod wechat_auth;
 
 use audio_dsp::{
     find_ffmpeg_bin, inspect_and_align_project_with_progress, render_master_podcast_mix,
@@ -354,14 +355,90 @@ async fn read_subtitle_bytes(file_path: String) -> Result<Vec<u8>, String> {
     .map_err(|e| e.to_string())?
 }
 
-fn resolve_local_ai_config_path(app: &AppHandle) -> Result<PathBuf, String> {
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CompanionSubtitleDto {
+    file_path: String,
+    file_name: String,
+    bytes: Vec<u8>,
+}
+
+#[tauri::command]
+async fn read_companion_subtitle(
+    candidates: Vec<String>,
+) -> Result<Option<CompanionSubtitleDto>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        for raw in candidates {
+            let clean = raw.trim();
+            if clean.is_empty() {
+                continue;
+            }
+            let p = Path::new(clean);
+            if p.is_file() {
+                if let Ok(bytes) = fs::read(p) {
+                    let file_name = p
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or(clean)
+                        .to_string();
+                    return Ok(Some(CompanionSubtitleDto {
+                        file_path: clean.to_string(),
+                        file_name,
+                        bytes,
+                    }));
+                }
+            }
+        }
+        Ok(None)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn resolve_existing_file_paths(
+    candidate_groups: Vec<Vec<String>>,
+) -> Result<Vec<Option<String>>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let out = candidate_groups
+            .into_iter()
+            .map(|group| {
+                group.into_iter().find_map(|raw| {
+                    let clean = raw.trim();
+                    if !clean.is_empty() && Path::new(clean).is_file() {
+                        Some(clean.to_string())
+                    } else {
+                        None
+                    }
+                })
+            })
+            .collect();
+        Ok(out)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+fn resolve_tapwave_file_path(app: &AppHandle, file_name: &str, err_label: &str) -> Result<PathBuf, String> {
     if let Some(home) = get_user_home_dir() {
-        return Ok(home.join(".tapwave").join("ai_config.json"));
+        return Ok(home.join(".tapwave").join(file_name));
     }
     app.path()
         .app_config_dir()
-        .map(|d| d.join("ai_config.json"))
-        .map_err(|e| format!("无法确定本地 AI 配置文件目录: {}", e))
+        .map(|d| d.join(file_name))
+        .map_err(|e| format!("无法确定{}目录: {}", err_label, e))
+}
+
+fn resolve_local_ai_config_path(app: &AppHandle) -> Result<PathBuf, String> {
+    resolve_tapwave_file_path(app, "ai_config.json", "本地 AI 配置文件")
+}
+
+fn resolve_client_admin_config_path(app: &AppHandle) -> Result<PathBuf, String> {
+    resolve_tapwave_file_path(app, "client_admin.json", "客户端管理员配置文件")
+}
+
+fn resolve_ai_usage_log_path(app: &AppHandle) -> Result<PathBuf, String> {
+    resolve_tapwave_file_path(app, "ai_usage.jsonl", "AI 用量日志文件")
 }
 
 #[tauri::command]
@@ -399,6 +476,85 @@ async fn save_local_ai_config(app: AppHandle, config_json: String) -> Result<Str
             let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
         }
         Ok(path.to_string_lossy().to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn load_client_admin_config(app: AppHandle) -> Result<String, String> {
+    let path = resolve_client_admin_config_path(&app)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        if !path.exists() {
+            return Ok("{}".to_string());
+        }
+        fs::read_to_string(&path)
+            .map_err(|e| format!("读取客户端管理员配置文件失败 ({}): {}", path.display(), e))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn save_client_admin_config(app: AppHandle, config_json: String) -> Result<String, String> {
+    let path = resolve_client_admin_config_path(&app)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|e| format!("创建配置目录失败: {}", e))?;
+        }
+        fs::write(&path, config_json.as_bytes())
+            .map_err(|e| format!("保存客户端管理员配置文件失败 ({}): {}", path.display(), e))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+        }
+        Ok(path.to_string_lossy().to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn load_ai_usage_records(app: AppHandle, limit: Option<usize>) -> Result<String, String> {
+    let path = resolve_ai_usage_log_path(&app)?;
+    let max_items = limit.unwrap_or(5000).clamp(1, 20000);
+    tauri::async_runtime::spawn_blocking(move || {
+        if !path.exists() {
+            return Ok("[]".to_string());
+        }
+        let raw = fs::read_to_string(&path)
+            .map_err(|e| format!("读取 AI 用量日志失败 ({}): {}", path.display(), e))?;
+        let mut records: Vec<serde_json::Value> = raw
+            .lines()
+            .filter_map(|line| {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    return None;
+                }
+                serde_json::from_str::<serde_json::Value>(trimmed).ok()
+            })
+            .collect();
+        if records.len() > max_items {
+            let start = records.len() - max_items;
+            records = records.split_off(start);
+        }
+        records.reverse();
+        serde_json::to_string(&records).map_err(|e| format!("序列化 AI 用量日志失败: {}", e))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn clear_ai_usage_records(app: AppHandle) -> Result<bool, String> {
+    let path = resolve_ai_usage_log_path(&app)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        if path.exists() {
+            fs::write(&path, b"")
+                .map_err(|e| format!("清空 AI 用量日志失败 ({}): {}", path.display(), e))?;
+        }
+        Ok(true)
     })
     .await
     .map_err(|e| e.to_string())?
@@ -1663,6 +1819,8 @@ pub fn run() {
             save_binary_file,
             load_project_file,
             read_subtitle_bytes,
+            read_companion_subtitle,
+            resolve_existing_file_paths,
             run_ai_sidecar,
             cancel_ai_sidecar,
             get_dependencies_status,
@@ -1673,6 +1831,18 @@ pub fn run() {
             get_local_ai_config_path,
             load_local_ai_config,
             save_local_ai_config,
+            load_client_admin_config,
+            save_client_admin_config,
+            load_ai_usage_records,
+            clear_ai_usage_records,
+            wechat_auth::load_wechat_auth_state,
+            wechat_auth::save_wechat_auth_state,
+            wechat_auth::clear_wechat_auth_state,
+            wechat_auth::open_external_url,
+            wechat_auth::start_wechat_oauth_listener,
+            wechat_auth::poll_wechat_oauth_callback,
+            wechat_auth::stop_wechat_oauth_listener,
+            wechat_auth::exchange_wechat_oauth_code,
             live_session::live_session_start,
             live_session::live_session_send,
             live_session::live_session_stop,

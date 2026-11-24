@@ -35,6 +35,7 @@ import {
   CUT_CATEGORY_META,
   CutCategory,
   CutPointItem,
+  resolveCutMarkerRenderMode,
 } from '../engine/cutAnalysisEngine';
 import {
   getPlayheadSec,
@@ -120,7 +121,7 @@ interface WaveformEditorBarProps {
   onChangePlaybackRate: (rate: number) => void;
   onSeekToSec: (sec: number) => void;
   onHoverScrub?: (sec: number, rate: number) => void;
-  onHoverScrubStop?: () => void;
+  onHoverScrubStop?: (keepPlayhead?: boolean) => void;
   onToggleProxyEditing?: () => void;
   onWaveformCutAction: (
     startSec: number,
@@ -186,6 +187,8 @@ interface WaveformEditorBarProps {
     }
   ) => void;
   onSetWaveformSelectionMode?: (mode: WaveformSelectionMode) => void;
+  onToggleCutPrerollEnabled?: () => void;
+  onChangeCutPrerollSec?: (sec: number) => void;
   cutPoints?: CutPointItem[];
   cutOverviewActive?: boolean;
   cutCategoryFilter?: CutCategory | 'all';
@@ -1407,6 +1410,8 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
   onToggleOverlapKeepFull,
   onCancelDuckingSelected,
   onSetWaveformSelectionMode,
+  onToggleCutPrerollEnabled,
+  onChangeCutPrerollSec,
   onUpdateBgmAsset,
   onOpenIntroEditor,
   onInsertSilenceAtPlayhead,
@@ -1483,8 +1488,8 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
       if (!el) return;
       if (!hoverScrubEnabled) {
         el.textContent = '划听已关';
-      } else if (zoomRef.current < 200) {
-        el.textContent = '⌘ 划听 (≥200x)';
+      } else if (zoomRef.current < HOVER_SCRUB_MIN_ZOOM) {
+        el.textContent = `⌘ 划听 (≥${HOVER_SCRUB_MIN_ZOOM}x)`;
       } else if (rate !== null) {
         el.textContent = `划听 ${rate.toFixed(1)}x`;
       } else if (cmdKeyHeld) {
@@ -1496,20 +1501,23 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
     [hoverScrubEnabled, cmdKeyHeld]
   );
 
-  const stopHoverScrub = useCallback(() => {
-    if (hoverScrubIdleTimerRef.current !== null) {
-      window.clearTimeout(hoverScrubIdleTimerRef.current);
-      hoverScrubIdleTimerRef.current = null;
-    }
-    if (hoverScrubSampleRef.current !== null || hoverScrubRateRef.current !== null) {
-      hoverScrubSampleRef.current = null;
-      hoverScrubRateRef.current = null;
-      syncHoverScrubBtnLabel(null);
-      onHoverScrubStop?.();
-    }
-  }, [onHoverScrubStop, syncHoverScrubBtnLabel]);
+  const stopHoverScrub = useCallback(
+    (keepPlayhead = false) => {
+      if (hoverScrubIdleTimerRef.current !== null) {
+        window.clearTimeout(hoverScrubIdleTimerRef.current);
+        hoverScrubIdleTimerRef.current = null;
+      }
+      if (hoverScrubSampleRef.current !== null || hoverScrubRateRef.current !== null) {
+        hoverScrubSampleRef.current = null;
+        hoverScrubRateRef.current = null;
+        syncHoverScrubBtnLabel(null);
+        onHoverScrubStop?.(keepPlayhead);
+      }
+    },
+    [onHoverScrubStop, syncHoverScrubBtnLabel]
+  );
 
-  const HOVER_SCRUB_MIN_ZOOM = 200;
+  const HOVER_SCRUB_MIN_ZOOM = 1;
   const zoomRef = useRef<number>(1);
 
   const triggerHoverScrubAtBodySec = useCallback(
@@ -1522,6 +1530,7 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
       ) {
         return null;
       }
+      audioPreview.resumeContextForUserGesture();
       const clampedBody = Math.max(0, Math.min(timeline.totalEditedDurationSec, bodySec));
       const nowPerf = typeof performance !== 'undefined' ? performance.now() : Date.now();
       const { rate, nextSample } = computeHoverScrubRate(
@@ -1539,7 +1548,7 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
       }
       hoverScrubIdleTimerRef.current = window.setTimeout(() => {
         stopHoverScrub();
-      }, 110);
+      }, 260);
       return rate;
     },
     [hoverScrubEnabled, onHoverScrub, timeline.totalEditedDurationSec, bodyOffsetSec, stopHoverScrub]
@@ -1693,7 +1702,7 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
     },
     [playheadDragging, outroTrimDragging, syncCanvasCursor]
   );
-  const cutBadgeHitBoxesRef = useRef<Array<{ x1: number; y1: number; x2: number; y2: number; editedSec: number }>>([]);
+  const cutBadgeHitBoxesRef = useRef<Array<{ x1: number; y1: number; x2: number; y2: number; editedSec: number; cutId?: string }>>([]);
   const highlightEdgeHitBoxesRef = useRef<Array<{ highlightId: string; x0: number; x1: number }>>([]);
   const highlightBadgeHitBoxesRef = useRef<Array<{ highlightId: string; x1: number; y1: number; x2: number; y2: number }>>([]);
   const hoveredHighlightIdRef = useRef<string | null>(null);
@@ -3501,39 +3510,41 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
       }
 
       // Explicit Manual Single-Track Mute Bands (Delete shortcut mute per track)
-      trackMutedZones.forEach(([mr1, mr2]) => {
-        if (mr2 < viewStartRatio || mr1 > viewEndRatio) return;
-        const mx0 = Math.max(0, ratioToX(mr1));
-        const mx1 = Math.min(W, ratioToX(mr2));
-        const mw = Math.max(3, mx1 - mx0);
-        const padY = 3;
-        const mh = Math.max(8, laneH - padY * 2);
+      if (showCutMarkers) {
+        trackMutedZones.forEach(([mr1, mr2]) => {
+          if (mr2 < viewStartRatio || mr1 > viewEndRatio) return;
+          const mx0 = Math.max(0, ratioToX(mr1));
+          const mx1 = Math.min(W, ratioToX(mr2));
+          const mw = Math.max(3, mx1 - mx0);
+          const padY = 3;
+          const mh = Math.max(8, laneH - padY * 2);
 
-        ctx.save();
-        ctx.fillStyle = 'rgba(24, 24, 27, 0.58)';
-        ctx.beginPath();
-        ctx.roundRect(mx0, yTop + padY, mw, mh, 3.5);
-        ctx.fill();
-        ctx.setLineDash([3, 2]);
-        ctx.strokeStyle = 'rgba(161, 161, 170, 0.58)';
-        ctx.lineWidth = 1;
-        ctx.stroke();
-
-        if (mw >= 44 && laneH >= 28) {
-          ctx.setLineDash([]);
-          ctx.font = '600 9px -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif';
-          ctx.textBaseline = 'middle';
-          const badgeTxt = '🔇 静音';
-          const btw = Math.min(mw - 6, ctx.measureText(badgeTxt).width + 8);
-          ctx.fillStyle = 'rgba(39, 39, 42, 0.92)';
+          ctx.save();
+          ctx.fillStyle = 'rgba(24, 24, 27, 0.58)';
           ctx.beginPath();
-          ctx.roundRect(mx0 + 3, yTop + padY + 2, btw, 13, 2.5);
+          ctx.roundRect(mx0, yTop + padY, mw, mh, 3.5);
           ctx.fill();
-          ctx.fillStyle = '#e4e4e7';
-          ctx.fillText(badgeTxt, mx0 + 6, yTop + padY + 8.5);
-        }
-        ctx.restore();
-      });
+          ctx.setLineDash([3, 2]);
+          ctx.strokeStyle = 'rgba(161, 161, 170, 0.58)';
+          ctx.lineWidth = 1;
+          ctx.stroke();
+
+          if (mw >= 44 && laneH >= 28) {
+            ctx.setLineDash([]);
+            ctx.font = '600 9px -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif';
+            ctx.textBaseline = 'middle';
+            const badgeTxt = '🔇 静音';
+            const btw = Math.min(mw - 6, ctx.measureText(badgeTxt).width + 8);
+            ctx.fillStyle = 'rgba(39, 39, 42, 0.92)';
+            ctx.beginPath();
+            ctx.roundRect(mx0 + 3, yTop + padY + 2, btw, 13, 2.5);
+            ctx.fill();
+            ctx.fillStyle = '#e4e4e7';
+            ctx.fillText(badgeTxt, mx0 + 6, yTop + padY + 8.5);
+          }
+          ctx.restore();
+        });
+      }
     });
 
     // 4a-bgm. Dedicated BGM / Music Track Lane (紧凑伴奏车道：片头固定长度 + 片尾拖动截取与自动适应音量)
@@ -3845,6 +3856,172 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
       }
     }
 
+    // 4a-bis. 剪辑处标注：受工具栏 showCutMarkers 开关统一控制，在所有缩放视野（含全局视野）均可见
+    cutBadgeHitBoxesRef.current = [];
+    let lastCutBadgeRightX = -999;
+    const cutMarkerMode = resolveCutMarkerRenderMode(
+      showCutMarkers,
+      cutOverviewActive,
+      cutPoints.length
+    );
+    if (cutMarkerMode === 'overview') {
+      const speakerLaneIdxMap = new Map<string, number>();
+      speakerTracks.forEach((tr, i) => speakerLaneIdxMap.set(tr.id, i));
+
+      cutPoints.forEach((cut) => {
+        if (cutOverviewActive && cutCategoryFilter !== 'all' && cut.category !== cutCategoryFilter) return;
+        const meta = CUT_CATEGORY_META[cut.category];
+        const isInspected = inspectedCutId === cut.id;
+        const { startSec, endSec, isSpan } = computeTimelineCutIntervalSec(cut);
+        const r1 = Math.max(0, Math.min(1, startSec / totalSec));
+        const r2 = Math.max(r1, Math.min(1, endSec / totalSec));
+        if (r2 < viewStartRatio - 0.02 || r1 > viewEndRatio + 0.02) return;
+
+        const x1Raw = ratioToX(r1);
+        const x2Raw = ratioToX(r2);
+        const spanW = isSpan
+          ? Math.max(8, x2Raw - x1Raw)
+          : Math.max(10, Math.min(34, 8 + cut.removedDurationSec * 4));
+        const boxX = isSpan ? x1Raw : x1Raw - spanW / 2;
+        const centerX = isSpan ? x1Raw + spanW / 2 : x1Raw;
+
+        let zoneTop = RULER_H + 1;
+        let zoneH = Math.max(1, BODY_H - 2);
+        if (cut.category === 'track_mute') {
+          const laneIdx = speakerLaneIdxMap.get(cut.speakerId);
+          if (laneIdx !== undefined) {
+            zoneTop = RULER_H + laneIdx * laneH + 1;
+            zoneH = Math.max(1, laneH - 2);
+          }
+        }
+
+        ctx.save();
+        // 1. 区间着色填充
+        ctx.fillStyle = hexToRgba(meta.color, isInspected ? 0.30 : 0.16);
+        ctx.fillRect(boxX, zoneTop, spanW, zoneH);
+
+        // 2. 区间左右边界或中心剪辑线
+        ctx.strokeStyle = hexToRgba(meta.color, isInspected ? 0.98 : 0.78);
+        ctx.lineWidth = isInspected ? 1.6 : 1.1;
+        if (isSpan) {
+          ctx.strokeRect(boxX + 0.5, zoneTop + 0.5, Math.max(1, spanW - 1), Math.max(1, zoneH - 1));
+        } else {
+          ctx.setLineDash([3, 3]);
+          ctx.beginPath();
+          ctx.moveTo(centerX, RULER_H + 1);
+          ctx.lineTo(centerX, H - 1);
+          ctx.stroke();
+          ctx.setLineDash([]);
+        }
+
+        // 3. 顶部标尺底边彩色色条（缩放到全局也能一眼看清各色剪辑分布）
+        ctx.fillStyle = hexToRgba(meta.color, isInspected ? 1.0 : 0.90);
+        ctx.fillRect(boxX, Math.max(0, RULER_H - 3), Math.max(4, spanW), 3);
+
+        // 4. 顶部彩色分类胶囊
+        if (centerX >= 4 && centerX <= W - 12 && centerX > lastCutBadgeRightX + 4) {
+          const cutLabel = visibleSec <= 90 ? `✂️ ${meta.shortLabel}` : '✂️';
+          ctx.font = '600 9px -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif';
+          const lw = ctx.measureText(cutLabel).width;
+          const pillW = lw + 8;
+          const pillH = 14;
+          const px = Math.min(W - pillW - 4, Math.max(2, centerX - pillW / 2));
+          const py = RULER_H + 3;
+          ctx.fillStyle = isInspected ? meta.color : 'rgba(15, 23, 42, 0.92)';
+          ctx.beginPath();
+          ctx.roundRect(px, py, pillW, pillH, 3);
+          ctx.fill();
+          ctx.strokeStyle = hexToRgba(meta.color, isInspected ? 1 : 0.85);
+          ctx.lineWidth = isInspected ? 1.25 : 0.9;
+          ctx.stroke();
+          ctx.fillStyle = isInspected ? '#09090b' : '#f4f4f5';
+          ctx.textBaseline = 'middle';
+          ctx.fillText(cutLabel, px + 4, py + pillH / 2 + 0.5);
+          lastCutBadgeRightX = px + pillW;
+          cutBadgeHitBoxesRef.current.push({
+            x1: Math.min(px - 2, boxX),
+            y1: py - 2,
+            x2: Math.max(px + pillW + 2, boxX + spanW),
+            y2: py + pillH + 2,
+            editedSec: cut.editedSec,
+            cutId: cut.id,
+          });
+        } else {
+          cutBadgeHitBoxesRef.current.push({
+            x1: boxX,
+            y1: zoneTop,
+            x2: boxX + spanW,
+            y2: zoneTop + 20,
+            editedSec: cut.editedSec,
+            cutId: cut.id,
+          });
+        }
+        ctx.restore();
+      });
+    } else if (cutMarkerMode === 'standard') {
+      timelineZones.cutSeams.forEach((seam) => {
+        if (seam.ratio < viewStartRatio || seam.ratio > viewEndRatio) return;
+        const sx = ratioToX(seam.ratio);
+        const halfSeamPx = Math.max(
+          2,
+          Math.min(28, ((0.036 / 2) / Math.max(0.05, visibleSec)) * W)
+        );
+        ctx.save();
+        ctx.strokeStyle = 'rgba(52, 211, 153, 0.72)';
+        ctx.lineWidth = 1.15;
+        ctx.setLineDash([3, 3]);
+        ctx.beginPath();
+        ctx.moveTo(sx, RULER_H + 1);
+        ctx.lineTo(sx, H - 1);
+        ctx.stroke();
+        ctx.setLineDash([]);
+
+        if (visibleSec <= 45) {
+          ctx.fillStyle = 'rgba(16, 185, 129, 0.10)';
+          ctx.fillRect(sx - halfSeamPx, RULER_H + 1, halfSeamPx * 2, BODY_H - 2);
+          const envBot = H - 3;
+          const envTop = Math.max(RULER_H + 4, H - Math.min(16, BODY_H - 4));
+          ctx.strokeStyle = 'rgba(110, 231, 183, 0.78)';
+          ctx.lineWidth = 1.1;
+          ctx.beginPath();
+          ctx.moveTo(sx - halfSeamPx, envTop);
+          ctx.quadraticCurveTo(sx, envTop, sx + halfSeamPx, envBot);
+          ctx.moveTo(sx - halfSeamPx, envBot);
+          ctx.quadraticCurveTo(sx, envTop, sx + halfSeamPx, envTop);
+          ctx.stroke();
+        }
+
+        if (sx >= 6 && sx <= W - 18 && sx > lastCutBadgeRightX + 6) {
+          const cutLabel = visibleSec <= 45 ? '✂️ 剪辑' : '✂️';
+          ctx.font = '600 9px -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif';
+          const lw = ctx.measureText(cutLabel).width;
+          const pillW = lw + 8;
+          const pillH = 14;
+          const px = Math.min(W - pillW - 4, Math.max(2, sx - pillW / 2));
+          const py = RULER_H + 3;
+          ctx.fillStyle = 'rgba(6, 78, 59, 0.90)';
+          ctx.beginPath();
+          ctx.roundRect(px, py, pillW, pillH, 3);
+          ctx.fill();
+          ctx.strokeStyle = 'rgba(52, 211, 153, 0.75)';
+          ctx.lineWidth = 0.75;
+          ctx.stroke();
+          ctx.fillStyle = '#a7f3d0';
+          ctx.textBaseline = 'middle';
+          ctx.fillText(cutLabel, px + 4, py + pillH / 2 + 0.5);
+          lastCutBadgeRightX = px + pillW;
+          cutBadgeHitBoxesRef.current.push({
+            x1: px - 2,
+            y1: py - 2,
+            x2: px + pillW + 2,
+            y2: py + pillH + 2,
+            editedSec: seam.editedSec,
+          });
+        }
+        ctx.restore();
+      });
+    }
+
     // 4b. High-Zoom Precision Word Boundaries, Silence Labels & Ripple-Cut Seam Indicators (visibleSec <= 45s)
     if (visibleSec <= 45 && timeline.mappedTokens.length > 0) {
       const viewStartSec = viewStartRatio * totalSec;
@@ -3872,173 +4049,13 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
       const lastWordPillRightByLane = new Float64Array(speakerTracks.length).fill(-999);
       ctx.save();
 
-      // 剪辑处标注：打开右侧「剪辑总览」侧栏时，在主时间轴按分类做不同着色提示剪辑区间；
-      // 否则按工具栏 showCutMarkers 开关显示标准绿色剪辑缝隙标注
-      cutBadgeHitBoxesRef.current = [];
-      let lastCutBadgeRightX = -999;
-      if (cutOverviewActive && cutPoints.length > 0) {
-        const speakerLaneIdxMap = new Map<string, number>();
-        speakerTracks.forEach((tr, i) => speakerLaneIdxMap.set(tr.id, i));
-
-        cutPoints.forEach((cut) => {
-          if (cutCategoryFilter !== 'all' && cut.category !== cutCategoryFilter) return;
-          const meta = CUT_CATEGORY_META[cut.category];
-          const isInspected = inspectedCutId === cut.id;
-          const { startSec, endSec, isSpan } = computeTimelineCutIntervalSec(cut);
-          const r1 = Math.max(0, Math.min(1, startSec / totalSec));
-          const r2 = Math.max(r1, Math.min(1, endSec / totalSec));
-          if (r2 < viewStartRatio - 0.02 || r1 > viewEndRatio + 0.02) return;
-
-          const x1Raw = ratioToX(r1);
-          const x2Raw = ratioToX(r2);
-          const spanW = isSpan
-            ? Math.max(8, x2Raw - x1Raw)
-            : Math.max(10, Math.min(34, 8 + cut.removedDurationSec * 4));
-          const boxX = isSpan ? x1Raw : x1Raw - spanW / 2;
-          const centerX = isSpan ? x1Raw + spanW / 2 : x1Raw;
-
-          let zoneTop = RULER_H + 1;
-          let zoneH = Math.max(1, BODY_H - 2);
-          if (cut.category === 'track_mute') {
-            const laneIdx = speakerLaneIdxMap.get(cut.speakerId);
-            if (laneIdx !== undefined) {
-              zoneTop = RULER_H + laneIdx * laneH + 1;
-              zoneH = Math.max(1, laneH - 2);
-            }
-          }
-
-          ctx.save();
-          // 1. 区间着色填充
-          ctx.fillStyle = hexToRgba(meta.color, isInspected ? 0.30 : 0.16);
-          ctx.fillRect(boxX, zoneTop, spanW, zoneH);
-
-          // 2. 区间左右边界或中心剪辑线
-          ctx.strokeStyle = hexToRgba(meta.color, isInspected ? 0.98 : 0.78);
-          ctx.lineWidth = isInspected ? 1.6 : 1.1;
-          if (isSpan) {
-            ctx.strokeRect(boxX + 0.5, zoneTop + 0.5, Math.max(1, spanW - 1), Math.max(1, zoneH - 1));
-          } else {
-            ctx.setLineDash([3, 3]);
-            ctx.beginPath();
-            ctx.moveTo(centerX, RULER_H + 1);
-            ctx.lineTo(centerX, H - 1);
-            ctx.stroke();
-            ctx.setLineDash([]);
-          }
-
-          // 3. 顶部标尺底边彩色色条（缩放到全局也能一眼看清各色剪辑分布）
-          ctx.fillStyle = hexToRgba(meta.color, isInspected ? 1.0 : 0.90);
-          ctx.fillRect(boxX, Math.max(0, RULER_H - 3), Math.max(4, spanW), 3);
-
-          // 4. 顶部彩色分类胶囊
-          if (centerX >= 4 && centerX <= W - 12 && centerX > lastCutBadgeRightX + 4) {
-            const cutLabel = visibleSec <= 90 ? `✂️ ${meta.shortLabel}` : '✂️';
-            ctx.font = '600 9px -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif';
-            const lw = ctx.measureText(cutLabel).width;
-            const pillW = lw + 8;
-            const pillH = 14;
-            const px = Math.min(W - pillW - 4, Math.max(2, centerX - pillW / 2));
-            const py = RULER_H + 3;
-            ctx.fillStyle = isInspected ? meta.color : 'rgba(15, 23, 42, 0.92)';
-            ctx.beginPath();
-            ctx.roundRect(px, py, pillW, pillH, 3);
-            ctx.fill();
-            ctx.strokeStyle = hexToRgba(meta.color, isInspected ? 1 : 0.85);
-            ctx.lineWidth = isInspected ? 1.25 : 0.9;
-            ctx.stroke();
-            ctx.fillStyle = isInspected ? '#09090b' : '#f4f4f5';
-            ctx.textBaseline = 'middle';
-            ctx.fillText(cutLabel, px + 4, py + pillH / 2 + 0.5);
-            lastCutBadgeRightX = px + pillW;
-            cutBadgeHitBoxesRef.current.push({
-              x1: Math.min(px - 2, boxX),
-              y1: py - 2,
-              x2: Math.max(px + pillW + 2, boxX + spanW),
-              y2: py + pillH + 2,
-              editedSec: cut.editedSec,
-            });
-          } else {
-            cutBadgeHitBoxesRef.current.push({
-              x1: boxX,
-              y1: zoneTop,
-              x2: boxX + spanW,
-              y2: zoneTop + 20,
-              editedSec: cut.editedSec,
-            });
-          }
-          ctx.restore();
-        });
-      } else if (showCutMarkers) {
-        timelineZones.cutSeams.forEach((seam) => {
-          if (seam.ratio < viewStartRatio || seam.ratio > viewEndRatio) return;
-          const sx = ratioToX(seam.ratio);
-          const halfSeamPx = Math.max(
-            2,
-            Math.min(28, ((0.036 / 2) / Math.max(0.05, visibleSec)) * W)
-          );
-          ctx.save();
-          ctx.strokeStyle = 'rgba(52, 211, 153, 0.72)';
-          ctx.lineWidth = 1.15;
-          ctx.setLineDash([3, 3]);
-          ctx.beginPath();
-          ctx.moveTo(sx, RULER_H + 1);
-          ctx.lineTo(sx, H - 1);
-          ctx.stroke();
-          ctx.setLineDash([]);
-
-          if (visibleSec <= 45) {
-            ctx.fillStyle = 'rgba(16, 185, 129, 0.10)';
-            ctx.fillRect(sx - halfSeamPx, RULER_H + 1, halfSeamPx * 2, BODY_H - 2);
-            const envBot = H - 3;
-            const envTop = Math.max(RULER_H + 4, H - Math.min(16, BODY_H - 4));
-            ctx.strokeStyle = 'rgba(110, 231, 183, 0.78)';
-            ctx.lineWidth = 1.1;
-            ctx.beginPath();
-            ctx.moveTo(sx - halfSeamPx, envTop);
-            ctx.quadraticCurveTo(sx, envTop, sx + halfSeamPx, envBot);
-            ctx.moveTo(sx - halfSeamPx, envBot);
-            ctx.quadraticCurveTo(sx, envTop, sx + halfSeamPx, envTop);
-            ctx.stroke();
-          }
-
-          if (sx >= 6 && sx <= W - 18 && sx > lastCutBadgeRightX + 6) {
-            const cutLabel = visibleSec <= 45 ? '✂️ 剪辑' : '✂️';
-            ctx.font = '600 9px -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif';
-            const lw = ctx.measureText(cutLabel).width;
-            const pillW = lw + 8;
-            const pillH = 14;
-            const px = Math.min(W - pillW - 4, Math.max(2, sx - pillW / 2));
-            const py = RULER_H + 3;
-            ctx.fillStyle = 'rgba(6, 78, 59, 0.90)';
-            ctx.beginPath();
-            ctx.roundRect(px, py, pillW, pillH, 3);
-            ctx.fill();
-            ctx.strokeStyle = 'rgba(52, 211, 153, 0.75)';
-            ctx.lineWidth = 0.75;
-            ctx.stroke();
-            ctx.fillStyle = '#a7f3d0';
-            ctx.textBaseline = 'middle';
-            ctx.fillText(cutLabel, px + 4, py + pillH / 2 + 0.5);
-            lastCutBadgeRightX = px + pillW;
-            cutBadgeHitBoxesRef.current.push({
-              x1: px - 2,
-              y1: py - 2,
-              x2: px + pillW + 2,
-              y2: py + pillH + 2,
-              editedSec: seam.editedSec,
-            });
-          }
-          ctx.restore();
-        });
-      }
-
       for (let k = Math.max(0, startIdx - 1); k < arr.length; k++) {
         const m = arr[k];
         if (m.editedStartSec > viewEndSec) break;
         if (m.editedEndSec < viewStartSec) continue;
 
         if (m.token.deleted) {
-          if (showCutMarkers) {
+          if (cutMarkerMode === 'standard') {
             const cutX = Math.round(ratioToX(m.editedStartSec / totalSec)) + 0.5;
             if (cutX >= 0 && cutX <= W && Math.abs(cutX - lastCutSeamX) >= 6) {
               lastCutSeamX = cutX;
@@ -5237,7 +5254,7 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
     rectHeight: number
   ): HoverZoneType => {
     hoveredHighlightIdRef.current = null;
-    if ((showCutMarkers || cutOverviewActive) && cutBadgeHitBoxesRef.current.length > 0) {
+    if (showCutMarkers && cutBadgeHitBoxesRef.current.length > 0) {
       for (const box of cutBadgeHitBoxesRef.current) {
         if (localX >= box.x1 && localX <= box.x2 && localY >= box.y1 && localY <= box.y2) {
           return 'cut_badge';
@@ -6329,6 +6346,47 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
             <span>剪辑标注{cutPoints.length > 0 ? ` (${cutPoints.length})` : ''}</span>
           </button>
 
+          {onToggleCutPrerollEnabled && (() => {
+            const autoListenEnabled =
+              (state.cutPrerollEnabled ?? true) && (state.pauseCutJumpEnabled ?? true);
+            const curSec = state.cutPrerollSec ?? 1;
+            return (
+              <div className="inline-flex items-center rounded-md border border-zinc-700/80 bg-zinc-900 overflow-hidden">
+                <button
+                  type="button"
+                  onClick={onToggleCutPrerollEnabled}
+                  title={
+                    autoListenEnabled
+                      ? `已开启剪辑自动回听（快捷键: R）：剪辑/删除后自动向前倒退 ${curSec}s 并播放接缝`
+                      : '已关闭剪辑自动回听（快捷键: R）：剪辑/删除后保持游标原位不自动跳转播放'
+                  }
+                  className={`px-2 py-0.5 text-[11px] font-medium inline-flex items-center gap-1 cursor-pointer transition ${
+                    autoListenEnabled
+                      ? 'bg-amber-500/15 text-amber-200 hover:bg-amber-500/25'
+                      : 'text-zinc-400 hover:text-zinc-200'
+                  }`}
+                >
+                  <RotateCcw className="w-3 h-3" />
+                  <span>剪辑自动回听</span>
+                </button>
+                {autoListenEnabled && onChangeCutPrerollSec && (
+                  <select
+                    value={curSec}
+                    onChange={(e) => onChangeCutPrerollSec(Number(e.target.value))}
+                    title="剪辑后向前倒退回听时长（秒）"
+                    className="px-1.5 py-0.5 bg-zinc-950/70 border-l border-zinc-700/80 text-[11px] font-mono text-amber-200 focus:outline-none cursor-pointer"
+                  >
+                    {[0.5, 1, 2, 3, 5].map((sec) => (
+                      <option key={sec} value={sec} className="bg-zinc-900 text-zinc-100">
+                        {sec}s
+                      </option>
+                    ))}
+                  </select>
+                )}
+              </div>
+            );
+          })()}
+
           <button
             type="button"
             onClick={toggleShowHighlightZones}
@@ -6364,7 +6422,7 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
             title={
               canHoverScrubAtZoom
                 ? '开启后，按住 ⌘ (Cmd) 并在底部进度条或波形时间轴上移动鼠标，将实时跟随鼠标位置与速度播放对应音频（松开 ⌘ 或停下自动暂停）'
-                : `需放大至 200x 以上方可使用按住 ⌘ 划听（当前 ${Math.round(zoom)}x）`
+                : `需放大至 ${HOVER_SCRUB_MIN_ZOOM}x 以上方可使用按住 ⌘ 划听（当前 ${Math.round(zoom)}x）`
             }
             className={`px-2 py-0.5 rounded-md border text-[11px] font-medium inline-flex items-center gap-1 cursor-pointer transition ${
               hoverScrubEnabled && canHoverScrubAtZoom
@@ -6379,7 +6437,7 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
               {!hoverScrubEnabled
                 ? '划听已关'
                 : !canHoverScrubAtZoom
-                  ? '⌘ 划听 (≥200x)'
+                  ? `⌘ 划听 (≥${HOVER_SCRUB_MIN_ZOOM}x)`
                   : cmdKeyHeld
                     ? '⌘ 划听就绪'
                     : '按住 ⌘ 划听'}
@@ -6663,7 +6721,8 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
           title="全片播放进度条：单击或左右拖动可随时跳转，单击上方文字稿任意字词也会同步跳至此位置"
           onPointerDown={(e) => {
             if (!hasLoadedTimeline || e.button !== 0) return;
-            stopHoverScrub();
+            audioPreview.resumeContextForUserGesture();
+            stopHoverScrub(true);
             e.currentTarget.setPointerCapture(e.pointerId);
             manualScrollLockUntilRef.current = 0;
             waveformManualPanUntilRef.current = 0;
@@ -6679,10 +6738,11 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
                 const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
                 const hoverTime = ratio * timeline.totalEditedDurationSec;
                 let scrubRate: number | null = null;
-                if (!scrubbing && hoverScrubEnabled && e.metaKey) {
+                if (hoverScrubEnabled && (scrubbing || e.metaKey || cmdKeyHeld)) {
+                  if (e.metaKey && !cmdKeyHeld) setCmdKeyHeld(true);
                   const targetBodySec = Math.max(0, hoverTime - bodyOffsetSec);
                   scrubRate = triggerHoverScrubAtBodySec(targetBodySec);
-                } else if (!e.metaKey) {
+                } else if (!scrubbing && !e.metaKey && !cmdKeyHeld) {
                   stopHoverScrub();
                 }
                 if (tooltip) {
@@ -6703,6 +6763,7 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
           onPointerUp={(e) => {
             if (scrubbing) {
               seekFromScrubberClientX(e.clientX, false);
+              stopHoverScrub(true);
               setScrubbing(false);
             }
             if (e.currentTarget.hasPointerCapture(e.pointerId)) {
@@ -7075,13 +7136,18 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
                       ? cutPoints.filter((c) => c.category === cutCategoryFilter)
                       : cutPoints;
                   const pool = candidateCuts.length > 0 ? candidateCuts : cutPoints;
-                  let best = pool[0];
-                  let bestDiff = Math.abs((best.editedSec - bodyOffsetSec) - hitBox.editedSec);
-                  for (const c of pool) {
-                    const diff = Math.abs((c.editedSec - bodyOffsetSec) - hitBox.editedSec);
-                    if (diff < bestDiff) {
-                      best = c;
-                      bestDiff = diff;
+                  const exactMatch = hitBox.cutId
+                    ? pool.find((c) => c.id === hitBox.cutId)
+                    : undefined;
+                  let best = exactMatch ?? pool[0];
+                  if (!exactMatch) {
+                    let bestDiff = Math.abs((best.editedSec - bodyOffsetSec) - hitBox.editedSec);
+                    for (const c of pool) {
+                      const diff = Math.abs((c.editedSec - bodyOffsetSec) - hitBox.editedSec);
+                      if (diff < bestDiff) {
+                        best = c;
+                        bestDiff = diff;
+                      }
                     }
                   }
                   onInspectCutPoint(best, { x: e.clientX, y: e.clientY });
@@ -7234,7 +7300,11 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
               if (playheadDragging) {
                 manualScrollLockUntilRef.current = 0;
                 setHoverZoneFast('playhead');
-                seekDuringDrag(effectiveRatio * totalSec);
+                const targetBodySec = effectiveRatio * totalSec;
+                seekDuringDrag(targetBodySec);
+                if (hoverScrubEnabled && totalSec > 0) {
+                  triggerHoverScrubAtBodySec(targetBodySec);
+                }
                 return;
               }
               if (dragging) {
@@ -7260,7 +7330,8 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
               }
               const nextZone = detectCanvasHoverZone(localX, localY, rectWidth, rectHeight);
               setHoverZoneFast(nextZone);
-              if (e.metaKey && hoverScrubEnabled && totalSec > 0) {
+              if ((e.metaKey || cmdKeyHeld) && hoverScrubEnabled && totalSec > 0) {
+                if (e.metaKey && !cmdKeyHeld) setCmdKeyHeld(true);
                 triggerHoverScrubAtBodySec(effectiveRatio * totalSec);
                 scheduleOverlayDraw();
               } else {
@@ -7330,6 +7401,7 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
                 const effectiveRatio = resolveDragRatioWithAutoPan(localX, rectWidth, ratio);
                 manualScrollLockUntilRef.current = 0;
                 onSeekToSec(effectiveRatio * totalSec);
+                stopHoverScrub(true);
                 setPlayheadDragging(false);
                 setHoverZoneFast(detectCanvasHoverZone(localX, localY, rectWidth, rectHeight));
                 return;

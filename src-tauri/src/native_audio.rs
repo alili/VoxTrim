@@ -320,7 +320,23 @@ impl TrackAudioSink {
     }
 }
 
-type AudioBatchMsg = Vec<(usize, Vec<i16>)>;
+enum AudioWriterCmd {
+    Batch(Vec<(usize, Vec<i16>)>),
+    Finish,
+}
+
+fn finish_audio_writer(
+    wav_tx: Option<mpsc::SyncSender<AudioWriterCmd>>,
+    wav_jh: Option<JoinHandle<()>>,
+) {
+    if let Some(tx) = wav_tx {
+        let _ = tx.send(AudioWriterCmd::Finish);
+        drop(tx);
+    }
+    if let Some(wjh) = wav_jh {
+        let _ = wjh.join();
+    }
+}
 
 fn spawn_audio_writer_thread(
     specs: Vec<NativeTrackRecordingSpec>,
@@ -328,7 +344,7 @@ fn spawn_audio_writer_thread(
     audio_format: &str,
 ) -> Result<
     (
-        Option<mpsc::SyncSender<AudioBatchMsg>>,
+        Option<mpsc::SyncSender<AudioWriterCmd>>,
         Option<JoinHandle<()>>,
         Vec<NativeTrackFileInfo>,
     ),
@@ -354,15 +370,21 @@ fn spawn_audio_writer_thread(
         sinks.push(sink);
     }
 
-    let (tx, rx) = mpsc::sync_channel::<AudioBatchMsg>(256);
+    let (tx, rx) = mpsc::sync_channel::<AudioWriterCmd>(256);
     let jh = thread::Builder::new()
         .name("native-audio-writer".to_string())
         .spawn(move || {
-            for batch in rx {
-                for (ch_idx, samples) in batch {
-                    if let Some(sink) = sinks.iter_mut().find(|s| s.channel_index == ch_idx) {
-                        sink.write_i16_slice(&samples);
+            for cmd in rx {
+                match cmd {
+                    AudioWriterCmd::Batch(batch) => {
+                        for (ch_idx, samples) in batch {
+                            if let Some(sink) = sinks.iter_mut().find(|s| s.channel_index == ch_idx)
+                            {
+                                sink.write_i16_slice(&samples);
+                            }
+                        }
                     }
+                    AudioWriterCmd::Finish => break,
                 }
             }
             // Phase 1: close all FFmpeg stdin pipes so every track finalizes in parallel
@@ -370,7 +392,7 @@ fn spawn_audio_writer_thread(
                 sink.close_input();
             }
             // Phase 2: wait for all sinks with a shared bounded deadline
-            let deadline = Instant::now() + Duration::from_secs(10);
+            let deadline = Instant::now() + Duration::from_secs(15);
             for sink in sinks {
                 sink.finish(deadline);
             }
@@ -866,19 +888,25 @@ fn native_audio_start_capture_sync(
 
             let proc_c = Arc::clone(&processor);
             let app_c = app.clone();
-            let tx_c = line_tx.clone();
-            let wav_tx_c = wav_tx.clone();
+            let cb_sinks = Arc::new(Mutex::new(Some((wav_tx.clone(), line_tx.clone()))));
+            let cb_sinks_c = Arc::clone(&cb_sinks);
             let paused_c = Arc::clone(&paused_bg);
             let stopping_c = Arc::clone(&stopping_bg);
             let stream = match build_f32_input_stream(&dev, &config, sample_format, move |data| {
                 if stopping_c.load(Ordering::Relaxed) {
                     return;
                 }
+                let Ok(sinks_guard) = cb_sinks_c.try_lock() else {
+                    return;
+                };
+                let Some((wtx_opt, tx_opt)) = sinks_guard.as_ref() else {
+                    return;
+                };
                 if !paused_c.load(Ordering::Relaxed) {
-                    if let Some(wtx) = wav_tx_c.as_ref() {
+                    if let Some(wtx) = wtx_opt.as_ref() {
                         let frames = data.len() / max_ch;
                         if frames > 0 {
-                            let mut batch: AudioBatchMsg = Vec::with_capacity(rec_channels.len());
+                            let mut batch = Vec::with_capacity(rec_channels.len());
                             for &c in &rec_channels {
                                 let mut buf = Vec::with_capacity(frames);
                                 for frame in data.chunks_exact(max_ch) {
@@ -886,31 +914,32 @@ fn native_audio_start_capture_sync(
                                 }
                                 batch.push((c, buf));
                             }
-                            let _ = wtx.try_send(batch);
+                            let _ = wtx.try_send(AudioWriterCmd::Batch(batch));
                         }
                     }
                 }
                 if let Ok(mut p) = proc_c.lock() {
-                    p.push_interleaved_f32(data, &app_c, tx_c.as_ref(), &paused_c);
+                    p.push_interleaved_f32(data, &app_c, tx_opt.as_ref(), &paused_c);
                 }
             }) {
                 Ok(s) => s,
                 Err(e) => {
-                    drop(wav_tx);
-                    if let Some(wjh) = wav_jh {
-                        let _ = wjh.join();
+                    if let Ok(mut g) = cb_sinks.lock() {
+                        *g = None;
                     }
+                    finish_audio_writer(wav_tx, wav_jh);
                     let _ = ready_tx.send(Err(e));
                     return;
                 }
             };
 
             if let Err(e) = stream.play() {
-                drop(stream);
-                drop(wav_tx);
-                if let Some(wjh) = wav_jh {
-                    let _ = wjh.join();
+                let _ = stream.pause();
+                if let Ok(mut g) = cb_sinks.lock() {
+                    *g = None;
                 }
+                drop(stream);
+                finish_audio_writer(wav_tx, wav_jh);
                 let _ = ready_tx.send(Err(format!("启动 CoreAudio 采集失败: {}", e)));
                 return;
             }
@@ -924,12 +953,15 @@ fn native_audio_start_capture_sync(
 
             let _ = stop_rx.recv();
             stopping_bg.store(true, Ordering::Relaxed);
-            drop(stream);
-            drop(wav_tx);
-            if let Some(wjh) = wav_jh {
-                let _ = wjh.join();
+            // Explicitly pause CoreAudio AudioUnit & clear callback senders because cpal 0.15's
+            // macOS disconnect listener holds a cyclic Arc<Mutex<StreamInner>> leak.
+            let _ = stream.pause();
+            if let Ok(mut g) = cb_sinks.lock() {
+                *g = None;
             }
-            // Detach line_tx without blocking on sender_jh.join() so CoreAudio stop never stalls on Python stdin
+            drop(stream);
+            finish_audio_writer(wav_tx, wav_jh);
+            // Detach line_tx without blocking on sender thread so CoreAudio stop never stalls on Python stdin
             drop(line_tx);
         })
         .map_err(|e| format!("创建采集线程失败: {}", e))?;
@@ -1144,6 +1176,7 @@ fn native_audio_start_multi_device_capture_sync(
                         }
                         let _ = d_ready_tx.send(Ok(actual));
                         let _ = d_stop_rx.recv();
+                        let _ = stream.pause();
                         drop(stream);
                     })
                     .map_err(|e| format!("创建设备采集线程失败: {}", e));
@@ -1164,10 +1197,7 @@ fn native_audio_start_multi_device_capture_sync(
                                 for j in dev_jhs {
                                     let _ = j.join();
                                 }
-                                drop(wav_tx);
-                                if let Some(wjh) = wav_jh {
-                                    let _ = wjh.join();
-                                }
+                                finish_audio_writer(wav_tx, wav_jh);
                                 let _ = ready_tx.send(Err(e));
                                 return;
                             }
@@ -1178,10 +1208,7 @@ fn native_audio_start_multi_device_capture_sync(
                                 for j in dev_jhs {
                                     let _ = j.join();
                                 }
-                                drop(wav_tx);
-                                if let Some(wjh) = wav_jh {
-                                    let _ = wjh.join();
-                                }
+                                finish_audio_writer(wav_tx, wav_jh);
                                 let _ = ready_tx.send(Err("设备采集线程初始化失败".to_string()));
                                 return;
                             }
@@ -1194,10 +1221,7 @@ fn native_audio_start_multi_device_capture_sync(
                         for j in dev_jhs {
                             let _ = j.join();
                         }
-                        drop(wav_tx);
-                        if let Some(wjh) = wav_jh {
-                            let _ = wjh.join();
-                        }
+                        finish_audio_writer(wav_tx, wav_jh);
                         let _ = ready_tx.send(Err(e));
                         return;
                     }
@@ -1270,14 +1294,14 @@ fn native_audio_start_multi_device_capture_sync(
                     );
 
                     if let Some(wtx) = wav_tx.as_ref() {
-                        let mut batch: AudioBatchMsg = Vec::with_capacity(rec_channel_set.len());
+                        let mut batch = Vec::with_capacity(rec_channel_set.len());
                         for &c in &rec_channel_set {
                             if let Some(ch_buf) = frames_48k.get(c) {
                                 batch.push((c, ch_buf.clone()));
                             }
                         }
                         if !batch.is_empty() {
-                            let _ = wtx.try_send(batch);
+                            let _ = wtx.try_send(AudioWriterCmd::Batch(batch));
                         }
                     }
 
@@ -1313,10 +1337,7 @@ fn native_audio_start_multi_device_capture_sync(
             for j in dev_jhs {
                 let _ = j.join();
             }
-            drop(wav_tx);
-            if let Some(wjh) = wav_jh {
-                let _ = wjh.join();
-            }
+            finish_audio_writer(wav_tx, wav_jh);
             drop(line_tx);
         })
         .map_err(|e| format!("创建多麦采集线程失败: {}", e))?;
@@ -1473,6 +1494,52 @@ mod tests {
 
         assert!(Path::new(&out_path).exists());
         assert!(fs::metadata(&out_path).map(|m| m.len() > 0).unwrap_or(false));
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn audio_writer_finalizes_m4a_even_when_cloned_sender_is_leaked() {
+        let ffmpeg_bin = crate::audio_dsp::find_ffmpeg_bin();
+        if Command::new(&ffmpeg_bin)
+            .arg("-version")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_err()
+        {
+            return;
+        }
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "tapwave_native_leaked_sender_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        let target = tmp_dir.join("tracks").join("01_leaked.m4a");
+        let spec = NativeTrackRecordingSpec {
+            channel_index: 0,
+            file_path: target.to_string_lossy().to_string(),
+        };
+
+        let (tx_opt, jh_opt, infos) =
+            spawn_audio_writer_thread(vec![spec], 48_000, "m4a").expect("spawn writer");
+        let tx = tx_opt.expect("writer tx");
+        // Simulate cpal 0.15 macOS cyclic Arc leak retaining a cloned SyncSender forever
+        let leaked = tx.clone();
+        std::mem::forget(leaked);
+
+        let samples: Vec<i16> = (0..48_000)
+            .map(|i| ((i as f32 * 0.05).sin() * 12000.0) as i16)
+            .collect();
+        tx.send(AudioWriterCmd::Batch(vec![(0, samples)]))
+            .expect("send batch");
+
+        finish_audio_writer(Some(tx), jh_opt);
+
+        let out_path = &infos[0].file_path;
+        let dur_ms = probe_duration_ms(out_path).expect("m4a should have valid moov duration");
+        assert!((dur_ms - 1000).abs() <= 250, "unexpected duration: {}ms", dur_ms);
+
         let _ = fs::remove_dir_all(&tmp_dir);
     }
 

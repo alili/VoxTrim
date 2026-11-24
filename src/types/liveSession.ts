@@ -1,4 +1,14 @@
 export type LiveScenario = 'chat' | 'dialogue' | 'listen' | 'interview' | 'sales';
+export type LiveSpeechAssistMode = 'both' | 'teleprompter' | 'summary';
+
+export interface LiveSpeechSlide {
+  id: string;
+  pageNumber: number;
+  title: string;
+  bullets: string[];
+  speakerNotes?: string;
+  rawText: string;
+}
 export type LiveAsrEngineMode = 'auto' | 'volcengine' | 'local';
 export type LiveAudioFormat = 'm4a' | 'mp3' | 'wav';
 export type LiveSpeakerRole = 'self' | 'counterpart';
@@ -73,6 +83,16 @@ export interface LiveSessionPrep {
   enableRetakeAutoCut?: boolean;
   retakeKeywords?: string[];
   speakerAnalysisMode?: LiveSpeakerAnalysisMode;
+  referenceMaterials?: string;
+  chatParticipantMode?: 'fixed' | 'open';
+  /** 聊天模式等事先指定的参与人名字列表（录制中作为快捷备选） */
+  presetSpeakerNames?: string[];
+  /** 演讲模式辅助功能：提词+总结 / 专注提词 / 专注总结 */
+  speechAssistMode?: LiveSpeechAssistMode;
+  /** 演讲模式导入或编辑的 PPT / 大纲分页结构 */
+  speechSlides?: LiveSpeechSlide[];
+  /** 演讲模式导入的源文件名（如 .pptx / .md / .txt） */
+  speechSourceFileName?: string;
   outline: Array<{ id: string; text: string }>;
   targetFields?: Array<{ id: string; label: string }>;
 }
@@ -292,6 +312,20 @@ export interface LiveTopicFlowItem {
   speakers?: string[];
 }
 
+export interface LiveChatDynamicsDimension {
+  score: number;
+  reason?: string;
+  dominantSpeaker?: string;
+}
+
+export interface LiveAiChatDynamics {
+  trust?: LiveChatDynamicsDimension;
+  relevance?: LiveChatDynamicsDimension;
+  dominance?: LiveChatDynamicsDimension;
+  stress?: LiveChatDynamicsDimension;
+  summary?: string;
+}
+
 export interface LiveFinalSummary {
   overview: string;
   keyTakeaways: string[];
@@ -333,6 +367,8 @@ export interface LiveSessionSnapshot {
   sessionJsonPath: string | null;
   minutesPath: string | null;
   reportPath?: string | null;
+  projectFilePath?: string | null;
+  srtPath?: string | null;
   asrEngine: string | null;
   engineNotice: string | null;
   asrStatus: LiveAsrStatus;
@@ -353,6 +389,7 @@ export interface LiveSessionSnapshot {
   targetFields?: LiveTargetFieldItem[];
   currentTopic?: string;
   topicFlow?: LiveTopicFlowItem[];
+  chatDynamics?: LiveAiChatDynamics | null;
   lastInsightAt: number | null;
   analyzingUpToUtteranceId: string | null;
   analyzedUpToUtteranceId: string | null;
@@ -391,6 +428,8 @@ export interface RecentLiveSessionItem {
   reportPath: string;
   wavPath: string | null;
   minutesPath: string | null;
+  projectFilePath?: string | null;
+  srtPath?: string | null;
   durationMs: number;
   utteranceCount: number;
   speakerCount: number;
@@ -505,6 +544,7 @@ export type LiveSidecarEvent =
       }>;
       currentTopic?: string;
       topicFlow?: LiveTopicFlowItem[];
+      chatDynamics?: LiveAiChatDynamics | null;
       basedOnUtteranceId?: string;
       generatedAt?: number;
     }
@@ -526,6 +566,8 @@ export type LiveSidecarEvent =
       trackWavPaths?: Record<string, string> | null;
       trackFiles?: LiveTrackFileRecord[];
       sessionJsonPath: string;
+      projectFilePath?: string | null;
+      srtPath?: string | null;
       durationMs: number;
     }
   | {

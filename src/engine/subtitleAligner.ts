@@ -1,9 +1,19 @@
 import {
   GlossaryItem,
   PodcastProjectState,
+  SpeakerTrack,
   TranscriptBlock,
   TranscriptToken,
 } from '../types/podcast';
+import { demoteSentenceFinalModalAFillers } from './fillerRules';
+import {
+  computeRelativePathFromDir,
+  getBaseNameWithoutExt,
+  getParentDirPath,
+  joinPathCrossPlatform,
+} from './liveToProjectBuilder';
+import { computeEmotionCurveFromTracks } from './transcriptBuilder';
+import { refineProjectBlocksWithWaveform } from './waveformAligner';
 
 export type SubtitleFormatKind =
   | 'srt'
@@ -201,7 +211,7 @@ function cleanCueLineAndExtractSpeaker(rawText: string): {
 
   // Leading [Speaker]: or 发言人1：
   const prefixMatch = text.match(
-    /^(?:\[([^\]]{1,20})\]|([\u4e00-\u9fa5A-Za-z0-9_ ]{1,16}))\s*[：:]\s+(.+)$/
+    /^(?:\[([^\]]{1,20})\]\s*[：:]\s*|([\u4e00-\u9fa5A-Za-z0-9_ ]{1,16})\s*[：:]\s+)(.+)$/
   );
   if (prefixMatch && prefixMatch[3]) {
     speakerHint = speakerHint || (prefixMatch[1] || prefixMatch[2]).trim();
@@ -1521,5 +1531,392 @@ export function applySubtitleCorrectionHunks(
     nextGlossary,
     appliedCount: activeHunks.length,
     addedGlossaryCount,
+  };
+}
+
+// ==================== Companion SRT Sync & Auto-Mount Engine ====================
+
+const PLACEHOLDER_TOKEN_TEXT_RE = /^\[(?:语音|音轨片段)\s+[^\]]+\]$/;
+
+export function formatSrtTimestampMs(ms: number): string {
+  const safeMs = Math.max(0, Math.round(ms));
+  const hrs = Math.floor(safeMs / 3_600_000);
+  const mins = Math.floor((safeMs % 3_600_000) / 60_000);
+  const secs = Math.floor((safeMs % 60_000) / 1000);
+  const remMs = safeMs % 1000;
+  return `${String(hrs).padStart(2, '0')}:${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')},${String(remMs).padStart(3, '0')}`;
+}
+
+/**
+ * 计算字幕文本的确定性 UTF-8 FNV-1a 内容指纹（与 Python sidecar 逐字节一致）。
+ */
+export function computeSubtitleContentHash(rawText: string): string {
+  const normalized = (rawText || '')
+    .replace(/^\uFEFF/, '')
+    .replace(/\r\n?/g, '\n')
+    .trim();
+  const bytes = new TextEncoder().encode(normalized);
+  let h = 0x811c9dc5;
+  for (let i = 0; i < bytes.length; i++) {
+    h ^= bytes[i];
+    h = Math.imul(h, 0x01000193) >>> 0;
+  }
+  return `fnv1a_${h.toString(16).padStart(8, '0')}_${bytes.length}`;
+}
+
+/**
+ * 基于工程内每个 block 的原始毫秒时间戳（sourceStartMs / sourceEndMs）构建伴随 SRT。
+ * 保持与原始分轨/合并音频严格同步，并携带 `[发言人]: 文本` 标识以便重新打开时精准归轨。
+ */
+export function buildCompanionSrtFromProjectState(state: PodcastProjectState): string {
+  const trackNameById = new Map(state.tracks.map((t) => [t.id, t.name]));
+  const cues: Array<{ startMs: number; endMs: number; speakerName?: string; text: string }> = [];
+
+  for (const block of state.blocks) {
+    const activeTokens = block.tokens.filter(
+      (t) =>
+        !t.deleted &&
+        t.type !== 'silence' &&
+        Boolean(t.text && t.text.trim()) &&
+        !PLACEHOLDER_TOKEN_TEXT_RE.test(t.text.trim())
+    );
+    if (activeTokens.length === 0) continue;
+
+    const speakerName = trackNameById.get(block.speakerId);
+    let segTokens: TranscriptToken[] = [];
+    let segChars = 0;
+
+    const flushSegment = () => {
+      if (segTokens.length === 0) return;
+      const text = segTokens
+        .map((t) => t.text)
+        .join('')
+        .replace(/\r?\n+/g, ' ')
+        .trim();
+      if (text) {
+        const startMs = Math.max(0, Math.round(segTokens[0].sourceStartMs));
+        const endMs = Math.max(
+          startMs + 120,
+          Math.round(segTokens[segTokens.length - 1].sourceEndMs)
+        );
+        cues.push({ startMs, endMs, speakerName, text });
+      }
+      segTokens = [];
+      segChars = 0;
+    };
+
+    for (const tok of activeTokens) {
+      segTokens.push(tok);
+      segChars += tok.text.length;
+      if (segChars >= 80 && /[。！？!?]$/.test(tok.text.trim())) {
+        flushSegment();
+      }
+    }
+    flushSegment();
+  }
+
+  if (cues.length === 0) return '';
+
+  return (
+    cues
+      .map((cue, idx) => {
+        const body = cue.speakerName ? `[${cue.speakerName}]: ${cue.text}` : cue.text;
+        return `${idx + 1}\n${formatSrtTimestampMs(cue.startMs)} --> ${formatSrtTimestampMs(cue.endMs)}\n${body}`;
+      })
+      .join('\n\n') + '\n'
+  );
+}
+
+/**
+ * 按优先级返回工程关联字幕的候选路径（同目录相对路径优先于原绝对路径，兜底同目录同名 .srt / subtitles.srt）。
+ */
+export function buildCompanionSubtitleCandidates(
+  project: PodcastProjectState,
+  projectFilePath?: string
+): string[] {
+  const candidates: string[] = [];
+  const pushUnique = (p?: string | null) => {
+    const clean = (p ?? '').trim();
+    if (clean && !candidates.includes(clean)) {
+      candidates.push(clean);
+    }
+  };
+
+  const effectiveProjPath = (projectFilePath || project.projectFilePath || '').trim();
+  const projectDir = effectiveProjPath ? getParentDirPath(effectiveProjPath) : '';
+
+  if (projectDir && project.subtitleRelativePath) {
+    pushUnique(joinPathCrossPlatform(projectDir, project.subtitleRelativePath));
+  }
+  if (project.subtitleFilePath) {
+    pushUnique(project.subtitleFilePath);
+  }
+  if (effectiveProjPath && projectDir) {
+    const baseName = getBaseNameWithoutExt(effectiveProjPath);
+    if (baseName) {
+      pushUnique(joinPathCrossPlatform(projectDir, `${baseName}.srt`));
+    }
+    pushUnique(joinPathCrossPlatform(projectDir, 'subtitles.srt'));
+  }
+
+  return candidates;
+}
+
+function hasRealTranscriptWords(blocks: TranscriptBlock[]): boolean {
+  for (const blk of blocks) {
+    for (const tok of blk.tokens) {
+      if (tok.deleted || tok.type === 'silence') continue;
+      const trimmed = (tok.text || '').trim();
+      if (!trimmed) continue;
+      if (PLACEHOLDER_TOKEN_TEXT_RE.test(trimmed)) continue;
+      return true;
+    }
+  }
+  return false;
+}
+
+function resolveTrackForSubtitleHint(
+  hint: string | undefined,
+  speakerTracks: SpeakerTrack[]
+): SpeakerTrack | undefined {
+  if (speakerTracks.length === 0) return undefined;
+  const cleanHint = (hint || '').trim().toLowerCase();
+  if (cleanHint) {
+    const exact = speakerTracks.find(
+      (t) => t.name.trim().toLowerCase() === cleanHint || t.id.trim().toLowerCase() === cleanHint
+    );
+    if (exact) return exact;
+    const partial = speakerTracks.find(
+      (t) =>
+        t.name.trim().toLowerCase().includes(cleanHint) ||
+        cleanHint.includes(t.name.trim().toLowerCase())
+    );
+    if (partial) return partial;
+  }
+  return speakerTracks[0];
+}
+
+/**
+ * 当 .podcraft 工程缺少有效文稿（空 blocks 或仅 VAD 占位符）时，直接从解析后的 SRT 构建可编辑 TranscriptBlock[]。
+ */
+export function buildTranscriptBlocksFromSubtitleDocument(
+  doc: ParsedSubtitleDocument,
+  tracks: SpeakerTrack[],
+  glossary: GlossaryItem[] = []
+): TranscriptBlock[] {
+  const nonRefTracks = tracks.filter((t) => !t.isRef);
+  const speakerTracks = nonRefTracks.length > 0 ? nonRefTracks : tracks;
+  const habitWords = new Set(glossary.filter((g) => g.type === 'habit').map((g) => g.word));
+  const sensitiveWords = glossary
+    .filter((g) => g.type === 'sensitive')
+    .map((g) => g.word)
+    .filter(Boolean);
+
+  const blocks: TranscriptBlock[] = [];
+  let tokenSeq = 1;
+  let globalCursorMs = 0;
+
+  doc.cues.forEach((cue, cIdx) => {
+    const wordTexts = tokenizeSubtitleText(cue.text);
+    if (wordTexts.length === 0) return;
+
+    const tr = resolveTrackForSubtitleHint(cue.speakerHint, speakerTracks);
+    const speakerId = tr?.id ?? 'sp_1';
+    const speakerName = tr?.name || cue.speakerHint || '发言人';
+
+    const rawStartMs =
+      cue.startMs !== null ? Math.max(0, cue.startMs) : Math.max(0, globalCursorMs);
+    const rawEndMs =
+      cue.endMs !== null
+        ? Math.max(rawStartMs + wordTexts.length * 60, cue.endMs)
+        : rawStartMs + Math.max(600, wordTexts.length * 180);
+
+    const tokens: TranscriptToken[] = [];
+    const effectiveStartMs = Math.max(globalCursorMs, rawStartMs);
+    if (effectiveStartMs - globalCursorMs >= 450) {
+      const silDur = Number(((effectiveStartMs - globalCursorMs) / 1000).toFixed(3));
+      tokens.push({
+        id: `tok_srt_${tokenSeq++}`,
+        type: 'silence',
+        text: '',
+        sourceStartMs: globalCursorMs,
+        sourceEndMs: effectiveStartMs,
+        durationSec: silDur,
+        origDurationSec: silDur,
+      });
+    }
+
+    const spanStartMs = effectiveStartMs;
+    const spanEndMs = Math.max(spanStartMs + wordTexts.length * 50, rawEndMs);
+    const totalWeight = wordTexts.reduce((s, w) => s + tokenCharWeight(w), 0) || 1;
+    let cursorMs = spanStartMs;
+
+    wordTexts.forEach((wt, wIdx) => {
+      const isLast = wIdx === wordTexts.length - 1;
+      const w = tokenCharWeight(wt);
+      const sliceMs = Math.max(45, Math.round((w / totalWeight) * (spanEndMs - spanStartMs)));
+      const tStart = cursorMs;
+      const tEnd = isLast ? Math.max(tStart + 45, spanEndMs) : Math.min(spanEndMs, tStart + sliceMs);
+      cursorMs = tEnd;
+
+      const durSec = Math.max(0.04, Number(((tEnd - tStart) / 1000).toFixed(3)));
+      const plain = normalizeBaseToken(wt);
+      const isFiller =
+        HESITATION_BASE_SET.has(plain) ||
+        PURE_FILLER_PHRASES.has(plain) ||
+        habitWords.has(plain);
+      const isSensitive = sensitiveWords.some((sw) => wt.includes(sw));
+
+      tokens.push({
+        id: `tok_srt_${tokenSeq++}`,
+        type: 'word',
+        text: wt,
+        origAsrText: wt,
+        sourceStartMs: tStart,
+        sourceEndMs: tEnd,
+        durationSec: durSec,
+        origDurationSec: durSec,
+        fillerTag: isFiller ? 'pure' : undefined,
+        sensitiveHint: isSensitive || undefined,
+      });
+    });
+
+    globalCursorMs = Math.max(globalCursorMs, cursorMs);
+    const preview = cue.text.trim();
+    blocks.push({
+      blockId: `blk_srt_${cIdx + 1}`,
+      speakerId,
+      chapterTitle: `${speakerName}: ${preview.slice(0, 18)}${preview.length > 18 ? '…' : ''}`,
+      tokens,
+    });
+  });
+
+  return demoteSentenceFinalModalAFillers(blocks);
+}
+
+/**
+ * 将关联 SRT 文件自动挂载到已打开的播客工程：
+ * - 若无有效文稿，则由 SRT 重建可编辑文稿；
+ * - 若外部 SRT 指纹与工程记录一致，则零漂移挂载元数据；
+ * - 若外部 SRT 已被修改，则无损对齐并同步文本修正到工程 blocks。
+ */
+export function mountCompanionSrtOntoProject(
+  project: PodcastProjectState,
+  srtContent: string,
+  srtFilePath: string
+): PodcastProjectState {
+  const fileName = srtFilePath.split(/[/\\]/).pop() || srtFilePath;
+  const doc = parseSubtitleDocument(srtContent, fileName);
+  const diskHash = computeSubtitleContentHash(srtContent);
+  const projectDir = project.projectFilePath ? getParentDirPath(project.projectFilePath) : '';
+  const subtitleRelativePath =
+    computeRelativePathFromDir(projectDir, srtFilePath) ?? project.subtitleRelativePath;
+  const nowIso = new Date().toISOString();
+
+  // 分支 1：空字幕文件，不破坏原 blocks，仅登记挂载信息
+  if (doc.cues.length === 0) {
+    return {
+      ...project,
+      subtitleFilePath: srtFilePath,
+      subtitleRelativePath,
+      subtitleContentHash: diskHash,
+      subtitleSyncedAt: nowIso,
+      mountedSubtitleInfo: {
+        filePath: srtFilePath,
+        fileName,
+        cueCount: 0,
+        syncedChanges: 0,
+        builtFromSrt: false,
+        mountedAt: nowIso,
+      },
+    };
+  }
+
+  const hasWords = hasRealTranscriptWords(project.blocks);
+
+  // 分支 2：工程内无有效文稿（空 blocks 或仅 VAD 占位符），直接由 SRT 构建文稿
+  if (!hasWords) {
+    const rawBlocks = buildTranscriptBlocksFromSubtitleDocument(
+      doc,
+      project.tracks,
+      project.glossary
+    );
+    const nextBlocks =
+      project.tracks.some((t) => (t.peaks?.length ?? 0) >= 32 && (t.durationMs ?? 0) > 0)
+        ? refineProjectBlocksWithWaveform(rawBlocks, project.tracks, project.recordingMode)
+        : rawBlocks;
+    const nextEmotionCurve = computeEmotionCurveFromTracks(project.tracks, nextBlocks);
+    return {
+      ...project,
+      blocks: nextBlocks,
+      emotionCurve: nextEmotionCurve,
+      subtitleFilePath: srtFilePath,
+      subtitleRelativePath,
+      subtitleContentHash: diskHash,
+      subtitleSyncedAt: nowIso,
+      mountedSubtitleInfo: {
+        filePath: srtFilePath,
+        fileName,
+        cueCount: doc.cues.length,
+        syncedChanges: doc.cues.length,
+        builtFromSrt: true,
+        mountedAt: nowIso,
+      },
+    };
+  }
+
+  // 分支 3：指纹完全一致，零变更挂载
+  if (project.subtitleContentHash && project.subtitleContentHash === diskHash) {
+    return {
+      ...project,
+      subtitleFilePath: srtFilePath,
+      subtitleRelativePath,
+      subtitleContentHash: diskHash,
+      mountedSubtitleInfo: {
+        filePath: srtFilePath,
+        fileName,
+        cueCount: doc.cues.length,
+        syncedChanges: 0,
+        builtFromSrt: false,
+        mountedAt: nowIso,
+      },
+    };
+  }
+
+  // 分支 4：外部 SRT 已被修改或首次挂载外部同名 SRT，执行无损对齐并同步修正
+  const preview = previewSubtitleCorrection(project, doc, {
+    targetTrackId: 'all',
+    timeOffsetMs: 0,
+    autoHideOmittedFillers: false,
+    syncPunctuation: true,
+    extractGlossaryWords: false,
+  });
+
+  let nextBlocks = project.blocks;
+  let appliedCount = 0;
+  if (preview.hunks.length > 0) {
+    const selectedIds = new Set(preview.hunks.map((h) => h.id));
+    const applied = applySubtitleCorrectionHunks(project, preview, selectedIds, false);
+    appliedCount = applied.appliedCount;
+    nextBlocks = demoteSentenceFinalModalAFillers(
+      refineProjectBlocksWithWaveform(applied.nextBlocks, project.tracks, project.recordingMode)
+    );
+  }
+
+  return {
+    ...project,
+    blocks: nextBlocks,
+    subtitleFilePath: srtFilePath,
+    subtitleRelativePath,
+    subtitleContentHash: diskHash,
+    subtitleSyncedAt: nowIso,
+    mountedSubtitleInfo: {
+      filePath: srtFilePath,
+      fileName,
+      cueCount: doc.cues.length,
+      syncedChanges: appliedCount,
+      builtFromSrt: false,
+      mountedAt: nowIso,
+    },
   };
 }

@@ -5,6 +5,10 @@ import path from 'node:path';
 import { execSync } from 'node:child_process';
 import readline from 'node:readline';
 import { fileURLToPath } from 'node:url';
+import {
+  DEFAULT_PACKAGE_SUMMARY,
+  mergeReleaseIntoChangelog,
+} from './append-changelog.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -177,48 +181,17 @@ function updateReadme(newVersion, summaryText) {
   }
 
   const changelogPath = path.join(ROOT_DIR, 'CHANGELOG.md');
-  let content = fs.existsSync(changelogPath)
+  const existingContent = fs.existsSync(changelogPath)
     ? fs.readFileSync(changelogPath, 'utf8')
     : '# 版本迭代记录 (Changelog)\n\n---\n\n';
 
-  // 格式化概要条目并去重
   const today = getLocalDateString();
-  const newLines = Array.from(
-    new Set(
-      summaryText
-        .split('\n')
-        .map((l) => l.trim())
-        .filter(Boolean)
-        .map((l) => (l.startsWith('-') ? l : `- ${l}`))
-    )
+  const content = mergeReleaseIntoChangelog(
+    existingContent,
+    newVersion,
+    today,
+    summaryText
   );
-
-  const escapedVersion = newVersion.replace(/\./g, '\\.');
-  const existingVersionRegex = new RegExp(
-    `(### \\[v${escapedVersion}\\] - )\\d{4}-\\d{2}-\\d{2}\\n([\\s\\S]*?)(?=\\n### \\[|$)`
-  );
-
-  if (existingVersionRegex.test(content)) {
-    content = content.replace(existingVersionRegex, (_match, prefix, existingBody) => {
-      const existingLines = existingBody
-        .split('\n')
-        .map((l) => l.trim())
-        .filter(Boolean);
-      const mergedLines = [...newLines, ...existingLines].filter(
-        (line, idx, arr) => arr.indexOf(line) === idx
-      );
-      return `${prefix}${today}\n${mergedLines.join('\n')}\n`;
-    });
-  } else if (/^---\s*\n+/m.test(content)) {
-    const newReleaseEntry = `### [v${newVersion}] - ${today}\n${newLines.join('\n')}\n`;
-    content = content.replace(
-      /^(---\s*\n+)/m,
-      `$1\n${newReleaseEntry}\n`
-    );
-  } else {
-    const newReleaseEntry = `### [v${newVersion}] - ${today}\n${newLines.join('\n')}\n`;
-    content = content.trimEnd() + `\n\n${newReleaseEntry}\n`;
-  }
 
   fs.writeFileSync(changelogPath, content, 'utf8');
   log(`✔ 已更新 README.md 版本号并写入 CHANGELOG.md [v${newVersion}]`, colors.green);
@@ -227,7 +200,7 @@ function updateReadme(newVersion, summaryText) {
 // 询问用户输入概要
 async function promptForSummary() {
   if (!process.stdin.isTTY) {
-    return '常规打包发布与性能优化';
+    return DEFAULT_PACKAGE_SUMMARY;
   }
   const rl = readline.createInterface({
     input: process.stdin,
@@ -238,7 +211,7 @@ async function promptForSummary() {
       `${colors.yellow}请输入本次迭代概要 (直接回车使用默认说明): ${colors.reset}`,
       (answer) => {
         rl.close();
-        resolve(answer.trim() || '常规打包发布与性能优化');
+        resolve(answer.trim() || DEFAULT_PACKAGE_SUMMARY);
       }
     );
   });

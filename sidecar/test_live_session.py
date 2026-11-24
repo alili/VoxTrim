@@ -19,6 +19,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 import wave
 
 import numpy as np
@@ -1778,6 +1779,222 @@ class TestTrackEnergyTracker(unittest.TestCase):
             stages = [e.get("stage") for e in events if e.get("type") == "stopping_progress"]
             self.assertEqual(stages, ["audio", "asr", "summary"])
             self.assertEqual(events[-1].get("type"), "stopped")
+
+    def test_prompt_injects_reference_materials_and_normalizes_chat_dynamics(self):
+        prompt = live_session.build_live_insight_prompt(
+            {
+                "scenario": "dialogue",
+                "prep": {
+                    "topic": "开源音视频",
+                    "referenceMaterials": "嘉宾2024年发布过低延迟SDK",
+                    "outline": [{"id": "ol_1", "text": "为什么开源？"}],
+                },
+                "speakers": [{"id": "spk_self", "name": "主播", "role": "self"}],
+                "utterances": [],
+            }
+        )
+        self.assertIn("嘉宾2024年发布过低延迟SDK", prompt)
+
+        chat_prompt = live_session.build_live_insight_prompt(
+            {
+                "scenario": "chat",
+                "prep": {"topic": "Q4规划", "outline": []},
+                "speakers": [{"id": "spk_1", "name": "张三", "role": "counterpart"}],
+                "utterances": [],
+            }
+        )
+        self.assertIn("chatDynamics", chat_prompt)
+
+        norm = live_session.normalize_live_insight(
+            {
+                "profile": {"background": [], "stories": [], "viewpoints": []},
+                "questions": [],
+                "turnSummaries": [],
+                "keyPoints": ["结论A"],
+                "outlineCoverage": [],
+                "chatDynamics": {
+                    "trust": {"score": 120, "reason": "坦诚度很高"},
+                    "relevance": {"score": 82, "reason": "紧扣主题"},
+                    "dominance": {"score": 65, "dominantSpeaker": "张三", "reason": "主导较多"},
+                    "stress": {"score": -5, "reason": "氛围轻松"},
+                    "summary": "聊得不错",
+                },
+            },
+            scenario="chat",
+            valid_speaker_ids=["spk_1"],
+        )
+        dyn = norm.get("chatDynamics")
+        self.assertIsNotNone(dyn)
+        self.assertEqual(dyn["trust"]["score"], 100)
+        self.assertEqual(dyn["stress"]["score"], 0)
+        self.assertEqual(dyn["dominance"]["dominantSpeaker"], "张三")
+
+    def test_dialogue_mode_saves_podcraft_project_and_companion_srt_on_stop(self):
+        class _FakeDialogueAsrRouter:
+            def __init__(self, **kwargs):
+                self.engine_name = "local_sensevoice"
+                self.initial_engine_name = "local_sensevoice"
+                self.on_partial = kwargs.get("on_partial")
+                self.on_final = kwargs.get("on_final")
+                self.on_status = kwargs.get("on_status")
+
+            def start(self):
+                if self.on_status:
+                    self.on_status("connected", None)
+
+            def push_audio(self, pcm_bytes):
+                pass
+
+            def stop(self):
+                if self.on_final:
+                    self.on_final(
+                        {
+                            "text": "欢迎收听本期播客。",
+                            "startMs": 500,
+                            "endMs": 3200,
+                            "cloudSpeakerId": "cloud_0",
+                        }
+                    )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            start_cmd = {
+                "type": "start",
+                "sessionId": "sess_pod_1",
+                "scenario": "dialogue",
+                "title": "第8期：工程化实践",
+                "outputDir": tmpdir,
+                "asrEngine": "local",
+                "audioFormat": "wav",
+                "speakers": [
+                    {"id": "spk_self", "name": "主播", "role": "self"},
+                    {"id": "spk_other_1", "name": "嘉宾", "role": "counterpart"},
+                ],
+                "firstSpeakerId": "spk_self",
+                "llmConfig": {"apiKey": ""},
+            }
+            pcm = (b"\x10\x00" * 1600)
+            audio_cmd = {
+                "type": "audio",
+                "seq": 0,
+                "pcm": base64.b64encode(pcm).decode("ascii"),
+            }
+            stop_cmd = {"type": "stop"}
+            stdin_buf = io.StringIO(
+                json.dumps(start_cmd) + "\n" + json.dumps(audio_cmd) + "\n" + json.dumps(stop_cmd) + "\n"
+            )
+            stdout_buf = io.StringIO()
+
+            with mock.patch.object(live_session, "AsrRouter", _FakeDialogueAsrRouter), \
+                 mock.patch.object(live_session.sys, "stdin", stdin_buf), \
+                 mock.patch.object(live_session.sys, "stdout", stdout_buf):
+                live_session.run_live_session()
+
+            events = [json.loads(ln) for ln in stdout_buf.getvalue().splitlines() if ln.strip()]
+            stopped_ev = [e for e in events if e.get("type") == "stopped"][-1]
+            proj_path = stopped_ev.get("projectFilePath")
+            srt_path = stopped_ev.get("srtPath")
+            self.assertIsNotNone(proj_path)
+            self.assertIsNotNone(srt_path)
+            self.assertTrue(os.path.isfile(proj_path))
+            self.assertTrue(os.path.isfile(srt_path))
+
+            with open(srt_path, "r", encoding="utf-8") as fh:
+                srt_text = fh.read()
+            self.assertIn("00:00:00,500 --> 00:00:03,200", srt_text)
+            self.assertIn("[主播]: 欢迎收听本期播客。", srt_text)
+
+            # BOM + CRLF should produce identical hash
+            h_lf = live_session._compute_subtitle_content_hash(srt_text)
+            h_crlf = live_session._compute_subtitle_content_hash("\ufeff" + srt_text.replace("\n", "\r\n"))
+            self.assertEqual(h_lf, h_crlf)
+
+            with open(proj_path, "r", encoding="utf-8") as fh:
+                proj_env = json.load(fh)
+            self.assertEqual(proj_env.get("format"), "podcraft-project")
+            proj_data = proj_env.get("project") or {}
+            self.assertEqual(proj_data.get("subtitleFilePath"), srt_path)
+            self.assertEqual(proj_data.get("subtitleRelativePath"), os.path.basename(srt_path))
+            self.assertEqual(proj_data.get("subtitleContentHash"), h_lf)
+            self.assertGreater(len(proj_data.get("tracks") or []), 0)
+            self.assertGreater(len(proj_data.get("blocks") or []), 0)
+
+    def test_chat_mode_does_not_generate_podcraft_project_on_stop(self):
+        class _FakeChatAsrRouter:
+            def __init__(self, **kwargs):
+                self.engine_name = "local_sensevoice"
+                self.initial_engine_name = "local_sensevoice"
+                self.on_status = kwargs.get("on_status")
+
+            def start(self):
+                if self.on_status:
+                    self.on_status("connected", None)
+
+            def push_audio(self, pcm_bytes):
+                pass
+
+            def stop(self):
+                pass
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            start_cmd = {
+                "type": "start",
+                "sessionId": "sess_chat_1",
+                "scenario": "chat",
+                "title": "日常闲聊",
+                "outputDir": tmpdir,
+                "asrEngine": "local",
+                "audioFormat": "wav",
+                "speakers": [{"id": "spk_1", "name": "张三", "role": "counterpart"}],
+                "llmConfig": {"apiKey": ""},
+            }
+            stdin_buf = io.StringIO(
+                json.dumps(start_cmd) + "\n" + json.dumps({"type": "stop"}) + "\n"
+            )
+            stdout_buf = io.StringIO()
+
+            with mock.patch.object(live_session, "AsrRouter", _FakeChatAsrRouter), \
+                 mock.patch.object(live_session.sys, "stdin", stdin_buf), \
+                 mock.patch.object(live_session.sys, "stdout", stdout_buf):
+                live_session.run_live_session()
+
+            events = [json.loads(ln) for ln in stdout_buf.getvalue().splitlines() if ln.strip()]
+            stopped_ev = [e for e in events if e.get("type") == "stopped"][-1]
+            self.assertIsNone(stopped_ev.get("projectFilePath"))
+            self.assertIsNone(stopped_ev.get("srtPath"))
+            self.assertFalse(any(fn.endswith(".podcraft") for fn in os.listdir(tmpdir)))
+
+    def test_listen_mode_injects_speech_slides_into_prompt(self):
+        prompt = live_session.build_live_insight_prompt(
+            {
+                "scenario": "listen",
+                "title": "架构演进分享",
+                "prep": {
+                    "topic": "低延迟音频引擎",
+                    "speechAssistMode": "both",
+                    "speechSlides": [
+                        {
+                            "pageNumber": 1,
+                            "title": "背景与痛点",
+                            "bullets": ["传统方案延迟高", "内存开销大"],
+                            "speakerNotes": "先讲真实线上案例",
+                        },
+                        {
+                            "pageNumber": 2,
+                            "title": "Rust 零拷贝方案",
+                            "bullets": ["吞吐提升3倍"],
+                        },
+                    ],
+                    "outline": [{"id": "ol_1", "text": "背景与痛点"}],
+                },
+                "speakers": [{"id": "spk_other_1", "name": "主讲人", "role": "counterpart"}],
+                "utterances": [],
+            }
+        )
+        self.assertIn("演讲 PPT / 提词大纲", prompt)
+        self.assertIn("P1. 背景与痛点", prompt)
+        self.assertIn("传统方案延迟高", prompt)
+        self.assertIn("先讲真实线上案例", prompt)
+        self.assertIn("P2. Rust 零拷贝方案", prompt)
 
 
 if __name__ == "__main__":

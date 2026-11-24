@@ -155,6 +155,68 @@ export async function listAudioInputDevices(): Promise<AudioInputDeviceOption[]>
     }));
 }
 
+async function resolveWebViewDeviceId(deviceId?: string): Promise<string | undefined> {
+  const target = deviceId?.trim();
+  if (!target || !navigator.mediaDevices?.enumerateDevices) return undefined;
+  try {
+    const devices = await navigator.mediaDevices.enumerateDevices();
+    const inputs = devices.filter((d) => d.kind === 'audioinput' && d.deviceId);
+    const exactId = inputs.find((d) => d.deviceId === target);
+    if (exactId) return exactId.deviceId;
+
+    const lower = target.toLowerCase();
+    const exactLabel = inputs.find((d) => d.label.trim().toLowerCase() === lower);
+    if (exactLabel) return exactLabel.deviceId;
+
+    const fuzzyLabel = inputs.find((d) => {
+      const lbl = d.label.trim().toLowerCase();
+      return lbl.length > 0 && (lbl.includes(lower) || lower.includes(lbl));
+    });
+    return fuzzyLabel?.deviceId;
+  } catch {
+    return undefined;
+  }
+}
+
+function isConstraintError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const name = String((err as { name?: unknown }).name ?? '');
+  const message = String((err as { message?: unknown }).message ?? '').toLowerCase();
+  return (
+    name === 'OverconstrainedError' ||
+    name === 'ConstraintNotSatisfiedError' ||
+    message.includes('invalid constraint') ||
+    message.includes('overconstrained')
+  );
+}
+
+async function getUserMediaWithFallback(
+  baseConstraints: MediaTrackConstraints,
+  requestedDeviceId?: string
+): Promise<MediaStream> {
+  const resolvedId = await resolveWebViewDeviceId(requestedDeviceId);
+  const primary: MediaTrackConstraints = { ...baseConstraints };
+  if (resolvedId) {
+    primary.deviceId = { exact: resolvedId };
+  }
+  try {
+    return await navigator.mediaDevices.getUserMedia({ audio: primary });
+  } catch (err) {
+    if (!isConstraintError(err)) throw err;
+    // Retry without strict channelCount / processing constraints (e.g. WKWebView Invalid constraint)
+    if (resolvedId) {
+      try {
+        return await navigator.mediaDevices.getUserMedia({
+          audio: { deviceId: { ideal: resolvedId } },
+        });
+      } catch (err2) {
+        if (!isConstraintError(err2)) throw err2;
+      }
+    }
+    return await navigator.mediaDevices.getUserMedia({ audio: true });
+  }
+}
+
 /**
  * 轻量探测指定音频输入设备的真实硬件声道数与采样率。
  */
@@ -187,10 +249,7 @@ export async function probeAudioInputDevice(deviceId?: string): Promise<AudioDev
     noiseSuppression: false,
     autoGainControl: false,
   };
-  if (deviceId) {
-    constraints.deviceId = { exact: deviceId };
-  }
-  const stream = await navigator.mediaDevices.getUserMedia({ audio: constraints });
+  const stream = await getUserMediaWithFallback(constraints, deviceId);
   let ctx: AudioContext | null = null;
   try {
     const track = stream.getAudioTracks()[0];
@@ -447,7 +506,7 @@ export async function startLiveAudioCapture(opts: {
           unlisten();
           await Promise.race([
             invoke('native_audio_stop_capture').catch(() => {}),
-            new Promise<void>((resolve) => setTimeout(resolve, 12_000)),
+            new Promise<void>((resolve) => setTimeout(resolve, 20_000)),
           ]);
         },
       };
@@ -475,15 +534,15 @@ export async function startLiveAudioCapture(opts: {
   if (isMultiDevice) {
     const streams = await Promise.all(
       multiIds.map((id) =>
-        navigator.mediaDevices.getUserMedia({
-          audio: {
-            deviceId: { exact: id },
-            channelCount: 1,
+        getUserMediaWithFallback(
+          {
+            channelCount: { ideal: 1 },
             echoCancellation: false,
             noiseSuppression: false,
             autoGainControl: false,
           },
-        })
+          id
+        )
       )
     );
     stream = streams[0];
@@ -504,16 +563,13 @@ export async function startLiveAudioCapture(opts: {
           autoGainControl: false,
         }
       : {
-          channelCount: 1,
+          channelCount: { ideal: 1 },
           echoCancellation: false,
           noiseSuppression: true,
           autoGainControl: true,
         };
-    if (opts.deviceId) {
-      audioConstraints.deviceId = { exact: opts.deviceId };
-    }
 
-    stream = await navigator.mediaDevices.getUserMedia({ audio: audioConstraints });
+    stream = await getUserMediaWithFallback(audioConstraints, opts.deviceId);
     const mediaSource = ctx.createMediaStreamSource(stream);
     const track = stream.getAudioTracks()[0];
     const settings = track?.getSettings?.() ?? {};

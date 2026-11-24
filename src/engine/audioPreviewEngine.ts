@@ -2396,13 +2396,15 @@ class AudioPreviewEngine {
     }
   }
 
-  public pauseMultiTrackPlayback(): void {
+  public pauseMultiTrackPlayback(preserveSkim = false): void {
     this.playbackGeneration += 1;
     this.wasPlaying = false;
     this.forceSeekPending = true;
     this.seekStallStartPerfMs = 0;
     this.lastSpanIndex = null;
-    this.stopSkim(true);
+    if (!preserveSkim) {
+      this.stopSkim(true);
+    }
     this.stopWebAudioMainTracks(true);
     this.stopBgmPreview();
     for (const node of this.activeNodes) {

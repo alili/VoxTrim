@@ -1,0 +1,298 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>点波 TapWave · 分享文稿</title>
+  <style>
+    :root { color-scheme: dark; }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: #09090b;
+      color: #f4f4f5;
+      min-height: 100vh;
+    }
+    .topbar {
+      position: sticky; top: 0; z-index: 20;
+      display: flex; align-items: center; justify-content: space-between;
+      padding: 12px 24px;
+      background: rgba(9, 9, 11, 0.9);
+      backdrop-filter: blur(10px);
+      border-bottom: 1px solid #27272a;
+    }
+    .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 15px; }
+    .badge { font-size: 11px; padding: 2px 8px; border-radius: 999px; background: rgba(16,185,129,.15); color: #6ee7b7; border: 1px solid rgba(16,185,129,.35); }
+    .container { max-width: 880px; margin: 32px auto; padding: 0 20px 80px; }
+    .card {
+      background: #18181b; border: 1px solid #27272a; border-radius: 16px;
+      padding: 28px; box-shadow: 0 20px 50px rgba(0,0,0,.35);
+    }
+    .btn {
+      display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+      padding: 9px 16px; border-radius: 10px; border: 1px solid #3f3f46;
+      background: #27272a; color: #f4f4f5; font-size: 13px; font-weight: 600; cursor: pointer;
+    }
+    .btn:hover { background: #3f3f46; }
+    .btn-wx { background: #059669; border-color: #10b981; color: #fff; }
+    .btn-wx:hover { background: #10b981; }
+    .btn-primary { background: #0284c7; border-color: #38bdf8; color: #fff; }
+    .btn-primary:hover { background: #0ea5e9; }
+    input[type="text"], textarea {
+      width: 100%; background: #09090b; color: #f4f4f5; border: 1px solid #3f3f46;
+      border-radius: 10px; padding: 10px 12px; font-size: 14px; outline: none;
+    }
+    input[type="text"]:focus, textarea:focus { border-color: #10b981; }
+    .section { margin-top: 24px; padding-top: 20px; border-top: 1px solid #27272a; }
+    .section-title { font-size: 17px; font-weight: 700; color: #e4e4e7; margin: 0 0 12px; }
+    .para {
+      padding: 14px 16px; border-radius: 12px; background: #09090b;
+      border: 1px solid #27272a; margin-bottom: 12px;
+    }
+    .para-meta { display: flex; align-items: center; justify-content: space-between; font-size: 12px; color: #a1a1aa; margin-bottom: 8px; }
+    .speaker-pill { display: inline-flex; align-items: center; gap: 6px; font-weight: 600; color: #e4e4e7; }
+    .dot { width: 8px; height: 8px; border-radius: 999px; display: inline-block; }
+    .span-edit {
+      width: 100%; background: transparent; border: 1px solid transparent; border-radius: 8px;
+      color: #e4e4e7; font-size: 14px; line-height: 1.7; padding: 4px 6px; resize: vertical;
+    }
+    .span-edit:focus { background: #18181b; border-color: #38bdf8; }
+    .muted { color: #a1a1aa; font-size: 13px; line-height: 1.6; }
+    .hidden { display: none !important; }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span>点波 TapWave</span>
+      <span class="badge">微信授权协作文稿</span>
+    </div>
+    <div id="userBar" style="display:flex;align-items:center;gap:10px;"></div>
+  </header>
+
+  <main class="container">
+    <div id="gateCard" class="card hidden"></div>
+    <div id="docCard" class="card hidden"></div>
+  </main>
+
+  <script>
+    const shareId = decodeURIComponent(location.pathname.split('/').pop() || '');
+    let pollTimer = null;
+    let currentDoc = null;
+
+    function fmtSec(sec) {
+      const s = Math.max(0, Math.floor(sec || 0));
+      const m = Math.floor(s / 60);
+      const r = s % 60;
+      return String(m).padStart(2, '0') + ':' + String(r).padStart(2, '0');
+    }
+
+    async function api(url, opts = {}) {
+      const resp = await fetch(url, { credentials: 'include', ...opts });
+      const data = await resp.json().catch(() => ({}));
+      return { ok: resp.ok, status: resp.status, data };
+    }
+
+    function renderUserBar(user, requireWechatAuth = true) {
+      const el = document.getElementById('userBar');
+      const badge = document.querySelector('.badge');
+      if (badge) {
+        badge.textContent = requireWechatAuth ? '微信授权协作文稿' : '云端协作文稿';
+      }
+      if (!requireWechatAuth) {
+        el.innerHTML = '';
+        return;
+      }
+      if (!user) {
+        el.innerHTML = '<span class="muted">未登录微信</span>';
+        return;
+      }
+      el.innerHTML = `
+        <span style="font-size:13px;color:#6ee7b7;">微信：${user.nickname}</span>
+        <button class="btn" onclick="logoutWechat()">退出</button>
+      `;
+    }
+
+    async function logoutWechat() {
+      await api('/api/auth/wechat/logout', { method: 'POST' });
+      location.reload();
+    }
+
+    async function demoWechatLogin() {
+      const input = document.getElementById('demoNick');
+      const nickname = (input && input.value.trim()) || '微信访客';
+      const res = await api('/api/auth/wechat/demo-login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ nickname }),
+      });
+      if (res.ok) {
+        await loadDocument();
+      }
+    }
+
+    async function renderLoginGate(info) {
+      const gate = document.getElementById('gateCard');
+      const doc = document.getElementById('docCard');
+      doc.classList.add('hidden');
+      gate.classList.remove('hidden');
+
+      const cfg = await api('/api/auth/wechat/config');
+      const wxConfigured = Boolean(cfg.data && cfg.data.wechatConfigured);
+
+      gate.innerHTML = `
+        <h2 style="margin:0 0 8px;">需要微信登录并获得客户端授权</h2>
+        <p class="muted">文稿「${info.title || '播客文稿'}」已开启安全访问保护。请先使用微信登录，待发布者在 TapWave 客户端点击「批准授权」后，即可阅读和修改文稿。</p>
+        <div style="margin-top:20px;display:flex;flex-direction:column;gap:12px;max-width:360px;">
+          ${wxConfigured
+            ? `<a class="btn btn-wx" href="/api/auth/wechat/login?redirect=${encodeURIComponent(location.pathname)}">微信扫码登录</a>`
+            : `<div class="muted" style="padding:10px;border-radius:10px;background:#09090b;border:1px solid #27272a;">当前 Cloudflare 站点尚未配置 WECHAT_APP_ID，可使用演示微信登录验证授权流程：</div>
+               <input id="demoNick" type="text" placeholder="输入您的微信昵称（如：嘉宾张三）" value="嘉宾张三" />
+               <button class="btn btn-wx" onclick="demoWechatLogin()">微信登录并申请访问</button>`}
+        </div>
+      `;
+    }
+
+    function renderPendingGate(info) {
+      const gate = document.getElementById('gateCard');
+      const doc = document.getElementById('docCard');
+      doc.classList.add('hidden');
+      gate.classList.remove('hidden');
+
+      const isRejected = info.status === 'rejected';
+      gate.innerHTML = `
+        <h2 style="margin:0 0 8px;">${isRejected ? '访问请求已被拒绝' : '等待客户端授权确认...'}</h2>
+        <p class="muted">${info.error || ''}</p>
+        <p class="muted" style="margin-top:8px;">当前微信账号：<strong>${info.user?.nickname || ''}</strong></p>
+        ${!isRejected ? '<p class="muted">页面每 3 秒自动检查授权状态，客户端点击「批准」后将自动解锁文稿。</p>' : ''}
+        <div style="margin-top:16px;">
+          <button class="btn" onclick="loadDocument()">立即刷新状态</button>
+        </div>
+      `;
+
+      if (!isRejected && !pollTimer) {
+        pollTimer = setInterval(loadDocument, 3000);
+      }
+    }
+
+    async function saveDocumentEdits() {
+      if (!currentDoc) return;
+      const textareas = document.querySelectorAll('.span-edit');
+      textareas.forEach((ta) => {
+        const sIdx = Number(ta.dataset.s);
+        const pIdx = Number(ta.dataset.p);
+        const spIdx = Number(ta.dataset.sp);
+        if (currentDoc.sections[sIdx]?.paragraphs[pIdx]?.spans[spIdx]) {
+          currentDoc.sections[sIdx].paragraphs[pIdx].spans[spIdx].text = ta.value;
+        }
+      });
+
+      const wordCount = currentDoc.sections.reduce((acc, sec) => {
+        const secWords = (sec.paragraphs || []).reduce((pAcc, p) => {
+          const pText = (p.spans || []).map((sp) => sp.text || '').join('');
+          p.charCount = pText.length;
+          return pAcc + pText.length;
+        }, 0);
+        sec.wordCount = secWords;
+        return acc + secWords;
+      }, 0);
+
+      const statusEl = document.getElementById('saveStatus');
+      if (statusEl) statusEl.textContent = '正在保存修改...';
+
+      const res = await api(`/api/shares/${encodeURIComponent(shareId)}/document`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ sections: currentDoc.sections, wordCount }),
+      });
+
+      if (statusEl) {
+        statusEl.textContent = res.ok
+          ? `已保存修改 (${new Date().toLocaleTimeString('zh-CN')})`
+          : `保存失败：${res.data?.error || res.status}`;
+      }
+    }
+
+    function renderDocument(doc) {
+      if (pollTimer) {
+        clearInterval(pollTimer);
+        pollTimer = null;
+      }
+      currentDoc = doc;
+      const gate = document.getElementById('gateCard');
+      const el = document.getElementById('docCard');
+      gate.classList.add('hidden');
+      el.classList.remove('hidden');
+
+      let html = `
+        <div style="display:flex;align-items:flex-start;justify-content:space-between;gap:16px;flex-wrap:wrap;">
+          <div>
+            <h1 style="margin:0 0 6px;font-size:22px;">${doc.title}</h1>
+            <div class="muted">字数：${doc.wordCount || 0} · 时长：${fmtSec(doc.totalDurationSec)} · ${doc.canEdit ? '可阅读与修改' : '只读'}</div>
+          </div>
+          ${doc.canEdit ? `
+            <div style="display:flex;align-items:center;gap:10px;">
+              <span id="saveStatus" class="muted"></span>
+              <button class="btn btn-primary" onclick="saveDocumentEdits()">保存文稿修改</button>
+            </div>
+          ` : ''}
+        </div>
+      `;
+
+      (doc.sections || []).forEach((sec, sIdx) => {
+        html += `<div class="section"><h3 class="section-title">${sec.title || '章节'}</h3>`;
+        (sec.paragraphs || []).forEach((p, pIdx) => {
+          const firstSpan = (p.spans && p.spans[0]) || {};
+          html += `
+            <div class="para">
+              <div class="para-meta">
+                <span class="speaker-pill">
+                  <span class="dot" style="background:${firstSpan.speakerColor || '#10b981'}"></span>
+                  ${firstSpan.speakerName || '发言人'}
+                </span>
+                <span>${fmtSec(p.startSec)} - ${fmtSec(p.endSec)}</span>
+              </div>
+          `;
+          (p.spans || []).forEach((sp, spIdx) => {
+            if (doc.canEdit) {
+              html += `<textarea class="span-edit" rows="2" data-s="${sIdx}" data-p="${pIdx}" data-sp="${spIdx}">${sp.text || ''}</textarea>`;
+            } else {
+              html += `<div style="font-size:14px;line-height:1.7;">${sp.text || ''}</div>`;
+            }
+          });
+          html += `</div>`;
+        });
+        html += `</div>`;
+      });
+
+      el.innerHTML = html;
+    }
+
+    async function loadDocument() {
+      const me = await api('/api/auth/wechat/me');
+      renderUserBar(me.data?.user || null);
+
+      const res = await api(`/api/shares/${encodeURIComponent(shareId)}/document`);
+      if (res.status === 401) {
+        await renderLoginGate(res.data || {});
+        return;
+      }
+      if (res.status === 403) {
+        renderPendingGate(res.data || {});
+        return;
+      }
+      if (!res.ok) {
+        const gate = document.getElementById('gateCard');
+        gate.classList.remove('hidden');
+        gate.innerHTML = `<h2>加载失败</h2><p class="muted">${res.data?.error || '文稿不存在'}</p>`;
+        return;
+      }
+      renderDocument(res.data);
+      renderUserBar(me.data?.user || null, res.data?.requireWechatAuth !== false);
+    }
+
+    loadDocument();
+  </script>
+</body>
+</html>

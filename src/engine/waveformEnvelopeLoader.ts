@@ -220,6 +220,15 @@ async function decodeBlobToHiResEnvelope(
   }
 }
 
+export function getCachedTrackHiResEnvelope(
+  track: Pick<SpeakerTrack, 'id' | 'filePath' | 'audioUrl' | 'durationMs'>
+): HiResWaveformEnvelope | null {
+  const localPath = track.filePath || extractFilePathFromPodAudioUrl(track.audioUrl);
+  const cacheKey = localPath || track.audioUrl;
+  if (!cacheKey) return null;
+  return envelopeCache.get(cacheKey) ?? null;
+}
+
 export async function loadTrackHiResEnvelope(
   track: Pick<SpeakerTrack, 'id' | 'filePath' | 'audioUrl' | 'durationMs'>
 ): Promise<HiResWaveformEnvelope | null> {

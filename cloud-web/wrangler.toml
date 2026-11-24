@@ -1,0 +1,10 @@
+name = "tapwave-cloud"
+compatibility_date = "2025-02-01"
+pages_build_output_dir = "dist"
+
+# 部署前请先执行: npx wrangler d1 create tapwave-cloud-db
+# 并将返回的 database_id 填入下方:
+[[d1_databases]]
+binding = "DB"
+database_name = "tapwave-cloud-db"
+database_id = "57ea552f-39e9-481e-9570-7952d62ffde7"

@@ -1,0 +1,15 @@
+{
+  "name": "tapwave-cloud-share",
+  "version": "1.0.0",
+  "private": true,
+  "scripts": {
+    "dev": "npx wrangler pages dev ./public --d1=DB --local",
+    "deploy": "npx wrangler pages deploy ./public",
+    "db:init:local": "npx wrangler d1 execute tapwave-share-db --local --file=./schema.sql",
+    "db:init:remote": "npx wrangler d1 execute tapwave-share-db --remote --file=./schema.sql"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^4.20241112.0",
+    "wrangler": "^3.90.0"
+  }
+}
