@@ -9,7 +9,7 @@ export interface LiveSpeechSlide {
   speakerNotes?: string;
   rawText: string;
 }
-export type LiveAsrEngineMode = 'auto' | 'volcengine' | 'local';
+export type LiveAsrEngineMode = 'auto' | 'volcengine' | 'xfyun' | 'local';
 export type LiveAudioFormat = 'm4a' | 'mp3' | 'wav';
 export type LiveSpeakerRole = 'self' | 'counterpart';
 export type LiveSpeakerKind =

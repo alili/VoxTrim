@@ -80,7 +80,7 @@ jobs:
           npx tauri build --target ${{ matrix.target }} --bundles app
 
           APP_VERSION="${{ steps.version.outputs.version }}"
-          APP_BUNDLE="src-tauri/target/${{ matrix.target }}/release/bundle/macos/点波 TapWave.app"
+          APP_BUNDLE="src-tauri/target/${{ matrix.target }}/release/bundle/macos/声裁.app"
 
           if [ ! -d "$APP_BUNDLE" ]; then
             echo "App bundle not found: $APP_BUNDLE"
@@ -107,23 +107,23 @@ jobs:
           #!/bin/bash
           clear
           echo "=========================================================="
-          echo "  点波 TapWave — macOS 首次打开安全授权修复脚本"
+          echo "  声裁 — macOS 首次打开安全授权修复脚本"
           echo "=========================================================="
           echo ""
           echo "正在自动清除隔离拦截标志并配置授权..."
-          xattr -cr "/Applications/点波 TapWave.app" 2>/dev/null || true
-          xattr -rd com.apple.quarantine "/Applications/点波 TapWave.app" 2>/dev/null || true
-          codesign --force --deep --sign - "/Applications/点波 TapWave.app" 2>/dev/null || true
-          /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f -R -trusted "/Applications/点波 TapWave.app" 2>/dev/null || true
+          xattr -cr "/Applications/声裁.app" 2>/dev/null || true
+          xattr -rd com.apple.quarantine "/Applications/声裁.app" 2>/dev/null || true
+          codesign --force --deep --sign - "/Applications/声裁.app" 2>/dev/null || true
+          /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f -R -trusted "/Applications/声裁.app" 2>/dev/null || true
           echo ""
-          echo "✅ 修复完成！现在可以从【应用程序】中打开「点波 TapWave」了。"
+          echo "✅ 修复完成！现在可以从【应用程序】中打开「声裁」了。"
           read -p "按回车键退出..."
           EOF
           chmod +x "$STAGING/首次打开提示已损坏-点我一键修复.command"
 
           mkdir -p release-artifacts
           DMG_PATH="release-artifacts/TapWave_${APP_VERSION}_macOS_${{ matrix.arch_suffix }}.dmg"
-          hdiutil create -volname "点波 TapWave" -srcfolder "$STAGING" -ov -format UDZO "$DMG_PATH"
+          hdiutil create -volname "声裁" -srcfolder "$STAGING" -ov -format UDZO "$DMG_PATH"
           codesign --force --sign - "$DMG_PATH" || true
           ls -lh release-artifacts/
 

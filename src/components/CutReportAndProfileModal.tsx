@@ -33,12 +33,20 @@ import { PodcastProjectState } from '../types/podcast';
 
 export type CutModalTab = 'cuts' | 'report' | 'profile';
 
+import {
+  DEFAULT_FREE_ENTITLEMENTS,
+  UserEntitlements,
+  canUseModuleFeature,
+} from '../engine/billingClient';
+
 interface CutReportAndProfileModalProps {
   open: boolean;
   initialTab?: CutModalTab;
   state: PodcastProjectState;
   timeline: TimelineComputation;
   cuts: CutPointItem[];
+  entitlements?: UserEntitlements;
+  onRequestUpgrade?: (reason: string, tab?: 'plans' | 'wallet') => void;
   onClose: () => void;
   onUndoCut: (cut: CutPointItem) => void;
   onSeekToSec: (sec: number) => void;
@@ -595,6 +603,8 @@ export const CutReportAndProfileModal: React.FC<CutReportAndProfileModalProps> =
   state,
   timeline,
   cuts,
+  entitlements,
+  onRequestUpgrade,
   onClose,
   onUndoCut: _onUndoCut,
   onSeekToSec: _onSeekToSec,
@@ -661,12 +671,18 @@ export const CutReportAndProfileModal: React.FC<CutReportAndProfileModalProps> =
   };
 
   const handleExportHabitConfig = async () => {
+    if (!canUseModuleFeature(entitlements ?? DEFAULT_FREE_ENTITLEMENTS, 'style_profile_export')) {
+      const msg = '「脱敏剪辑风格配置文件 (.podcraft-style.json) 导出」为 Pro 创作版及以上专属功能';
+      onNotify(`🔒 ${msg}`);
+      onRequestUpgrade?.(msg, 'plans');
+      return;
+    }
     try {
       const jsonStr = JSON.stringify(habitConfig, null, 2);
       const saved = await saveTextOrJsonFile(
         `${safeProjectBase}_剪辑习惯配置.podcraft-style.json`,
         jsonStr,
-        'TapWave 剪辑习惯配置文件',
+        '声裁 剪辑习惯配置文件',
         ['json']
       );
       if (saved) {

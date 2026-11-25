@@ -283,7 +283,7 @@ export async function probeAudioInputDevice(deviceId?: string): Promise<AudioDev
 }
 
 const WORKLET_CODE = `
-class TapWaveCaptureProcessor extends AudioWorkletProcessor {
+class VoxTrimCaptureProcessor extends AudioWorkletProcessor {
   constructor(options) {
     super();
     const outRate = (options.processorOptions && options.processorOptions.outRate) || 16000;
@@ -330,11 +330,11 @@ class TapWaveCaptureProcessor extends AudioWorkletProcessor {
     return true;
   }
 }
-registerProcessor('tapwave-capture-processor', TapWaveCaptureProcessor);
+registerProcessor('voxtrim-capture-processor', VoxTrimCaptureProcessor);
 `;
 
 const MULTITRACK_WORKLET_CODE = `
-class TapWaveMultitrackProcessor extends AudioWorkletProcessor {
+class VoxTrimMultitrackProcessor extends AudioWorkletProcessor {
   constructor(options) {
     super();
     const opts = (options && options.processorOptions) || {};
@@ -427,7 +427,7 @@ class TapWaveMultitrackProcessor extends AudioWorkletProcessor {
     return true;
   }
 }
-registerProcessor('tapwave-multitrack-processor', TapWaveMultitrackProcessor);
+registerProcessor('voxtrim-multitrack-processor', VoxTrimMultitrackProcessor);
 `;
 
 export async function startLiveAudioCapture(opts: {
@@ -595,7 +595,7 @@ export async function startLiveAudioCapture(opts: {
     const workletUrl = URL.createObjectURL(blob);
     try {
       await ctx.audioWorklet.addModule(workletUrl);
-      const node = new AudioWorkletNode(ctx, 'tapwave-multitrack-processor', {
+      const node = new AudioWorkletNode(ctx, 'voxtrim-multitrack-processor', {
         numberOfInputs: 1,
         numberOfOutputs: 1,
         channelCount: actualChannelCount,
@@ -664,7 +664,7 @@ export async function startLiveAudioCapture(opts: {
     const workletUrl = URL.createObjectURL(blob);
     try {
       await ctx.audioWorklet.addModule(workletUrl);
-      const node = new AudioWorkletNode(ctx, 'tapwave-capture-processor', {
+      const node = new AudioWorkletNode(ctx, 'voxtrim-capture-processor', {
         processorOptions: { outRate: 16000 },
       });
       const silentGain = ctx.createGain();

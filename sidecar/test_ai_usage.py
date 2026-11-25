@@ -103,6 +103,70 @@ class AiUsageRecordingTests(unittest.TestCase):
             self.assertIn("network down", lines[2]["errorMessage"])
             self.assertTrue(lines[2]["estimated"])
 
+    def test_prefer_cloud_proxy_ignores_client_key_and_resolves_proxy(self):
+        resolved = podcraft_ai.resolve_effective_llm_config(
+            {
+                "llmConfig": {
+                    "provider": "gemini",
+                    "apiKey": "should-be-ignored",
+                    "preferCloudProxy": True,
+                    "model": "gemini-4-hydrogen",
+                    "cloudProxyUrl": "https://voxtrim.pages.dev",
+                }
+            }
+        )
+        self.assertEqual(resolved["provider"], "gemini")
+        self.assertEqual(resolved["apiKey"], "")
+        self.assertTrue(resolved["preferCloudProxy"])
+        self.assertEqual(resolved["cloudProxyUrl"], "https://voxtrim.pages.dev")
+
+        proxy_resp = _FakeHttpResp(
+            {
+                "ok": True,
+                "provider": "gemini",
+                "model": "gemini-4-hydrogen",
+                "content": '{"summary": "proxy-ok"}',
+                "usage": {"inputTokens": 12, "outputTokens": 8, "totalTokens": 20},
+            }
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            usage_file = os.path.join(tmpdir, "ai_usage.jsonl")
+            with patch.dict(os.environ, {"TAPWAVE_AI_USAGE_PATH": usage_file}):
+                with patch("urllib.request.urlopen", return_value=proxy_resp) as mock_open:
+                    out = podcraft_ai.call_cloud_llm(
+                        "测试后端代理",
+                        resolved,
+                        feature="shownotes_generate",
+                    )
+                self.assertEqual(out, '{"summary": "proxy-ok"}')
+                called_req = mock_open.call_args[0][0]
+                self.assertEqual(called_req.full_url, "https://voxtrim.pages.dev/api/ai/chat")
+
+    def test_asr_billing_ticket_and_settle_roundtrip(self):
+        ticket_resp = _FakeHttpResp({"ok": True, "ticketId": "asrt-123", "frozenPoints": 120})
+        settle_resp = _FakeHttpResp({"ok": True, "settledPoints": 100, "refundedFrozenPoints": 20})
+        with patch("urllib.request.urlopen", side_effect=[ticket_resp, settle_resp]) as mock_open:
+            t_res = podcraft_ai._request_asr_billing_ticket(
+                cloud_proxy_url="https://voxtrim.pages.dev",
+                auth_token="tok-abc",
+                provider="deepseek",
+                model="deepseek-asr",
+                feature="asr_transcribe",
+                estimated_duration_sec=60.0,
+            )
+            self.assertEqual(t_res["ticketId"], "asrt-123")
+            req1 = mock_open.call_args_list[0][0][0]
+            self.assertEqual(req1.get_header("Authorization"), "Bearer tok-abc")
+
+            s_res = podcraft_ai._settle_asr_billing_ticket(
+                cloud_proxy_url="https://voxtrim.pages.dev",
+                auth_token="tok-abc",
+                ticket_id="asrt-123",
+                status="success",
+                billed_duration_sec=50.0,
+            )
+            self.assertEqual(s_res["settledPoints"], 100)
+
 
 if __name__ == "__main__":
     unittest.main()

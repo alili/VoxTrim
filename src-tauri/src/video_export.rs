@@ -1,10 +1,7 @@
-use crate::audio_dsp::find_ffmpeg_bin;
 use crate::models::{EdlKeepSegment, TrackInspectionResult};
-use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::Path;
-use std::process::{Command, Stdio};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -56,67 +53,4 @@ pub fn export_reaper_rpp(req: &ExportReaperRequest) -> Result<String, String> {
     rpp.push_str(">\n");
     fs::write(&req.output_rpp_path, rpp).map_err(|e| e.to_string())?;
     Ok(req.output_rpp_path.clone())
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct MuxWeChatVideoRequest {
-    pub output_mp4_path: String,
-    pub fps: u32,
-    pub png_frames_base64: Vec<String>,
-    pub audio_wav_path: Option<String>,
-}
-
-pub fn mux_wechat_mp4(req: &MuxWeChatVideoRequest) -> Result<String, String> {
-    if req.png_frames_base64.is_empty() {
-        return Err("没有可编码的视频帧".into());
-    }
-    let out_path = Path::new(&req.output_mp4_path);
-    if let Some(parent) = out_path.parent() {
-        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    }
-
-    let tmp_dir = out_path
-        .parent()
-        .unwrap_or_else(|| Path::new("/tmp"))
-        .join(format!(".podcraft_vframes_{}", std::process::id()));
-    fs::create_dir_all(&tmp_dir).map_err(|e| e.to_string())?;
-
-    for (idx, b64) in req.png_frames_base64.iter().enumerate() {
-        let stripped = b64
-            .strip_prefix("data:image/png;base64,")
-            .unwrap_or(b64.as_str());
-        let bytes = BASE64
-            .decode(stripped)
-            .map_err(|e| format!("Invalid base64 frame {}: {}", idx, e))?;
-        let frame_path = tmp_dir.join(format!("frame_{:05}.png", idx));
-        fs::write(frame_path, bytes).map_err(|e| e.to_string())?;
-    }
-
-    let pattern = tmp_dir.join("frame_%05d.png").to_string_lossy().to_string();
-    let fps_str = req.fps.max(1).to_string();
-
-    let run_encode = |vcodec: &str| -> Result<bool, String> {
-        let mut cmd = Command::new(find_ffmpeg_bin());
-        cmd.stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .args(["-nostdin", "-loglevel", "error", "-y", "-framerate", &fps_str, "-i", &pattern]);
-        if let Some(ref audio) = req.audio_wav_path {
-            if Path::new(audio).exists() {
-                cmd.args(["-i", audio, "-shortest", "-c:a", "aac", "-b:a", "192k"]);
-            }
-        }
-        cmd.args(["-c:v", vcodec, "-pix_fmt", "yuv420p", &req.output_mp4_path]);
-        let output = cmd.output().map_err(|e| e.to_string())?;
-        Ok(output.status.success())
-    };
-
-    let ok = run_encode("h264_videotoolbox").unwrap_or(false) || run_encode("libx264")?;
-    let _ = fs::remove_dir_all(&tmp_dir);
-
-    if !ok {
-        return Err("FFmpeg 合成竖版 MP4 失败".into());
-    }
-    Ok(req.output_mp4_path.clone())
 }

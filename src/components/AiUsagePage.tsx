@@ -124,7 +124,7 @@ export const AiUsagePage: React.FC<AiUsagePageProps> = ({
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `tapwave-ai-usage-${new Date().toISOString().slice(0, 10)}.csv`;
+    a.download = `voxtrim-ai-usage-${new Date().toISOString().slice(0, 10)}.csv`;
     a.click();
     URL.revokeObjectURL(url);
     onNotify?.(`已导出 ${filteredRecords.length} 条 AI 用量明细 (CSV)`);

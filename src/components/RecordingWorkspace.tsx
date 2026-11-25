@@ -68,6 +68,9 @@ import {
   buildDefaultTrackMappings,
   DetectedHardwareProfile,
   identifyAudioHardware,
+  resolveTrackDisplaySpeakerName,
+  syncMultiDeviceSelectionToCount,
+  syncTrackMappingsToSpeakerCount,
   TrackSpeakerMapping,
 } from '../engine/audioHardwareProfiles';
 import { buildLiveSessionMarkdown, formatLiveMmSs } from '../engine/liveMinutesExporter';
@@ -145,11 +148,22 @@ import {
   buildSingleUtteranceBlock,
   separatorBetweenUtterances,
 } from '../engine/liveTranscriptAggregator';
+import {
+  DEFAULT_FREE_ENTITLEMENTS,
+  UserEntitlements,
+  canUseModuleFeature,
+} from '../engine/billingClient';
 
 const PREP_STORAGE_KEY = 'tapwave_live_prep_v1';
 
 interface RecordingWorkspaceProps {
   state: PodcastProjectState;
+  entitlements?: UserEntitlements;
+  onRequestUpgrade?: (reason: string, tab?: 'plans' | 'wallet') => void;
+  initialScenarioRequest?: {
+    scenario: 'dialogue' | 'chat' | 'listen';
+    seq: number;
+  } | null;
   onOpenAiPlatform: () => void;
   onOpenDepGuide: () => void;
   onNotify: (msg: string) => void;
@@ -246,7 +260,9 @@ function loadStoredPrep(): StoredPrepForm {
       hasHost: typeof obj.hasHost === 'boolean' ? obj.hasHost : true,
       captureAudience: typeof obj.captureAudience === 'boolean' ? obj.captureAudience : true,
       asrEngine:
-        obj.asrEngine === 'volcengine' || obj.asrEngine === 'local' ? obj.asrEngine : 'auto',
+        obj.asrEngine === 'volcengine' || obj.asrEngine === 'xfyun' || obj.asrEngine === 'local'
+          ? obj.asrEngine
+          : 'auto',
       audioFormat:
         obj.audioFormat === 'mp3' || obj.audioFormat === 'wav' ? obj.audioFormat : 'm4a',
       speakerAnalysisMode:
@@ -311,6 +327,9 @@ function questionTypeMeta(
 
 export const RecordingWorkspace: React.FC<RecordingWorkspaceProps> = ({
   state,
+  entitlements = DEFAULT_FREE_ENTITLEMENTS,
+  onRequestUpgrade,
+  initialScenarioRequest,
   onOpenAiPlatform,
   onOpenDepGuide,
   onNotify,
@@ -323,8 +342,36 @@ export const RecordingWorkspace: React.FC<RecordingWorkspaceProps> = ({
   const liveChannelLevels = useLiveChannelLevels();
   const liveTrackStatus = useLiveTrackStatus();
 
-  const [form, setForm] = useState<StoredPrepForm>(loadStoredPrep);
-  const [prepStep, setPrepStep] = useState<'pick_type' | 'configure'>('pick_type');
+  const [form, setForm] = useState<StoredPrepForm>(() => {
+    const base = loadStoredPrep();
+    if (!initialScenarioRequest) return base;
+    const target = initialScenarioRequest.scenario;
+    return {
+      ...base,
+      scenario: target,
+      speakerCount: target === 'listen' ? 1 : Math.max(2, base.speakerCount <= 1 ? 2 : base.speakerCount),
+    };
+  });
+  const [prepStep, setPrepStep] = useState<'pick_type' | 'configure'>(() =>
+    initialScenarioRequest ? 'configure' : 'pick_type'
+  );
+  const lastScenarioSeqRef = useRef<number | null>(initialScenarioRequest?.seq ?? null);
+
+  useEffect(() => {
+    if (!initialScenarioRequest) return;
+    if (lastScenarioSeqRef.current === initialScenarioRequest.seq) return;
+    lastScenarioSeqRef.current = initialScenarioRequest.seq;
+    if (snap.phase === 'idle') {
+      const target = initialScenarioRequest.scenario;
+      setForm((f) => ({
+        ...f,
+        scenario: target,
+        speakerCount:
+          target === 'listen' ? 1 : Math.max(2, f.speakerCount <= 1 ? 2 : f.speakerCount),
+      }));
+      setPrepStep('configure');
+    }
+  }, [initialScenarioRequest, snap.phase]);
   const [importingSpeechFile, setImportingSpeechFile] = useState(false);
   const speechFileInputRef = useRef<HTMLInputElement | null>(null);
   const [showAdvanced, setShowAdvanced] = useState(false);
@@ -671,13 +718,18 @@ export const RecordingWorkspace: React.FC<RecordingWorkspaceProps> = ({
     probedChannelCount,
   ]);
 
-  // 当识别到的硬件档案或声道数变化时，刷新音轨角色映射（默认不预填发言人名字）
+  // 当识别到的硬件档案或声道数变化时，刷新音轨角色映射（播客模式下按所选人数同步启用音轨数）
   useEffect(() => {
     if (!hardwareProfile.supportsMultitrack) {
       setTrackMappings([]);
       return;
     }
-    setTrackMappings(buildDefaultTrackMappings(hardwareProfile, []));
+    const base = buildDefaultTrackMappings(hardwareProfile, []);
+    const next =
+      form.scenario === 'dialogue'
+        ? syncTrackMappingsToSpeakerCount(base, form.speakerCount, { hasHost: form.hasHost })
+        : base;
+    setTrackMappings(next);
     setEnableTrackRoleSplit(true);
     setTestPeakLevels([]);
   }, [
@@ -687,6 +739,68 @@ export const RecordingWorkspace: React.FC<RecordingWorkspaceProps> = ({
     isMultiDeviceMode,
     selectedMultiDeviceIds.join('|'),
   ]);
+
+  // 切换到播客模式时，将当前多轨启用数量对齐到所选人数
+  useEffect(() => {
+    if (form.scenario !== 'dialogue' || !hardwareProfile.supportsMultitrack) return;
+    setTrackMappings((prev) =>
+      prev.length > 0
+        ? syncTrackMappingsToSpeakerCount(prev, form.speakerCount, { hasHost: form.hasHost })
+        : prev
+    );
+  }, [form.scenario]);
+
+  const applyDialogueTrackMappingsUpdate = (
+    updater: (prev: TrackSpeakerMapping[]) => TrackSpeakerMapping[]
+  ) => {
+    setTrackMappings((prev) => {
+      const next = updater(prev);
+      if (form.scenario === 'dialogue' && enableTrackRoleSplit) {
+        const enabledCount = next.filter((m) => m.enabled).length;
+        if (enabledCount >= 2 && enabledCount <= 6) {
+          setForm((f) => (f.speakerCount === enabledCount ? f : { ...f, speakerCount: enabledCount }));
+        }
+      }
+      return next;
+    });
+  };
+
+  const handleDialogueSpeakerCountChange = (nextCount: number) => {
+    setForm((f) => ({ ...f, speakerCount: nextCount }));
+    if (form.scenario !== 'dialogue') return;
+    if (isMultiDeviceMode) {
+      setSelectedMultiDeviceIds((prev) => syncMultiDeviceSelectionToCount(devices, prev, nextCount));
+      return;
+    }
+    if (hardwareProfile.supportsMultitrack && enableTrackRoleSplit && trackMappings.length > 0) {
+      setTrackMappings((prev) =>
+        syncTrackMappingsToSpeakerCount(prev, nextCount, { hasHost: form.hasHost })
+      );
+    }
+  };
+
+  const handleDialogueHasHostChange = (nextHasHost: boolean) => {
+    setForm((f) => ({ ...f, hasHost: nextHasHost }));
+    if (
+      form.scenario === 'dialogue' &&
+      hardwareProfile.supportsMultitrack &&
+      enableTrackRoleSplit &&
+      trackMappings.length > 0
+    ) {
+      setTrackMappings((prev) => {
+        let enabledRank = 0;
+        return prev.map((m) => {
+          if (!m.enabled) return m;
+          const rank = enabledRank;
+          enabledRank += 1;
+          return {
+            ...m,
+            role: nextHasHost && rank === 0 ? 'self' : 'counterpart',
+          };
+        });
+      });
+    }
+  };
 
   // Auto-scroll transcript when new utterances or partial arrive
   useEffect(() => {
@@ -719,12 +833,13 @@ export const RecordingWorkspace: React.FC<RecordingWorkspaceProps> = ({
   }, [effectiveConfigs.asr, volcEnvConfigured]);
 
   const hasLlmCreds = useMemo(() => {
-    const l = effectiveConfigs.llm as { apiKey?: string; forceLocalOnly?: boolean };
-    return Boolean(!l.forceLocalOnly && l.apiKey?.trim());
+    const l = effectiveConfigs.llm as { provider?: string; forceLocalOnly?: boolean };
+    return Boolean(!l.forceLocalOnly && l.provider !== 'local_only');
   }, [effectiveConfigs.llm]);
 
   const canStart = useMemo(() => {
     if (form.asrEngine === 'volcengine') return hasVolcCreds;
+    if (form.asrEngine === 'xfyun') return true;
     if (form.asrEngine === 'local') return localModelsReady !== false;
     return hasVolcCreds || localModelsReady !== false;
   }, [form.asrEngine, hasVolcCreds, localModelsReady]);
@@ -767,6 +882,16 @@ export const RecordingWorkspace: React.FC<RecordingWorkspaceProps> = ({
   };
 
   const handleStartRecording = async () => {
+    if (
+      (form.scenario === 'chat' || form.scenario === 'listen') &&
+      !canUseModuleFeature(entitlements, 'multi_scenario_record')
+    ) {
+      const msg = `「${form.scenario === 'listen' ? '演讲模式 (PPT 提词与导图)' : '聊天模式 (四维动态)'}」为 Pro 创作版及以上专属功能`;
+      onNotify(`🔒 ${msg}`);
+      onRequestUpgrade?.(msg, 'plans');
+      return;
+    }
+
     if (testingMic && testHandleRef.current) {
       await testHandleRef.current.stop();
       testHandleRef.current = null;
@@ -792,19 +917,27 @@ export const RecordingWorkspace: React.FC<RecordingWorkspaceProps> = ({
         ? trackMappings.filter((m) => m.enabled)
         : [];
 
+    if (
+      entitlements.maxRecordingTracks > 0 &&
+      rawActiveTrackMappings.length > entitlements.maxRecordingTracks
+    ) {
+      const msg = `Free 免费版单次最多录制 ${entitlements.maxRecordingTracks} 轨，当前勾选了 ${rawActiveTrackMappings.length} 轨，升级 Pro 创作版可解锁不限轨数专业硬件直录`;
+      onNotify(`🔒 ${msg}`);
+      onRequestUpgrade?.(msg, 'plans');
+      return;
+    }
+
     let guestAutoIdx = 0;
     const activeTrackMappings = rawActiveTrackMappings.map((m) => {
-      if (m.speakerName.trim()) return m;
-      let fallbackName = '';
-      if (m.role === 'self') {
-        fallbackName = form.selfName.trim();
-      } else {
-        fallbackName = parsedCounterparts[guestAutoIdx] ?? '';
-        guestAutoIdx += 1;
-      }
+      const isGuest = !(m.role === 'self' && form.hasHost);
+      const guestIdx = isGuest ? guestAutoIdx++ : 0;
       return {
         ...m,
-        speakerName: fallbackName || m.channelLabel,
+        speakerName: resolveTrackDisplaySpeakerName(m, guestIdx, {
+          hasHost: form.hasHost,
+          selfName: form.selfName,
+          counterpartNames: parsedCounterparts,
+        }),
       };
     });
 
@@ -1816,7 +1949,7 @@ export const RecordingWorkspace: React.FC<RecordingWorkspaceProps> = ({
                       {isDialogueForm && !form.hasHost ? (
                         <button
                           type="button"
-                          onClick={() => setForm((f) => ({ ...f, hasHost: true }))}
+                          onClick={() => handleDialogueHasHostChange(true)}
                           className="w-full h-9 px-2.5 rounded-lg bg-zinc-950 border border-zinc-800 text-xs text-amber-300 hover:border-amber-500/50 transition cursor-pointer text-left truncate"
                           title="点击切换为有主持人模式"
                         >
@@ -1833,7 +1966,7 @@ export const RecordingWorkspace: React.FC<RecordingWorkspaceProps> = ({
                           {isDialogueForm && (
                             <button
                               type="button"
-                              onClick={() => setForm((f) => ({ ...f, hasHost: false }))}
+                              onClick={() => handleDialogueHasHostChange(false)}
                               className="shrink-0 h-9 px-2 rounded-lg bg-zinc-950 border border-zinc-800 text-xs text-zinc-400 hover:text-zinc-200 cursor-pointer"
                               title="切换为无主持人平等对谈"
                             >
@@ -1850,9 +1983,7 @@ export const RecordingWorkspace: React.FC<RecordingWorkspaceProps> = ({
                       <div className="relative">
                         <select
                           value={Math.max(2, form.speakerCount)}
-                          onChange={(e) =>
-                            setForm((f) => ({ ...f, speakerCount: Number(e.target.value) }))
-                          }
+                          onChange={(e) => handleDialogueSpeakerCountChange(Number(e.target.value))}
                           className={FORM_SELECT_CLS}
                         >
                           <option value={2}>2 人对谈</option>
@@ -1866,6 +1997,80 @@ export const RecordingWorkspace: React.FC<RecordingWorkspaceProps> = ({
                     </div>
                   </div>
                 ))}
+
+              {isDialogueForm && (() => {
+                const enabledTracks =
+                  hardwareProfile.supportsMultitrack && enableTrackRoleSplit
+                    ? trackMappings.filter((m) => m.enabled)
+                    : [];
+                const parsedGuests = form.counterpartName
+                  .split(/[,，、/]+/)
+                  .map((s) => s.trim())
+                  .filter(Boolean);
+                let guestCursor = 0;
+
+                return (
+                  <div className="rounded-lg border border-zinc-800/80 bg-zinc-950/60 px-2.5 py-2 space-y-1.5">
+                    {enabledTracks.length > 0 ? (
+                      <>
+                        <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                          <span className="text-emerald-300 font-medium">
+                            已对应 {enabledTracks.length} 条设备音轨
+                            {form.speakerCount > trackMappings.length
+                              ? `（当前设备最多 ${trackMappings.length} 轨，其余由 AI 区分）`
+                              : ''}
+                          </span>
+                          <span className="text-zinc-500">右侧可微调通道与名称</span>
+                        </div>
+                        <div className="flex flex-wrap gap-1.5">
+                          {enabledTracks.map((m, idx) => {
+                            const isGuest = !(m.role === 'self' && form.hasHost);
+                            const gIdx = isGuest ? guestCursor++ : 0;
+                            const resolved = resolveTrackDisplaySpeakerName(m, gIdx, {
+                              hasHost: form.hasHost,
+                              selfName: form.selfName,
+                              counterpartNames: parsedGuests,
+                            });
+                            return (
+                              <span
+                                key={m.channelIndex}
+                                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-zinc-900 border border-zinc-800 text-[10.5px] text-zinc-300"
+                              >
+                                <span className="text-zinc-500 font-mono">{idx + 1}.</span>
+                                <span className="font-mono text-emerald-300/90">{m.channelLabel}</span>
+                                <span className="text-zinc-500">→</span>
+                                <span className="text-zinc-100 truncate max-w-[84px]">{resolved}</span>
+                              </span>
+                            );
+                          })}
+                        </div>
+                      </>
+                    ) : (
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                        <span className="text-zinc-400">
+                          {hardwareProfile.supportsMultitrack && !enableTrackRoleSplit
+                            ? `已关闭按音轨分角色，将由 AI 声纹区分 ${form.speakerCount} 位发言人`
+                            : `当前为单声道设备（1 轨），将由 AI 声纹区分 ${form.speakerCount} 位发言人`}
+                        </span>
+                        {!isMultiDeviceMode && devices.length >= 2 && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setMicInputMode('multi_device');
+                              setSelectedMultiDeviceIds((prev) =>
+                                syncMultiDeviceSelectionToCount(devices, prev, form.speakerCount)
+                              );
+                            }}
+                            className="px-2 py-0.5 rounded border border-emerald-500/40 bg-emerald-500/15 hover:bg-emerald-500/25 text-[10.5px] text-emerald-200 cursor-pointer transition shrink-0"
+                          >
+                            切换多麦组合 ({Math.min(devices.length, form.speakerCount)} 麦)
+                          </button>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
 
               {isListenForm ? (
                 <>
@@ -2118,7 +2323,11 @@ export const RecordingWorkspace: React.FC<RecordingWorkspaceProps> = ({
                           onClick={() => {
                             setMicInputMode('multi_device');
                             setSelectedMultiDeviceIds((prev) =>
-                              prev.length >= 2 ? prev : devices.slice(0, 2).map((d) => d.deviceId)
+                              isDialogueForm
+                                ? syncMultiDeviceSelectionToCount(devices, prev, form.speakerCount)
+                                : prev.length >= 2
+                                  ? prev
+                                  : devices.slice(0, 2).map((d) => d.deviceId)
                             );
                           }}
                           className={`px-2 py-0.5 rounded-md cursor-pointer transition ${
@@ -2152,11 +2361,22 @@ export const RecordingWorkspace: React.FC<RecordingWorkspaceProps> = ({
                               onChange={(e) => {
                                 const isOn = e.target.checked;
                                 setSelectedMultiDeviceIds((prev) => {
+                                  let next = prev;
                                   if (isOn) {
-                                    if (prev.includes(d.deviceId) || prev.length >= 6) return prev;
-                                    return [...prev, d.deviceId];
+                                    if (!prev.includes(d.deviceId) && prev.length < 6) {
+                                      next = [...prev, d.deviceId];
+                                    }
+                                  } else {
+                                    next = prev.filter((id) => id !== d.deviceId);
                                   }
-                                  return prev.filter((id) => id !== d.deviceId);
+                                  if (isDialogueForm && next.length >= 2 && next.length <= 6) {
+                                    setForm((f) =>
+                                      f.speakerCount === next.length
+                                        ? f
+                                        : { ...f, speakerCount: next.length }
+                                    );
+                                  }
+                                  return next;
                                 });
                               }}
                               className="rounded border-zinc-700 bg-zinc-900 text-emerald-500 focus:ring-0 shrink-0"
@@ -2250,7 +2470,7 @@ export const RecordingWorkspace: React.FC<RecordingWorkspaceProps> = ({
                             <button
                               type="button"
                               onClick={() => {
-                                setTrackMappings((prev) =>
+                                applyDialogueTrackMappingsUpdate((prev) =>
                                   prev.map((item) => ({
                                     ...item,
                                     enabled: (testPeakLevels[item.channelIndex] ?? 0) >= 0.012,
@@ -2271,82 +2491,100 @@ export const RecordingWorkspace: React.FC<RecordingWorkspaceProps> = ({
 
                       {enableTrackRoleSplit && (
                         <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1 max-h-[216px] overflow-y-auto pr-0.5">
-                          {trackMappings.map((m, idx) => {
-                            const chRms = testChannelLevels[m.channelIndex] ?? 0;
-                            return (
-                              <div
-                                key={m.channelIndex}
-                                className={`flex flex-col gap-1.5 p-2 rounded-lg border text-xs ${
-                                  m.enabled
-                                    ? 'border-zinc-700/80 bg-zinc-950/80 text-zinc-200'
-                                    : 'border-zinc-800/60 bg-zinc-950/30 text-zinc-500 opacity-70'
-                                }`}
-                              >
-                                <div className="flex items-center gap-2">
-                                  <input
-                                    type="checkbox"
-                                    checked={m.enabled}
-                                    onChange={(e) => {
-                                      const checked = e.target.checked;
-                                      setTrackMappings((prev) =>
-                                        prev.map((item, i) =>
-                                          i === idx ? { ...item, enabled: checked } : item
-                                        )
-                                      );
-                                    }}
-                                    className="rounded border-zinc-700 bg-zinc-900 text-emerald-500 focus:ring-0 shrink-0"
-                                  />
-                                  <span className="truncate font-mono text-[11px] font-medium text-zinc-300">
-                                    {m.channelLabel}
-                                  </span>
-                                  <div className="flex-1 h-1.5 rounded-full bg-zinc-800 overflow-hidden min-w-8">
-                                    <div
-                                      className="h-full bg-emerald-400 transition-all duration-75"
-                                      style={{ width: `${Math.min(100, Math.round(chRms * 450))}%` }}
+                          {(() => {
+                            const parsedGuests = form.counterpartName
+                              .split(/[,，、/]+/)
+                              .map((s) => s.trim())
+                              .filter(Boolean);
+                            let guestOrder = 0;
+                            return trackMappings.map((m, idx) => {
+                              const chRms = testChannelLevels[m.channelIndex] ?? 0;
+                              const isGuestSlot = m.enabled && !(m.role === 'self' && form.hasHost);
+                              const currentGuestOrder = isGuestSlot ? guestOrder++ : 0;
+                              const defaultSpeakerLabel = resolveTrackDisplaySpeakerName(
+                                { ...m, speakerName: '' },
+                                currentGuestOrder,
+                                {
+                                  hasHost: form.hasHost,
+                                  selfName: form.selfName,
+                                  counterpartNames: parsedGuests,
+                                }
+                              );
+                              return (
+                                <div
+                                  key={m.channelIndex}
+                                  className={`flex flex-col gap-1.5 p-2 rounded-lg border text-xs ${
+                                    m.enabled
+                                      ? 'border-zinc-700/80 bg-zinc-950/80 text-zinc-200'
+                                      : 'border-zinc-800/60 bg-zinc-950/30 text-zinc-500 opacity-70'
+                                  }`}
+                                >
+                                  <div className="flex items-center gap-2">
+                                    <input
+                                      type="checkbox"
+                                      checked={m.enabled}
+                                      onChange={(e) => {
+                                        const checked = e.target.checked;
+                                        applyDialogueTrackMappingsUpdate((prev) =>
+                                          prev.map((item, i) =>
+                                            i === idx ? { ...item, enabled: checked } : item
+                                          )
+                                        );
+                                      }}
+                                      className="rounded border-zinc-700 bg-zinc-900 text-emerald-500 focus:ring-0 shrink-0"
                                     />
+                                    <span className="truncate font-mono text-[11px] font-medium text-zinc-300">
+                                      {m.channelLabel}
+                                    </span>
+                                    <div className="flex-1 h-1.5 rounded-full bg-zinc-800 overflow-hidden min-w-8">
+                                      <div
+                                        className="h-full bg-emerald-400 transition-all duration-75"
+                                        style={{ width: `${Math.min(100, Math.round(chRms * 450))}%` }}
+                                      />
+                                    </div>
+                                    <button
+                                      type="button"
+                                      disabled={!m.enabled}
+                                      onClick={() => {
+                                        setTrackMappings((prev) =>
+                                          prev.map((item, i) =>
+                                            i === idx
+                                              ? {
+                                                  ...item,
+                                                  role: item.role === 'self' ? 'counterpart' : 'self',
+                                                }
+                                              : item
+                                          )
+                                        );
+                                      }}
+                                      className={`px-1.5 py-0.5 rounded text-[10px] border cursor-pointer shrink-0 ${
+                                        m.role === 'self'
+                                          ? 'border-blue-500/40 bg-blue-500/15 text-blue-300'
+                                          : 'border-zinc-700 bg-zinc-800 text-zinc-400'
+                                      }`}
+                                    >
+                                      {m.role === 'self' ? '主控' : '嘉宾'}
+                                    </button>
                                   </div>
-                                  <button
-                                    type="button"
+                                  <input
+                                    type="text"
                                     disabled={!m.enabled}
-                                    onClick={() => {
+                                    value={m.speakerName}
+                                    onChange={(e) => {
+                                      const val = e.target.value;
                                       setTrackMappings((prev) =>
                                         prev.map((item, i) =>
-                                          i === idx
-                                            ? {
-                                                ...item,
-                                                role: item.role === 'self' ? 'counterpart' : 'self',
-                                              }
-                                            : item
+                                          i === idx ? { ...item, speakerName: val } : item
                                         )
                                       );
                                     }}
-                                    className={`px-1.5 py-0.5 rounded text-[10px] border cursor-pointer shrink-0 ${
-                                      m.role === 'self'
-                                        ? 'border-blue-500/40 bg-blue-500/15 text-blue-300'
-                                        : 'border-zinc-700 bg-zinc-800 text-zinc-400'
-                                    }`}
-                                  >
-                                    {m.role === 'self' ? '主控' : '嘉宾'}
-                                  </button>
+                                    placeholder={`发言人名称（默认 ${defaultSpeakerLabel}）`}
+                                    className="w-full h-7 px-2 rounded bg-zinc-900 border border-zinc-800 text-xs text-zinc-100 placeholder:text-zinc-600 focus:outline-none focus:border-emerald-500 disabled:opacity-50"
+                                  />
                                 </div>
-                                <input
-                                  type="text"
-                                  disabled={!m.enabled}
-                                  value={m.speakerName}
-                                  onChange={(e) => {
-                                    const val = e.target.value;
-                                    setTrackMappings((prev) =>
-                                      prev.map((item, i) =>
-                                        i === idx ? { ...item, speakerName: val } : item
-                                      )
-                                    );
-                                  }}
-                                  placeholder={`发言人名称（留空默认 ${m.channelLabel}）`}
-                                  className="w-full h-7 px-2 rounded bg-zinc-900 border border-zinc-800 text-xs text-zinc-100 placeholder:text-zinc-600 focus:outline-none focus:border-emerald-500 disabled:opacity-50"
-                                />
-                              </div>
-                            );
-                          })}
+                              );
+                            });
+                          })()}
                         </div>
                       )}
                     </div>
@@ -2385,6 +2623,7 @@ export const RecordingWorkspace: React.FC<RecordingWorkspaceProps> = ({
                       {(
                         [
                           { id: 'auto', label: '自动（推荐）' },
+                          { id: 'xfyun', label: '讯飞云端' },
                           { id: 'volcengine', label: '火山云端' },
                           { id: 'local', label: '本地离线' },
                         ] as const
@@ -2780,7 +3019,9 @@ export const RecordingWorkspace: React.FC<RecordingWorkspaceProps> = ({
       ? '本地离线'
       : snap.asrEngine === 'volcengine_sauc_bigmodel'
         ? '火山云端'
-        : '准备中';
+        : snap.asrEngine === 'xfyun_iat'
+          ? '讯飞云端'
+          : '准备中';
   const modeBadge =
     snap.scenario === 'listen'
       ? snap.prep?.captureAudience !== false
@@ -4081,7 +4322,7 @@ export const RecordingWorkspace: React.FC<RecordingWorkspaceProps> = ({
                 return (
                   <div className="rounded-xl border border-zinc-800 bg-zinc-900/60 p-3 text-xs text-zinc-500">
                     {snap.llmStatus === 'disabled'
-                      ? '未配置大模型 API Key，仅保留实时转写。'
+                      ? '当前已切换为纯本地模式或后端大模型不可用，仅保留实时转写。'
                       : isListenMode
                         ? '讲座内容积累到一定程度后，AI 会自动提炼总结并给出 Q&A 提问建议…'
                         : '对话积累到一定内容后，AI 会自动给出追问/深挖建议…'}

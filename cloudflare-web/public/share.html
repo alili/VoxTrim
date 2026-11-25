@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>点波 TapWave · 分享文稿</title>
+  <title>声裁 · 分享文稿</title>
   <style>
     :root { color-scheme: dark; }
     * { box-sizing: border-box; }
@@ -65,7 +65,7 @@
 <body>
   <header class="topbar">
     <div class="brand">
-      <span>点波 TapWave</span>
+      <span>声裁</span>
       <span class="badge">微信授权协作文稿</span>
     </div>
     <div id="userBar" style="display:flex;align-items:center;gap:10px;"></div>
@@ -143,7 +143,7 @@
 
       gate.innerHTML = `
         <h2 style="margin:0 0 8px;">需要微信登录并获得客户端授权</h2>
-        <p class="muted">文稿「${info.title || '播客文稿'}」已开启安全访问保护。请先使用微信登录，待发布者在 TapWave 客户端点击「批准授权」后，即可阅读和修改文稿。</p>
+        <p class="muted">文稿「${info.title || '播客文稿'}」已开启安全访问保护。请先使用微信登录，待发布者在 声裁 客户端点击「批准授权」后，即可阅读和修改文稿。</p>
         <div style="margin-top:20px;display:flex;flex-direction:column;gap:12px;max-width:360px;">
           ${wxConfigured
             ? `<a class="btn btn-wx" href="/api/auth/wechat/login?redirect=${encodeURIComponent(location.pathname)}">微信扫码登录</a>`

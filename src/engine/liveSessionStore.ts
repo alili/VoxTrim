@@ -1401,6 +1401,9 @@ export async function startLiveSession(opts: {
     llmConfig,
     correctionLlmConfig,
     hotwords,
+    authToken: asrConfig.authToken || llmConfig.authToken || '',
+    allowByok: Boolean(asrConfig.allowByok || llmConfig.allowByok),
+    budgetPointsCap: (opts.prep as { budgetPointsCap?: number }).budgetPointsCap ?? 3000,
   };
 
   let captureReady = false;
@@ -1417,6 +1420,15 @@ export async function startLiveSession(opts: {
           dominantChannel: ev.dominantChannel,
           activeChannels: ev.activeChannels,
           bleedChannels: ev.bleedChannels,
+        });
+        return;
+      }
+      if ((ev as { type?: string }).type === 'billing_downgrade') {
+        const reason = String((ev as { message?: string }).message || '云端 AI 声点预算已达上限或余额不足，已无感切回本地引擎');
+        emitSnap({
+          ...snapshot,
+          llmStatus: 'disabled',
+          llmMessage: reason,
         });
         return;
       }

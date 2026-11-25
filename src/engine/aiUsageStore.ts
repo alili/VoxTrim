@@ -76,6 +76,7 @@ export interface AiUsageSummary {
 }
 
 export const AI_USAGE_FEATURE_LABELS: Record<string, string> = {
+  episode_plan_generate: 'AI 选题与访谈策划',
   transcript_analysis: '文稿摘要与诊断',
   shownotes_generate: 'Shownotes 生成',
   live_correction: '实时流式纠错',
@@ -93,6 +94,7 @@ export const AI_USAGE_PROVIDER_LABELS: Record<string, string> = {
   gemini: 'Google Gemini',
   openai: 'OpenAI / 兼容网关',
   volcengine_doubao: '火山引擎豆包语音',
+  xfyun: '科大讯飞（听写 + 声纹）',
   local_sensevoice: '本地离线引擎 (SenseVoice)',
 };
 

@@ -125,7 +125,7 @@ export const WechatLoginModal: React.FC<WechatLoginModalProps> = ({
   const [pollStatus, setPollStatus] = useState<WechatLoginPollStatus>('idle');
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [loadingQr, setLoadingQr] = useState(false);
-  const [demoNickname, setDemoNickname] = useState('点波播客主理人');
+  const [demoNickname, setDemoNickname] = useState('声裁播客主理人');
 
   useEffect(() => {
     if (open) {
@@ -209,7 +209,7 @@ export const WechatLoginModal: React.FC<WechatLoginModalProps> = ({
   }, [open, session, qrSession, pollStatus, draftConfig, onLoginSuccess]);
 
   const qrMatrix = useMemo(
-    () => buildDeterministicQrMatrix(qrSession?.qrUrl || 'tapwave-wechat-login'),
+    () => buildDeterministicQrMatrix(qrSession?.qrUrl || 'voxtrim-wechat-login'),
     [qrSession?.qrUrl],
   );
 
@@ -229,7 +229,7 @@ export const WechatLoginModal: React.FC<WechatLoginModalProps> = ({
   };
 
   const handleDemoConfirm = async () => {
-    const demoSession = createDemoWechatSession(demoNickname.trim() || '点波播客主理人');
+    const demoSession = createDemoWechatSession(demoNickname.trim() || '声裁播客主理人');
     setPollStatus('success');
     await onLoginSuccess(demoSession);
   };
@@ -248,7 +248,7 @@ export const WechatLoginModal: React.FC<WechatLoginModalProps> = ({
                 {session ? '微信账号信息' : '微信扫码登录'}
               </h2>
               <p className="text-[11px] text-zinc-400">
-                {session ? '已连接点波 TapWave 客户端' : MODE_LABELS[draftConfig.mode].title}
+                {session ? '已连接声裁客户端' : MODE_LABELS[draftConfig.mode].title}
               </p>
             </div>
           </div>
@@ -386,7 +386,7 @@ export const WechatLoginModal: React.FC<WechatLoginModalProps> = ({
                         onChange={(e) =>
                           setDraftConfig((prev) => ({ ...prev, backendBaseUrl: e.target.value }))
                         }
-                        placeholder="https://tapwave-cloud.pages.dev"
+                        placeholder="https://voxtrim.pages.dev"
                         className="w-full px-2.5 py-1.5 rounded-lg bg-zinc-900 border border-zinc-700 text-xs text-zinc-100 focus:outline-none focus:border-emerald-500"
                       />
                       <p className="text-[10px] text-zinc-500">

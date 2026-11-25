@@ -1,17 +1,10 @@
 import React, { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  Clock,
-  FileJson,
-  FolderPlus,
-  History,
-  Mic,
   PanelLeftOpen,
   PanelRightOpen,
-  Radio,
-  Save,
-  Scissors,
-  Sparkles,
 } from 'lucide-react';
+import { RecordingScenarioMode, WelcomeScreen } from './components/WelcomeScreen';
+import type { PlanningNavTab } from './components/PlanningWorkspace';
 import {
   clearRecentProjects,
   formatRecentTime,
@@ -102,6 +95,13 @@ const LazyOutroEditorView = React.lazy(() =>
 const LazyRecordingWorkspace = React.lazy(() =>
   import('./components/RecordingWorkspace').then((m) => ({ default: m.RecordingWorkspace }))
 );
+const LazyPlanningWorkspace = React.lazy(() =>
+  import('./components/PlanningWorkspace').then((m) => ({ default: m.PlanningWorkspace }))
+);
+const LazyPublishWorkspace = React.lazy(() =>
+  import('./components/PublishWorkspace').then((m) => ({ default: m.PublishWorkspace }))
+);
+import { buildLocalShownotes } from './engine/shownotesGenerator';
 import {
   ensureNativeAudioServerPort,
   exportMasteredPodcastAudio,
@@ -123,7 +123,7 @@ import {
 } from './engine/tauriBridge';
 import { DependencyGuideModal } from './components/DependencyGuideModal';
 import { AiConfigPlatformModal } from './components/AiConfigPlatformModal';
-import { WechatLoginModal } from './components/WechatLoginModal';
+import { AccountLoginModal } from './components/AccountLoginModal';
 import {
   areSelectedTokensEffectivelySilent,
   isEditedRangeEffectivelySilent,
@@ -136,14 +136,13 @@ import {
   loadClientAdminConfig,
 } from './engine/clientAdminAuth';
 import {
-  ENABLE_WECHAT_AUTH_FEATURE,
-  WechatAuthConfig,
-  WechatAuthPersistedState,
-  WechatAuthSession,
-  createDefaultWechatAuthState,
-  loadWechatAuthState,
-  saveWechatAuthState,
-} from './engine/wechatAuth';
+  AccountAuthSession,
+  clearAccountSession,
+  fetchUserWallet,
+  loadAccountSession,
+  saveAccountSession,
+} from './engine/accountAuth';
+import { getCloudBaseUrl } from './engine/cloudSyncClient';
 import {
   AiPlatformConfig,
   applyPlatformConfigToProjectState,
@@ -151,7 +150,15 @@ import {
   createDefaultAiPlatformConfig,
   loadAiPlatformConfigLocal,
   saveAiPlatformConfigLocal,
+  setCachedAllowByok,
 } from './engine/aiPlatformConfig';
+import {
+  DEFAULT_FREE_ENTITLEMENTS,
+  ModuleGateKey,
+  UserEntitlements,
+  canUseModuleFeature,
+  fetchUserEntitlements,
+} from './engine/billingClient';
 import { RetranscribeConfirmModal } from './components/RetranscribeConfirmModal';
 import {
   AsrConfig,
@@ -336,10 +343,14 @@ export const App: React.FC = () => {
   const isRetranscribeAbortedRef = useRef(false);
   const [depGuideModalOpen, setDepGuideModalOpen] = useState(false);
   const [aiPlatformModalOpen, setAiPlatformModalOpen] = useState(false);
-  const [wechatLoginModalOpen, setWechatLoginModalOpen] = useState(false);
-  const [wechatAuthState, setWechatAuthState] = useState<WechatAuthPersistedState>(() =>
-    createDefaultWechatAuthState()
+  const [accountLoginModalOpen, setAccountLoginModalOpen] = useState(false);
+  const [accountSession, setAccountSession] = useState<AccountAuthSession | null>(() =>
+    loadAccountSession()
   );
+  const [walletBalancePoints, setWalletBalancePoints] = useState<number | null>(null);
+  const [entitlements, setEntitlements] = useState<UserEntitlements>(DEFAULT_FREE_ENTITLEMENTS);
+  const [accountModalTab, setAccountModalTab] = useState<'wallet' | 'plans'>('plans');
+  const [accountBannerMsg, setAccountBannerMsg] = useState<string | null>(null);
   const [clientAdminConfig, setClientAdminConfig] = useState<ClientAdminConfig>(() =>
     createDefaultClientAdminConfig()
   );
@@ -371,6 +382,17 @@ export const App: React.FC = () => {
     message: '',
   });
   const [toastMsg, setToastMsg] = useState<string | null>(null);
+  const [recordScenarioRequest, setRecordScenarioRequest] = useState<{
+    scenario: RecordingScenarioMode;
+    seq: number;
+  } | null>(null);
+  const [planTabRequest, setPlanTabRequest] = useState<{
+    tab: PlanningNavTab;
+    seq: number;
+    showId?: string;
+    openCreateShow?: boolean;
+  } | null>(null);
+  const welcomeNavSeqRef = useRef(0);
 
   const toastTimerRef = useRef<number | null>(null);
   const browserProjectInputRef = useRef<HTMLInputElement | null>(null);
@@ -929,6 +951,7 @@ export const App: React.FC = () => {
       _fallbackPlayheadSec?: number,
       options?: { skipPreroll?: boolean }
     ) => {
+      const prevTimeline = timelineRef.current;
       stateRef.current = nextState;
       timelineRef.current = nextTimeline;
       const maxDur = nextTimeline.totalEditedDurationSec;
@@ -936,21 +959,30 @@ export const App: React.FC = () => {
         setIsPlaying(false);
         return;
       }
-      const clampedSeam = Math.max(0, Math.min(maxDur, seamSec));
+      const mappedSeamSec =
+        prevTimeline.playbackSpans.length > 0
+          ? remapPlayheadAfterTimelineEdit(prevTimeline, nextTimeline, seamSec)
+          : seamSec;
+      const clampedSeam = Math.max(0, Math.min(maxDur, mappedSeamSec));
       const skipPreroll = Boolean(options?.skipPreroll);
 
       // 若当前是暂停状态：
       // 根据 pauseCutJumpEnabled 与 skipPreroll 配置：
       // 开启且非空白剪辑时：删除后往前跳转并播放审听；
-      // 关闭或剪辑内容为空白时：保持暂停、游标原位不跳转、不自动起播
+      // 关闭或剪辑内容为空白时：保持暂停，将旧游标重映射到新时间轴并同步文字高亮，不自动起播
       if (!isPlayingRef.current) {
         const isPauseCutJumpEnabled = nextState.pauseCutJumpEnabled ?? true;
         if (!isPauseCutJumpEnabled || skipPreroll) {
-          const cur = playheadRef.current;
-          if (cur > maxDur) {
-            playheadRef.current = maxDur;
-            setPlayheadSec(maxDur);
-          }
+          const remapped =
+            prevTimeline.playbackSpans.length > 0
+              ? remapPlayheadAfterTimelineEdit(prevTimeline, nextTimeline, playheadRef.current)
+              : playheadRef.current;
+          const clamped = Math.max(0, Math.min(maxDur, remapped));
+          playheadRef.current = clamped;
+          setPlayheadSec(clamped);
+          audioPreview.requestSeek();
+          const resolved = resolveEditedPlayheadToSource(nextState, nextTimeline, clamped);
+          setActivePlaybackTarget(resolved.activeBlockId, resolved.activeTokenId);
           return;
         }
 
@@ -979,12 +1011,17 @@ export const App: React.FC = () => {
       audioPreview.stopSkim();
       const isPrerollEnabled = nextState.cutPrerollEnabled ?? true;
       if (!isPrerollEnabled || skipPreroll) {
-        playheadRef.current = clampedSeam;
-        setPlayheadSec(clampedSeam);
+        const remapped =
+          prevTimeline.playbackSpans.length > 0
+            ? remapPlayheadAfterTimelineEdit(prevTimeline, nextTimeline, playheadRef.current)
+            : clampedSeam;
+        const clamped = Math.max(0, Math.min(maxDur, remapped));
+        playheadRef.current = clamped;
+        setPlayheadSec(clamped);
         audioPreview.requestSeek();
-        const resolved = resolveEditedPlayheadToSource(nextState, nextTimeline, clampedSeam);
+        const resolved = resolveEditedPlayheadToSource(nextState, nextTimeline, clamped);
         setActivePlaybackTarget(resolved.activeBlockId, resolved.activeTokenId);
-        audioPreview.startFromUserGesture(nextState, nextTimeline, clampedSeam, notify);
+        audioPreview.startFromUserGesture(nextState, nextTimeline, clamped, notify);
         setIsPlaying(true);
         return;
       }
@@ -1365,6 +1402,16 @@ export const App: React.FC = () => {
         mutateProject((p) => ({ ...p, workspaceLayout: 'record' }));
         return;
       }
+      if (e.key === '6') {
+        e.preventDefault();
+        mutateProject((p) => ({ ...p, workspaceLayout: 'plan' }));
+        return;
+      }
+      if (e.key === '7') {
+        e.preventDefault();
+        mutateProject((p) => ({ ...p, workspaceLayout: 'publish' }));
+        return;
+      }
     }
 
     // 折叠区域快捷键: ⌘ [ (折叠/展开左侧音轨栏) / ⌘ ] (折叠/展开右侧AI栏)
@@ -1536,11 +1583,6 @@ export const App: React.FC = () => {
 
   useEffect(() => {
     let cancelled = false;
-    loadWechatAuthState().then((loaded) => {
-      if (!cancelled) {
-        setWechatAuthState(loaded);
-      }
-    });
     loadClientAdminConfig().then((loadedAdmin) => {
       if (!cancelled) {
         setClientAdminConfig(loadedAdmin);
@@ -1551,42 +1593,100 @@ export const App: React.FC = () => {
     };
   }, []);
 
-  const handleSaveWechatConfig = useCallback(
-    async (nextConfig: WechatAuthConfig) => {
-      const nextState: WechatAuthPersistedState = {
-        ...wechatAuthState,
-        config: nextConfig,
-      };
-      await saveWechatAuthState(nextState);
-      setWechatAuthState(nextState);
-      notify('微信登录配置已保存到本地');
-    },
-    [wechatAuthState, notify]
-  );
-
-  const handleWechatLoginSuccess = useCallback(
-    async (nextSession: WechatAuthSession) => {
-      const nextState: WechatAuthPersistedState = {
-        ...wechatAuthState,
-        session: nextSession,
-      };
-      await saveWechatAuthState(nextState);
-      setWechatAuthState(nextState);
-      notify(`微信登录成功：欢迎回来，${nextSession.user.nickname}`);
-    },
-    [wechatAuthState, notify]
-  );
-
-  const handleWechatLogout = useCallback(async () => {
-    const nextState: WechatAuthPersistedState = {
-      ...wechatAuthState,
-      session: null,
+  useEffect(() => {
+    let cancelled = false;
+    if (!accountSession || accountSession.provider === 'demo' || !accountSession.token) {
+      setWalletBalancePoints(null);
+      setEntitlements(DEFAULT_FREE_ENTITLEMENTS);
+      setCachedAllowByok(false);
+      return;
+    }
+    fetchUserWallet(getCloudBaseUrl(), accountSession.token)
+      .then((overview) => {
+        if (!cancelled) {
+          setWalletBalancePoints(overview.wallet.balancePoints);
+          if (overview.subscription) {
+            // 同步刷新 entitlements
+            void fetchUserEntitlements(getCloudBaseUrl(), accountSession.token)
+              .then((entRes) => {
+                if (!cancelled) {
+                  setEntitlements(entRes.entitlements);
+                  setCachedAllowByok(entRes.entitlements.allowByok);
+                }
+              })
+              .catch(() => {});
+          }
+        }
+      })
+      .catch(() => {
+        // 静默忽略初始化拉取失败
+      });
+    return () => {
+      cancelled = true;
     };
-    await saveWechatAuthState(nextState);
-    setWechatAuthState(nextState);
-    setWechatLoginModalOpen(false);
-    notify('已退出微信登录');
-  }, [wechatAuthState, notify]);
+  }, [accountSession]);
+
+  const openBillingUpgradeModal = useCallback(
+    (reason: string, tab: 'plans' | 'wallet' = 'plans') => {
+      setAccountModalTab(tab);
+      setAccountBannerMsg(reason);
+      setAccountLoginModalOpen(true);
+    },
+    []
+  );
+
+  const requireEntitlement = useCallback(
+    (gateKey: ModuleGateKey, featureLabel: string): boolean => {
+      if (canUseModuleFeature(entitlements, gateKey)) {
+        return true;
+      }
+      const msg = `「${featureLabel}」为 Pro 创作版及以上专属功能，请先升级套餐或登录已开通账号`;
+      notify(`🔒 ${msg}`);
+      openBillingUpgradeModal(msg, 'plans');
+      return false;
+    },
+    [entitlements, notify, openBillingUpgradeModal]
+  );
+
+  const handleAccountLoginSuccess = useCallback(
+    async (nextSession: AccountAuthSession) => {
+      saveAccountSession(nextSession);
+      setAccountSession(nextSession);
+      setState((prev) => ({
+        ...prev,
+        llmConfig: prev.llmConfig
+          ? { ...prev.llmConfig, authToken: nextSession.token }
+          : prev.llmConfig,
+      }));
+      notify(`账号登录成功：欢迎回来，${nextSession.user.nickname}`);
+    },
+    [notify]
+  );
+
+  const handleAccountSessionUpdated = useCallback(
+    async (nextSession: AccountAuthSession, toastMsg?: string) => {
+      saveAccountSession(nextSession);
+      setAccountSession(nextSession);
+      if (toastMsg) {
+        notify(toastMsg);
+      }
+    },
+    [notify]
+  );
+
+  const handleAccountLogout = useCallback(async () => {
+    clearAccountSession();
+    setAccountSession(null);
+    setWalletBalancePoints(null);
+    setAccountLoginModalOpen(false);
+    setState((prev) => ({
+      ...prev,
+      llmConfig: prev.llmConfig
+        ? { ...prev.llmConfig, authToken: undefined }
+        : prev.llmConfig,
+    }));
+    notify('已退出账号登录');
+  }, [notify]);
 
   // ==================== Project File Management (New / Open / Save / Save As) ====================
 
@@ -2047,15 +2147,18 @@ export const App: React.FC = () => {
 
       const isDeepSeekAsr = state.asrConfig?.provider === 'deepseek';
       const isVolcAsr = state.asrConfig?.provider === 'volcengine_doubao';
+      const isXfyunAsr = state.asrConfig?.provider === 'xfyun';
       setLoadingProgress((prev) => ({
         ...prev,
         percent: Math.max(prev.percent, 50),
         stage: 'asr_transcribe',
         message: isVolcAsr
           ? '正在调用火山引擎豆包语音说话人分离 (SSD) 识别并拆分子角色...'
-          : isDeepSeekAsr
-          ? '正在调用 DeepSeek 语音识别 API (/v1/tools/asr) 转写逐字文稿...'
-          : '正在启动 SenseVoice + Silero VAD 神经网络识别语音文字与停顿空白...',
+          : isXfyunAsr
+            ? '正在调用科大讯飞语音听写 (IAT v2) 与声纹识别并拆分子角色...'
+            : isDeepSeekAsr
+              ? '正在调用 DeepSeek 语音识别 API (/v1/tools/asr) 转写逐字文稿...'
+              : '正在启动 SenseVoice + Silero VAD 神经网络识别语音文字与停顿空白...',
       }));
 
       let sidecarRes: Awaited<ReturnType<typeof runPythonSidecarTranscribe>> = null;
@@ -3387,18 +3490,42 @@ export const App: React.FC = () => {
         notify('当前选区过短或未落在有效音轨时长内，未执行静音');
         return;
       }
+      const isSilentMute = isEditedRangeEffectivelySilent(
+        state,
+        timeline,
+        startSec,
+        endSec,
+        undefined,
+        { targetTrackId: resolvedTrackId }
+      );
+      const nextMuteState: PodcastProjectState = {
+        ...state,
+        blocks: muteOutcome.nextState.blocks,
+        trackMuteRanges: muteOutcome.nextState.trackMuteRanges,
+      };
+      const nextMuteTimeline = getCachedEditedTimeline(nextMuteState);
+      const wasPlaying = isPlayingRef.current;
       mutateProject(
-        (prev) => ({
-          ...prev,
-          blocks: muteOutcome.nextState.blocks,
-          trackMuteRanges: muteOutcome.nextState.trackMuteRanges,
-        }),
+        () => nextMuteState,
         true
       );
+      playFromCutSeamPreroll(nextMuteState, nextMuteTimeline, Math.min(startSec, endSec), undefined, {
+        skipPreroll: isSilentMute,
+      });
+      const shouldPrerollPlay =
+        !isSilentMute &&
+        (wasPlaying
+          ? (nextMuteState.cutPrerollEnabled ?? true)
+          : (nextMuteState.pauseCutJumpEnabled ?? true));
+      const backSec = nextMuteState.cutPrerollSec ?? 1;
       const trackName =
         state.tracks.find((t) => t.id === resolvedTrackId)?.name ?? '当前悬停轨';
       notify(
-        `🔇 已静音【${trackName}】选区 (${muteOutcome.mutedDurationSec.toFixed(2)}s)，多轨总时长保持不变（按 ⌘Z 可撤销）`
+        shouldPrerollPlay
+          ? `🔇 已静音【${trackName}】选区并从 ${backSec}s 前回听 (${muteOutcome.mutedDurationSec.toFixed(2)}s)`
+          : isSilentMute
+            ? `🔇 已静音【${trackName}】空白选区 (${muteOutcome.mutedDurationSec.toFixed(2)}s · 空白跳过回听)`
+            : `🔇 已静音【${trackName}】选区 (${muteOutcome.mutedDurationSec.toFixed(2)}s)，多轨总时长保持不变（按 ⌘Z 可撤销）`
       );
       return;
     }
@@ -3428,7 +3555,7 @@ export const App: React.FC = () => {
     const isSilentCut = isEditedRangeEffectivelySilent(state, timeline, startSec, endSec);
     const wasPlaying = isPlayingRef.current;
     mutateProject(() => nextState, true);
-    playFromCutSeamPreroll(nextState, nextTimeline, startSec, undefined, {
+    playFromCutSeamPreroll(nextState, nextTimeline, Math.min(startSec, endSec), undefined, {
       skipPreroll: isSilentCut,
     });
     const shouldPrerollPlay =
@@ -3440,7 +3567,9 @@ export const App: React.FC = () => {
     notify(
       shouldPrerollPlay
         ? `✂️ 已删除全轨选区并自动从 ${backSec}s 前播放审听 (-${removedSec.toFixed(2)}s · 整段 ${outcome.fullDeletedCount} 项 / 边界与间隙 ${outcome.subwordTrimmedCount} 项)`
-        : `✂️ 已删除全轨选区并后续吸附 (-${removedSec.toFixed(2)}s · 整段 ${outcome.fullDeletedCount} 项 / 边界与间隙 ${outcome.subwordTrimmedCount} 项)`
+        : isSilentCut
+          ? `✂️ 已删除空白选区 (-${removedSec.toFixed(2)}s · 空白不触发回听)`
+          : `✂️ 已删除全轨选区并后续吸附 (-${removedSec.toFixed(2)}s · 整段 ${outcome.fullDeletedCount} 项 / 边界与间隙 ${outcome.subwordTrimmedCount} 项)`
     );
   };
 
@@ -3549,6 +3678,12 @@ export const App: React.FC = () => {
   };
 
   const handleExportMasterAudio = async (format: 'mp3' | 'wav' = 'mp3') => {
+    if (
+      (format === 'wav' || state.loudnessAligned) &&
+      !requireEntitlement('broadcast_loudness_master', '广播级 -16 LUFS 闭环母带与无损 WAV 导出')
+    ) {
+      return;
+    }
     try {
       setLoadingProgress({
         active: true,
@@ -4320,11 +4455,37 @@ export const App: React.FC = () => {
   const stableWaveformCutAction = useLatestCallback(handleWaveformCutAction);
   const stableSetWorkspaceLayout = useLatestCallback((mode: WorkspaceLayoutMode) => {
     setActiveAdminPage('none');
+    setRecordScenarioRequest(null);
+    setPlanTabRequest(null);
     if (mode !== 'record' && stateRef.current.workspaceLayout === 'record') {
       setRecentProjects(loadRecentProjects());
     }
     mutateProject((p) => ({ ...p, workspaceLayout: mode }));
   });
+  const handleOpenRecordingMode = useLatestCallback((scenario: RecordingScenarioMode) => {
+    setActiveAdminPage('none');
+    setPlanTabRequest(null);
+    welcomeNavSeqRef.current += 1;
+    setRecordScenarioRequest({ scenario, seq: welcomeNavSeqRef.current });
+    mutateProject((p) => ({ ...p, workspaceLayout: 'record' }));
+  });
+  const handleOpenPlanningTab = useLatestCallback(
+    (
+      tab: PlanningNavTab = 'plan',
+      options?: { showId?: string; openCreateShow?: boolean }
+    ) => {
+      setActiveAdminPage('none');
+      setRecordScenarioRequest(null);
+      welcomeNavSeqRef.current += 1;
+      setPlanTabRequest({
+        tab,
+        seq: welcomeNavSeqRef.current,
+        showId: options?.showId,
+        openCreateShow: options?.openCreateShow,
+      });
+      mutateProject((p) => ({ ...p, workspaceLayout: 'plan' }));
+    }
+  );
   const stableSwitchToIntroView = useLatestCallback(() => {
     setActiveAdminPage('none');
     mutateProject((p) => ({ ...p, workspaceLayout: 'intro' }));
@@ -4517,7 +4678,6 @@ export const App: React.FC = () => {
         onTogglePauseCutJumpEnabled={stableTogglePauseCutJumpEnabled}
         onChangeCutPrerollSec={stableChangeCutPrerollSec}
         onTogglePlay={stableTogglePlay}
-        onChangePlaybackRate={stableChangePlaybackRate}
         onOpenImportModal={stableOpenImportModal}
         onQuickExportAudio={stableQuickExportMp3}
         onOpenShownotes={() => handleOpenShownotes('summary')}
@@ -4563,8 +4723,14 @@ export const App: React.FC = () => {
         aiPlatformConfig={aiPlatformConfig}
         onSaveAiPlatformConfig={handleSaveAiPlatformConfig}
         aiConfiguredCount={countConfiguredProviders(aiPlatformConfig)}
-        wechatSession={ENABLE_WECHAT_AUTH_FEATURE ? wechatAuthState.session : null}
-        onOpenWechatLogin={ENABLE_WECHAT_AUTH_FEATURE ? () => setWechatLoginModalOpen(true) : undefined}
+        accountSession={accountSession}
+        walletBalancePoints={walletBalancePoints}
+        subscriptionTier={entitlements.tier}
+        onOpenAccountLogin={() => {
+          setAccountModalTab('plans');
+          setAccountBannerMsg(null);
+          setAccountLoginModalOpen(true);
+        }}
         onImportBgm={stableImportBgm}
         onToggleBgmEnabled={stableToggleBgmEnabled}
         onRemoveBgm={stableRemoveBgm}
@@ -4574,11 +4740,13 @@ export const App: React.FC = () => {
       />
 
       <div ref={workspaceRowRef} className="flex flex-1 min-h-0 min-w-0 overflow-hidden">
-        {/* 左侧音轨与素材栏（仅在音轨视图展示；文稿/录制/管理员页面全宽替换左右侧边栏） */}
+        {/* 左侧音轨与素材栏（仅在音轨视图展示；文稿/录制/规划/发布/管理员页面全宽替换左右侧边栏） */}
         {activeAdminPage !== 'ai_usage' &&
           hasWorkspaceContent &&
           (state.workspaceLayout ?? 'multitrack') !== 'transcript' &&
           (state.workspaceLayout ?? 'multitrack') !== 'record' &&
+          (state.workspaceLayout ?? 'multitrack') !== 'plan' &&
+          (state.workspaceLayout ?? 'multitrack') !== 'publish' &&
           (leftPaneCollapsed ? (
             <div className="relative w-7 shrink-0 border-r border-zinc-800 bg-zinc-900/90 flex flex-col items-center py-2.5 gap-2.5 select-none">
               <button
@@ -4676,10 +4844,80 @@ export const App: React.FC = () => {
             }}
             onNotify={notify}
           />
+        ) : (state.workspaceLayout ?? 'multitrack') === 'plan' ? (
+          <Suspense fallback={null}>
+            <LazyPlanningWorkspace
+              projectState={state}
+              initialTabRequest={planTabRequest}
+              entitlements={entitlements}
+              onRequestUpgrade={openBillingUpgradeModal}
+              onSyncPlanToPublish={({ plan, hosts, guests }) => {
+                mutateProject((prev) => {
+                  const baseSn = prev.shownotes ?? buildLocalShownotes(prev, timeline);
+                  const syncedGuests = [...hosts, ...guests].map((p, idx) => ({
+                    id: `plan_person_${p.id}`,
+                    name: p.name,
+                    roleLabel:
+                      p.role === 'host' ? '主持人' : p.role === 'co_host' ? '常驻主播' : '飞行嘉宾',
+                    bio: [p.title, p.organization, p.bio].filter(Boolean).join(' · '),
+                    contact: p.contact || '',
+                    socialAccount: p.socialAccounts[0]?.handle || '',
+                    socialAccounts: p.socialAccounts,
+                    avatarStyle: 'mic' as const,
+                    avatarBgColor: p.avatarColor || '#3b82f6',
+                    avatarSeed: `${p.name}_${idx}`,
+                  }));
+                  const syncedRefs = plan.materials.map((m) => ({
+                    id: `plan_mat_${m.id}`,
+                    category: (m.type === 'book'
+                      ? 'book'
+                      : m.type === 'video'
+                      ? 'movie'
+                      : m.type === 'article'
+                      ? 'article'
+                      : 'other') as 'book' | 'movie' | 'article' | 'other',
+                    title: m.title,
+                    note: [m.summary, m.url].filter(Boolean).join(' '),
+                  }));
+                  return {
+                    ...prev,
+                    linkedPlanId: plan.id,
+                    workspaceLayout: 'publish',
+                    shownotes: {
+                      ...baseSn,
+                      episodeTitle:
+                        baseSn.episodeTitle === '未命名播客' || !baseSn.episodeTitle.trim()
+                          ? plan.selectedTopicTitle || plan.title
+                          : baseSn.episodeTitle,
+                      guests: syncedGuests.length > 0 ? syncedGuests : baseSn.guests,
+                      references: [...syncedRefs, ...(baseSn.references || [])],
+                    },
+                  };
+                });
+                notify(`✅ 已同步规划「${plan.title}」的嘉宾与资料到发布页`);
+              }}
+              onNotify={notify}
+            />
+          </Suspense>
+        ) : (state.workspaceLayout ?? 'multitrack') === 'publish' ? (
+          <Suspense fallback={null}>
+            <LazyPublishWorkspace
+              state={state}
+              timeline={timeline}
+              entitlements={entitlements}
+              onRequestUpgrade={openBillingUpgradeModal}
+              onUpdateState={mutateProject}
+              onSeekToSec={stableSeekToSec}
+              onNotify={notify}
+            />
+          </Suspense>
         ) : (state.workspaceLayout ?? 'multitrack') === 'record' ? (
           <Suspense fallback={null}>
             <LazyRecordingWorkspace
               state={state}
+              initialScenarioRequest={recordScenarioRequest}
+              entitlements={entitlements}
+              onRequestUpgrade={openBillingUpgradeModal}
               onOpenAiPlatform={() => setAiPlatformModalOpen(true)}
               onOpenDepGuide={() => setDepGuideModalOpen(true)}
               onNotify={notify}
@@ -4689,13 +4927,24 @@ export const App: React.FC = () => {
             />
           </Suspense>
         ) : !hasWorkspaceContent ? (
-          /* Clean Empty Studio Onboarding Screen — Zero Default Audio or Fake Text */
-          <div
-            onDragOver={(e) => e.preventDefault()}
-            onDrop={(e) => {
-              e.preventDefault();
-              const dropped = e.dataTransfer.files;
-              if (!dropped || dropped.length === 0) return;
+          <WelcomeScreen
+            recentProjects={recentProjects}
+            onOpenPlanning={handleOpenPlanningTab}
+            onOpenRecordingMode={handleOpenRecordingMode}
+            onOpenRecordingHome={() => stableSetWorkspaceLayout('record')}
+            onImportAudioFiles={() => {
+              if (isTauriRuntime()) {
+                void handlePickNativeAudioFiles();
+              } else {
+                browserAudioInputRef.current?.click();
+              }
+            }}
+            onOpenProjectFile={() => void handleOpenProjectFile()}
+            onOpenProjectFilePath={(filePath) => void handleOpenProjectFilePath(filePath)}
+            onClearRecentProjects={handleClearRecentProjects}
+            onOpenImportModal={() => setImportModalOpen(true)}
+            onOpenPublish={() => stableSetWorkspaceLayout('publish')}
+            onDropFiles={(dropped) => {
               if (dropped[0].name.endsWith('.podcraft') || dropped[0].name.endsWith('.json')) {
                 void readPodcraftProjectBrowserFile(dropped[0], (pct, msg) =>
                   setLoadingProgress({
@@ -4715,149 +4964,7 @@ export const App: React.FC = () => {
                 void handlePickBrowserAudioFiles(dropped);
               }
             }}
-            className="flex-1 min-w-0 h-full min-h-0 overflow-y-auto flex items-center justify-center p-6 bg-zinc-950"
-          >
-            <div className="w-full max-w-2xl rounded-3xl border border-zinc-800/90 bg-zinc-900/65 p-8 shadow-2xl space-y-6">
-              <div className="space-y-2 text-center">
-                <div className="w-12 h-12 rounded-2xl bg-blue-500/15 border border-blue-500/30 text-blue-400 flex items-center justify-center mx-auto mb-3">
-                  <Mic className="w-6 h-6" />
-                </div>
-                <h1 className="text-xl font-bold text-zinc-100 tracking-tight">
-                  欢迎使用 点波 TapWave
-                </h1>
-                <p className="text-xs text-zinc-400 max-w-lg mx-auto leading-relaxed">
-                  当前为空白工程，无任何预设音频或示例文字。请导入本地多轨发言人录音（可选放入一条合并参考轨），或打开已保存的{' '}
-                  <code className="px-1.5 py-0.5 rounded bg-zinc-800 text-zinc-200">.podcraft</code>{' '}
-                  工程文件继续编辑。
-                </p>
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
-                <button
-                  onClick={() => {
-                    if (isTauriRuntime()) {
-                      void handlePickNativeAudioFiles();
-                    } else {
-                      browserAudioInputRef.current?.click();
-                    }
-                  }}
-                  className="p-4 rounded-2xl bg-blue-600 hover:bg-blue-500 text-white text-left space-y-1.5 shadow-lg transition cursor-pointer group"
-                >
-                  <div className="flex items-center gap-2 font-semibold text-sm">
-                    <FolderPlus className="w-4 h-4" />
-                    <span>导入多轨播客音频</span>
-                  </div>
-                  <p className="text-xs text-blue-100/85 leading-snug">
-                    支持 WAV / MP3 / M4A / FLAC 多选导入，流式提取波形峰值、响度与空白停顿胶囊
-                  </p>
-                </button>
-
-                <button
-                  onClick={() => void handleOpenProjectFile()}
-                  className="p-4 rounded-2xl border border-zinc-700 bg-zinc-800/80 hover:bg-zinc-800 text-zinc-100 text-left space-y-1.5 transition cursor-pointer"
-                >
-                  <div className="flex items-center gap-2 font-semibold text-sm">
-                    <FileJson className="w-4 h-4 text-amber-400" />
-                    <span>打开已有工程 (.podcraft)</span>
-                  </div>
-                  <p className="text-xs text-zinc-400 leading-snug">
-                    完整恢复音轨对齐、逐字修改、波纹剪切记录、片头高光篮与专属词库（快捷键 ⌘O）
-                  </p>
-                </button>
-              </div>
-
-              <button
-                type="button"
-                onClick={() => stableSetWorkspaceLayout('record')}
-                className="w-full p-4 rounded-2xl border border-rose-500/40 bg-rose-500/10 hover:bg-rose-500/20 text-left space-y-1.5 transition cursor-pointer"
-              >
-                <div className="flex items-center gap-2 font-semibold text-sm text-rose-200">
-                  <span>🎙️</span>
-                  <span>实时录制：聊天 / 对谈 / 演讲助手</span>
-                </div>
-                <p className="text-xs text-zinc-300/90 leading-snug">
-                  实时转写、自动区分发言人，AI 持续提炼对方画像并推荐推动提问，结束后生成纪要
-                </p>
-              </button>
-
-              {recentProjects.length > 0 && (
-                <div className="rounded-2xl border border-zinc-800/90 bg-zinc-950/60 p-3.5 space-y-2.5">
-                  <div className="flex items-center justify-between text-xs px-0.5">
-                    <span className="flex items-center gap-1.5 font-medium text-zinc-300">
-                      <History className="w-3.5 h-3.5 text-blue-400" />
-                      <span>近期编辑工程</span>
-                    </span>
-                    <button
-                      type="button"
-                      onClick={handleClearRecentProjects}
-                      className="text-[11px] text-zinc-500 hover:text-zinc-300 hover:underline cursor-pointer"
-                    >
-                      清空记录
-                    </button>
-                  </div>
-                  <div className="space-y-1.5 max-h-48 overflow-y-auto pr-0.5">
-                    {recentProjects.slice(0, 5).map((proj) => (
-                      <div
-                        key={proj.filePath}
-                        onClick={() => void handleOpenProjectFilePath(proj.filePath)}
-                        className="group flex items-center justify-between p-2.5 rounded-xl bg-zinc-900/90 hover:bg-zinc-850 hover:bg-zinc-800/90 border border-zinc-800/80 hover:border-zinc-700 transition cursor-pointer text-left"
-                      >
-                        <div className="min-w-0 flex-1 pr-3">
-                          <div className="flex items-center gap-2">
-                            <FileJson className="w-3.5 h-3.5 text-amber-400/90 shrink-0" />
-                            <span className="text-xs font-medium text-zinc-200 group-hover:text-white truncate">
-                              {proj.title}
-                            </span>
-                            {typeof proj.tracksCount === 'number' && (
-                              <span className="text-[10px] px-1.5 py-0.5 rounded bg-zinc-800 text-zinc-400 border border-zinc-700/60 shrink-0">
-                                {proj.tracksCount} 轨
-                              </span>
-                            )}
-                          </div>
-                          <p className="text-[10px] text-zinc-500 truncate mt-0.5 font-mono" title={proj.filePath}>
-                            {proj.filePath}
-                          </p>
-                        </div>
-                        <div className="flex items-center gap-2 shrink-0">
-                          <span className="text-[10px] text-zinc-400">
-                            {formatRecentTime(proj.lastOpenedAt)}
-                          </span>
-                          <span className="text-xs text-blue-400 opacity-0 group-hover:opacity-100 transition font-medium">
-                            打开 →
-                          </span>
-                        </div>
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              )}
-
-              <div className="grid grid-cols-3 gap-3 pt-2 border-t border-zinc-800/80 text-xs text-zinc-400">
-                <div className="flex items-start gap-2">
-                  <Radio className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
-                  <span>同屋 0ms 免校准 / 异地参考轨 GCC-PHAT 自动对齐</span>
-                </div>
-                <div className="flex items-start gap-2">
-                  <Scissors className="w-4 h-4 text-blue-400 shrink-0 mt-0.5" />
-                  <span>选字删全轨 + 下方波形框选精切 + 改字不伤音频</span>
-                </div>
-                <div className="flex items-start gap-2">
-                  <Save className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
-                  <span>支持 ⌘S 随时保存与二次导入修改 .podcraft 工程文件</span>
-                </div>
-              </div>
-
-              <div className="text-center">
-                <button
-                  onClick={() => setImportModalOpen(true)}
-                  className="text-xs text-zinc-400 hover:text-zinc-200 underline inline-flex items-center gap-1 cursor-pointer"
-                >
-                  <Sparkles className="w-3.5 h-3.5 text-blue-400" />
-                  <span>导入前预先选择录制模式、片头片尾 BGM 或配置大模型 API Key</span>
-                </button>
-              </div>
-            </div>
-          </div>
+          />
         ) : (state.workspaceLayout ?? 'multitrack') === 'transcript' ? (
           <TranscriptWorkspace
             state={state}
@@ -4904,11 +5011,10 @@ export const App: React.FC = () => {
             onCopyQuotes={stableCopyQuotes}
             onNotify={notify}
             onOpenHighlightEditModal={setGlobalEditingHighlight}
-            wechatSession={ENABLE_WECHAT_AUTH_FEATURE ? wechatAuthState.session : null}
-            onOpenWechatLogin={ENABLE_WECHAT_AUTH_FEATURE ? () => setWechatLoginModalOpen(true) : undefined}
             isPlaying={isPlaying}
             onTogglePlay={stableTogglePlay}
             onSeekAndPlay={stableSeekAndPlay}
+            onChangePlaybackRate={stableChangePlaybackRate}
           />
         ) : (state.workspaceLayout ?? 'multitrack') === 'intro' ? (
           <Suspense fallback={null}>
@@ -5000,11 +5106,13 @@ export const App: React.FC = () => {
           />
         )}
 
-        {/* 右侧 AI 栏（仅在音轨视图展示；文稿/录制/管理员页面全宽替换左右侧边栏） */}
+        {/* 右侧 AI 栏（仅在音轨视图展示；文稿/录制/规划/发布/管理员页面全宽替换左右侧边栏） */}
         {activeAdminPage !== 'ai_usage' &&
           hasWorkspaceContent &&
           (state.workspaceLayout ?? 'multitrack') !== 'transcript' &&
           (state.workspaceLayout ?? 'multitrack') !== 'record' &&
+          (state.workspaceLayout ?? 'multitrack') !== 'plan' &&
+          (state.workspaceLayout ?? 'multitrack') !== 'publish' &&
           (rightPaneCollapsed ? (
             <div className="relative w-7 shrink-0 border-l border-zinc-800 bg-zinc-900/90 flex flex-col items-center py-2.5 gap-2.5 select-none">
               <div
@@ -5194,29 +5302,36 @@ export const App: React.FC = () => {
       <AiConfigPlatformModal
         open={aiPlatformModalOpen}
         config={aiPlatformConfig}
+        entitlements={entitlements}
+        onRequestUpgrade={openBillingUpgradeModal}
         onClose={() => setAiPlatformModalOpen(false)}
         onSaveConfig={handleSaveAiPlatformConfig}
         onOpenDepGuide={() => setDepGuideModalOpen(true)}
       />
 
-      {ENABLE_WECHAT_AUTH_FEATURE && (
-        <WechatLoginModal
-          open={wechatLoginModalOpen}
-          config={wechatAuthState.config}
-          session={wechatAuthState.session}
-          onClose={() => setWechatLoginModalOpen(false)}
-          onSaveConfig={handleSaveWechatConfig}
-          onLoginSuccess={handleWechatLoginSuccess}
-          onLogout={handleWechatLogout}
-        />
-      )}
+      <AccountLoginModal
+        open={accountLoginModalOpen}
+        session={accountSession}
+        entitlements={entitlements}
+        initialTab={accountModalTab}
+        bannerMessage={accountBannerMsg}
+        onClose={() => {
+          setAccountLoginModalOpen(false);
+          setAccountBannerMsg(null);
+        }}
+        onLoginSuccess={handleAccountLoginSuccess}
+        onLogout={handleAccountLogout}
+        onWalletUpdated={(w) => setWalletBalancePoints(w.balancePoints)}
+        onEntitlementsUpdated={(nextEnt) => {
+          setEntitlements(nextEnt);
+          setCachedAllowByok(nextEnt.allowByok);
+        }}
+      />
 
       <ClientAdminAuthModal
         open={clientAdminModal.open}
         mode={clientAdminModal.mode}
         config={clientAdminConfig}
-        currentWechatOpenId={wechatAuthState.session?.user.openId}
-        currentWechatNickname={wechatAuthState.session?.user.nickname}
         onClose={() => setClientAdminModal((prev) => ({ ...prev, open: false }))}
         onSetupSuccess={(nextCfg) => {
           setClientAdminConfig(nextCfg);
@@ -5258,6 +5373,8 @@ export const App: React.FC = () => {
         state={state}
         timeline={timeline}
         cuts={allCutPoints}
+        entitlements={entitlements}
+        onRequestUpgrade={openBillingUpgradeModal}
         onClose={() => setCutReportModal((prev) => ({ ...prev, open: false }))}
         onUndoCut={handleUndoCutPoint}
         onSeekToSec={stableSeekToSec}

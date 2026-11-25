@@ -286,14 +286,6 @@ export function createEmptyProjectState(): PodcastProjectState {
     trackMuteRanges: [],
     glossary: [],
     emotionCurve: [],
-    wechatConfig: {
-      aspectRatio: '9:16',
-      layout: 'group_left',
-      darkSkin: true,
-      groupTitle: '播客精选群聊',
-      showTypingIndicator: true,
-      laughterStickers: true,
-    },
     llmConfig: {
       provider: 'deepseek',
       apiKey: '',
@@ -499,10 +491,6 @@ export function parsePodcraftProjectJson(
     trackMuteRanges: Array.isArray(rawProject.trackMuteRanges) ? rawProject.trackMuteRanges : [],
     glossary: Array.isArray(rawProject.glossary) ? rawProject.glossary : [],
     emotionCurve: Array.isArray(rawProject.emotionCurve) ? rawProject.emotionCurve : [],
-    wechatConfig: {
-      ...base.wechatConfig,
-      ...(rawProject.wechatConfig ?? {}),
-    },
     llmConfig: {
       ...base.llmConfig,
       ...(rawProject.llmConfig ?? {}),

@@ -21,28 +21,20 @@ import {
 } from '../data/emptyProject';
 
 describe('AI Platform Configuration Engine', () => {
-  it('masks API keys safely for hidden display and detects configured providers', () => {
+  it('treats all backends as backend-managed without requiring client API keys', () => {
     expect(maskSecretKey('')).toBe('未配置');
     expect(maskSecretKey('short')).toBe('••••••••');
     expect(maskSecretKey('sk-1234567890abcdef')).toBe('sk-1••••••cdef');
 
     const cfg = createDefaultAiPlatformConfig();
-    expect(countConfiguredProviders(cfg)).toBe(0);
-    expect(hasProviderCredentials(cfg, 'local_sensevoice')).toBe(true);
-    expect(hasProviderCredentials(cfg, 'deepseek')).toBe(false);
-
-    cfg.providers.deepseek.apiKey = 'sk-deepseek-secret';
-    cfg.providers.gemini.apiKey = 'AIzaSyTestKey123456';
-    cfg.providers.volcengine_doubao.volcApiKey = 'volc-secret-key';
-
     expect(countConfiguredProviders(cfg)).toBe(3);
-    expect(hasProviderCredentials(cfg, 'deepseek')).toBe(true);
-    expect(hasProviderCredentials(cfg, 'gemini')).toBe(true);
-    expect(hasProviderCredentials(cfg, 'volcengine_doubao')).toBe(true);
-    expect(hasProviderCredentials(cfg, 'openai')).toBe(false);
+    for (const provider of AI_PROVIDERS_CATALOG) {
+      expect(provider.requiresKey).toBe(false);
+      expect(hasProviderCredentials(cfg, provider.id)).toBe(true);
+    }
   });
 
-  it('supports switching features per AI provider and reflects active state accurately', () => {
+  it('supports switching features per AI backend and reflects active state accurately', () => {
     let cfg = createDefaultAiPlatformConfig();
     expect(isFeatureUsingProvider(cfg, 'asr_transcribe', 'local_sensevoice')).toBe(true);
 
@@ -74,24 +66,25 @@ describe('AI Platform Configuration Engine', () => {
     expect(isFeatureUsingProvider(cfg, 'transcript_analysis', 'local_sensevoice')).toBe(true);
   });
 
-  it('builds feature-specific ASR and LLM configs including local_only mode', () => {
+  it('builds backend-proxied ASR and LLM configs without client keys', () => {
     const cfg = createDefaultAiPlatformConfig();
-    cfg.providers.deepseek.apiKey = 'sk-ds-999';
-    cfg.providers.gemini.apiKey = 'AIza-gm-888';
-    cfg.providers.openai.apiKey = 'sk-oa-777';
-    cfg.providers.volcengine_doubao.volcApiKey = 'volc-666';
+    cfg.providers.deepseek.apiKey = 'legacy-key-ignored';
+    cfg.providers.gemini.apiKey = 'legacy-key-ignored';
     cfg.routing.asrProvider = 'volcengine_doubao';
     cfg.routing.analysisProvider = 'gemini';
     cfg.routing.shownotesProvider = 'local_only';
 
     const asrCfg = buildAsrConfigFromPlatform(cfg);
     expect(asrCfg.provider).toBe('volcengine_doubao');
-    expect(asrCfg.volcApiKey).toBe('volc-666');
-    expect(asrCfg.apiKey).toBe('sk-ds-999');
+    expect(asrCfg.apiKey).toBe('');
+    expect(asrCfg.volcApiKey).toBe('');
+    expect(asrCfg.cloudProxyUrl).toBeTruthy();
 
     const analysisLlm = buildLlmConfigForFeature(cfg, 'transcript_analysis');
     expect(analysisLlm.provider).toBe('gemini');
-    expect(analysisLlm.apiKey).toBe('AIza-gm-888');
+    expect(analysisLlm.apiKey).toBe('');
+    expect(analysisLlm.preferCloudProxy).toBe(true);
+    expect(analysisLlm.cloudProxyUrl).toBeTruthy();
     expect(analysisLlm.forceLocalOnly).toBeUndefined();
 
     const shownotesLlm = buildLlmConfigForFeature(cfg, 'shownotes_generate');
@@ -99,31 +92,23 @@ describe('AI Platform Configuration Engine', () => {
     expect(shownotesLlm.forceLocalOnly).toBe(true);
   });
 
-  it('hydrates project state from local AI config without ever leaking keys into .podcraft JSON', () => {
+  it('hydrates project state with backend proxy routing and empty client keys', () => {
     const cfg = createDefaultAiPlatformConfig();
-    cfg.providers.deepseek.apiKey = 'sk-local-only-secret-key';
-    cfg.providers.volcengine_doubao.volcSecretAccessKey = 'volc-sk-never-upload';
     cfg.routing.analysisProvider = 'deepseek';
 
     const baseProject = createEmptyProjectState();
     const hydrated = applyPlatformConfigToProjectState(baseProject, cfg);
-    expect(hydrated.llmConfig.apiKey).toBe('sk-local-only-secret-key');
-    expect(hydrated.asrConfig?.volcSecretAccessKey).toBe('volc-sk-never-upload');
+    expect(hydrated.llmConfig.apiKey).toBe('');
+    expect(hydrated.llmConfig.preferCloudProxy).toBe(true);
+    expect(hydrated.llmConfig.cloudProxyUrl).toBeTruthy();
+    expect(hydrated.asrConfig?.apiKey).toBe('');
 
     const projectJson = serializeProjectToPodcraftJson(hydrated);
-    expect(projectJson).not.toContain('sk-local-only-secret-key');
-    expect(projectJson).not.toContain('volc-sk-never-upload');
-
     const reloaded = parsePodcraftProjectJson(projectJson);
     expect(reloaded.llmConfig.apiKey).toBe('');
-    expect(reloaded.asrConfig?.volcSecretAccessKey).toBe('');
-
-    // Re-applying local config restores keys after loading any project
-    const rehydrated = applyPlatformConfigToProjectState(reloaded, cfg);
-    expect(rehydrated.llmConfig.apiKey).toBe('sk-local-only-secret-key');
   });
 
-  it('normalizes partial/corrupt JSON and clears all secrets cleanly', () => {
+  it('normalizes partial/corrupt JSON and clears secrets cleanly', () => {
     const normalized = normalizeAiPlatformConfig({
       providers: {
         gemini: { apiKey: 'AIza-test' },
@@ -133,14 +118,12 @@ describe('AI Platform Configuration Engine', () => {
         shownotesProvider: 'gemini',
       },
     });
-    expect(normalized.providers.gemini.apiKey).toBe('AIza-test');
     expect(normalized.routing.asrProvider).toBe('local_sensevoice');
     expect(normalized.routing.shownotesProvider).toBe('gemini');
 
     const cleared = clearAllAiPlatformSecrets(normalized);
     expect(cleared.providers.gemini.apiKey).toBe('');
-    expect(countConfiguredProviders(cleared)).toBe(0);
-    expect(AI_PROVIDERS_CATALOG.length).toBe(5);
+    expect(AI_PROVIDERS_CATALOG.length).toBe(6);
   });
 
   it('provides recommended mainstream Gemini models and preserves selected model id', () => {
@@ -151,9 +134,30 @@ describe('AI Platform Configuration Engine', () => {
 
     const normalized = normalizeAiPlatformConfig({
       providers: {
-        gemini: { apiKey: 'AIza-test', model: 'gemini-4-hydrogen' },
+        gemini: { model: 'gemini-4-hydrogen' },
       },
     });
     expect(normalized.providers.gemini.model).toBe('gemini-4-hydrogen');
+  });
+
+  it('allows Studio BYOK keys only when allowByok and byokEnabled are both true', () => {
+    const cfg = createDefaultAiPlatformConfig();
+    cfg.byokEnabled = true;
+    cfg.providers.deepseek.apiKey = 'sk-studio-secret';
+    cfg.routing.analysisProvider = 'deepseek';
+
+    const nonStudio = buildLlmConfigForFeature(cfg, 'transcript_analysis', undefined, {
+      allowByok: false,
+    });
+    expect(nonStudio.apiKey).toBe('');
+    expect(nonStudio.preferCloudProxy).toBe(true);
+    expect(nonStudio.allowByok).toBe(false);
+
+    const studio = buildLlmConfigForFeature(cfg, 'transcript_analysis', undefined, {
+      allowByok: true,
+    });
+    expect(studio.apiKey).toBe('sk-studio-secret');
+    expect(studio.preferCloudProxy).toBe(false);
+    expect(studio.allowByok).toBe(true);
   });
 });

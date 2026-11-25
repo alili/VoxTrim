@@ -132,6 +132,7 @@ interface TranscriptWorkspaceProps {
   isPlaying?: boolean;
   onTogglePlay?: () => void;
   onSeekAndPlay?: (sec: number) => void;
+  onChangePlaybackRate?: (rate: number) => void;
   wechatSession?: WechatAuthSession | null;
   onOpenWechatLogin?: () => void;
 }
@@ -598,6 +599,7 @@ export const TranscriptWorkspace: React.FC<TranscriptWorkspaceProps> = React.mem
     isPlaying = false,
     onTogglePlay,
     onSeekAndPlay,
+    onChangePlaybackRate,
     wechatSession = null,
     onOpenWechatLogin,
   }) => {
@@ -1258,6 +1260,7 @@ export const TranscriptWorkspace: React.FC<TranscriptWorkspaceProps> = React.mem
           isPlaying={isPlaying}
           onTogglePlay={onTogglePlay}
           onSeekAndPlay={onSeekAndPlay}
+          onChangePlaybackRate={onChangePlaybackRate}
           wechatSession={wechatSession}
           onOpenWechatLogin={onOpenWechatLogin}
         />

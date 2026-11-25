@@ -100,13 +100,8 @@ export const ShownotesModal: React.FC<ShownotesModalProps> = ({
       ? buildLlmConfigForFeature(platformCfg, 'shownotes_generate', state.llmConfig)
       : state.llmConfig;
     const forceLocalOnly = Boolean('forceLocalOnly' in routedLlm && routedLlm.forceLocalOnly);
-    const hasKey = Boolean(
-      routedLlm.apiKey.trim() ||
-        state.llmConfig.apiKey.trim() ||
-        (state.asrConfig?.provider === 'deepseek' && state.asrConfig?.apiKey?.trim())
-    );
     return {
-      canUseCloud: !forceLocalOnly && hasKey,
+      canUseCloud: !forceLocalOnly,
       provider: routedLlm.provider,
     };
   }, [state.llmConfig, state.asrConfig]);

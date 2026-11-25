@@ -274,7 +274,7 @@ export async function startWechatLoginSession(config: WechatAuthConfig): Promise
   const state = generateOAuthState();
   return {
     state,
-    qrUrl: `https://tapwave.studio/auth/wechat/demo?state=${encodeURIComponent(state)}`,
+    qrUrl: `https://voxtrim.studio/auth/wechat/demo?state=${encodeURIComponent(state)}`,
     expiresAt: now + 180 * 1000,
     mode: 'demo',
   };
@@ -355,12 +355,12 @@ export async function pollWechatLoginStatus(
   return { status: 'pending' };
 }
 
-export function createDemoWechatSession(nickname = '点波播客主理人'): WechatAuthSession {
+export function createDemoWechatSession(nickname = '声裁播客主理人'): WechatAuthSession {
   const now = Date.now();
   return {
     user: {
-      openId: `oDemo_TapWave_${now.toString(36).slice(-6)}`,
-      unionId: 'uDemo_TapWave_Studio',
+      openId: `oDemo_VoxTrim_${now.toString(36).slice(-6)}`,
+      unionId: 'uDemo_VoxTrim_Studio',
       nickname,
       avatarUrl: '',
       province: '上海',

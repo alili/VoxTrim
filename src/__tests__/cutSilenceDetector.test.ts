@@ -180,4 +180,83 @@ describe('cutSilenceDetector', () => {
     expect(areSelectedTokensEffectivelySilent(state, timeline, new Set(['s1']), noEnv)).toBe(true);
     expect(areSelectedTokensEffectivelySilent(state, timeline, new Set(['w1']), noEnv)).toBe(false);
   });
+
+  it('supports targetTrackId for single-track mute and tolerates brief breath transients in silence', () => {
+    const base = buildTwoTrackState();
+    // Put w2 (6..7s) on speaker t2 so t1 is truly silent at 6..7s
+    const state: PodcastProjectState = {
+      ...base,
+      blocks: [
+        {
+          ...base.blocks[0],
+          tokens: base.blocks[0].tokens.slice(0, 2),
+        },
+        {
+          blockId: 'b2',
+          speakerId: 't2',
+          chapterTitle: '章节1',
+          tokens: [base.blocks[0].tokens[2]],
+        },
+      ],
+    };
+    const timeline = computeEditedTimeline(state);
+    const envMap: Record<string, HiResWaveformEnvelope> = {
+      // t1 has speech at 2..3s, and a single 5ms tiny click at 6.2s in an otherwise silent 6..7s
+      t1: buildEnvelope(10000, 5, [
+        [2000, 3000, 0.65],
+        [6200, 6205, 0.045],
+      ]),
+      t2: buildEnvelope(10000, 5, [[6000, 7000, 0.55]]),
+    };
+    const getter = (tr: { id: string }) => envMap[tr.id] ?? null;
+    const w2Span = timeline.mappedTokens.find((m) => m.tokenId === 'w2')!;
+
+    // Muting t1 at 6..7s (silent on t1 except brief tiny click) -> true
+    expect(
+      isEditedRangeEffectivelySilent(state, timeline, w2Span.editedStartSec, w2Span.editedEndSec, getter, {
+        targetTrackId: 't1',
+      })
+    ).toBe(true);
+    // Muting t2 at 6..7s (active speech on t2) -> false
+    expect(
+      isEditedRangeEffectivelySilent(state, timeline, w2Span.editedStartSec, w2Span.editedEndSec, getter, {
+        targetTrackId: 't2',
+      })
+    ).toBe(false);
+  });
+
+  it('applies autoGainDb loudness boost and subtraction sign for syncOffsetMs', () => {
+    const base = buildTwoTrackState();
+    // Low-level raw recording (0.045 raw peak) boosted by +12 dB (x3.98 -> ~0.18 calibrated)
+    // and shifted by syncOffsetMs = 1000ms (multi_device_align mode)
+    const state: PodcastProjectState = {
+      ...base,
+      recordingMode: 'multi_device_align',
+      loudnessAligned: true,
+      tracks: [
+        {
+          ...base.tracks[0],
+          autoGainDb: 12,
+          syncOffsetMs: 1000,
+        },
+        base.tracks[1],
+      ],
+    };
+    const timeline = computeEditedTimeline(state);
+    // Source 2..3s maps to local (2000 - 1000)..(3000 - 1000) = 1000..2000ms
+    const envMap: Record<string, HiResWaveformEnvelope> = {
+      t1: buildEnvelope(10000, 5, [[1000, 2000, 0.045]]),
+      t2: buildEnvelope(10000, 5, []),
+    };
+    const getter = (tr: { id: string }) => envMap[tr.id] ?? null;
+    const w1Span = timeline.mappedTokens.find((m) => m.tokenId === 'w1')!;
+    const s1Span = timeline.mappedTokens.find((m) => m.tokenId === 's1')!;
+
+    expect(
+      isEditedRangeEffectivelySilent(state, timeline, w1Span.editedStartSec, w1Span.editedEndSec, getter)
+    ).toBe(false);
+    expect(
+      isEditedRangeEffectivelySilent(state, timeline, s1Span.editedStartSec, s1Span.editedEndSec, getter)
+    ).toBe(true);
+  });
 });

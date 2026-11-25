@@ -314,3 +314,101 @@ export function buildDefaultTrackMappings(
     };
   });
 }
+
+const MIX_CHANNEL_LABEL_RE = /main\s*mix|混音/i;
+
+/**
+ * 将设备音轨映射表的启用数量同步为目标发言人数（优先启用独立麦/非混音音轨）。
+ * 可选传入 hasHost 以同步更新启用音轨的主控/嘉宾角色分配。
+ */
+export function syncTrackMappingsToSpeakerCount(
+  mappings: TrackSpeakerMapping[],
+  targetCount: number,
+  options?: { hasHost?: boolean }
+): TrackSpeakerMapping[] {
+  if (mappings.length === 0) return [];
+  const desired = Math.max(1, Math.min(mappings.length, Math.floor(targetCount)));
+
+  const independentIndices: number[] = [];
+  const mixIndices: number[] = [];
+  mappings.forEach((m, idx) => {
+    if (MIX_CHANNEL_LABEL_RE.test(m.channelLabel)) {
+      mixIndices.push(idx);
+    } else {
+      independentIndices.push(idx);
+    }
+  });
+
+  const priorityOrder = [...independentIndices, ...mixIndices];
+  const enabledIdxSet = new Set(priorityOrder.slice(0, desired));
+
+  let enabledRank = 0;
+  return mappings.map((m, idx) => {
+    const enabled = enabledIdxSet.has(idx);
+    if (!enabled) {
+      return { ...m, enabled: false };
+    }
+    const rank = enabledRank;
+    enabledRank += 1;
+
+    let role = m.role;
+    if (options?.hasHost !== undefined) {
+      role = options.hasHost && rank === 0 ? 'self' : 'counterpart';
+    }
+    return {
+      ...m,
+      enabled: true,
+      role,
+    };
+  });
+}
+
+/**
+ * 在多麦组合模式下，根据目标人数同步选中的独立麦克风列表。
+ */
+export function syncMultiDeviceSelectionToCount(
+  devices: ReadonlyArray<{ deviceId: string }>,
+  currentSelectedIds: string[],
+  targetCount: number
+): string[] {
+  if (devices.length === 0) return [];
+  const validSet = new Set(devices.map((d) => d.deviceId));
+  const minCount = devices.length >= 2 ? 2 : devices.length;
+  const desired = Math.max(minCount, Math.min(devices.length, Math.floor(targetCount)));
+
+  const next: string[] = [];
+  for (const id of currentSelectedIds) {
+    if (validSet.has(id) && !next.includes(id)) {
+      next.push(id);
+      if (next.length >= desired) return next;
+    }
+  }
+  for (const d of devices) {
+    if (!next.includes(d.deviceId)) {
+      next.push(d.deviceId);
+      if (next.length >= desired) break;
+    }
+  }
+  return next;
+}
+
+/**
+ * 解析单条启用音轨在界面占位提示或启动录制时的最终发言人名称。
+ */
+export function resolveTrackDisplaySpeakerName(
+  mapping: TrackSpeakerMapping,
+  guestOrderIndex: number,
+  opts: {
+    hasHost: boolean;
+    selfName: string;
+    counterpartNames: string[];
+  }
+): string {
+  const explicit = mapping.speakerName.trim();
+  if (explicit) return explicit;
+  if (mapping.role === 'self' && opts.hasHost) {
+    return opts.selfName.trim() || '主持人';
+  }
+  const guestName = opts.counterpartNames[guestOrderIndex]?.trim();
+  return guestName || mapping.channelLabel;
+}

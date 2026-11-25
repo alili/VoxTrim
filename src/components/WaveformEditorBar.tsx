@@ -8,6 +8,7 @@ import {
   Columns3,
   FastForward,
   FileText,
+  Gauge,
   Magnet,
   Minus,
   Music,
@@ -6592,6 +6593,24 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
               <span>5s</span>
               <FastForward className="w-3 h-3" />
             </button>
+            <div
+              title="倍速播放且锁定不变调（快捷键: [ / ]）"
+              className="inline-flex items-center gap-1 pl-1.5 pr-1 py-0.5 ml-0.5 rounded bg-zinc-900 border border-zinc-700/80 text-[11px] text-zinc-200"
+            >
+              <Gauge className="w-3 h-3 text-blue-400 shrink-0" />
+              <select
+                value={state.playbackRate || 1.0}
+                disabled={!hasLoadedTimeline}
+                onChange={(e) => onChangePlaybackRate(Number(e.target.value))}
+                className="bg-transparent font-mono font-semibold text-[11px] text-zinc-100 focus:outline-none cursor-pointer disabled:opacity-40"
+              >
+                {PLAYBACK_RATES.map((r) => (
+                  <option key={r} value={r} className="bg-zinc-900 text-zinc-100">
+                    {r}x
+                  </option>
+                ))}
+              </select>
+            </div>
           </div>
 
           {onInsertSilenceAtPlayhead && (

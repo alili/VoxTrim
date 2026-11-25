@@ -2,6 +2,9 @@ import { describe, expect, it } from 'vitest';
 import {
   buildDefaultTrackMappings,
   identifyAudioHardware,
+  resolveTrackDisplaySpeakerName,
+  syncMultiDeviceSelectionToCount,
+  syncTrackMappingsToSpeakerCount,
 } from '../engine/audioHardwareProfiles';
 import {
   aggregateLiveUtterances,
@@ -144,5 +147,82 @@ describe('audioHardwareProfiles', () => {
       expect(enabledIds.has(d.speakerId)).toBe(false);
     }
     expect(new Set(disabled.map((m) => m.speakerId)).size).toBe(disabled.length);
+  });
+
+  it('syncs enabled track count directly with selected speaker count while skipping Main Mix first', () => {
+    const p4next = identifyAudioHardware('ZOOM PodTrak P4next Audio', 6);
+    const baseP4 = buildDefaultTrackMappings(p4next, []);
+    const twoPeople = syncTrackMappingsToSpeakerCount(baseP4, 2, { hasHost: true });
+    expect(twoPeople.filter((m) => m.enabled).map((m) => m.channelLabel)).toEqual([
+      'Mic 1',
+      'Mic 2',
+    ]);
+    expect(twoPeople[0].role).toBe('self');
+    expect(twoPeople[1].role).toBe('counterpart');
+
+    const threeNoHost = syncTrackMappingsToSpeakerCount(twoPeople, 3, { hasHost: false });
+    expect(threeNoHost.filter((m) => m.enabled).map((m) => m.channelLabel)).toEqual([
+      'Mic 1',
+      'Mic 2',
+      'Mic 3',
+    ]);
+    expect(threeNoHost.filter((m) => m.enabled).every((m) => m.role === 'counterpart')).toBe(true);
+
+    // RØDECaster Pro 应跳过 Ch1-2 Main Mix，优先启用 Mic 1..N
+    const rode = identifyAudioHardware('RØDECaster Pro II Multitrack', 8);
+    const baseRode = buildDefaultTrackMappings(rode, []);
+    const rodeTwo = syncTrackMappingsToSpeakerCount(baseRode, 2, { hasHost: true });
+    expect(rodeTwo.filter((m) => m.enabled).map((m) => m.channelLabel)).toEqual([
+      'Mic 1',
+      'Mic 2',
+    ]);
+    expect(rodeTwo[0].enabled).toBe(false);
+    expect(rodeTwo[1].enabled).toBe(false);
+  });
+
+  it('syncs multi-device mic selection to target speaker count', () => {
+    const devs = [
+      { deviceId: 'mic-1' },
+      { deviceId: 'mic-2' },
+      { deviceId: 'mic-3' },
+      { deviceId: 'mic-4' },
+    ];
+    expect(syncMultiDeviceSelectionToCount(devs, ['mic-2'], 3)).toEqual([
+      'mic-2',
+      'mic-1',
+      'mic-3',
+    ]);
+    expect(syncMultiDeviceSelectionToCount(devs, ['mic-1', 'mic-2', 'mic-3', 'mic-4'], 2)).toEqual([
+      'mic-1',
+      'mic-2',
+    ]);
+  });
+
+  it('resolves display speaker names from explicit mapping, host/guest form fields, or channel fallback', () => {
+    const profile = identifyAudioHardware('Zoom P4next', 4);
+    const mappings = syncTrackMappingsToSpeakerCount(buildDefaultTrackMappings(profile, []), 3, {
+      hasHost: true,
+    });
+    expect(
+      resolveTrackDisplaySpeakerName(mappings[0], 0, {
+        hasHost: true,
+        selfName: '主播小李',
+        counterpartNames: ['嘉宾A', '嘉宾B'],
+      })
+    ).toBe('主播小李');
+    expect(
+      resolveTrackDisplaySpeakerName(mappings[1], 0, {
+        hasHost: true,
+        selfName: '主播小李',
+        counterpartNames: ['嘉宾A', '嘉宾B'],
+      })
+    ).toBe('嘉宾A');
+    expect(
+      resolveTrackDisplaySpeakerName({ ...mappings[2], speakerName: '特邀嘉宾' }, 1, {
+        hasHost: true,
+        selfName: '主播小李',
+        counterpartNames: ['嘉宾A', '嘉宾B'],
+      })
+    ).toBe('特邀嘉宾');
   });
 });

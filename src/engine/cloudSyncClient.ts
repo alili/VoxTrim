@@ -41,9 +41,14 @@ export interface CloudCommentDto {
 export interface AiTelemetryEvent {
   projectName?: string;
   feature:
+    | 'episode_plan_generate'
     | 'asr_transcribe'
     | 'speaker_separation'
+    | 'live_asr'
     | 'live_correction'
+    | 'live_insight'
+    | 'live_summary'
+    | 'live_minutes'
     | 'transcript_analysis'
     | 'shownotes_generate'
     | 'live_speaker_analysis';
@@ -56,6 +61,8 @@ export interface AiTelemetryEvent {
   status: 'success' | 'error';
   errorMessage?: string;
 }
+
+export const DEFAULT_CLOUD_WEB_URL = 'https://voxtrim.pages.dev';
 
 const CLOUD_URL_STORAGE_KEY = 'tapwave_cloud_web_url';
 const CLIENT_ID_STORAGE_KEY = 'tapwave_cloud_client_id';
@@ -71,7 +78,7 @@ export function getCloudBaseUrl(): string {
     // ignore
   }
   const envUrl = (import.meta as unknown as { env?: Record<string, string> }).env?.VITE_CLOUD_WEB_URL;
-  return envUrl ? envUrl.trim().replace(/\/+$/, '') : '';
+  return envUrl ? envUrl.trim().replace(/\/+$/, '') : DEFAULT_CLOUD_WEB_URL;
 }
 
 export function setCloudBaseUrl(url: string): void {
@@ -344,5 +351,25 @@ export function reportAiTelemetry(event: AiTelemetryEvent): void {
     keepalive: true,
   }).catch(() => {
     // 遥测上报静默失败，绝不干扰正常剪辑流程
+  });
+}
+
+export async function shareEpisodeOutlineToCloud(params: {
+  planId: string;
+  title: string;
+  subtitle?: string;
+  speakers: Array<{ id: string; name: string; color: string; role?: string }>;
+  sections: unknown[];
+}): Promise<CloudShareRecord> {
+  return shareTranscriptToCloud({
+    projectKey: `plan_outline_${params.planId}`,
+    title: params.title,
+    subtitle: params.subtitle || '嘉宾录制大纲（可直接在网页批注反馈）',
+    projectName: params.title,
+    requireWechatAuth: false,
+    speakers: params.speakers,
+    sections: params.sections,
+    totalDurationSec: 0,
+    wordCount: 0,
   });
 }

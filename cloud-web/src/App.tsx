@@ -34,13 +34,13 @@ export function App() {
     return (
       <ShareReviewPage
         shareId={route.shareId}
-        onNavigateHome={() => navigate('/')}
+        onNavigateHome={() => navigate('/cloud')}
       />
     );
   }
 
   if (route.page === 'admin') {
-    return <AdminConsolePage onNavigateHome={() => navigate('/')} />;
+    return <AdminConsolePage onNavigateHome={() => navigate('/cloud')} />;
   }
 
   const handleOpenShare = (e: React.FormEvent) => {
@@ -60,18 +60,26 @@ export function App() {
             <Waves className="w-5 h-5" />
           </div>
           <div>
-            <div className="text-sm font-bold text-slate-900">点波 TapWave Cloud</div>
+            <div className="text-sm font-bold text-slate-900">声裁云端</div>
             <div className="text-[11px] text-slate-500">Cloudflare Pages + D1 协同工作台</div>
           </div>
         </div>
 
-        <button
-          onClick={() => navigate('/admin')}
-          className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-slate-200 bg-white text-xs font-semibold text-slate-700 hover:border-indigo-300 hover:text-indigo-700 shadow-2xs"
-        >
-          <ShieldCheck className="w-4 h-4 text-indigo-600" />
-          管理员控制台
-        </button>
+        <div className="flex items-center gap-2">
+          <a
+            href="/"
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-slate-200 bg-white text-xs font-semibold text-slate-600 hover:border-slate-300 hover:text-slate-900 shadow-2xs"
+          >
+            声裁官网
+          </a>
+          <button
+            onClick={() => navigate('/admin')}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-slate-200 bg-white text-xs font-semibold text-slate-700 hover:border-indigo-300 hover:text-indigo-700 shadow-2xs"
+          >
+            <ShieldCheck className="w-4 h-4 text-indigo-600" />
+            管理员控制台
+          </button>
+        </div>
       </header>
 
       <main className="flex-1 flex items-center justify-center px-4 py-12">
@@ -83,7 +91,7 @@ export function App() {
               </div>
               <h2 className="text-lg font-bold text-slate-900 mb-2">打开共享文稿并批注</h2>
               <p className="text-xs text-slate-500 leading-relaxed mb-5">
-                输入剪辑师在点波桌面端「文稿模式」生成的分享码或完整链接，即可在线阅读逐字稿、添加删减/纠错备注，并实时同步回剪辑端。
+                输入剪辑师在声裁桌面端「文稿模式」生成的分享码或完整链接，即可在线阅读逐字稿、添加删减/纠错备注，并实时同步回剪辑端。
               </p>
             </div>
 

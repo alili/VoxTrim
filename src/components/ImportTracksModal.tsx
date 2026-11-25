@@ -23,6 +23,7 @@ import {
   isTauriRuntime,
   SidecarCapabilitiesDto,
 } from '../engine/tauriBridge';
+import { getCloudBaseUrl } from '../engine/cloudSyncClient';
 
 interface ImportTracksModalProps {
   open: boolean;
@@ -52,7 +53,6 @@ export const ImportTracksModal: React.FC<ImportTracksModalProps> = ({
   onOpenDepGuide,
 }) => {
   const [capabilities, setCapabilities] = useState<SidecarCapabilitiesDto | null>(null);
-  const [showVolcAdvanced, setShowVolcAdvanced] = useState(false);
   const [dragTrackIndex, setDragTrackIndex] = useState<number | null>(null);
   const [dragOverTrackIndex, setDragOverTrackIndex] = useState<number | null>(null);
 
@@ -99,22 +99,9 @@ export const ImportTracksModal: React.FC<ImportTracksModalProps> = ({
     fallbackToLocal: true,
     volcSsdVersion: '200' as const,
     enableSingleFileSpeakerSep: true,
+    cloudProxyUrl: getCloudBaseUrl(),
   };
-  const missingStrictDeepSeekKey =
-    asrConfig.provider === 'deepseek' &&
-    !asrConfig.apiKey.trim() &&
-    !asrConfig.fallbackToLocal;
-  const hasVolcManualCreds = Boolean(
-    asrConfig.volcApiKey?.trim() ||
-      (asrConfig.volcAccessKeyId?.trim() && asrConfig.volcSecretAccessKey?.trim()) ||
-      (asrConfig.volcAppId?.trim() && asrConfig.volcAccessToken?.trim())
-  );
-  const missingStrictVolcKey =
-    asrConfig.provider === 'volcengine_doubao' &&
-    !hasVolcManualCreds &&
-    !capabilities?.volcEnvConfigured &&
-    !asrConfig.fallbackToLocal;
-  const retranscribeDisabled = missingStrictDeepSeekKey || missingStrictVolcKey;
+  const retranscribeDisabled = false;
 
   return (
     <div
@@ -356,7 +343,7 @@ export const ImportTracksModal: React.FC<ImportTracksModalProps> = ({
             )}
           </div>
 
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
             <button
               type="button"
               onClick={() =>
@@ -433,6 +420,35 @@ export const ImportTracksModal: React.FC<ImportTracksModalProps> = ({
                   ...p,
                   asrConfig: {
                     ...(p.asrConfig ?? asrConfig),
+                    provider: 'xfyun',
+                    xfyunAccent: p.asrConfig?.xfyunAccent ?? 'mandarin',
+                    enableSingleFileSpeakerSep:
+                      p.asrConfig?.enableSingleFileSpeakerSep ?? true,
+                  },
+                }))
+              }
+              className={`p-2.5 rounded-lg border text-left space-y-0.5 cursor-pointer transition ${
+                asrConfig.provider === 'xfyun'
+                  ? 'border-indigo-500 bg-indigo-500/10 text-zinc-100'
+                  : 'border-zinc-800 bg-zinc-900 text-zinc-400 hover:border-zinc-700'
+              }`}
+            >
+              <div className="font-semibold flex items-center gap-1.5">
+                <Users className="w-3.5 h-3.5 text-indigo-400 shrink-0" />
+                <span>讯飞听写 + 声纹</span>
+              </div>
+              <p className="text-[11px] text-zinc-400 leading-snug">
+                科大讯飞流式听写 (IAT v2) + 声纹说话人分离，后端统一托管鉴权。
+              </p>
+            </button>
+
+            <button
+              type="button"
+              onClick={() =>
+                onUpdateState((p) => ({
+                  ...p,
+                  asrConfig: {
+                    ...(p.asrConfig ?? asrConfig),
                     provider: 'deepseek',
                     baseUrl:
                       (p.asrConfig?.baseUrl ?? '').trim() || 'https://api.deepseek.com',
@@ -457,193 +473,34 @@ export const ImportTracksModal: React.FC<ImportTracksModalProps> = ({
 
           {asrConfig.provider === 'volcengine_doubao' && (
             <div className="p-2.5 rounded-lg border border-amber-500/30 bg-zinc-900/90 space-y-2.5">
-              {capabilities?.volcEnvConfigured && (
-                <div className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-md bg-emerald-500/10 border border-emerald-500/30 text-emerald-300 text-[11px]">
-                  <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
-                  <span>
-                    ✓ 已加载本地火山引擎账号{' '}
-                    <strong>{capabilities.volcAccountInfo?.username || 'nemo'}</strong> (
-                    {capabilities.volcAccountInfo?.accountId || '2134470279'}) 密钥，可直接分角色识别
-                  </span>
-                </div>
-              )}
-
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                <div className="space-y-1">
-                  <div className="text-[11px] text-zinc-300">用户名</div>
-                  <input
-                    type="text"
-                    value={
-                      asrConfig.volcUsername ??
-                      capabilities?.volcAccountInfo?.username ??
-                      'nemo'
-                    }
-                    onChange={(e) =>
-                      onUpdateState((p) => ({
-                        ...p,
-                        asrConfig: {
-                          ...(p.asrConfig ?? asrConfig),
-                          volcUsername: e.target.value,
-                        },
-                      }))
-                    }
-                    placeholder="nemo"
-                    className="w-full px-2.5 py-1.5 rounded border border-zinc-700 focus:border-amber-500 bg-zinc-950 text-zinc-100 focus:outline-none"
-                  />
-                </div>
-
-                <div className="space-y-1">
-                  <div className="text-[11px] text-zinc-300">所属主账号 ID</div>
-                  <input
-                    type="text"
-                    value={
-                      asrConfig.volcAccountId ??
-                      capabilities?.volcAccountInfo?.accountId ??
-                      '2134470279'
-                    }
-                    onChange={(e) =>
-                      onUpdateState((p) => ({
-                        ...p,
-                        asrConfig: {
-                          ...(p.asrConfig ?? asrConfig),
-                          volcAccountId: e.target.value,
-                        },
-                      }))
-                    }
-                    placeholder="2134470279"
-                    className="w-full px-2.5 py-1.5 rounded border border-zinc-700 focus:border-amber-500 bg-zinc-950 text-zinc-100 font-mono text-[11px] focus:outline-none"
-                  />
-                </div>
-
-                <div className="space-y-1">
-                  <div className="text-[11px] text-zinc-300">
-                    Access Key ID（留空时自动使用本地 .env.local）
-                  </div>
-                  <input
-                    type="text"
-                    value={asrConfig.volcAccessKeyId ?? ''}
-                    onChange={(e) =>
-                      onUpdateState((p) => ({
-                        ...p,
-                        asrConfig: {
-                          ...(p.asrConfig ?? asrConfig),
-                          volcAccessKeyId: e.target.value,
-                        },
-                      }))
-                    }
-                    placeholder={
-                      capabilities?.volcEnvConfigured
-                        ? '已通过本地 .env.local 自动注入'
-                        : '输入 AKLT...'
-                    }
-                    className="w-full px-2.5 py-1.5 rounded border border-zinc-700 focus:border-amber-500 bg-zinc-950 text-zinc-100 font-mono text-[11px] focus:outline-none"
-                  />
-                </div>
-
-                <div className="space-y-1">
-                  <div className="text-[11px] text-zinc-300">
-                    Secret Access Key（仅驻留内存，不写入工程文件）
-                  </div>
-                  <input
-                    type="password"
-                    value={asrConfig.volcSecretAccessKey ?? ''}
-                    onChange={(e) =>
-                      onUpdateState((p) => ({
-                        ...p,
-                        asrConfig: {
-                          ...(p.asrConfig ?? asrConfig),
-                          volcSecretAccessKey: e.target.value,
-                        },
-                      }))
-                    }
-                    placeholder={
-                      capabilities?.volcEnvConfigured
-                        ? '已通过本地 .env.local 自动注入'
-                        : '输入 Secret Access Key...'
-                    }
-                    className="w-full px-2.5 py-1.5 rounded border border-zinc-700 focus:border-amber-500 bg-zinc-950 text-zinc-100 font-mono text-[11px] focus:outline-none"
-                  />
-                </div>
+              <div className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-md bg-emerald-500/10 border border-emerald-500/30 text-emerald-300 text-[11px]">
+                <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                <span>
+                  {capabilities?.volcEnvConfigured
+                    ? '已就绪：将使用服务端托管凭据进行单文件分角色识别（不支持客户端自定义 Key）'
+                    : '豆包语音鉴权由后端接口统一托管（若后端未配置则可开启下方回退本地模型）'}
+                </span>
               </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 items-end">
-                <div className="space-y-1">
-                  <div className="text-[11px] text-zinc-300">
-                    说话人分离模型版本 (SSD)
-                  </div>
-                  <select
-                    value={asrConfig.volcSsdVersion ?? '200'}
-                    onChange={(e) =>
-                      onUpdateState((p) => ({
-                        ...p,
-                        asrConfig: {
-                          ...(p.asrConfig ?? asrConfig),
-                          volcSsdVersion: e.target.value as '200' | '300',
-                        },
-                      }))
-                    }
-                    className="w-full px-2.5 py-1.5 rounded border border-zinc-700 bg-zinc-950 text-zinc-100 focus:outline-none"
-                  >
-                    <option value="200">200 - 标准对话版 (2-5人对谈推荐)</option>
-                    <option value="300">300 - 会议多人版 (多人/插话推荐)</option>
-                  </select>
-                </div>
-
-                <div className="flex items-center justify-end">
-                  <button
-                    type="button"
-                    onClick={() => setShowVolcAdvanced((v) => !v)}
-                    className="text-[11px] text-amber-400 hover:text-amber-300 underline cursor-pointer"
-                  >
-                    {showVolcAdvanced ? '收起高级鉴权参数' : '展开可选 X-Api-Key / Resource ID'}
-                  </button>
-                </div>
+              <div className="space-y-1">
+                <div className="text-[11px] text-zinc-300">说话人分离模型版本 (SSD)</div>
+                <select
+                  value={asrConfig.volcSsdVersion ?? '200'}
+                  onChange={(e) =>
+                    onUpdateState((p) => ({
+                      ...p,
+                      asrConfig: {
+                        ...(p.asrConfig ?? asrConfig),
+                        volcSsdVersion: e.target.value as '200' | '300',
+                      },
+                    }))
+                  }
+                  className="w-full px-2.5 py-1.5 rounded border border-zinc-700 bg-zinc-950 text-zinc-100 focus:outline-none"
+                >
+                  <option value="200">200 - 标准对话版 (2-5人对谈推荐)</option>
+                  <option value="300">300 - 会议多人版 (多人/插话推荐)</option>
+                </select>
               </div>
-
-              {showVolcAdvanced && (
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1 border-t border-zinc-800/80">
-                  <div className="space-y-1">
-                    <div className="text-[11px] text-zinc-400">
-                      可选直填 X-Api-Key（跳过 AK/SK 自动换取）
-                    </div>
-                    <input
-                      type="password"
-                      value={asrConfig.volcApiKey ?? ''}
-                      onChange={(e) =>
-                        onUpdateState((p) => ({
-                          ...p,
-                          asrConfig: {
-                            ...(p.asrConfig ?? asrConfig),
-                            volcApiKey: e.target.value,
-                          },
-                        }))
-                      }
-                      placeholder="输入豆包语音 API Key..."
-                      className="w-full px-2.5 py-1.5 rounded border border-zinc-700 bg-zinc-950 text-zinc-100 font-mono text-[11px]"
-                    />
-                  </div>
-                  <div className="space-y-1">
-                    <div className="text-[11px] text-zinc-400">
-                      可选 Resource ID（默认 volc.seedasr.auc）
-                    </div>
-                    <input
-                      type="text"
-                      value={asrConfig.volcResourceId ?? ''}
-                      onChange={(e) =>
-                        onUpdateState((p) => ({
-                          ...p,
-                          asrConfig: {
-                            ...(p.asrConfig ?? asrConfig),
-                            volcResourceId: e.target.value,
-                          },
-                        }))
-                      }
-                      placeholder="volc.seedasr.auc 或 volc.bigasr.auc"
-                      className="w-full px-2.5 py-1.5 rounded border border-zinc-700 bg-zinc-950 text-zinc-100 font-mono text-[11px]"
-                    />
-                  </div>
-                </div>
-              )}
 
               <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-[11px] pt-1">
                 <label className="inline-flex items-center gap-1.5 text-zinc-200 cursor-pointer">
@@ -683,67 +540,79 @@ export const ImportTracksModal: React.FC<ImportTracksModalProps> = ({
             </div>
           )}
 
+          {asrConfig.provider === 'xfyun' && (
+            <div className="p-2.5 rounded-lg border border-indigo-500/30 bg-zinc-900/90 space-y-2.5">
+              <div className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-md bg-emerald-500/10 border border-emerald-500/30 text-emerald-300 text-[11px]">
+                <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                <span>
+                  科大讯飞语音听写 (IAT v2) 与声纹识别 (s782b4996) 由后端接口统一托管鉴权
+                </span>
+              </div>
+
+              <div className="space-y-1">
+                <div className="text-[11px] text-zinc-300">听写语种 / 方言</div>
+                <select
+                  value={asrConfig.xfyunAccent ?? 'mandarin'}
+                  onChange={(e) =>
+                    onUpdateState((p) => ({
+                      ...p,
+                      asrConfig: {
+                        ...(p.asrConfig ?? asrConfig),
+                        xfyunAccent: e.target.value,
+                      },
+                    }))
+                  }
+                  className="w-full px-2.5 py-1.5 rounded border border-zinc-700 bg-zinc-950 text-zinc-100 focus:outline-none"
+                >
+                  <option value="mandarin">中文普通话 (mandarin)</option>
+                  <option value="cantonese">粤语 (cantonese)</option>
+                  <option value="lmz">四川话 (lmz)</option>
+                  <option value="en_us">英文 (en_us)</option>
+                </select>
+              </div>
+
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-[11px] pt-1">
+                <label className="inline-flex items-center gap-1.5 text-zinc-200 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={asrConfig.enableSingleFileSpeakerSep ?? true}
+                    onChange={(e) =>
+                      onUpdateState((p) => ({
+                        ...p,
+                        asrConfig: {
+                          ...(p.asrConfig ?? asrConfig),
+                          enableSingleFileSpeakerSep: e.target.checked,
+                        },
+                      }))
+                    }
+                  />
+                  <span>单文件自动启用讯飞声纹分角色拆轨</span>
+                </label>
+
+                <label className="inline-flex items-center gap-1.5 text-zinc-300 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={asrConfig.fallbackToLocal}
+                    onChange={(e) =>
+                      onUpdateState((p) => ({
+                        ...p,
+                        asrConfig: {
+                          ...(p.asrConfig ?? asrConfig),
+                          fallbackToLocal: e.target.checked,
+                        },
+                      }))
+                    }
+                  />
+                  <span>API 异常时回退本地模型</span>
+                </label>
+              </div>
+            </div>
+          )}
+
           {asrConfig.provider === 'deepseek' && (
             <div className="p-2.5 rounded-lg border border-cyan-500/30 bg-zinc-900/90 space-y-2">
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                <div className="space-y-1">
-                  <div className="flex items-center justify-between text-[11px] text-zinc-300">
-                    <span>DeepSeek API Key (仅驻留内存，不写入工程文件)</span>
-                    {!asrConfig.apiKey.trim() && state.llmConfig.apiKey.trim() && (
-                      <button
-                        type="button"
-                        onClick={() =>
-                          onUpdateState((p) => ({
-                            ...p,
-                            asrConfig: {
-                              ...(p.asrConfig ?? asrConfig),
-                              apiKey: p.llmConfig.apiKey,
-                            },
-                          }))
-                        }
-                        className="text-cyan-400 hover:text-cyan-300 underline cursor-pointer"
-                      >
-                        复用下方 Key
-                      </button>
-                    )}
-                  </div>
-                  <input
-                    type="password"
-                    value={asrConfig.apiKey}
-                    onChange={(e) =>
-                      onUpdateState((p) => ({
-                        ...p,
-                        asrConfig: {
-                          ...(p.asrConfig ?? asrConfig),
-                          apiKey: e.target.value,
-                        },
-                      }))
-                    }
-                    placeholder="输入 sk-... (或设环境变量 DEEPSEEK_API_KEY)"
-                    className="w-full px-2.5 py-1.5 rounded border border-zinc-700 focus:border-cyan-500 bg-zinc-950 text-zinc-100 focus:outline-none"
-                  />
-                </div>
-
-                <div className="space-y-1">
-                  <div className="text-[11px] text-zinc-300">
-                    API 地址 Base URL（自动适配 /v1/tools/asr）
-                  </div>
-                  <input
-                    type="text"
-                    value={asrConfig.baseUrl}
-                    onChange={(e) =>
-                      onUpdateState((p) => ({
-                        ...p,
-                        asrConfig: {
-                          ...(p.asrConfig ?? asrConfig),
-                          baseUrl: e.target.value,
-                        },
-                      }))
-                    }
-                    placeholder="https://api.deepseek.com"
-                    className="w-full px-2.5 py-1.5 rounded border border-zinc-700 focus:border-cyan-500 bg-zinc-950 text-zinc-100 font-mono text-[11px] focus:outline-none"
-                  />
-                </div>
+              <div className="text-[11px] text-cyan-200/90">
+                DeepSeek 云端 ASR 统一通过后端接口（{getCloudBaseUrl()}）托管密钥并转发请求。
               </div>
 
               <div className="flex items-center justify-between gap-2 flex-wrap text-[11px]">
@@ -761,7 +630,7 @@ export const ImportTracksModal: React.FC<ImportTracksModalProps> = ({
                       }))
                     }
                   />
-                  <span>API 失败或未填 Key 时自动回退本地 SenseVoice 识别</span>
+                  <span>后端请求失败时自动回退本地 SenseVoice 识别</span>
                 </label>
                 <span className="text-zinc-500">
                   自动遵守单段 ≤55s / &lt;8 MiB 切分限制
@@ -771,22 +640,18 @@ export const ImportTracksModal: React.FC<ImportTracksModalProps> = ({
           )}
         </div>
 
-        {/* 云端 LLM API Key 可选配置 */}
+        {/* 云端大模型后端选择 */}
         <div className="p-3 rounded-xl border border-zinc-800 bg-zinc-950 space-y-2 text-xs">
           <div className="flex items-center gap-1.5 font-semibold text-zinc-200">
             <KeyRound className="w-3.5 h-3.5 text-amber-400" />
-            <span>云端大模型分析配置（可选，未填时使用本地分析器）</span>
+            <span>云端大模型分析后端（统一由后端接口密钥请求）</span>
           </div>
-          <div className="grid grid-cols-3 gap-2">
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 items-center">
             <select
               value={state.llmConfig.provider}
               onChange={(e) => {
                 const nextProvider = e.target.value as 'gemini' | 'openai' | 'deepseek';
                 onUpdateState((p) => {
-                  const syncedKey =
-                    !p.llmConfig.apiKey.trim() && nextProvider === 'deepseek'
-                      ? p.asrConfig?.apiKey ?? ''
-                      : p.llmConfig.apiKey;
                   const nextBaseUrl =
                     nextProvider === 'deepseek'
                       ? 'https://api.deepseek.com/v1'
@@ -809,31 +674,24 @@ export const ImportTracksModal: React.FC<ImportTracksModalProps> = ({
                     llmConfig: {
                       ...p.llmConfig,
                       provider: nextProvider,
-                      apiKey: syncedKey,
+                      apiKey: '',
                       baseUrl: nextBaseUrl,
                       model: nextModel,
+                      cloudProxyUrl: getCloudBaseUrl(),
+                      preferCloudProxy: true,
                     },
                   };
                 });
               }}
               className="px-2 py-1.5 rounded border border-zinc-700 bg-zinc-900 text-zinc-100"
             >
-              <option value="gemini">Gemini API</option>
-              <option value="deepseek">DeepSeek 官方 API (deepseek-chat)</option>
-              <option value="openai">OpenAI / 兼容网关</option>
+              <option value="gemini">Google Gemini（后端代理）</option>
+              <option value="deepseek">DeepSeek（后端代理）</option>
+              <option value="openai">OpenAI / 兼容（后端代理）</option>
             </select>
-            <input
-              type="password"
-              value={state.llmConfig.apiKey}
-              onChange={(e) =>
-                onUpdateState((p) => ({
-                  ...p,
-                  llmConfig: { ...p.llmConfig, apiKey: e.target.value },
-                }))
-              }
-              placeholder="输入 API Key (仅保存在本地运行内存)..."
-              className="col-span-2 px-2.5 py-1.5 rounded border border-zinc-700 bg-zinc-900 text-zinc-100"
-            />
+            <div className="sm:col-span-2 px-2.5 py-1.5 rounded border border-zinc-800 bg-zinc-900/70 text-[11px] text-zinc-400">
+              当前仅支持切换不同后端，所有请求统一使用后端接口密钥（不支持客户端自定义 Key）
+            </div>
           </div>
         </div>
         </div>

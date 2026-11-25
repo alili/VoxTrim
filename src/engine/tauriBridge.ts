@@ -7,6 +7,16 @@ import {
   PodcastProjectState,
   SpeakerTrack,
 } from '../types/podcast';
+import type {
+  PersonProfile,
+  PlanInterviewTips,
+  PlanMaterialItem,
+  PlanQuestionItem,
+  PlanTopicSuggestion,
+  RssEpisodeItem,
+  RssShowInfo,
+  WavPubConfig,
+} from '../types/planningAndPublish';
 import {
   buildPodAudioUrl,
   getNativeAudioServerPort,
@@ -43,9 +53,12 @@ import {
 import {
   buildLlmConfigForFeature,
   getCachedAiPlatformConfig,
+  getCachedAllowByok,
 } from './aiPlatformConfig';
+import { loadAccountSession } from './accountAuth';
 import {
   estimateTokensFromText,
+  getCloudBaseUrl,
   reportAiTelemetry,
 } from './cloudSyncClient';
 
@@ -311,6 +324,7 @@ export async function runPythonSidecarTranscribe(
     command: 'transcribe_stems',
     recordingMode,
     glossary,
+    projectName: tracksWithPaths[0]?.name || '多轨转写工程',
     asrConfig: asrConfig
       ? {
           provider: asrConfig.provider,
@@ -328,6 +342,9 @@ export async function runPythonSidecarTranscribe(
           volcResourceId: asrConfig.volcResourceId ?? '',
           volcSsdVersion: asrConfig.volcSsdVersion ?? '200',
           enableSingleFileSpeakerSep: asrConfig.enableSingleFileSpeakerSep ?? true,
+          cloudProxyUrl: asrConfig.cloudProxyUrl || getCloudBaseUrl(),
+          authToken: asrConfig.authToken || loadAccountSession()?.token || '',
+          allowByok: Boolean(asrConfig.allowByok ?? (getCachedAllowByok() && getCachedAiPlatformConfig()?.byokEnabled)),
         }
       : undefined,
     tracks: tracksWithPaths.map((t) => ({
@@ -1696,7 +1713,7 @@ export interface DependenciesStatusDto {
   hasParaformer: boolean;
   modelsReady: boolean;
   missingModels: string[];
-  recommendedMode: 'local_sensevoice' | 'volcengine_doubao' | 'deepseek';
+  recommendedMode: 'local_sensevoice' | 'volcengine_doubao' | 'deepseek' | 'xfyun';
 }
 
 export interface ModelDownloadProgressDto {
@@ -1757,4 +1774,186 @@ export async function listenModelDownloadProgress(
   } catch {
     return () => {};
   }
+}
+
+async function callSidecarJson<T>(payload: Record<string, unknown>, errPrefix: string): Promise<T> {
+  const payloadJson = JSON.stringify(payload);
+  if (isTauriRuntime()) {
+    const rawJson = await invoke<string>('run_ai_sidecar', { payloadJson });
+    return JSON.parse(rawJson) as T;
+  }
+  const resp = await fetch('/api/sidecar', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: payloadJson,
+  });
+  if (!resp.ok) {
+    throw new Error(`${errPrefix} (HTTP ${resp.status})`);
+  }
+  return (await resp.json()) as T;
+}
+
+export interface SidecarFetchRssResponseDto {
+  ok: boolean;
+  error?: string;
+  show?: RssShowInfo;
+  episodes?: RssEpisodeItem[];
+}
+
+export async function runPythonSidecarFetchRss(
+  rssUrl: string,
+  rawXml?: string
+): Promise<SidecarFetchRssResponseDto> {
+  return callSidecarJson<SidecarFetchRssResponseDto>(
+    { command: 'fetch_rss', rssUrl, rawXml },
+    '加载 RSS 失败'
+  );
+}
+
+export interface SidecarFetchUrlMetaResponseDto {
+  ok: boolean;
+  error?: string;
+  url?: string;
+  title?: string;
+  summary?: string;
+}
+
+export async function runPythonSidecarFetchUrlMeta(
+  url: string
+): Promise<SidecarFetchUrlMetaResponseDto> {
+  return callSidecarJson<SidecarFetchUrlMetaResponseDto>(
+    { command: 'fetch_url_meta', url },
+    '抓取网页信息失败'
+  );
+}
+
+export interface SidecarEpisodePlanAnalysisDto {
+  ok: boolean;
+  error?: string;
+  engine?: string;
+  fallbackReason?: string;
+  analysis?: {
+    guestHighlights?: string[];
+    pastEpisodeOverlapNotes?: string;
+    recommendedTopics?: Array<Partial<PlanTopicSuggestion>>;
+    questions?: Array<Partial<PlanQuestionItem>>;
+    tips?: Partial<PlanInterviewTips>;
+  } | null;
+}
+
+export async function runPythonSidecarAnalyzeEpisodePlan(params: {
+  planTitle: string;
+  initialIdea: string;
+  targetAudience: string;
+  estimatedDurationMin: number;
+  show: RssShowInfo | null;
+  hosts: PersonProfile[];
+  guests: PersonProfile[];
+  pastEpisodes: RssEpisodeItem[];
+  materials: PlanMaterialItem[];
+  projectState: PodcastProjectState;
+}): Promise<SidecarEpisodePlanAnalysisDto> {
+  const platformCfg = getCachedAiPlatformConfig();
+  const routedLlm = platformCfg
+    ? buildLlmConfigForFeature(
+        platformCfg,
+        'transcript_analysis',
+        params.projectState.llmConfig
+      )
+    : params.projectState.llmConfig;
+  const effectiveLlm =
+    ('forceLocalOnly' in routedLlm && routedLlm.forceLocalOnly) ||
+    routedLlm.apiKey.trim()
+      ? routedLlm
+      : params.projectState.llmConfig;
+
+  const payload = {
+    command: 'analyze_episode_plan',
+    planTitle: params.planTitle,
+    initialIdea: params.initialIdea,
+    targetAudience: params.targetAudience,
+    estimatedDurationMin: params.estimatedDurationMin,
+    show: params.show,
+    hosts: params.hosts,
+    guests: params.guests,
+    pastEpisodes: params.pastEpisodes.slice(0, 30),
+    materials: params.materials.slice(0, 20),
+    llmConfig: effectiveLlm,
+  };
+  const startedAt = Date.now();
+  const provider =
+    'forceLocalOnly' in effectiveLlm && effectiveLlm.forceLocalOnly
+      ? 'local_sensevoice'
+      : effectiveLlm.provider || 'deepseek';
+  const model = effectiveLlm.model || provider;
+  const inputTokens = estimateTokensFromText(JSON.stringify(payload));
+
+  try {
+    const result = await callSidecarJson<SidecarEpisodePlanAnalysisDto>(
+      payload,
+      'AI 选题与问题分析失败'
+    );
+    reportAiTelemetry({
+      projectName: params.planTitle || '节目规划分析',
+      feature: 'episode_plan_generate',
+      provider,
+      model,
+      inputTokens,
+      outputTokens: estimateTokensFromText(JSON.stringify(result)),
+      latencyMs: Date.now() - startedAt,
+      status: result.ok === false ? 'error' : 'success',
+      errorMessage: result.error,
+    });
+    return result;
+  } catch (err) {
+    reportAiTelemetry({
+      projectName: params.planTitle || '节目规划分析',
+      feature: 'episode_plan_generate',
+      provider,
+      model,
+      inputTokens,
+      outputTokens: 0,
+      latencyMs: Date.now() - startedAt,
+      status: 'error',
+      errorMessage: err instanceof Error ? err.message : String(err),
+    });
+    throw err;
+  }
+}
+
+export interface SidecarWavPubTestResponseDto {
+  ok: boolean;
+  statusCode: number;
+  url: string;
+  message: string;
+  responseSnippet?: string;
+}
+
+export async function runPythonSidecarWavPubTest(
+  config: WavPubConfig
+): Promise<SidecarWavPubTestResponseDto> {
+  return callSidecarJson<SidecarWavPubTestResponseDto>(
+    { command: 'wavpub_test', config },
+    'wav.pub 连接测试失败'
+  );
+}
+
+export interface SidecarWavPubPublishResponseDto {
+  ok: boolean;
+  statusCode: number;
+  url: string;
+  episodeId?: string;
+  episodeUrl?: string;
+  message: string;
+  rawSnippet?: string;
+}
+
+export async function runPythonSidecarWavPubPublish(
+  config: WavPubConfig,
+  episode: Record<string, unknown>
+): Promise<SidecarWavPubPublishResponseDto> {
+  return callSidecarJson<SidecarWavPubPublishResponseDto>(
+    { command: 'wavpub_publish', config, episode },
+    'wav.pub 发布请求失败'
+  );
 }

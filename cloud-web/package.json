@@ -2,11 +2,11 @@
   "name": "tapwave-cloud-web",
   "private": true,
   "version": "1.0.0",
-  "description": "点波 TapWave 云端文稿批注与 AI 成本统计控制台 (Cloudflare Pages + D1)",
+  "description": "声裁云端文稿批注与 AI 成本统计控制台 (Cloudflare Pages + D1)",
   "type": "module",
   "scripts": {
     "dev": "vite --port 5178",
-    "build": "tsc && vite build",
+    "build": "tsc && vite build && node scripts/sync-website.mjs",
     "preview": "vite preview --port 5178",
     "cf:dev": "npm run build && wrangler pages dev dist --port 8788",
     "cf:deploy": "npm run build && wrangler pages deploy dist",

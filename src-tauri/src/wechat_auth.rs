@@ -175,7 +175,7 @@ fn build_callback_html(success: bool, message: &str) -> String {
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8" />
-<title>{title} - 点波 TapWave</title>
+<title>{title} - 声裁</title>
 <style>
   body {{ font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; background: #09090b; color: #f4f4f5; display: flex; align-items: center; justify-content: center; height: 100vh; margin: 0; }}
   .card {{ background: #18181b; border: 1px solid #27272a; border-radius: 16px; padding: 32px 36px; max-width: 420px; text-align: center; box-shadow: 0 20px 50px rgba(0,0,0,0.45); }}
@@ -268,7 +268,7 @@ pub async fn start_wechat_oauth_listener(expected_state: String) -> Result<u16, 
                     let (ok, msg, next_status) = match (code, state) {
                         (Some(c), Some(s)) if !c.is_empty() && s == expected_state => (
                             true,
-                            "已成功接收微信授权，您可以关闭此页面并返回 点波 TapWave 客户端。",
+                            "已成功接收微信授权，您可以关闭此页面并返回 声裁 客户端。",
                             WechatOAuthCallbackStatus {
                                 status: "success".to_string(),
                                 code: Some(c),
@@ -278,7 +278,7 @@ pub async fn start_wechat_oauth_listener(expected_state: String) -> Result<u16, 
                         ),
                         (Some(_), Some(_)) => (
                             false,
-                            "state 校验失败，请返回 点波 TapWave 客户端重新发起登录。",
+                            "state 校验失败，请返回 声裁 客户端重新发起登录。",
                             WechatOAuthCallbackStatus {
                                 status: "error".to_string(),
                                 code: None,

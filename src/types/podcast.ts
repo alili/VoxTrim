@@ -3,7 +3,14 @@ export type AutoSoloMode = 'natural_ducking' | 'hard_mute' | 'off';
 export type DeClickStrength = 'medium' | 'strong';
 export type TranscriptGroupingMode = 'text_editor' | 'chronological' | 'by_speaker' | 'outline';
 export type EditInteractionMode = 'audio_cut' | 'text_proofread';
-export type WorkspaceLayoutMode = 'multitrack' | 'transcript' | 'intro' | 'outro' | 'record';
+export type WorkspaceLayoutMode =
+  | 'plan'
+  | 'record'
+  | 'transcript'
+  | 'intro'
+  | 'multitrack'
+  | 'outro'
+  | 'publish';
 export type WaveformSelectionMode = 'snap' | 'free';
 export type SpeakerRole = 'host' | 'co_host' | 'guest' | 'ref' | 'bgm';
 
@@ -158,16 +165,7 @@ export interface EmotionMarker {
   label?: string;
 }
 
-export interface WeChatVideoConfig {
-  aspectRatio: '9:16' | '3:4';
-  layout: 'group_left' | 'host_right';
-  darkSkin: boolean;
-  groupTitle: string;
-  showTypingIndicator: boolean;
-  laughterStickers: boolean;
-}
-
-export type AsrProvider = 'local_sensevoice' | 'deepseek' | 'volcengine_doubao';
+export type AsrProvider = 'local_sensevoice' | 'deepseek' | 'volcengine_doubao' | 'xfyun';
 
 export interface AsrConfig {
   provider: AsrProvider;
@@ -175,6 +173,7 @@ export interface AsrConfig {
   baseUrl: string;
   model?: string;
   fallbackToLocal: boolean;
+  xfyunAccent?: string;
   volcUsername?: string;
   volcAccountId?: string;
   volcAccessKeyId?: string;
@@ -186,6 +185,9 @@ export interface AsrConfig {
   volcSsdVersion?: '200' | '300';
   volcStreamResourceId?: string;
   enableSingleFileSpeakerSep?: boolean;
+  cloudProxyUrl?: string;
+  authToken?: string;
+  allowByok?: boolean;
 }
 
 export interface LlmConfig {
@@ -193,6 +195,10 @@ export interface LlmConfig {
   apiKey: string;
   baseUrl: string;
   model: string;
+  cloudProxyUrl?: string;
+  preferCloudProxy?: boolean;
+  authToken?: string;
+  allowByok?: boolean;
 }
 
 export interface LoadingProgressState {
@@ -353,6 +359,7 @@ export interface MountedSubtitleInfo {
 export interface PodcastProjectState {
   projectTitle: string;
   projectFilePath?: string;
+  linkedPlanId?: string;
   lastSavedAt?: string;
   savedPlayheadSec?: number;
   workDir?: string;
@@ -403,7 +410,6 @@ export interface PodcastProjectState {
   trackMuteRanges?: TrackMuteRange[];
   glossary: GlossaryItem[];
   emotionCurve: EmotionMarker[];
-  wechatConfig: WeChatVideoConfig;
   llmConfig: LlmConfig;
   asrConfig: AsrConfig;
 }

@@ -3595,6 +3595,331 @@ class MultitrackVolcStreamingAsr:
             t.join(timeout=rem)
 
 
+class XfyunStreamingAsr:
+    """
+    Real-time streaming IAT v2 ASR over iFLYTEK WebSocket (`wss://iat-api.xfyun.cn/v2/iat`).
+    Automatically rolls over every 50 seconds (iFLYTEK IAT single-session hard limit is 60s)
+    and fetches short-lived signed URLs from backend `/api/ai/xfyun/iat-auth`.
+    """
+
+    def __init__(
+        self,
+        asr_config: Dict[str, Any],
+        hotwords: List[str],
+        on_status: Callable[[str, Optional[str]], None],
+        on_partial: Callable[[Dict[str, Any]], None],
+        on_final: Callable[[Dict[str, Any]], None],
+        on_error: Callable[[str, bool], None],
+        get_session_ms: Callable[[], int],
+        channel_index: Optional[int] = None,
+    ) -> None:
+        self.asr_config = dict(asr_config or {})
+        self.hotwords = list(hotwords or [])
+        self.on_status = on_status
+        self.on_partial = on_partial
+        self.on_final = on_final
+        self.on_error = on_error
+        self.get_session_ms = get_session_ms
+        self.channel_index = channel_index
+
+        self._audio_q: "queue.Queue[Optional[Tuple[int, bytes]]]" = queue.Queue(maxsize=400)
+        self._pause_event = threading.Event()
+        self._pause_event.set()
+        self._paused = False
+        self._stopping = False
+        self._closed = False
+        self._finished_event = threading.Event()
+        self._ws_lock = threading.Lock()
+        self._ws: Optional[SimpleWebSocket] = None
+        self._utt_seq = 0
+        self._thread = threading.Thread(target=self._run_loop, name="XfyunStreamingAsr", daemon=True)
+
+    def start(self) -> None:
+        self._thread.start()
+
+    def push_pcm16(self, pcm16_bytes: bytes, start_ms: int) -> None:
+        if self._stopping or self._closed or self._paused:
+            return
+        try:
+            self._audio_q.put_nowait((int(start_ms), pcm16_bytes))
+        except queue.Full:
+            pass
+
+    def pause(self) -> None:
+        self._paused = True
+        self._pause_event.clear()
+
+    def resume(self) -> None:
+        if self._stopping or self._closed:
+            return
+        self._paused = False
+        self._pause_event.set()
+
+    def stop(self, timeout_sec: float = 2.0) -> None:
+        self._stopping = True
+        self._paused = False
+        self._pause_event.set()
+        self._audio_q.put(None)
+        self._finished_event.wait(timeout=timeout_sec)
+        self._closed = True
+        with self._ws_lock:
+            ws = self._ws
+            self._ws = None
+        if ws is not None:
+            ws.close()
+
+    def _run_loop(self) -> None:
+        import xfyun_client
+
+        proxy_url = str(
+            self.asr_config.get("cloudProxyUrl")
+            or os.environ.get("VOXTRIM_CLOUD_URL")
+            or ""
+        ).strip().rstrip("/")
+        auth_token = str(self.asr_config.get("authToken") or "").strip()
+        accent = str(self.asr_config.get("xfyunAccent") or "mandarin").strip() or "mandarin"
+        language = "en_us" if accent == "en_us" else "zh_cn"
+
+        init_app_id = str(self.asr_config.get("xfyunAppId") or "").strip()
+        init_ws_url = str(self.asr_config.get("xfyunIatWsUrl") or "").strip()
+
+        backoff_idx = 0
+        backoffs = [1.0, 2.0, 4.0]
+        first_connect = True
+
+        while not self._closed:
+            self._pause_event.wait()
+            if self._closed or (self._stopping and self._audio_q.empty()):
+                break
+
+            self.on_status("connecting" if backoff_idx == 0 else "reconnecting", None)
+            try:
+                if first_connect and init_app_id and init_ws_url:
+                    app_id, ws_url = init_app_id, init_ws_url
+                    first_connect = False
+                else:
+                    app_id, ws_url = xfyun_client.request_xfyun_iat_auth(proxy_url, auth_token)
+                ws = SimpleWebSocket.connect(ws_url, timeout=10.0)
+            except Exception as exc:
+                msg = str(exc)
+                if "401" in msg or "403" in msg or "503" in msg:
+                    self.on_status("error", msg)
+                    self.on_error(msg, True)
+                    break
+                self.on_status("reconnecting", msg)
+                time.sleep(backoffs[min(backoff_idx, len(backoffs) - 1)])
+                backoff_idx += 1
+                continue
+
+            with self._ws_lock:
+                self._ws = ws
+
+            backoff_idx = 0
+            self.on_status("connected", None)
+
+            pages: Dict[int, str] = {}
+            session_start_ms_holder: List[Optional[int]] = [None]
+            last_text_holder: List[str] = [""]
+            session_done = threading.Event()
+            session_start_mono = time.monotonic()
+
+            def _emit_utt(text: str, is_final: bool) -> None:
+                clean = text.strip()
+                if not clean:
+                    return
+                s_ms = session_start_ms_holder[0]
+                if s_ms is None:
+                    s_ms = max(0, int(self.get_session_ms()))
+                    session_start_ms_holder[0] = s_ms
+                e_ms = max(s_ms + 80, int(self.get_session_ms()))
+                if is_final:
+                    self._utt_seq += 1
+                    uid = f"xf_{self._utt_seq}"
+                else:
+                    uid = f"xf_cur_{self._utt_seq + 1}"
+                ev: Dict[str, Any] = {
+                    "utteranceId": uid,
+                    "text": clean,
+                    "startMs": s_ms,
+                    "endMs": e_ms,
+                    "words": [],
+                }
+                if self.channel_index is not None:
+                    ev["channelIndex"] = self.channel_index
+                if is_final:
+                    self.on_final(ev)
+                else:
+                    self.on_partial(ev)
+
+            def _recv_loop() -> None:
+                try:
+                    while not self._closed and not session_done.is_set():
+                        opcode, raw_payload = ws.recv()
+                        if opcode != 0x1 or not raw_payload:
+                            continue
+                        resp = json.loads(raw_payload.decode("utf-8", errors="replace"))
+                        code = int(resp.get("code") or 0)
+                        if code != 0:
+                            err_msg = f"讯飞流式听写返回错误 (code={code}): {resp.get('message')}"
+                            if code in (10163, 11200, 11201):
+                                self.on_error(err_msg, True)
+                            session_done.set()
+                            return
+                        data = resp.get("data") or {}
+                        result = data.get("result")
+                        if result:
+                            full_txt = xfyun_client.parse_xfyun_iat_wpgs(pages, result)
+                            last_text_holder[0] = full_txt
+                            is_end = int(data.get("status") or 0) == 2
+                            _emit_utt(full_txt, is_final=is_end)
+                            if is_end:
+                                last_text_holder[0] = ""
+                                session_done.set()
+                                return
+                        elif int(data.get("status") or 0) == 2:
+                            if last_text_holder[0]:
+                                _emit_utt(last_text_holder[0], is_final=True)
+                                last_text_holder[0] = ""
+                            session_done.set()
+                            return
+                except Exception:
+                    session_done.set()
+
+            recv_thread = threading.Thread(target=_recv_loop, name="XfyunRecv", daemon=True)
+            recv_thread.start()
+
+            sent_first = False
+            try:
+                while not self._closed and not session_done.is_set():
+                    if time.monotonic() - session_start_mono >= 50.0:
+                        # Roll over cleanly before 60s iFLYTEK IAT limit
+                        break
+                    try:
+                        item = self._audio_q.get(timeout=0.25)
+                    except queue.Empty:
+                        if self._stopping:
+                            break
+                        continue
+                    if item is None:
+                        break
+                    start_ms, chunk = item
+                    if session_start_ms_holder[0] is None:
+                        session_start_ms_holder[0] = max(0, int(start_ms))
+                    audio_b64 = base64.b64encode(chunk).decode("ascii")
+                    if not sent_first:
+                        business: Dict[str, Any] = {
+                            "domain": "iat",
+                            "language": language,
+                            "vad_eos": 5000,
+                            "dwa": "wpgs",
+                        }
+                        if language == "zh_cn" and accent:
+                            business["accent"] = accent
+                        frame = {
+                            "common": {"app_id": app_id},
+                            "business": business,
+                            "data": {
+                                "status": 0,
+                                "format": "audio/L16;rate=16000",
+                                "encoding": "raw",
+                                "audio": audio_b64,
+                            },
+                        }
+                        sent_first = True
+                    else:
+                        frame = {
+                            "data": {
+                                "status": 1,
+                                "format": "audio/L16;rate=16000",
+                                "encoding": "raw",
+                                "audio": audio_b64,
+                            }
+                        }
+                    ws.send_text(json.dumps(frame, ensure_ascii=False))
+
+                if sent_first:
+                    try:
+                        ws.send_text(
+                            json.dumps(
+                                {
+                                    "data": {
+                                        "status": 2,
+                                        "format": "audio/L16;rate=16000",
+                                        "encoding": "raw",
+                                        "audio": "",
+                                    }
+                                }
+                            )
+                        )
+                    except Exception:
+                        pass
+                recv_thread.join(timeout=2.5)
+                if last_text_holder[0]:
+                    _emit_utt(last_text_holder[0], is_final=True)
+            except Exception as exc:
+                self.on_status("reconnecting", str(exc))
+            finally:
+                session_done.set()
+                with self._ws_lock:
+                    if self._ws is ws:
+                        self._ws = None
+                ws.close()
+
+            if self._stopping:
+                break
+
+        self._finished_event.set()
+
+
+class MultitrackXfyunStreamingAsr:
+    """Routes per-channel PCM16 chunks to independent XfyunStreamingAsr instances."""
+
+    def __init__(
+        self,
+        channels: List[int],
+        asr_config: Dict[str, Any],
+        hotwords: List[str],
+        on_status: Callable[[str, Optional[str]], None],
+        on_partial: Callable[[Dict[str, Any]], None],
+        on_final: Callable[[Dict[str, Any]], None],
+        on_error: Callable[[str, bool], None],
+        get_session_ms: Callable[[], int],
+    ) -> None:
+        self._workers: Dict[int, XfyunStreamingAsr] = {}
+        for ch in channels:
+            self._workers[ch] = XfyunStreamingAsr(
+                asr_config=asr_config,
+                hotwords=hotwords,
+                on_status=on_status if ch == channels[0] else (lambda _s, _m: None),
+                on_partial=on_partial,
+                on_final=on_final,
+                on_error=on_error,
+                get_session_ms=get_session_ms,
+                channel_index=ch,
+            )
+
+    def start(self) -> None:
+        for w in self._workers.values():
+            w.start()
+
+    def push_channel_pcm16(self, channel_index: int, pcm16_bytes: bytes, start_ms: int) -> None:
+        w = self._workers.get(channel_index)
+        if w is not None:
+            w.push_pcm16(pcm16_bytes, start_ms)
+
+    def pause(self) -> None:
+        for w in self._workers.values():
+            w.pause()
+
+    def resume(self) -> None:
+        for w in self._workers.values():
+            w.resume()
+
+    def stop(self, timeout_sec: float = 2.0) -> None:
+        for w in self._workers.values():
+            w.stop(timeout_sec=timeout_sec)
+
+
 class AsrRouter:
     """Routes live audio to Volcengine streaming ASR or LocalStreamingAsr, with auto fallback."""
 
@@ -3611,7 +3936,7 @@ class AsrRouter:
         on_engine_switch: Callable[[str, str], None],
         track_channels: Optional[List[int]] = None,
     ) -> None:
-        self.mode = mode if mode in ("auto", "volcengine", "local") else "auto"
+        self.mode = mode if mode in ("auto", "volcengine", "xfyun", "local") else "auto"
         self.asr_config = dict(asr_config or {})
         self.hotwords = list(hotwords or [])
         self.ring = ring
@@ -3626,8 +3951,17 @@ class AsrRouter:
         self._lock = threading.Lock()
         self._switched = False
 
+        cfg_provider = str(self.asr_config.get("provider") or "").strip()
+        has_xfyun_proxy = bool(
+            str(self.asr_config.get("cloudProxyUrl") or os.environ.get("VOXTRIM_CLOUD_URL") or "").strip()
+            or str(self.asr_config.get("xfyunIatWsUrl") or "").strip()
+        )
+        self._use_xfyun = False
         if self.mode == "local":
             self._use_local = True
+        elif self.mode == "xfyun" or (self.mode == "auto" and cfg_provider == "xfyun" and has_xfyun_proxy):
+            self._use_local = False
+            self._use_xfyun = True
         elif self.mode == "volcengine":
             self._use_local = False
         else:
@@ -3654,6 +3988,29 @@ class AsrRouter:
                     on_partial=self.on_partial,
                     on_final=self.on_final,
                     on_error=self.on_error,
+                    get_session_ms=lambda: self.ring.total_ms,
+                )
+        elif self._use_xfyun:
+            self.initial_engine_name = "xfyun_iat"
+            if self.is_multitrack:
+                self._active = MultitrackXfyunStreamingAsr(
+                    channels=self.track_channels,
+                    asr_config=self.asr_config,
+                    hotwords=self.hotwords,
+                    on_status=self._wrap_volc_status,
+                    on_partial=self.on_partial,
+                    on_final=self.on_final,
+                    on_error=self._wrap_volc_error,
+                    get_session_ms=lambda: self.ring.total_ms,
+                )
+            else:
+                self._active = XfyunStreamingAsr(
+                    asr_config=self.asr_config,
+                    hotwords=self.hotwords,
+                    on_status=self._wrap_volc_status,
+                    on_partial=self.on_partial,
+                    on_final=self.on_final,
+                    on_error=self._wrap_volc_error,
                     get_session_ms=lambda: self.ring.total_ms,
                 )
         else:
@@ -3772,6 +4129,18 @@ class AsrRouter:
         eng.stop(timeout_sec=getattr(eng, "stop_timeout_sec", 3.0))
 
 
+def _has_cloud_llm_backend(llm_config: Dict[str, Any]) -> bool:
+    if not isinstance(llm_config, dict):
+        return False
+    if llm_config.get("forceLocalOnly") or llm_config.get("provider") == "local_only":
+        return False
+    return bool(
+        llm_config.get("preferCloudProxy")
+        or str(llm_config.get("cloudProxyUrl") or "").strip()
+        or str(llm_config.get("apiKey") or "").strip()
+    )
+
+
 class LiveCopilot:
     """Single-flight background LLM copilot generating profile, questions, summaries & outline coverage."""
 
@@ -3784,6 +4153,7 @@ class LiveCopilot:
         on_status: Callable[[str, Optional[str]], None],
         on_insight: Callable[[Dict[str, Any]], None],
         on_request: Optional[Callable[[str], None]] = None,
+        on_billing_downgrade: Optional[Callable[[str], None]] = None,
     ) -> None:
         self.scenario = scenario if scenario in SCENARIO_SYSTEM_PROMPTS else "interview"
         self.prep = dict(prep or {})
@@ -3792,12 +4162,9 @@ class LiveCopilot:
         self.on_status = on_status
         self.on_insight = on_insight
         self.on_request = on_request
+        self.on_billing_downgrade = on_billing_downgrade
 
-        self.enabled = (
-            not self.llm_config.get("forceLocalOnly")
-            and self.llm_config.get("provider") != "local_only"
-            and bool(str(self.llm_config.get("apiKey") or "").strip())
-        )
+        self.enabled = _has_cloud_llm_backend(self.llm_config)
         self._lock = threading.Lock()
         self._cond = threading.Condition(self._lock)
         self._pending = False
@@ -4005,7 +4372,14 @@ class LiveCopilot:
                 }
             )
         except Exception as exc:
-            self.on_status("error", f"AI 洞察生成失败: {exc}")
+            err_msg = str(exc)
+            if any(k in err_msg for k in ("BILLING_402", "AUTH_401", "ENTITLEMENT_403")):
+                self.enabled = False
+                self.on_status("disabled", err_msg)
+                if self.on_billing_downgrade is not None:
+                    self.on_billing_downgrade(err_msg)
+            else:
+                self.on_status("error", f"AI 洞察生成失败: {err_msg}")
 
     def _worker_loop(self) -> None:
         while True:
@@ -4357,11 +4731,7 @@ def analyze_speakers_by_content(payload: Dict[str, Any]) -> Dict[str, Any]:
             "summary": "暂无足够发言内容可供分析",
         }
 
-    has_llm = (
-        not llm_cfg.get("forceLocalOnly")
-        and llm_cfg.get("provider") != "local_only"
-        and bool(str(llm_cfg.get("apiKey") or "").strip())
-    )
+    has_llm = _has_cloud_llm_backend(llm_cfg)
 
     if not has_llm:
         return analyze_speakers_by_local_rules(
@@ -4642,9 +5012,27 @@ def stream_cloud_llm(
     timeout: float = 20.0,
     feature: str = "live_correction",
 ) -> Iterator[str]:
-    """Stream text chunks from Gemini or OpenAI-compatible (DeepSeek/OpenAI) SSE endpoints."""
+    """Stream text chunks from unified backend proxy, Gemini, or OpenAI-compatible SSE endpoints."""
     provider = str(llm_config.get("provider") or "deepseek").strip()
-    api_key = str(llm_config.get("apiKey") or "").strip()
+    explicit_forbid_byok = "allowByok" in llm_config and not bool(llm_config.get("allowByok"))
+    prefer_proxy = bool(llm_config.get("preferCloudProxy")) or explicit_forbid_byok
+    cloud_proxy_url = str(llm_config.get("cloudProxyUrl") or "").strip()
+    api_key = "" if prefer_proxy else str(llm_config.get("apiKey") or "").strip()
+
+    if (prefer_proxy or not api_key) and cloud_proxy_url:
+        out = podcraft_ai.call_cloud_llm(
+            prompt=prompt,
+            llm_config=llm_config,
+            system_prompt=system_prompt or None,
+            timeout=int(timeout),
+            temperature=0.1,
+            feature=feature,
+            response_format="text",
+        )
+        if out:
+            yield out
+        return
+
     if not api_key:
         return
 
@@ -4800,17 +5188,15 @@ class LiveTranscriptCorrector:
         hotwords: List[str],
         enabled: bool,
         on_correction: Callable[[str, str, str, str], None],
+        on_billing_downgrade: Optional[Callable[[str], None]] = None,
     ) -> None:
         self.llm_config = dict(llm_config or {})
         self.topic = str(topic or "").strip()
         self.hotwords = [str(w).strip() for w in (hotwords or []) if str(w).strip()]
-        self.has_key = (
-            not self.llm_config.get("forceLocalOnly")
-            and self.llm_config.get("provider") != "local_only"
-            and bool(str(self.llm_config.get("apiKey") or "").strip())
-        )
+        self.has_key = _has_cloud_llm_backend(self.llm_config)
         self.enabled = bool(enabled and self.has_key)
         self.on_correction = on_correction
+        self.on_billing_downgrade = on_billing_downgrade
         self._queue: "queue.Queue[Optional[Dict[str, Any]]]" = queue.Queue()
         self._context_history: Deque[str] = collections.deque(maxlen=4)
         self._stopping = False
@@ -4901,7 +5287,12 @@ class LiveTranscriptCorrector:
             else:
                 self._context_history.append(final_text)
                 self.on_correction(uid, "done", final_text, raw_text)
-        except Exception:
+        except Exception as exc:
+            err_msg = str(exc)
+            if any(k in err_msg for k in ("BILLING_402", "AUTH_401", "ENTITLEMENT_403")):
+                self.enabled = False
+                if self.on_billing_downgrade is not None:
+                    self.on_billing_downgrade(err_msg)
             self._context_history.append(raw_text)
             self.on_correction(uid, "unchanged", raw_text, raw_text)
 
@@ -5692,11 +6083,20 @@ def run_live_session() -> None:
     prep = start_cmd.get("prep") or {}
     speakers = start_cmd.get("speakers") or []
     first_speaker_id = start_cmd.get("firstSpeakerId")
-    asr_config = start_cmd.get("asrConfig") or {}
+    asr_config = dict(start_cmd.get("asrConfig") or {})
     hotwords = start_cmd.get("hotwords") or []
+    auth_token = str(start_cmd.get("authToken") or asr_config.get("authToken") or "").strip()
+    explicit_forbid_byok = ("allowByok" in start_cmd and not bool(start_cmd.get("allowByok"))) or (
+        "allowByok" in asr_config and not bool(asr_config.get("allowByok"))
+    )
+    allow_byok = not explicit_forbid_byok
+    budget_points_cap = max(0, int(start_cmd.get("budgetPointsCap") or 3000))
     llm_cfg = podcraft_ai.resolve_effective_llm_config(
         {"llmConfig": start_cmd.get("llmConfig") or {}, "asrConfig": asr_config}
     )
+    if auth_token and not llm_cfg.get("authToken"):
+        llm_cfg["authToken"] = auth_token
+    llm_cfg["allowByok"] = allow_byok
     correction_llm_cfg = podcraft_ai.resolve_effective_llm_config(
         {
             "llmConfig": start_cmd.get("correctionLlmConfig")
@@ -5705,6 +6105,9 @@ def run_live_session() -> None:
             "asrConfig": asr_config,
         }
     )
+    if auth_token and not correction_llm_cfg.get("authToken"):
+        correction_llm_cfg["authToken"] = auth_token
+    correction_llm_cfg["allowByok"] = allow_byok
     enable_stream_correction = bool(start_cmd.get("enableStreamCorrection", True))
     speaker_analysis_mode = str(
         start_cmd.get("speakerAnalysisMode")
@@ -5874,6 +6277,17 @@ def run_live_session() -> None:
             latest_insight = insight_obj
         emit({"type": "insight", **insight_obj})
 
+    billing_downgraded = False
+
+    def _on_billing_downgrade(reason: str) -> None:
+        nonlocal billing_downgraded
+        if billing_downgraded:
+            return
+        billing_downgraded = True
+        corrector.enabled = False
+        copilot.enabled = False
+        emit({"type": "billing_downgrade", "message": reason, "budgetPointsCap": budget_points_cap})
+
     copilot = LiveCopilot(
         scenario=scenario,
         prep=prep,
@@ -5882,6 +6296,7 @@ def run_live_session() -> None:
         on_status=_on_llm_status,
         on_insight=_on_insight,
         on_request=lambda uid: emit({"type": "insight_request", "upToUtteranceId": uid}),
+        on_billing_downgrade=_on_billing_downgrade,
     )
 
     def _on_speaker_analysis_result(res: Dict[str, Any], trigger_kind: str) -> None:
@@ -5954,6 +6369,7 @@ def run_live_session() -> None:
         hotwords=hotwords,
         enabled=enable_stream_correction,
         on_correction=_on_correction,
+        on_billing_downgrade=_on_billing_downgrade,
     )
 
     def _on_partial(p: Dict[str, Any]) -> None:
@@ -6126,6 +6542,39 @@ def run_live_session() -> None:
         emit({"type": "engine", "asrEngine": engine_name, "reason": reason})
 
     asr_mode = str(start_cmd.get("asrEngine") or "auto").strip()
+    live_asr_ticket_id = ""
+    live_cloud_proxy = str(
+        asr_config.get("cloudProxyUrl")
+        or llm_cfg.get("cloudProxyUrl")
+        or os.environ.get("VOXTRIM_CLOUD_URL")
+        or ""
+    ).strip().rstrip("/")
+    want_xfyun_live = asr_mode == "xfyun" or (
+        asr_mode == "auto" and str(asr_config.get("provider") or "") == "xfyun"
+    )
+    want_volc_live = asr_mode == "volcengine" or str(asr_config.get("provider") or "") == "volcengine_doubao"
+    if (want_xfyun_live or (want_volc_live and not allow_byok)) and live_cloud_proxy:
+        try:
+            live_ticket = podcraft_ai._request_asr_billing_ticket(
+                cloud_proxy_url=live_cloud_proxy,
+                auth_token=auth_token,
+                provider="xfyun" if want_xfyun_live else "volcengine_doubao",
+                model="iat-v2" if want_xfyun_live else "live_asr",
+                feature="live_asr",
+                estimated_duration_sec=1800.0,
+                project_name=title,
+            )
+            live_asr_ticket_id = str(live_ticket.get("ticketId") or "")
+            creds = live_ticket.get("managedCredentials")
+            if isinstance(creds, dict):
+                for k, v in creds.items():
+                    if v:
+                        asr_config[k] = v
+        except Exception as ticket_exc:
+            asr_mode = "local"
+            asr_config["provider"] = "local_sensevoice"
+            _on_billing_downgrade(f"实时云端转写已自动切换为本地 SenseVoice：{ticket_exc}")
+
     active_track_chs = track_tracker.active_channels()
     asr = AsrRouter(
         mode=asr_mode,
@@ -6408,9 +6857,23 @@ def run_live_session() -> None:
 
     try:
         live_dur_sec = max(0.0, float(resolver.ring.total_ms) / 1000.0)
+        if live_asr_ticket_id and live_cloud_proxy:
+            podcraft_ai._settle_asr_billing_ticket(
+                cloud_proxy_url=live_cloud_proxy,
+                auth_token=auth_token,
+                ticket_id=live_asr_ticket_id,
+                status="success" if live_dur_sec > 0 else "error",
+                billed_duration_sec=live_dur_sec,
+            )
         if live_dur_sec > 0.0:
             asr_eng = str(getattr(asr, "initial_engine_name", "sense_voice_int8") or "sense_voice_int8")
-            asr_prov = "volcengine_doubao" if "volcengine" in asr_eng else "local_sensevoice"
+            asr_prov = (
+                "volcengine_doubao"
+                if "volcengine" in asr_eng
+                else "xfyun"
+                if "xfyun" in asr_eng
+                else "local_sensevoice"
+            )
             podcraft_ai.record_ai_usage(
                 category="asr",
                 feature="live_asr",

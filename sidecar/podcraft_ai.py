@@ -19,9 +19,11 @@ import base64
 import datetime
 import hashlib
 import hmac
+import html as html_lib
 import io
 import json
 import math
+import mimetypes
 import os
 import platform
 import re
@@ -33,6 +35,7 @@ import urllib.error
 import urllib.request
 import uuid
 import wave
+import xml.etree.ElementTree as ET
 from typing import Any, Dict, List, Optional, Tuple
 
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -49,7 +52,7 @@ def resolve_models_dir() -> str:
         os.path.expanduser("~/Library/Application Support/com.tapwave.studio/models"),
         os.path.join(os.path.dirname(os.path.abspath(__file__)), "models"),
         os.path.join(os.path.dirname(os.path.abspath(__file__)), "../Resources/models"),
-        "/Applications/点波 TapWave.app/Contents/Resources/models",
+        "/Applications/声裁.app/Contents/Resources/models",
     ]
     for c in candidates:
         if os.path.isdir(c) and (
@@ -968,24 +971,158 @@ def _extract_http_error_message(raw_body: str) -> str:
     return raw_body.strip()[:200]
 
 
+def _parse_cloud_http_error(http_err: urllib.error.HTTPError) -> RuntimeError:
+    raw_body = ""
+    try:
+        raw_body = http_err.read().decode("utf-8", errors="ignore")
+    except Exception:
+        pass
+    detail = _extract_http_error_message(raw_body)
+    code = getattr(http_err, "code", 500)
+    err_code = ""
+    try:
+        obj = json.loads(raw_body)
+        if isinstance(obj, dict) and obj.get("code"):
+            err_code = str(obj.get("code"))
+    except Exception:
+        pass
+    if code == 401 or err_code == "AUTH_401":
+        msg = detail if "AUTH_401" in detail else f"AUTH_401: {detail or '请先登录声裁账号后使用云端 AI 服务'}"
+        return RuntimeError(msg)
+    if code == 402 or err_code == "BILLING_402":
+        msg = detail if "BILLING_402" in detail else f"BILLING_402: {detail or '声点余额不足，请先充值或切换免费本地引擎'}"
+        return RuntimeError(msg)
+    if code == 403 or err_code == "ENTITLEMENT_403":
+        msg = detail if "ENTITLEMENT_403" in detail else f"ENTITLEMENT_403: {detail or '当前订阅等级暂不支持该功能，请升级套餐'}"
+        return RuntimeError(msg)
+    return RuntimeError(f"云端代理服务异常 (HTTP {code}){': ' + detail if detail else ''}")
+
+
+def _request_asr_billing_ticket(
+    cloud_proxy_url: str,
+    auth_token: str,
+    provider: str,
+    model: str,
+    feature: str,
+    estimated_duration_sec: float,
+    project_name: str = "桌面端工程",
+    timeout_sec: float = 20.0,
+) -> Dict[str, Any]:
+    clean_proxy = (cloud_proxy_url or "").strip().rstrip("/")
+    clean_token = (auth_token or "").strip()
+    if not clean_proxy:
+        raise RuntimeError("未配置后端代理地址，无法申请云端 ASR 计费票据")
+    if not clean_token:
+        raise RuntimeError("AUTH_401: 请先登录声裁账号后再使用云端语音识别")
+    payload = {
+        "provider": provider,
+        "model": model,
+        "feature": feature,
+        "estimatedDurationSec": max(10.0, float(estimated_duration_sec or 60.0)),
+        "projectName": project_name,
+    }
+    req = urllib.request.Request(
+        f"{clean_proxy}/api/ai/asr/ticket",
+        data=json.dumps(payload).encode("utf-8"),
+        headers={
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {clean_token}",
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+            return json.loads(resp.read().decode("utf-8", errors="replace"))
+    except urllib.error.HTTPError as http_err:
+        raise _parse_cloud_http_error(http_err) from http_err
+
+
+def _settle_asr_billing_ticket(
+    cloud_proxy_url: str,
+    auth_token: str,
+    ticket_id: str,
+    status: str,
+    billed_duration_sec: float = 0.0,
+    error_message: str = "",
+    timeout_sec: float = 20.0,
+) -> Optional[Dict[str, Any]]:
+    clean_proxy = (cloud_proxy_url or "").strip().rstrip("/")
+    clean_token = (auth_token or "").strip()
+    if not clean_proxy or not clean_token or not ticket_id:
+        return None
+    payload = {
+        "ticketId": ticket_id,
+        "status": "error" if status == "error" else "success",
+        "billedDurationSec": max(0.0, float(billed_duration_sec or 0.0)),
+        "errorMessage": str(error_message or "")[:280],
+    }
+    req = urllib.request.Request(
+        f"{clean_proxy}/api/ai/asr/settle",
+        data=json.dumps(payload).encode("utf-8"),
+        headers={
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {clean_token}",
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+            return json.loads(resp.read().decode("utf-8", errors="replace"))
+    except Exception:
+        return None
+
+
 def call_deepseek_asr_api(
     wav_bytes: bytes,
     api_key: str,
     base_url: str = "",
     model: str = "",
     timeout_sec: float = 45.0,
+    cloud_proxy_url: str = "",
+    auth_token: str = "",
+    ticket_id: str = "",
+    audio_duration_sec: float = 0.0,
 ) -> str:
     """
-    Calls DeepSeek ASR API (`POST /v1/tools/asr`) with a <= 8 MiB / <= 120s WAV chunk.
-    Retries transient 429/5xx/network errors up to 2 times with exponential backoff.
+    Calls DeepSeek ASR API (`POST /v1/tools/asr`) or unified backend proxy (`POST /api/ai/asr`)
+    with a <= 8 MiB / <= 120s WAV chunk.
     """
     clean_key = (api_key or "").strip()
-    if not clean_key:
-        raise RuntimeError("DEEPSEEK_NO_API_KEY: 未填写 DeepSeek API Key")
+    clean_proxy = (cloud_proxy_url or "").strip().rstrip("/")
+    clean_token = (auth_token or "").strip()
+    if not clean_key and not clean_proxy:
+        raise RuntimeError("DEEPSEEK_NO_API_KEY: 未配置后端代理地址或 DeepSeek API Key")
     if len(wav_bytes) > DEEPSEEK_ASR_MAX_BYTES:
         raise RuntimeError(
             f"DeepSeek ASR 音频切片超出 8 MiB 限制 ({len(wav_bytes)} bytes)"
         )
+
+    if clean_proxy and not clean_key:
+        proxy_payload: Dict[str, Any] = {
+            "provider": "deepseek",
+            "audioBase64": base64.b64encode(wav_bytes).decode("ascii"),
+            "fileName": "speech_chunk.wav",
+            "model": (model or "").strip(),
+            "audioDurationSec": max(1.0, float(audio_duration_sec or 10.0)),
+        }
+        if ticket_id:
+            proxy_payload["ticketId"] = ticket_id
+        headers: Dict[str, str] = {"Content-Type": "application/json"}
+        if clean_token:
+            headers["Authorization"] = f"Bearer {clean_token}"
+        req = urllib.request.Request(
+            f"{clean_proxy}/api/ai/asr",
+            data=json.dumps(proxy_payload).encode("utf-8"),
+            headers=headers,
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+                resp_raw = resp.read().decode("utf-8", errors="replace")
+            data = json.loads(resp_raw)
+            return str(data.get("text") or "").strip()
+        except urllib.error.HTTPError as http_err:
+            raise _parse_cloud_http_error(http_err) from http_err
 
     url = build_deepseek_asr_url(base_url)
     extra_fields: Optional[Dict[str, str]] = None
@@ -1247,6 +1384,9 @@ def transcribe_buffer_with_deepseek(
     track_label: str,
     pct_base: int,
     pct_span: int,
+    cloud_proxy_url: str = "",
+    auth_token: str = "",
+    ticket_id: str = "",
 ) -> List[Dict[str, Any]]:
     """
     Runs bleed-suppressed VAD chunking -> concurrent DeepSeek `/v1/tools/asr` recognition ->
@@ -1272,6 +1412,10 @@ def transcribe_buffer_with_deepseek(
             api_key=api_key,
             base_url=base_url,
             model=model,
+            cloud_proxy_url=cloud_proxy_url,
+            auth_token=auth_token,
+            ticket_id=ticket_id,
+            audio_duration_sec=max(1.0, len(chunk) / 16000.0),
         )
         return seg_idx, text
 
@@ -2378,11 +2522,19 @@ def handle_transcribe_stems(payload: Dict[str, Any]) -> Dict[str, Any]:
     requested_provider = str(asr_config.get("provider") or "local_sensevoice").strip()
     use_deepseek = requested_provider == "deepseek"
     use_volcengine = requested_provider == "volcengine_doubao"
+    use_xfyun = requested_provider == "xfyun"
+    xfyun_accent = str(asr_config.get("xfyunAccent") or "mandarin").strip() or "mandarin"
     enable_single_sep = bool(asr_config.get("enableSingleFileSpeakerSep", True))
     fallback_to_local = bool(asr_config.get("fallbackToLocal", True))
-    deepseek_key = str(
-        asr_config.get("apiKey") or os.environ.get("DEEPSEEK_API_KEY") or ""
-    ).strip()
+    explicit_forbid_byok = "allowByok" in asr_config and not bool(asr_config.get("allowByok"))
+    allow_byok = not explicit_forbid_byok
+    auth_token = str(asr_config.get("authToken") or "").strip()
+    deepseek_key = str(asr_config.get("apiKey") or "").strip() if allow_byok else ""
+    deepseek_proxy_url = str(
+        asr_config.get("cloudProxyUrl")
+        or os.environ.get("VOXTRIM_CLOUD_URL")
+        or ""
+    ).strip().rstrip("/")
     deepseek_base_url = str(
         asr_config.get("baseUrl") or DEEPSEEK_ASR_DEFAULT_BASE_URL
     ).strip()
@@ -2438,14 +2590,44 @@ def handle_transcribe_stems(payload: Dict[str, Any]) -> Dict[str, Any]:
 
     if use_volcengine:
         emit_progress(62, "正在启动火山引擎豆包语音说话人分离 (SSD)...")
+        volc_ticket_id = ""
+        effective_asr_config = dict(asr_config)
+        has_byok_volc = allow_byok and bool(
+            str(asr_config.get("volcApiKey") or "").strip()
+            or (
+                str(asr_config.get("volcAppId") or "").strip()
+                and str(asr_config.get("volcAccessToken") or "").strip()
+            )
+            or (
+                str(asr_config.get("volcAccessKeyId") or "").strip()
+                and str(asr_config.get("volcSecretAccessKey") or "").strip()
+            )
+        )
         try:
+            if not has_byok_volc and deepseek_proxy_url:
+                ticket_res = _request_asr_billing_ticket(
+                    cloud_proxy_url=deepseek_proxy_url,
+                    auth_token=auth_token,
+                    provider="volcengine_doubao",
+                    model=f"ssd-{asr_config.get('volcSsdVersion') or '200'}",
+                    feature=asr_feature,
+                    estimated_duration_sec=total_audio_sec,
+                    project_name=str(payload.get("projectName") or "桌面端工程"),
+                )
+                volc_ticket_id = str(ticket_res.get("ticketId") or "")
+                creds = ticket_res.get("managedCredentials")
+                if isinstance(creds, dict):
+                    for k, v in creds.items():
+                        if v:
+                            effective_asr_config[k] = v
+
             if total == 1 and enable_single_sep:
                 tr0 = tracks_to_transcribe[0]
                 tid0 = str(tr0.get("id") or tr0.get("speakerId") or "sp_1")
                 fpath0 = str(tr0.get("filePath") or "")
                 speaker_order, segments, tokens_by_speaker = transcribe_with_volcengine_auc(
                     clean_buffers[tid0],
-                    asr_config=asr_config,
+                    asr_config=effective_asr_config,
                     hotwords=hotwords,
                     pct_base=63,
                     pct_span=22,
@@ -2479,7 +2661,7 @@ def handle_transcribe_stems(payload: Dict[str, Any]) -> Dict[str, Any]:
                     pct_span = max(4, int(24 / max(1, total)))
                     sp_order, _, sp_tokens_map = transcribe_with_volcengine_auc(
                         clean_buffers[tid],
-                        asr_config=asr_config,
+                        asr_config=effective_asr_config,
                         hotwords=hotwords,
                         pct_base=pct_base,
                         pct_span=pct_span,
@@ -2495,8 +2677,24 @@ def handle_transcribe_stems(payload: Dict[str, Any]) -> Dict[str, Any]:
                         "tokens": merged_toks,
                     }
             engine_name = "volcengine_doubao"
+            if volc_ticket_id:
+                _settle_asr_billing_ticket(
+                    cloud_proxy_url=deepseek_proxy_url,
+                    auth_token=auth_token,
+                    ticket_id=volc_ticket_id,
+                    status="success",
+                    billed_duration_sec=total_audio_sec,
+                )
         except Exception as volc_err:
             reason = str(volc_err)
+            if volc_ticket_id:
+                _settle_asr_billing_ticket(
+                    cloud_proxy_url=deepseek_proxy_url,
+                    auth_token=auth_token,
+                    ticket_id=volc_ticket_id,
+                    status="error",
+                    error_message=reason,
+                )
             record_ai_usage(
                 category="asr",
                 feature=asr_feature,
@@ -2519,8 +2717,8 @@ def handle_transcribe_stems(payload: Dict[str, Any]) -> Dict[str, Any]:
                 f"火山引擎豆包语音不可用 ({reason})，正在回退本地神经网络与声学说话人分离...",
             )
 
-    if use_deepseek and not deepseek_key:
-        reason = "未填写 DeepSeek API Key，无法调用 DeepSeek 云端语音识别"
+    if use_deepseek and not deepseek_key and not deepseek_proxy_url:
+        reason = "未配置后端代理地址或 DeepSeek API Key，无法调用 DeepSeek 云端语音识别"
         if not fallback_to_local:
             return {"ok": False, "error": reason}
         fallback_used = True
@@ -2528,8 +2726,20 @@ def handle_transcribe_stems(payload: Dict[str, Any]) -> Dict[str, Any]:
         use_deepseek = False
 
     if use_deepseek:
-        emit_progress(63, "正在连接 DeepSeek 语音识别 API (/v1/tools/asr) 进行转写...")
+        emit_progress(63, "正在连接 DeepSeek 语音识别后端代理 (/api/ai/asr) 进行转写...")
+        ds_ticket_id = ""
         try:
+            if not deepseek_key and deepseek_proxy_url:
+                ds_ticket_res = _request_asr_billing_ticket(
+                    cloud_proxy_url=deepseek_proxy_url,
+                    auth_token=auth_token,
+                    provider="deepseek",
+                    model=deepseek_model or "deepseek-asr",
+                    feature=asr_feature,
+                    estimated_duration_sec=total_audio_sec,
+                    project_name=str(payload.get("projectName") or "桌面端工程"),
+                )
+                ds_ticket_id = str(ds_ticket_res.get("ticketId") or "")
             for idx, tr in enumerate(tracks_to_transcribe):
                 tid = str(tr.get("id") or tr.get("speakerId") or f"sp_{idx + 1}")
                 tname = tr.get("name", tid)
@@ -2544,6 +2754,9 @@ def handle_transcribe_stems(payload: Dict[str, Any]) -> Dict[str, Any]:
                     track_label=tname,
                     pct_base=pct_base,
                     pct_span=pct_span,
+                    cloud_proxy_url=deepseek_proxy_url,
+                    auth_token=auth_token,
+                    ticket_id=ds_ticket_id,
                 )
                 apply_hotword_fuzzy_correction(tokens, hotwords)
                 results_by_track[tid] = {
@@ -2552,8 +2765,24 @@ def handle_transcribe_stems(payload: Dict[str, Any]) -> Dict[str, Any]:
                     "tokens": tokens,
                 }
             engine_name = "deepseek_asr"
+            if ds_ticket_id:
+                _settle_asr_billing_ticket(
+                    cloud_proxy_url=deepseek_proxy_url,
+                    auth_token=auth_token,
+                    ticket_id=ds_ticket_id,
+                    status="success",
+                    billed_duration_sec=total_audio_sec,
+                )
         except Exception as ds_err:
             reason = str(ds_err)
+            if ds_ticket_id:
+                _settle_asr_billing_ticket(
+                    cloud_proxy_url=deepseek_proxy_url,
+                    auth_token=auth_token,
+                    ticket_id=ds_ticket_id,
+                    status="error",
+                    error_message=reason,
+                )
             record_ai_usage(
                 category="asr",
                 feature=asr_feature,
@@ -2572,7 +2801,129 @@ def handle_transcribe_stems(payload: Dict[str, Any]) -> Dict[str, Any]:
             results_by_track = {}
             emit_progress(64, f"DeepSeek ASR 异常 ({reason})，正在自动切换本地 SenseVoice 引擎...")
 
-    if not use_deepseek and not use_volcengine:
+    if use_xfyun:
+        emit_progress(63, "正在连接科大讯飞语音听写与声纹识别代理进行转写...")
+        xf_ticket_id = ""
+        try:
+            import xfyun_client
+
+            xf_app_id = ""
+            xf_ws_url = ""
+            if deepseek_proxy_url:
+                xf_ticket_res = _request_asr_billing_ticket(
+                    cloud_proxy_url=deepseek_proxy_url,
+                    auth_token=auth_token,
+                    provider="xfyun",
+                    model="iat-v2+s782b4996" if asr_feature == "speaker_separation" else "iat-v2",
+                    feature=asr_feature,
+                    estimated_duration_sec=total_audio_sec,
+                    project_name=str(payload.get("projectName") or "桌面端工程"),
+                )
+                xf_ticket_id = str(xf_ticket_res.get("ticketId") or "")
+                creds = xf_ticket_res.get("managedCredentials") or {}
+                xf_app_id = str(creds.get("xfyunAppId") or "")
+                xf_ws_url = str(creds.get("xfyunIatWsUrl") or "")
+
+            for idx, tr in enumerate(tracks_to_transcribe):
+                tid = str(tr.get("id") or tr.get("speakerId") or f"sp_{idx + 1}")
+                tname = tr.get("name", tid)
+                pct_base = 65 + int((idx / max(1, total)) * 20)
+                pct_span = max(4, int(20 / max(1, total)))
+
+                tokens = xfyun_client.transcribe_buffer_with_xfyun(
+                    clean_buffers[tid],
+                    track_label=tname,
+                    pct_base=pct_base,
+                    pct_span=pct_span,
+                    cloud_proxy_url=deepseek_proxy_url,
+                    auth_token=auth_token,
+                    accent=xfyun_accent,
+                    initial_app_id=xf_app_id if idx == 0 else "",
+                    initial_ws_url=xf_ws_url if idx == 0 else "",
+                    emit_progress=emit_progress,
+                )
+                apply_hotword_fuzzy_correction(tokens, hotwords)
+                results_by_track[tid] = {
+                    "engine": "xfyun_iat",
+                    "acoustics": acoustics_map[tid],
+                    "tokens": tokens,
+                }
+
+            engine_name = "xfyun_iat"
+
+            if total == 1 and enable_single_sep:
+                tr0 = tracks_to_transcribe[0]
+                tid0 = str(tr0.get("id") or tr0.get("speakerId") or "sp_1")
+                fpath0 = str(tr0.get("filePath") or "")
+                raw_toks = (results_by_track.get(tid0) or {}).get("tokens") or []
+                emit_progress(86, "正在调用科大讯飞声纹模型 (s782b4996) 进行单文件说话人分离...")
+                sp_order, segments, tokens_by_speaker = ([], [], {})
+                try:
+                    sp_order, segments, tokens_by_speaker = (
+                        xfyun_client.diarize_single_track_with_xfyun_voiceprint(
+                            clean_buffers[tid0],
+                            raw_toks,
+                            cloud_proxy_url=deepseek_proxy_url,
+                            auth_token=auth_token,
+                            project_name=str(payload.get("projectName") or "桌面端工程"),
+                        )
+                    )
+                except Exception as vp_err:
+                    emit_progress(87, f"讯飞声纹分离暂不可用 ({vp_err})，切换本地声学分角色...")
+                if len(sp_order) < 2:
+                    sp_order, segments, tokens_by_speaker = diarize_single_track_locally(
+                        clean_buffers[tid0], raw_toks
+                    )
+                if len(sp_order) >= 2:
+                    separated_tracks_meta, sep_results = build_separated_speaker_tracks(
+                        file_path=fpath0,
+                        speaker_order=sp_order,
+                        segments=segments,
+                        tokens_by_speaker=tokens_by_speaker,
+                        engine_name=engine_name,
+                        fallback_samples_16k=clean_buffers[tid0],
+                    )
+                    if separated_tracks_meta:
+                        results_by_track = sep_results
+
+            if xf_ticket_id:
+                _settle_asr_billing_ticket(
+                    cloud_proxy_url=deepseek_proxy_url,
+                    auth_token=auth_token,
+                    ticket_id=xf_ticket_id,
+                    status="success",
+                    billed_duration_sec=total_audio_sec,
+                )
+        except Exception as xf_err:
+            reason = str(xf_err)
+            if xf_ticket_id:
+                _settle_asr_billing_ticket(
+                    cloud_proxy_url=deepseek_proxy_url,
+                    auth_token=auth_token,
+                    ticket_id=xf_ticket_id,
+                    status="error",
+                    error_message=reason,
+                )
+            record_ai_usage(
+                category="asr",
+                feature=asr_feature,
+                provider="xfyun",
+                model="iat-v2",
+                audio_duration_sec=total_audio_sec,
+                latency_ms=int((time.monotonic() - asr_t0) * 1000),
+                status="error",
+                error_message=reason,
+            )
+            if not fallback_to_local:
+                return {"ok": False, "error": reason}
+            fallback_used = True
+            fallback_reason = reason
+            use_xfyun = False
+            results_by_track = {}
+            separated_tracks_meta = None
+            emit_progress(64, f"讯飞听写异常 ({reason})，正在自动切换本地 SenseVoice 引擎...")
+
+    if not use_deepseek and not use_volcengine and not use_xfyun:
         emit_progress(63, "正在加载本地神经网络语音识别引擎 (SenseVoice + Silero VAD)...")
         recognizer, punct_model, engine_name = build_local_sherpa_recognizer()
         for idx, tr in enumerate(tracks_to_transcribe):
@@ -2630,6 +2981,8 @@ def handle_transcribe_stems(payload: Dict[str, Any]) -> Dict[str, Any]:
     resolved_asr_provider = (
         "volcengine_doubao"
         if engine_name == "volcengine_doubao"
+        else "xfyun"
+        if engine_name == "xfyun_iat"
         else "deepseek"
         if engine_name == "deepseek_asr"
         else "local_sensevoice"
@@ -2637,6 +2990,8 @@ def handle_transcribe_stems(payload: Dict[str, Any]) -> Dict[str, Any]:
     resolved_asr_model = (
         f"ssd-{asr_config.get('volcSsdVersion') or '200'}"
         if resolved_asr_provider == "volcengine_doubao"
+        else ("iat-v2+s782b4996" if separated_tracks_meta else "iat-v2")
+        if resolved_asr_provider == "xfyun"
         else (deepseek_model or "deepseek-asr")
         if resolved_asr_provider == "deepseek"
         else engine_name
@@ -2743,20 +3098,106 @@ def call_cloud_llm(
     timeout: int = 30,
     temperature: float = 0.2,
     feature: str = "llm_call",
+    response_format: Optional[str] = None,
 ) -> str:
     provider = llm_config.get("provider", "gemini")
-    api_key = (
+    explicit_forbid_byok = "allowByok" in llm_config and not bool(llm_config.get("allowByok"))
+    prefer_cloud_proxy = bool(llm_config.get("preferCloudProxy")) or explicit_forbid_byok
+    api_key = "" if prefer_cloud_proxy else (
         llm_config.get("apiKey")
         or os.environ.get("GEMINI_API_KEY")
         or os.environ.get("DEEPSEEK_API_KEY")
         or os.environ.get("OPENAI_API_KEY")
         or ""
     ).strip()
-    if not api_key:
-        raise RuntimeError("NO_API_KEY")
+    cloud_proxy_url = (
+        llm_config.get("cloudProxyUrl")
+        or os.environ.get("VOXTRIM_CLOUD_URL")
+        or "https://voxtrim.pages.dev"
+    ).strip().rstrip("/")
+    use_cloud_proxy = bool(cloud_proxy_url) and (not api_key or prefer_cloud_proxy)
 
     t0 = time.monotonic()
-    resolved_model = ""
+    resolved_model = str(llm_config.get("model") or "")
+    if use_cloud_proxy:
+        try:
+            proxy_payload: Dict[str, Any] = {
+                "provider": provider,
+                "model": resolved_model,
+                "prompt": prompt,
+                "systemPrompt": system_prompt or "",
+                "temperature": temperature,
+                "feature": feature,
+                "projectName": str(llm_config.get("projectName") or "桌面端工程"),
+                "clientId": str(llm_config.get("clientId") or "desktop"),
+            }
+            if response_format == "text":
+                proxy_payload["responseFormat"] = {"type": "text"}
+            proxy_headers: Dict[str, str] = {"Content-Type": "application/json"}
+            auth_token = str(llm_config.get("authToken") or "").strip()
+            if auth_token:
+                proxy_headers["Authorization"] = f"Bearer {auth_token}"
+            req = urllib.request.Request(
+                f"{cloud_proxy_url}/api/ai/chat",
+                data=json.dumps(proxy_payload).encode("utf-8"),
+                headers=proxy_headers,
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=max(timeout, 45)) as resp:
+                body = json.loads(resp.read().decode("utf-8"))
+                out_text = str(body.get("content") or "")
+                usage = body.get("usage") if isinstance(body.get("usage"), dict) else {}
+                p_tok = int(usage.get("inputTokens") or 0)
+                c_tok = int(usage.get("outputTokens") or 0)
+                t_tok = int(usage.get("totalTokens") or (p_tok + c_tok))
+                record_ai_usage(
+                    category="llm",
+                    feature=feature,
+                    provider=str(body.get("provider") or provider),
+                    model=str(body.get("model") or resolved_model or provider),
+                    prompt_tokens=p_tok,
+                    completion_tokens=c_tok,
+                    total_tokens=t_tok,
+                    latency_ms=int((time.monotonic() - t0) * 1000),
+                    status="success",
+                    estimated=False,
+                )
+                return out_text
+        except urllib.error.HTTPError as http_err:
+            parsed_err = _parse_cloud_http_error(http_err)
+            record_ai_usage(
+                category="llm",
+                feature=feature,
+                provider=provider,
+                model=resolved_model or provider,
+                prompt_tokens=estimate_text_tokens(f"{system_prompt or ''}\n{prompt}"),
+                completion_tokens=0,
+                total_tokens=estimate_text_tokens(f"{system_prompt or ''}\n{prompt}"),
+                latency_ms=int((time.monotonic() - t0) * 1000),
+                status="error",
+                error_message=str(parsed_err),
+                estimated=True,
+            )
+            raise parsed_err from http_err
+        except Exception as exc:
+            record_ai_usage(
+                category="llm",
+                feature=feature,
+                provider=provider,
+                model=resolved_model or provider,
+                prompt_tokens=estimate_text_tokens(f"{system_prompt or ''}\n{prompt}"),
+                completion_tokens=0,
+                total_tokens=estimate_text_tokens(f"{system_prompt or ''}\n{prompt}"),
+                latency_ms=int((time.monotonic() - t0) * 1000),
+                status="error",
+                error_message=f"Cloudflare Proxy Error: {exc}",
+                estimated=True,
+            )
+            if not api_key:
+                raise
+
+    if not api_key:
+        raise RuntimeError("NO_API_KEY")
     try:
         if provider == "gemini":
             model = llm_config.get("model") or "gemini-2.5-flash"
@@ -3089,74 +3530,52 @@ def _load_local_ai_config_file() -> Dict[str, Any]:
     return {}
 
 
+def _is_cloud_llm_enabled(llm_cfg: Dict[str, Any]) -> bool:
+    if not isinstance(llm_cfg, dict):
+        return False
+    if llm_cfg.get("forceLocalOnly") or llm_cfg.get("provider") == "local_only":
+        return False
+    return bool(
+        llm_cfg.get("preferCloudProxy")
+        or str(llm_cfg.get("cloudProxyUrl") or "").strip()
+        or str(llm_cfg.get("apiKey") or "").strip()
+    )
+
+
 def resolve_effective_llm_config(payload: Dict[str, Any]) -> Dict[str, Any]:
     llm_cfg = dict(payload.get("llmConfig") or {})
-    asr_cfg = payload.get("asrConfig") or {}
 
     if llm_cfg.get("forceLocalOnly") or llm_cfg.get("provider") == "local_only":
         return {"provider": "local_only", "apiKey": "", "forceLocalOnly": True}
 
-    if (llm_cfg.get("apiKey") or "").strip():
+    if (llm_cfg.get("apiKey") or "").strip() and not llm_cfg.get("preferCloudProxy"):
         return llm_cfg
 
-    # Try local ~/.tapwave/ai_config.json for the requested provider
-    local_cfg = _load_local_ai_config_file()
-    local_providers = local_cfg.get("providers") if isinstance(local_cfg.get("providers"), dict) else {}
-    req_provider = str(llm_cfg.get("provider") or "").strip()
-    if req_provider in ("deepseek", "gemini", "openai") and isinstance(local_providers.get(req_provider), dict):
-        p_cfg = local_providers[req_provider]
-        p_key = str(p_cfg.get("apiKey") or "").strip()
-        if p_key:
-            return {
-                "provider": req_provider,
-                "apiKey": p_key,
-                "baseUrl": p_cfg.get("llmBaseUrl") or p_cfg.get("baseUrl") or llm_cfg.get("baseUrl") or "",
-                "model": p_cfg.get("model") or llm_cfg.get("model") or "",
-            }
+    req_provider = str(llm_cfg.get("provider") or "deepseek").strip()
+    if req_provider not in ("deepseek", "gemini", "openai"):
+        req_provider = "deepseek"
 
-    asr_key = (asr_cfg.get("apiKey") or "").strip()
-    if asr_key and asr_cfg.get("provider") == "deepseek":
-        return {
-            "provider": "deepseek",
-            "apiKey": asr_key,
-            "baseUrl": "https://api.deepseek.com/v1",
-            "model": "deepseek-chat",
-        }
+    cloud_proxy_url = str(
+        llm_cfg.get("cloudProxyUrl")
+        or os.environ.get("VOXTRIM_CLOUD_URL")
+        or "https://voxtrim.pages.dev"
+    ).strip().rstrip("/")
 
-    ds_env = (os.environ.get("DEEPSEEK_API_KEY") or "").strip()
-    if ds_env:
-        return {
-            "provider": "deepseek",
-            "apiKey": ds_env,
-            "baseUrl": "https://api.deepseek.com/v1",
-            "model": "deepseek-chat",
-        }
-
-    gm_env = (os.environ.get("GEMINI_API_KEY") or "").strip()
-    if gm_env:
-        return {
-            "provider": "gemini",
-            "apiKey": gm_env,
-            "model": "gemini-2.5-flash",
-        }
-
-    oa_env = (os.environ.get("OPENAI_API_KEY") or "").strip()
-    if oa_env:
-        return {
-            "provider": "openai",
-            "apiKey": oa_env,
-            "baseUrl": "https://api.openai.com/v1",
-            "model": "gpt-4o-mini",
-        }
-
-    return llm_cfg
+    return {
+        "provider": req_provider,
+        "apiKey": "",
+        "baseUrl": str(llm_cfg.get("baseUrl") or ""),
+        "model": str(llm_cfg.get("model") or ""),
+        "cloudProxyUrl": cloud_proxy_url,
+        "preferCloudProxy": True,
+    }
 
 
 def handle_analyze_transcript(payload: Dict[str, Any]) -> Dict[str, Any]:
     emit_progress(90, "正在分析发言人时长占比、语速口癖与高光候选...")
     base_result = local_analyze_fallback(payload)
     llm_cfg = resolve_effective_llm_config(payload)
-    if (llm_cfg.get("apiKey") or "").strip():
+    if _is_cloud_llm_enabled(llm_cfg):
         try:
             emit_progress(94, "正在调用云端大模型生成节目摘要与纠错建议...")
             plain_lines = []
@@ -3320,7 +3739,7 @@ def handle_generate_shownotes(payload: Dict[str, Any]) -> Dict[str, Any]:
             )
         srt_transcript = "\n\n".join(srt_cues)
 
-    if not (llm_cfg.get("apiKey") or "").strip():
+    if not _is_cloud_llm_enabled(llm_cfg):
         return {
             "ok": True,
             "engine": "local_fallback",
@@ -3461,6 +3880,456 @@ def handle_analyze_live_speakers(payload: Dict[str, Any]) -> Dict[str, Any]:
     return {"ok": True, **res}
 
 
+def _strip_html_to_text(raw_html: str) -> str:
+    if not raw_html:
+        return ""
+    text = re.sub(r"(?is)<(script|style)[^>]*>.*?</\1>", " ", raw_html)
+    text = re.sub(r"(?i)<br\s*/?>", "\n", text)
+    text = re.sub(r"(?i)</(p|div|li|h[1-6]|tr)>", "\n", text)
+    text = re.sub(r"<[^>]+>", " ", text)
+    text = html_lib.unescape(text)
+    text = re.sub(r"[ \t\r\f\v]+", " ", text)
+    text = re.sub(r"\n\s*\n+", "\n\n", text)
+    return text.strip()
+
+
+def _parse_itunes_duration(raw: str) -> int:
+    s = (raw or "").strip()
+    if not s:
+        return 0
+    if s.isdigit():
+        return int(s)
+    parts = [p for p in s.split(":") if p.strip().isdigit()]
+    if len(parts) == 3:
+        return int(parts[0]) * 3600 + int(parts[1]) * 60 + int(parts[2])
+    if len(parts) == 2:
+        return int(parts[0]) * 60 + int(parts[1])
+    return 0
+
+
+def _extract_keywords_from_text(title: str, summary: str) -> List[str]:
+    merged = f"{title} {summary[:240]}"
+    tokens = re.findall(r"[\u4e00-\u9fff]{2,8}|[A-Za-z][A-Za-z0-9_+-]{2,20}", merged)
+    seen = set()
+    out: List[str] = []
+    for tok in tokens:
+        low = tok.lower()
+        if low in seen:
+            continue
+        seen.add(low)
+        out.append(tok)
+        if len(out) >= 12:
+            break
+    return out
+
+
+def _find_first_text(elem: Optional[ET.Element], tags: List[str]) -> str:
+    if elem is None:
+        return ""
+    for tag in tags:
+        found = elem.find(tag)
+        if found is not None and found.text and found.text.strip():
+            return found.text.strip()
+    return ""
+
+
+def parse_rss_xml_content(xml_text: str, rss_url: str = "") -> Dict[str, Any]:
+    root = ET.fromstring(xml_text)
+    itunes_ns = "http://www.itunes.com/dtds/podcast-1.0.dtd"
+    content_ns = "http://purl.org/rss/1.0/modules/content/"
+    atom_ns = "http://www.w3.org/2005/Atom"
+
+    channel = root.find("channel")
+    if channel is None:
+        # 兼容 Atom feed
+        is_atom = root.tag.endswith("feed")
+        if not is_atom:
+            raise ValueError("未在 XML 中找到标准 RSS <channel> 节点")
+        title = _find_first_text(root, [f"{{{atom_ns}}}title", "title"]) or "未命名播客"
+        subtitle = _find_first_text(root, [f"{{{atom_ns}}}subtitle", "subtitle"])
+        author_el = root.find(f"{{{atom_ns}}}author/{{{atom_ns}}}name") or root.find("author/name")
+        author = author_el.text.strip() if author_el is not None and author_el.text else ""
+        show = {
+            "rssUrl": rss_url,
+            "title": title,
+            "description": _strip_html_to_text(subtitle),
+            "author": author,
+            "imageUrl": "",
+            "link": "",
+            "language": "",
+            "fetchedAt": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        }
+        episodes = []
+        for idx, entry in enumerate((root.findall(f"{{{atom_ns}}}entry") or root.findall("entry"))[:200]):
+            ep_title = _find_first_text(entry, [f"{{{atom_ns}}}title", "title"]) or f"单集 {idx + 1}"
+            ep_id = _find_first_text(entry, [f"{{{atom_ns}}}id", "id"]) or f"atom_{idx + 1}"
+            ep_pub = _find_first_text(entry, [f"{{{atom_ns}}}published", f"{{{atom_ns}}}updated", "published", "updated"])
+            ep_html = _find_first_text(entry, [f"{{{atom_ns}}}content", f"{{{atom_ns}}}summary", "content", "summary"])
+            ep_summary = _strip_html_to_text(ep_html)
+            episodes.append(
+                {
+                    "id": ep_id,
+                    "guid": ep_id,
+                    "title": ep_title,
+                    "pubDate": ep_pub,
+                    "durationText": "",
+                    "durationSec": 0,
+                    "summary": ep_summary,
+                    "descriptionHtml": ep_html,
+                    "audioUrl": "",
+                    "link": "",
+                    "keywords": _extract_keywords_from_text(ep_title, ep_summary),
+                }
+            )
+        return {"show": show, "episodes": episodes}
+
+    show_title = _find_first_text(channel, ["title"]) or "未命名播客"
+    show_desc_raw = _find_first_text(channel, ["description", f"{{{itunes_ns}}}summary"])
+    show_author = _find_first_text(channel, [f"{{{itunes_ns}}}author", "managingEditor", "author"])
+    show_link = _find_first_text(channel, ["link"])
+    show_lang = _find_first_text(channel, ["language"])
+
+    image_url = ""
+    itunes_img = channel.find(f"{{{itunes_ns}}}image")
+    if itunes_img is not None and itunes_img.attrib.get("href"):
+        image_url = itunes_img.attrib.get("href", "").strip()
+    if not image_url:
+        img_url_el = channel.find("image/url")
+        if img_url_el is not None and img_url_el.text:
+            image_url = img_url_el.text.strip()
+
+    show = {
+        "rssUrl": rss_url,
+        "title": show_title,
+        "description": _strip_html_to_text(show_desc_raw),
+        "author": show_author,
+        "imageUrl": image_url,
+        "link": show_link,
+        "language": show_lang,
+        "fetchedAt": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+    }
+
+    episodes: List[Dict[str, Any]] = []
+    for idx, item in enumerate(channel.findall("item")[:200]):
+        ep_title = _find_first_text(item, ["title"]) or f"单集 {idx + 1}"
+        ep_guid = _find_first_text(item, ["guid", "link"]) or f"ep_{idx + 1}"
+        ep_pub = _find_first_text(item, ["pubDate"])
+        ep_link = _find_first_text(item, ["link"])
+        dur_text = _find_first_text(item, [f"{{{itunes_ns}}}duration", "duration"])
+        dur_sec = _parse_itunes_duration(dur_text)
+        desc_html = _find_first_text(
+            item,
+            [
+                f"{{{content_ns}}}encoded",
+                "description",
+                f"{{{itunes_ns}}}summary",
+                f"{{{itunes_ns}}}subtitle",
+            ],
+        )
+        summary = _strip_html_to_text(desc_html)
+        enclosure = item.find("enclosure")
+        audio_url = enclosure.attrib.get("url", "").strip() if enclosure is not None else ""
+        episodes.append(
+            {
+                "id": f"rss_{idx + 1}_{hashlib.md5(ep_guid.encode('utf-8')).hexdigest()[:8]}",
+                "guid": ep_guid,
+                "title": ep_title,
+                "pubDate": ep_pub,
+                "durationText": dur_text or (f"{dur_sec // 60}分钟" if dur_sec > 0 else ""),
+                "durationSec": dur_sec,
+                "summary": summary,
+                "descriptionHtml": desc_html,
+                "audioUrl": audio_url,
+                "link": ep_link,
+                "keywords": _extract_keywords_from_text(ep_title, summary),
+            }
+        )
+
+    return {"show": show, "episodes": episodes}
+
+
+def handle_fetch_rss(payload: Dict[str, Any]) -> Dict[str, Any]:
+    rss_url = (payload.get("rssUrl") or "").strip()
+    raw_xml = (payload.get("rawXml") or "").strip()
+    if not raw_xml and not rss_url:
+        return {"ok": False, "error": "请提供 RSS 订阅地址或 XML 内容"}
+
+    if not raw_xml:
+        req = urllib.request.Request(
+            rss_url,
+            headers={
+                "User-Agent": "PodCraftStudio/3.0 (Podcast RSS Reader; +https://wav.pub)",
+                "Accept": "application/rss+xml, application/xml, text/xml, */*",
+            },
+        )
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            raw_bytes = resp.read()
+        raw_xml = raw_bytes.decode("utf-8", errors="replace")
+
+    parsed = parse_rss_xml_content(raw_xml, rss_url=rss_url)
+    return {"ok": True, **parsed}
+
+
+def handle_fetch_url_meta(payload: Dict[str, Any]) -> Dict[str, Any]:
+    url = (payload.get("url") or "").strip()
+    if not url:
+        return {"ok": False, "error": "请提供有效的网页链接"}
+    req = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36",
+            "Accept": "text/html,application/xhtml+xml,*/*",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        chunk = resp.read(65536).decode("utf-8", errors="replace")
+    title_m = re.search(r"(?is)<title[^>]*>(.*?)</title>", chunk)
+    title = _strip_html_to_text(title_m.group(1)) if title_m else ""
+    desc = ""
+    for pat in [
+        r'(?is)<meta[^>]+(?:name|property)=["\'](?:description|og:description)["\'][^>]+content=["\'](.*?)["\']',
+        r'(?is)<meta[^>]+content=["\'](.*?)["\'][^>]+(?:name|property)=["\'](?:description|og:description)["\']',
+    ]:
+        dm = re.search(pat, chunk)
+        if dm and dm.group(1).strip():
+            desc = html_lib.unescape(dm.group(1).strip())
+            break
+    return {"ok": True, "url": url, "title": title, "summary": desc}
+
+
+def handle_analyze_episode_plan(payload: Dict[str, Any]) -> Dict[str, Any]:
+    load_dotenv_local()
+    llm_cfg = resolve_effective_llm_config(payload)
+    if not _is_cloud_llm_enabled(llm_cfg):
+        return {
+            "ok": True,
+            "engine": "local_fallback",
+            "analysis": None,
+            "fallbackReason": "NO_API_KEY",
+        }
+
+    plan_title = payload.get("planTitle") or "未命名新节目"
+    initial_idea = payload.get("initialIdea") or ""
+    target_audience = payload.get("targetAudience") or ""
+    estimated_min = payload.get("estimatedDurationMin") or 60
+    show_info = payload.get("show") or {}
+    hosts = payload.get("hosts") or []
+    guests = payload.get("guests") or []
+    past_episodes = (payload.get("pastEpisodes") or [])[:30]
+    materials = (payload.get("materials") or [])[:20]
+
+    past_lines = "\n".join(
+        f"- {ep.get('title', '')}（{(ep.get('summary') or '')[:80]}）"
+        for ep in past_episodes
+    ) or "（暂无过往单集记录）"
+    host_lines = "\n".join(
+        f"- {h.get('name', '')} | {h.get('title', '')} {h.get('organization', '')} | 简介：{h.get('bio', '')}"
+        for h in hosts
+    ) or "（未指定主持人）"
+    guest_lines = "\n".join(
+        f"- {g.get('name', '')} | {g.get('title', '')} @ {g.get('organization', '')} | 领域：{', '.join(g.get('expertiseTags') or [])} | 代表作：{g.get('notableWorks', '')} | 背景：{g.get('bio', '')}"
+        for g in guests
+    ) or "（暂无已选嘉宾）"
+    material_lines = "\n".join(
+        f"- [{m.get('type', 'link')}] {m.get('title', '')}: {(m.get('summary') or '')[:120]}"
+        for m in materials
+    ) or "（暂无补充资料）"
+
+    prompt = (
+        f"# 播客信息\n"
+        f"节目名称：{show_info.get('title', '未命名播客')}\n"
+        f"节目简介：{show_info.get('description', '')}\n\n"
+        f"# 过往单集参考（用于避重与延续风格）\n{past_lines}\n\n"
+        f"# 本期拟规划信息\n"
+        f"拟定标题：{plan_title}\n"
+        f"初步想法：{initial_idea}\n"
+        f"目标听众：{target_audience}\n"
+        f"预计时长：{estimated_min} 分钟\n\n"
+        f"# 主持人\n{host_lines}\n\n"
+        f"# 嘉宾背景\n{guest_lines}\n\n"
+        f"# 已收集资料\n{material_lines}\n\n"
+        f"# 输出要求\n"
+        f"请严格输出合法 JSON（不要 markdown 代码块外多余文字），包含以下字段：\n"
+        f"1. `guestHighlights`: 字符串数组（3-5条，提炼嘉宾最值得挖掘的经历反差、观点优势与听众兴趣点）\n"
+        f"2. `pastEpisodeOverlapNotes`: 字符串（对比过往单集，说明哪些话题已讲过需要避开或升级切入点）\n"
+        f"3. `recommendedTopics`: 数组（3个备选切入选题），每项 `{{\"title\": str, \"angle\": str, \"audienceHook\": str, \"differentiation\": str}}`\n"
+        f"4. `questions`: 数组（8-10个访谈问题），每项 `{{\"stage\": \"warmup\"|\"core\"|\"counterpoint\"|\"closing\", \"question\": str, \"intent\": str, \"followUps\": [str], \"estimatedMin\": int, \"guestVisible\": true}}`\n"
+        f"5. `tips`: 对象，包含：\n"
+        f"   - `pacingTips`: 字符串数组（2-4条，结合预计时长的节奏分配建议）\n"
+        f"   - `sensitiveAvoidances`: 字符串数组（2-4条，主持人内部避坑与敏感点提醒，不要发给嘉宾）\n"
+        f"   - `breakthroughTechniques`: 字符串数组（2-4条，如何破冰、追问与引导具体案例）\n"
+        f"   - `hostDivisionTips`: 字符串数组（1-3条，主客互动与多主播分工建议）\n"
+    )
+
+    llm_raw = call_cloud_llm(
+        prompt,
+        llm_cfg,
+        system_prompt="你是一位资深中文播客总编与访谈策划总监，擅长根据嘉宾背景与过往单集制定高密度、反套路的访谈策划案。严格输出合法 JSON。",
+        timeout=90,
+        temperature=0.3,
+        feature="episode_plan_generate",
+    )
+    parsed = _extract_json_object(llm_raw)
+    if not isinstance(parsed, dict):
+        return {
+            "ok": True,
+            "engine": "local_fallback",
+            "analysis": None,
+            "fallbackReason": "INVALID_JSON",
+        }
+    return {
+        "ok": True,
+        "engine": llm_cfg.get("provider") or "cloud",
+        "analysis": parsed,
+    }
+
+
+def _build_wavpub_headers(config: Dict[str, Any]) -> Dict[str, str]:
+    headers: Dict[str, str] = {
+        "User-Agent": "PodCraftStudio/3.0 (+https://wav.pub)",
+        "Accept": "application/json, text/plain, */*",
+    }
+    auth_mode = config.get("authMode") or "bearer_api_key"
+    if auth_mode == "bearer_api_key":
+        api_key = (config.get("apiKey") or "").strip()
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
+    elif auth_mode == "cookie_session":
+        cookie = (config.get("cookie") or "").strip()
+        if cookie:
+            headers["Cookie"] = cookie
+    elif auth_mode == "custom_header":
+        h_name = (config.get("customHeaderName") or "").strip()
+        h_val = (config.get("customHeaderValue") or "").strip()
+        if h_name and h_val:
+            headers[h_name] = h_val
+    return headers
+
+
+def handle_wavpub_test(payload: Dict[str, Any]) -> Dict[str, Any]:
+    config = payload.get("config") or {}
+    base_url = (config.get("baseUrl") or "https://wav.pub").strip().rstrip("/")
+    path = (config.get("testEndpointPath") or "").strip()
+    if path and not path.startswith("/"):
+        path = "/" + path
+    target_url = f"{base_url}{path}" if path else base_url
+    headers = _build_wavpub_headers(config)
+    req = urllib.request.Request(target_url, headers=headers, method="GET")
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            status_code = resp.getcode() or 200
+            snippet = resp.read(1024).decode("utf-8", errors="replace")
+            return {
+                "ok": 200 <= status_code < 400,
+                "statusCode": status_code,
+                "url": target_url,
+                "message": f"连接成功 (HTTP {status_code})",
+                "responseSnippet": snippet[:300],
+            }
+    except urllib.error.HTTPError as he:
+        err_body = he.read(1024).decode("utf-8", errors="replace")
+        return {
+            "ok": False,
+            "statusCode": he.code,
+            "url": target_url,
+            "message": f"服务器返回 HTTP {he.code}（请检查接口路径或认证凭证）",
+            "responseSnippet": err_body[:300],
+        }
+    except Exception as exc:
+        return {
+            "ok": False,
+            "statusCode": 0,
+            "url": target_url,
+            "message": f"请求失败: {exc}",
+            "responseSnippet": "",
+        }
+
+
+def _encode_multipart_formdata(fields: Dict[str, Any], file_field: str, file_path: str) -> Tuple[bytes, str]:
+    boundary = f"----PodCraftBoundary{uuid.uuid4().hex}"
+    chunks: List[bytes] = []
+    for k, v in fields.items():
+        if v is None:
+            continue
+        val_str = json.dumps(v, ensure_ascii=False) if isinstance(v, (list, dict)) else str(v)
+        chunks.append(f"--{boundary}\r\n".encode("utf-8"))
+        chunks.append(f'Content-Disposition: form-data; name="{k}"\r\n\r\n'.encode("utf-8"))
+        chunks.append(val_str.encode("utf-8"))
+        chunks.append(b"\r\n")
+
+    filename = os.path.basename(file_path)
+    ctype = mimetypes.guess_type(filename)[0] or "application/octet-stream"
+    chunks.append(f"--{boundary}\r\n".encode("utf-8"))
+    chunks.append(
+        f'Content-Disposition: form-data; name="{file_field}"; filename="{filename}"\r\n'.encode("utf-8")
+    )
+    chunks.append(f"Content-Type: {ctype}\r\n\r\n".encode("utf-8"))
+    with open(file_path, "rb") as f:
+        chunks.append(f.read())
+    chunks.append(f"\r\n--{boundary}--\r\n".encode("utf-8"))
+    return b"".join(chunks), f"multipart/form-data; boundary={boundary}"
+
+
+def handle_wavpub_publish(payload: Dict[str, Any]) -> Dict[str, Any]:
+    config = payload.get("config") or {}
+    episode = payload.get("episode") or {}
+    base_url = (config.get("baseUrl") or "https://wav.pub").strip().rstrip("/")
+    path = (config.get("publishEndpointPath") or "/api/v1/episodes").strip()
+    if path and not path.startswith("/"):
+        path = "/" + path
+    target_url = f"{base_url}{path}"
+
+    headers = _build_wavpub_headers(config)
+    audio_path = (episode.get("audioFilePath") or "").strip()
+    use_multipart = bool(episode.get("useMultipart")) and bool(audio_path) and os.path.isfile(audio_path)
+
+    if use_multipart:
+        body_bytes, content_type = _encode_multipart_formdata(episode, "audio", audio_path)
+        headers["Content-Type"] = content_type
+    else:
+        body_bytes = json.dumps(episode, ensure_ascii=False).encode("utf-8")
+        headers["Content-Type"] = "application/json; charset=utf-8"
+
+    req = urllib.request.Request(target_url, data=body_bytes, headers=headers, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            status_code = resp.getcode() or 200
+            raw_text = resp.read(8192).decode("utf-8", errors="replace")
+            parsed_json: Dict[str, Any] = {}
+            try:
+                parsed_json = json.loads(raw_text)
+            except Exception:
+                parsed_json = {}
+            ep_id = parsed_json.get("id") or parsed_json.get("episodeId") or (parsed_json.get("data") or {}).get("id")
+            ep_url = parsed_json.get("url") or parsed_json.get("shareUrl") or (parsed_json.get("data") or {}).get("url")
+            return {
+                "ok": 200 <= status_code < 300,
+                "statusCode": status_code,
+                "url": target_url,
+                "episodeId": ep_id,
+                "episodeUrl": ep_url,
+                "message": f"发布请求已成功接收 (HTTP {status_code})",
+                "rawSnippet": raw_text[:400],
+            }
+    except urllib.error.HTTPError as he:
+        err_body = he.read(2048).decode("utf-8", errors="replace")
+        return {
+            "ok": False,
+            "statusCode": he.code,
+            "url": target_url,
+            "message": f"发布失败 (HTTP {he.code})",
+            "rawSnippet": err_body[:400],
+        }
+    except Exception as exc:
+        return {
+            "ok": False,
+            "statusCode": 0,
+            "url": target_url,
+            "message": f"发布请求异常: {exc}",
+            "rawSnippet": "",
+        }
+
+
 def main() -> None:
     try:
         if len(sys.argv) > 1 and sys.argv[1] == "live":
@@ -3486,6 +4355,16 @@ def main() -> None:
             out = handle_generate_shownotes(req)
         elif command == "analyze_live_speakers":
             out = handle_analyze_live_speakers(req)
+        elif command == "fetch_rss":
+            out = handle_fetch_rss(req)
+        elif command == "fetch_url_meta":
+            out = handle_fetch_url_meta(req)
+        elif command == "analyze_episode_plan":
+            out = handle_analyze_episode_plan(req)
+        elif command == "wavpub_test":
+            out = handle_wavpub_test(req)
+        elif command == "wavpub_publish":
+            out = handle_wavpub_publish(req)
         else:
             out = {"ok": False, "error": f"Unknown command: {command}"}
 

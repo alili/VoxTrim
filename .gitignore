@@ -14,3 +14,6 @@ src-tauri/target/
 *.exe
 .env
 .env.local
+.dev.vars
+cloud-web/.dev.vars
+.wrangler/

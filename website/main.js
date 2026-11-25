@@ -32,7 +32,7 @@
       tokens: [
         { text: '太有共鸣了！', type: 'normal' },
         { text: '啊对', type: 'filler', dur: 0.4, cut: false },
-        { text: '所以点波 TapWave 直接把文稿和多轨波形锁相，删字就是删音，改字又不伤音频。', type: 'normal' }
+        { text: '所以声裁直接把文稿和多轨波形锁相，删字就是删音，改字又不伤音频。', type: 'normal' }
       ]
     }
   ];
@@ -337,6 +337,72 @@
   }
   document.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') closeLightbox();
+  });
+
+  // --- 7. Sync Latest GitHub Release Assets ---
+  (async function syncLatestRelease() {
+    const badge = document.getElementById('releaseVersionBadge');
+    const links = [
+      { el: document.getElementById('dlMacArm'), meta: document.getElementById('dlMacArmMeta'), match: /macOS_aarch64\.dmg$/i },
+      { el: document.getElementById('dlMacIntel'), meta: document.getElementById('dlMacIntelMeta'), match: /macOS_x64_intel\.dmg$/i },
+      { el: document.getElementById('dlWinX64'), meta: document.getElementById('dlWinX64Meta'), match: /Windows_x64_setup\.exe$/i },
+    ];
+    if (!links.some((l) => l.el)) return;
+
+    try {
+      const res = await fetch('https://api.github.com/repos/alili/TapWave/releases/latest', {
+        headers: { Accept: 'application/vnd.github+json' },
+      });
+      if (!res.ok) return;
+      const release = await res.json();
+      if (release.tag_name && badge) {
+        badge.textContent = release.tag_name;
+      }
+      const assets = Array.isArray(release.assets) ? release.assets : [];
+      for (const item of links) {
+        const asset = assets.find((a) => item.match.test(a.name || ''));
+        if (asset && item.el) {
+          item.el.href = asset.browser_download_url;
+          if (item.meta && typeof asset.size === 'number') {
+            const mb = (asset.size / 1024 / 1024).toFixed(2);
+            item.meta.textContent = `${mb} MB · 点击下载 ↓`;
+          }
+        }
+      }
+    } catch {
+      // Fall back silently to static latest release URLs
+    }
+  })();
+
+  // --- 8. Pricing Billing Cycle Switcher (Month / Year) ---
+  const billingBtns = document.querySelectorAll('.billing-btn');
+  const proAmountEl = document.getElementById('proPriceAmount');
+  const proPeriodEl = document.getElementById('proPricePeriod');
+  const proSubEl = document.getElementById('proPriceSub');
+  const studioAmountEl = document.getElementById('studioPriceAmount');
+  const studioPeriodEl = document.getElementById('studioPricePeriod');
+  const studioSubEl = document.getElementById('studioPriceSub');
+
+  billingBtns.forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const cycle = btn.dataset.cycle === 'month' ? 'month' : 'year';
+      billingBtns.forEach((b) => b.classList.toggle('active', b === btn));
+      if (cycle === 'year') {
+        if (proAmountEl) proAmountEl.textContent = '¥328';
+        if (proPeriodEl) proPeriodEl.textContent = '/ 年';
+        if (proSubEl) proSubEl.textContent = '折合 ¥27.3 / 月 · 每月赠送 30,000 声点';
+        if (studioAmountEl) studioAmountEl.textContent = '¥888';
+        if (studioPeriodEl) studioPeriodEl.textContent = '/ 年';
+        if (studioSubEl) studioSubEl.textContent = '折合 ¥74.0 / 月 · 每月赠送 100,000 声点';
+      } else {
+        if (proAmountEl) proAmountEl.textContent = '¥39';
+        if (proPeriodEl) proPeriodEl.textContent = '/ 月';
+        if (proSubEl) proSubEl.textContent = '按月灵活订阅 · 每月赠送 30,000 声点';
+        if (studioAmountEl) studioAmountEl.textContent = '¥99';
+        if (studioPeriodEl) studioPeriodEl.textContent = '/ 月';
+        if (studioSubEl) studioSubEl.textContent = '按月灵活订阅 · 每月赠送 100,000 声点';
+      }
+    });
   });
 
   // Initial render

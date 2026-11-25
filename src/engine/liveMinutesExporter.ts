@@ -34,7 +34,9 @@ export function buildLiveSessionMarkdown(snap: LiveSessionSnapshot): string {
       ? '本地离线识别 (SenseVoice + Silero VAD)'
       : snap.asrEngine === 'volcengine_sauc_bigmodel'
         ? '火山引擎流式语音识别'
-        : snap.asrEngine || '未知';
+        : snap.asrEngine === 'xfyun_iat'
+          ? '科大讯飞流式语音听写'
+          : snap.asrEngine || '未知';
 
   lines.push(`# ${scenarioMinutesTitle(snap.scenario)}：${docTitle}`, '');
 

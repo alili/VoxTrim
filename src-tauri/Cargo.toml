@@ -1,8 +1,8 @@
 [package]
 name = "podcraft-studio"
-version = "2.3.0"
-description = "点波 TapWave"
-authors = ["TapWave Team"]
+version = "3.1.0"
+description = "声裁 VoxTrim"
+authors = ["VoxTrim Team"]
 edition = "2021"
 
 [lib]

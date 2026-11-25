@@ -434,7 +434,7 @@ export async function renderActivityPosterDataUrl(
   // 底部品牌栏
   ctx.fillStyle = palette.textSecondary;
   ctx.font = '15px -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif';
-  ctx.fillText('由 点波 TapWave AI 播客工作站生成 · 收听完整节目获取更多精彩', padX, H - 36);
+  ctx.fillText('由 声裁 生成 · 录声入稿，即裁定音', padX, H - 36);
 
   return canvas.toDataURL('image/png');
 }

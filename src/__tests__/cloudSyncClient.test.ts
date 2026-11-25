@@ -21,7 +21,7 @@ describe('cloudSyncClient share & WeChat authorization', () => {
         storageMap.delete(k);
       },
     });
-    setCloudBaseUrl('https://tapwave-cloud.pages.dev');
+    setCloudBaseUrl('https://voxtrim.pages.dev');
   });
 
   afterEach(() => {
@@ -53,7 +53,7 @@ describe('cloudSyncClient share & WeChat authorization', () => {
     });
 
     expect(record.shareId).toBe('sh_abc123');
-    expect(record.shareUrl).toBe('https://tapwave-cloud.pages.dev/s/sh_abc123');
+    expect(record.shareUrl).toBe('https://voxtrim.pages.dev/s/sh_abc123');
     expect(record.requireWechatAuth).toBe(true);
 
     const [, reqInit] = fetchMock.mock.calls[0];

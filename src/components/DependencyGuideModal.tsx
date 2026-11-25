@@ -176,7 +176,7 @@ export const DependencyGuideModal: React.FC<DependencyGuideModalProps> = ({
                 )}
               </h2>
               <p className="text-xs text-zinc-400 mt-0.5">
-                点波 TapWave 支持「云端大模型极速免下载」与「本地 SenseVoice 离线私密」两种识别方案
+                声裁 支持「云端大模型极速免下载」与「本地 SenseVoice 离线私密」两种识别方案
               </p>
             </div>
           </div>

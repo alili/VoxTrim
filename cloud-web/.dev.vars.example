@@ -3,8 +3,37 @@ ADMIN_USERNAME=admin
 ADMIN_PASSWORD=tapwave-admin
 ADMIN_JWT_SECRET=change-this-to-a-long-random-secret-in-production
 
-# 微信开放平台网站应用配置（用于 /auth/wechat/* 扫码登录）
-WECHAT_APP_ID=
-WECHAT_APP_SECRET=
-# 可选：自定义回调地址，不填则默认使用当前域名 + /auth/wechat/callback
-WECHAT_REDIRECT_URI=
+# GitHub OAuth 登录与账号绑定（在 GitHub Developer Settings -> OAuth Apps 获取）
+GITHUB_CLIENT_ID=
+GITHUB_CLIENT_SECRET=
+# 可选：自定义回调地址，不填则默认使用当前域名 + /auth/github/callback
+GITHUB_REDIRECT_URI=
+
+# 邮件验证码发送配置
+# 方式一（推荐）：SMTP SSL (465 端口，如飞书企业邮箱 smtp.feishu.cn)
+SMTP_HOST=smtp.feishu.cn
+SMTP_PORT=465
+SMTP_USER=your-email@example.com
+SMTP_PASS=your-smtp-app-password
+MAIL_FROM=your-email@example.com
+MAIL_FROM_NAME=声裁 VoxTrim
+
+# 方式二（备选 HTTP 发信）：Resend 或 Brevo
+RESEND_API_KEY=
+BREVO_API_KEY=
+
+# 仅本地开发无发信配置时设为 true，接口会在响应中返回 devCode 方便调试（生产环境切勿开启）
+ALLOW_DEV_EMAIL_CODE=false
+
+# 微信支付 API v3（Native 扫码直连，优先通道）
+WECHAT_PAY_MCH_ID=
+WECHAT_PAY_APP_ID=
+WECHAT_PAY_SERIAL_NO=
+WECHAT_PAY_PRIVATE_KEY=
+WECHAT_PAY_APIV3_KEY=
+WECHAT_PAY_NOTIFY_URL=
+
+# 科大讯飞语音听写 (IAT v2) 与声纹识别 (s782b4996)
+XFYUN_APP_ID=
+XFYUN_API_KEY=
+XFYUN_API_SECRET=

@@ -16,14 +16,12 @@ import {
   FileText,
   FolderOpen,
   FolderPlus,
-  Gauge,
   History,
   Home,
   Keyboard,
   KeyRound,
   Library,
   LocateFixed,
-  MessageCircle,
   Music,
   PanelBottom,
   PanelLeft,
@@ -38,10 +36,11 @@ import {
   ShieldCheck,
   Sliders,
   Sparkles,
+  User,
   Volume2,
 } from 'lucide-react';
 import { AuxAudioSlot, PodcastProjectState, WorkspaceLayoutMode } from '../types/podcast';
-import { WechatAuthSession } from '../engine/wechatAuth';
+import { AccountAuthSession } from '../engine/accountAuth';
 import { AuxBgmConfigMenu } from './AuxBgmConfigMenu';
 import { RecentProjectItem, formatRecentTime } from '../engine/recentProjects';
 import {
@@ -90,7 +89,7 @@ interface TopStudioBarProps {
   onTogglePauseCutJumpEnabled?: () => void;
   onChangeCutPrerollSec?: (sec: number) => void;
   onTogglePlay: () => void;
-  onChangePlaybackRate: (rate: number) => void;
+  onChangePlaybackRate?: (rate: number) => void;
   onOpenImportModal: () => void;
   onQuickExportAudio: () => void;
   onOpenShownotes?: () => void;
@@ -113,8 +112,10 @@ interface TopStudioBarProps {
   aiPlatformConfig?: AiPlatformConfig;
   onSaveAiPlatformConfig?: (nextConfig: AiPlatformConfig) => void | Promise<void>;
   aiConfiguredCount?: number;
-  wechatSession?: WechatAuthSession | null;
-  onOpenWechatLogin?: () => void;
+  accountSession?: AccountAuthSession | null;
+  walletBalancePoints?: number | null;
+  subscriptionTier?: 'free' | 'pro' | 'studio';
+  onOpenAccountLogin?: () => void;
   onImportBgm?: (slot: AuxAudioSlot) => void;
   onToggleBgmEnabled?: (slot: AuxAudioSlot) => void;
   onRemoveBgm?: (slot: AuxAudioSlot) => void;
@@ -151,7 +152,6 @@ export const TopStudioBar: React.FC<TopStudioBarProps> = React.memo(({
   onTogglePauseCutJumpEnabled,
   onChangeCutPrerollSec,
   onTogglePlay,
-  onChangePlaybackRate,
   onOpenImportModal,
   onQuickExportAudio,
   onOpenShownotes,
@@ -174,8 +174,10 @@ export const TopStudioBar: React.FC<TopStudioBarProps> = React.memo(({
   aiPlatformConfig,
   onSaveAiPlatformConfig,
   aiConfiguredCount = 0,
-  wechatSession = null,
-  onOpenWechatLogin,
+  accountSession = null,
+  walletBalancePoints = null,
+  subscriptionTier = 'free',
+  onOpenAccountLogin,
   onImportBgm,
   onToggleBgmEnabled,
   onRemoveBgm,
@@ -235,7 +237,7 @@ export const TopStudioBar: React.FC<TopStudioBarProps> = React.memo(({
     >
       <div className="flex items-center gap-2.5 min-w-0">
         <div className="flex items-center gap-2 min-w-0">
-          <img src="/icon.svg" alt="点波 TapWave" className="w-4 h-4 rounded shrink-0 shadow-sm" />
+          <img src="/icon.svg" alt="声裁" className="w-4 h-4 rounded shrink-0 shadow-sm" />
 
           {/* 桌面应用菜单栏：文件 (File) | 编辑 (Edit) | 视图 (View) */}
           <nav ref={menuBarRef} className="flex items-center gap-0.5 ml-1">
@@ -1152,10 +1154,10 @@ export const TopStudioBar: React.FC<TopStudioBarProps> = React.memo(({
                       >
                         <span className="flex items-center gap-2">
                           <KeyRound className="w-3.5 h-3.5 text-emerald-400" />
-                          <span>AI 配置与快捷切换</span>
+                          <span>AI 后端快捷切换</span>
                         </span>
                         <span className="text-[10px] text-emerald-400/80 flex items-center gap-1">
-                          <span>{aiConfiguredCount > 0 ? `${aiConfiguredCount} 个已配` : '本地离线'}</span>
+                          <span>{aiConfiguredCount > 0 ? `${aiConfiguredCount} 项云端` : '本地离线'}</span>
                           <ChevronRight className="w-3 h-3 text-zinc-500" />
                         </span>
                       </button>
@@ -1164,17 +1166,15 @@ export const TopStudioBar: React.FC<TopStudioBarProps> = React.memo(({
                         <div className="absolute left-full top-0 ml-1 w-80 rounded-xl border border-zinc-700/90 bg-zinc-900/98 shadow-2xl p-2.5 z-50 text-xs backdrop-blur-md space-y-2.5">
                           <div className="flex items-center justify-between border-b border-zinc-800 pb-1.5">
                             <span className="text-[11px] font-bold text-zinc-200">
-                              AI 引擎快捷切换
+                              AI 后端快捷切换
                             </span>
-                            <span className="text-[10px] text-zinc-500">点击即刻生效</span>
+                            <span className="text-[10px] text-zinc-500">统一后端密钥</span>
                           </div>
 
                           <div className="space-y-2">
                             {AI_FEATURES_CATALOG.map((feature) => {
-                              const supportedProviders = AI_PROVIDERS_CATALOG.filter(
-                                (p) =>
-                                  p.supportedFeatures.includes(feature.id) &&
-                                  (!p.requiresKey || hasProviderCredentials(aiPlatformConfig, p.id))
+                              const supportedProviders = AI_PROVIDERS_CATALOG.filter((p) =>
+                                p.supportedFeatures.includes(feature.id)
                               );
                               return (
                                 <div key={feature.id} className="space-y-1">
@@ -1188,9 +1188,6 @@ export const TopStudioBar: React.FC<TopStudioBarProps> = React.memo(({
                                         feature.id,
                                         prov.id as AiProviderId
                                       );
-                                      const hasCred =
-                                        !prov.requiresKey ||
-                                        hasProviderCredentials(aiPlatformConfig, prov.id);
                                       const shortName =
                                         prov.id === 'local_sensevoice'
                                           ? '本地离线'
@@ -1207,13 +1204,6 @@ export const TopStudioBar: React.FC<TopStudioBarProps> = React.memo(({
                                           key={prov.id}
                                           type="button"
                                           onClick={() => {
-                                            if (!hasCred) {
-                                              setToolsSubAiOpen(false);
-                                              setOpenMenu(null);
-                                              onNotify?.(`请先配置「${prov.name}」的 API Key`);
-                                              onOpenAiPlatform?.();
-                                              return;
-                                            }
                                             if (!onSaveAiPlatformConfig) return;
                                             const nextCfg = toggleFeatureForProvider(
                                               aiPlatformConfig,
@@ -1222,21 +1212,14 @@ export const TopStudioBar: React.FC<TopStudioBarProps> = React.memo(({
                                             );
                                             void onSaveAiPlatformConfig(nextCfg);
                                           }}
-                                          title={
-                                            hasCred
-                                              ? `切换「${feature.shortLabel}」使用 ${prov.name}`
-                                              : `未配置 ${prov.name} Key，点击前往设置`
-                                          }
+                                          title={`切换「${feature.shortLabel}」使用 ${prov.name}`}
                                           className={`px-2 py-0.5 rounded border text-[10px] cursor-pointer transition ${
                                             active
                                               ? 'bg-emerald-500/20 text-emerald-200 border-emerald-500/60 font-semibold'
-                                              : hasCred
-                                                ? 'bg-zinc-800/80 text-zinc-300 border-zinc-700 hover:border-zinc-500'
-                                                : 'bg-zinc-900/60 text-zinc-500 border-dashed border-zinc-800 hover:text-zinc-300'
+                                              : 'bg-zinc-800/80 text-zinc-300 border-zinc-700 hover:border-zinc-500'
                                           }`}
                                         >
                                           {shortName}
-                                          {!hasCred && ' (未配)'}
                                         </button>
                                       );
                                     })}
@@ -1273,7 +1256,7 @@ export const TopStudioBar: React.FC<TopStudioBarProps> = React.memo(({
                                 }}
                                 className="w-full px-2.5 py-1.5 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-cyan-300 text-[11px] font-medium flex items-center justify-between cursor-pointer transition"
                               >
-                                <span>打开完整 AI 配置平台 (管理 API Key)</span>
+                                <span>打开 AI 后端配置（切换模型与后端）</span>
                                 <span>→</span>
                               </button>
                             </div>
@@ -1454,13 +1437,26 @@ export const TopStudioBar: React.FC<TopStudioBarProps> = React.memo(({
           )}
         </div>
 
-        {/* 顶部展开的视图控制工具组：录制 / 文稿 / 音轨主视图直接切换与侧边栏开关 */}
+        {/* 顶部展开的视图控制工具组：规划 / 录制 / 文稿 / 音轨 / 发布主视图直接切换与侧边栏开关 */}
         <div className="flex items-center gap-1.5 bg-zinc-950/80 p-0.5 rounded-lg border border-zinc-800 shadow-xs">
           <div className="flex items-center p-0.5 rounded-md bg-zinc-900 border border-zinc-700/60 shadow-inner">
             <button
               type="button"
+              onClick={() => onSetWorkspaceLayout('plan')}
+              className={`px-2 py-1 rounded text-xs font-semibold flex items-center gap-1 transition cursor-pointer ${
+                layoutMode === 'plan'
+                  ? 'bg-indigo-600 text-white shadow-sm'
+                  : 'text-zinc-400 hover:text-zinc-200 hover:bg-zinc-800/60'
+              }`}
+              title="规划视图：加载 RSS、管理人物库、AI 选题与嘉宾大纲 (快捷键: ⌥6)"
+            >
+              <span>📋</span>
+              <span>规划</span>
+            </button>
+            <button
+              type="button"
               onClick={() => onSetWorkspaceLayout('record')}
-              className={`relative px-2.5 py-1 rounded text-xs font-semibold flex items-center gap-1.5 transition cursor-pointer ${
+              className={`relative px-2 py-1 rounded text-xs font-semibold flex items-center gap-1 transition cursor-pointer ${
                 layoutMode === 'record'
                   ? 'bg-rose-600 text-white shadow-sm'
                   : 'text-zinc-400 hover:text-zinc-200 hover:bg-zinc-800/60'
@@ -1476,7 +1472,7 @@ export const TopStudioBar: React.FC<TopStudioBarProps> = React.memo(({
             <button
               type="button"
               onClick={() => onSetWorkspaceLayout('transcript')}
-              className={`px-2.5 py-1 rounded text-xs font-semibold flex items-center gap-1.5 transition cursor-pointer ${
+              className={`px-2 py-1 rounded text-xs font-semibold flex items-center gap-1 transition cursor-pointer ${
                 layoutMode === 'transcript'
                   ? 'bg-blue-600 text-white shadow-sm'
                   : 'text-zinc-400 hover:text-zinc-200 hover:bg-zinc-800/60'
@@ -1505,7 +1501,7 @@ export const TopStudioBar: React.FC<TopStudioBarProps> = React.memo(({
               <button
                 type="button"
                 onClick={() => onSetWorkspaceLayout('multitrack')}
-                className={`px-2.5 py-1 rounded text-xs font-semibold flex items-center gap-1.5 transition cursor-pointer ${
+                className={`px-2 py-1 rounded text-xs font-semibold flex items-center gap-1 transition cursor-pointer ${
                   layoutMode === 'multitrack'
                     ? 'bg-emerald-600 text-white shadow-sm'
                     : 'text-zinc-400 hover:text-zinc-200 hover:bg-zinc-800/60'
@@ -1531,6 +1527,19 @@ export const TopStudioBar: React.FC<TopStudioBarProps> = React.memo(({
                 )}
               </button>
             </div>
+            <button
+              type="button"
+              onClick={() => onSetWorkspaceLayout('publish')}
+              className={`px-2 py-1 rounded text-xs font-semibold flex items-center gap-1 transition cursor-pointer ${
+                layoutMode === 'publish'
+                  ? 'bg-amber-600 text-white shadow-sm'
+                  : 'text-zinc-400 hover:text-zinc-200 hover:bg-zinc-800/60'
+              }`}
+              title="发布视图：编辑 Shownotes 并对接 wav.pub 后台发布 (快捷键: ⌥7)"
+            >
+              <span>🚀</span>
+              <span>发布</span>
+            </button>
           </div>
           {isLiveActive && layoutMode !== 'record' && (
             <button
@@ -1543,72 +1552,10 @@ export const TopStudioBar: React.FC<TopStudioBarProps> = React.memo(({
               <span>REC {formatLiveMmSs(liveSnap.elapsedMs)}</span>
             </button>
           )}
-
-          {(onToggleLeftPane || onToggleRightPane) && (
-            <div className="flex items-center gap-1 pl-1 border-l border-zinc-800">
-              {onToggleLeftPane && (
-                <button
-                  type="button"
-                  onClick={onToggleLeftPane}
-                  className={`p-1.5 rounded text-xs transition cursor-pointer ${
-                    leftPaneCollapsed
-                      ? 'text-zinc-500 hover:text-zinc-300 hover:bg-zinc-800'
-                      : 'text-zinc-200 bg-zinc-800 border border-zinc-700/60 shadow-xs'
-                  }`}
-                  title={`左侧栏: ${leftPaneCollapsed ? '展开' : '收起'} (⌘[)`}
-                >
-                  <PanelLeft className="w-3.5 h-3.5" />
-                </button>
-              )}
-              {onToggleRightPane && (
-                <button
-                  type="button"
-                  onClick={onToggleRightPane}
-                  className={`p-1.5 rounded text-xs transition cursor-pointer ${
-                    rightPaneCollapsed
-                      ? 'text-zinc-500 hover:text-zinc-300 hover:bg-zinc-800'
-                      : 'text-zinc-200 bg-zinc-800 border border-zinc-700/60 shadow-xs'
-                  }`}
-                  title={`右侧 AI 工作台: ${rightPaneCollapsed ? '展开' : '收起'} (⌘])`}
-                >
-                  <PanelRight className="w-3.5 h-3.5" />
-                </button>
-              )}
-            </div>
-          )}
         </div>
       </div>
 
       <div className="flex flex-wrap items-center gap-1.5">
-        <button
-          onClick={onOpenImportModal}
-          title="导入音频与 AI 识别配置（SenseVoice / 豆包 / DeepSeek / 云端大模型）"
-          className="px-2.5 py-1.5 rounded-lg border border-blue-500/45 bg-blue-500/15 hover:bg-blue-500/25 text-xs font-semibold text-blue-300 flex items-center gap-1.5 transition cursor-pointer"
-        >
-          <FolderPlus className="w-3.5 h-3.5 text-blue-400" />
-          <span>导入音频</span>
-        </button>
-
-        {/* 倍速播放器（已按用户要求去掉审听按钮） */}
-        <div
-          title="倍速播放且锁定不变调"
-          className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-zinc-700/80 bg-zinc-950/90 shadow-sm text-xs text-zinc-200"
-        >
-          <Gauge className="w-3.5 h-3.5 text-blue-400 shrink-0" />
-          <select
-            value={state.playbackRate || 1.0}
-            disabled={!hasContent}
-            onChange={(e) => onChangePlaybackRate(Number(e.target.value))}
-            className="bg-transparent font-mono font-semibold text-xs text-zinc-100 focus:outline-none cursor-pointer disabled:opacity-40"
-          >
-            {PLAYBACK_RATES.map((r) => (
-              <option key={r} value={r} className="bg-zinc-900 text-zinc-100">
-                {r}x
-              </option>
-            ))}
-          </select>
-        </div>
-
         {isClientAdmin && onOpenAiUsagePage && (
           <button
             type="button"
@@ -1628,54 +1575,66 @@ export const TopStudioBar: React.FC<TopStudioBarProps> = React.memo(({
         {onOpenAiPlatform && (
           <button
             onClick={onOpenAiPlatform}
-            title="打开 AI 配置平台：设置各平台 API Key、切换功能项引擎（仅存本地文件）"
+            title="打开 AI 后端配置：切换各功能项使用的 AI 后端（统一由服务端接口托管密钥）"
             className="px-2.5 py-1.5 rounded-lg bg-zinc-800 hover:bg-zinc-700 border border-zinc-700 text-zinc-200 text-xs font-medium flex items-center gap-1.5 transition cursor-pointer"
           >
             <KeyRound className="w-3.5 h-3.5 text-cyan-400" />
             <span>AI 配置</span>
-            <span
-              className={`w-1.5 h-1.5 rounded-full ${
-                aiConfiguredCount > 0 ? 'bg-emerald-400' : 'bg-zinc-500'
-              }`}
-            />
+            <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
           </button>
         )}
 
-        {onOpenWechatLogin && (
+        {onOpenAccountLogin && (
           <button
             type="button"
-            onClick={onOpenWechatLogin}
+            onClick={onOpenAccountLogin}
             title={
-              wechatSession
-                ? `已登录微信：${wechatSession.user.nickname}（点击查看或退出）`
-                : '微信扫码登录点波 TapWave 客户端'
+              accountSession
+                ? `已登录账号：${accountSession.user.nickname}（点击查看或退出）`
+                : '账号登录（邮箱 / GitHub）'
             }
             className={`px-2.5 py-1.5 rounded-lg border text-xs font-medium flex items-center gap-1.5 transition cursor-pointer ${
-              wechatSession
+              accountSession
                 ? 'bg-emerald-500/12 hover:bg-emerald-500/20 border-emerald-500/35 text-emerald-200'
                 : 'bg-zinc-800 hover:bg-zinc-700 border-zinc-700 text-zinc-200'
             }`}
           >
-            {wechatSession ? (
+            {accountSession ? (
               <>
-                {wechatSession.user.avatarUrl ? (
+                {accountSession.user.avatarUrl ? (
                   <img
-                    src={wechatSession.user.avatarUrl}
-                    alt={wechatSession.user.nickname}
+                    src={accountSession.user.avatarUrl}
+                    alt={accountSession.user.nickname}
                     className="w-4 h-4 rounded-full object-cover"
                   />
                 ) : (
                   <span className="w-4 h-4 rounded-full bg-emerald-500/30 text-emerald-200 text-[10px] font-semibold flex items-center justify-center">
-                    {wechatSession.user.nickname.slice(0, 1)}
+                    {accountSession.user.nickname.slice(0, 1)}
                   </span>
                 )}
-                <span className="max-w-[84px] truncate">{wechatSession.user.nickname}</span>
+                <span className="max-w-[84px] truncate">{accountSession.user.nickname}</span>
+                <span
+                  className={`px-1.5 py-0.5 rounded text-[10px] font-bold uppercase ${
+                    subscriptionTier === 'studio'
+                      ? 'bg-amber-500/25 text-amber-200 border border-amber-400/50'
+                      : subscriptionTier === 'pro'
+                        ? 'bg-purple-500/25 text-purple-200 border border-purple-400/50'
+                        : 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40'
+                  }`}
+                >
+                  {subscriptionTier}
+                </span>
+                {typeof walletBalancePoints === 'number' && (
+                  <span className="px-1.5 py-0.5 rounded bg-amber-500/15 border border-amber-500/30 text-[10px] font-semibold text-amber-300 tabular-nums">
+                    {walletBalancePoints.toLocaleString()} 声点
+                  </span>
+                )}
                 <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
               </>
             ) : (
               <>
-                <MessageCircle className="w-3.5 h-3.5 text-emerald-400" />
-                <span>微信登录</span>
+                <User className="w-3.5 h-3.5 text-indigo-400" />
+                <span>账号登录</span>
               </>
             )}
           </button>

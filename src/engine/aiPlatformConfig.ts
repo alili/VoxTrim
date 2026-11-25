@@ -1,12 +1,15 @@
 import { invoke } from '@tauri-apps/api/core';
 import { AsrConfig, LlmConfig, PodcastProjectState } from '../types/podcast';
+import { getCloudBaseUrl } from './cloudSyncClient';
+import { loadAccountSession } from './accountAuth';
 
 export type AiProviderId =
   | 'local_sensevoice'
   | 'deepseek'
   | 'gemini'
   | 'openai'
-  | 'volcengine_doubao';
+  | 'volcengine_doubao'
+  | 'xfyun';
 
 export type AiFeatureId =
   | 'asr_transcribe'
@@ -19,6 +22,7 @@ export type LlmFeatureProvider = 'local_only' | 'deepseek' | 'gemini' | 'openai'
 
 export interface AiPlatformConfig {
   version: 1;
+  byokEnabled?: boolean;
   providers: {
     deepseek: {
       apiKey: string;
@@ -45,9 +49,13 @@ export interface AiPlatformConfig {
       volcUsername: string;
       volcAccountId: string;
     };
+    xfyun: {
+      accent: string;
+      enableVoiceprint: boolean;
+    };
   };
   routing: {
-    asrProvider: 'local_sensevoice' | 'deepseek' | 'volcengine_doubao';
+    asrProvider: 'local_sensevoice' | 'deepseek' | 'volcengine_doubao' | 'xfyun';
     asrFallbackToLocal: boolean;
     enableSingleFileSpeakerSep: boolean;
     analysisProvider: LlmFeatureProvider;
@@ -111,9 +119,9 @@ export const AI_PROVIDERS_CATALOG: AiProviderDescriptor[] = [
     id: 'deepseek',
     name: 'DeepSeek',
     vendor: '深度求索',
-    badge: 'ASR + LLM 全能',
-    description: '同时支持云端语音转写 (/v1/tools/asr) 与高性价比中文大模型分析',
-    requiresKey: true,
+    badge: '后端托管 · ASR + LLM',
+    description: '由后端接口统一托管密钥，支持云端语音转写与高性价比中文大模型分析',
+    requiresKey: false,
     supportedFeatures: [
       'asr_transcribe',
       'live_correction',
@@ -125,18 +133,18 @@ export const AI_PROVIDERS_CATALOG: AiProviderDescriptor[] = [
     id: 'gemini',
     name: 'Google Gemini',
     vendor: 'Google AI',
-    badge: '长文本 LLM',
-    description: '超大上下文窗口，适合整期长播客文稿摘要与 Shownotes 提炼',
-    requiresKey: true,
+    badge: '后端托管 · 长文本 LLM',
+    description: '由后端接口统一托管密钥，超大上下文窗口，适合整期长播客文稿摘要与 Shownotes 提炼',
+    requiresKey: false,
     supportedFeatures: ['live_correction', 'transcript_analysis', 'shownotes_generate'],
   },
   {
     id: 'openai',
     name: 'OpenAI / 兼容网关',
     vendor: 'OpenAI Compatible',
-    badge: '通用接口',
-    description: '支持 OpenAI 官方及各类兼容 /v1/chat/completions 的第三方中转/本地网关',
-    requiresKey: true,
+    badge: '后端托管 · 通用接口',
+    description: '由后端接口统一托管密钥与网关配置，支持 GPT 系列与兼容接口',
+    requiresKey: false,
     supportedFeatures: ['live_correction', 'transcript_analysis', 'shownotes_generate'],
   },
   {
@@ -145,7 +153,16 @@ export const AI_PROVIDERS_CATALOG: AiProviderDescriptor[] = [
     vendor: '字节跳动 · 火山引擎',
     badge: '高精 ASR + 分轨',
     description: '提供高精度中文语音识别与单文件多说话人自动分离 (200/300)',
-    requiresKey: true,
+    requiresKey: false,
+    supportedFeatures: ['asr_transcribe', 'speaker_separation'],
+  },
+  {
+    id: 'xfyun',
+    name: '科大讯飞语音',
+    vendor: '科大讯飞 · iFLYTEK',
+    badge: '后端托管 · 听写 + 声纹',
+    description: '由后端接口统一托管鉴权，支持流式语音听写 (IAT v2) 与单文件声纹说话人分离 (s782b4996)',
+    requiresKey: false,
     supportedFeatures: ['asr_transcribe', 'speaker_separation'],
   },
   {
@@ -153,7 +170,7 @@ export const AI_PROVIDERS_CATALOG: AiProviderDescriptor[] = [
     name: '本地离线引擎',
     vendor: 'SenseVoice + Silero VAD',
     badge: '离线免费',
-    description: '完全在本机运行的神经网络语音识别与声学分轨，无需网络与 API Key',
+    description: '完全在本机运行的神经网络语音识别与声学分轨，无需网络与后端请求',
     requiresKey: false,
     supportedFeatures: [
       'asr_transcribe',
@@ -228,6 +245,7 @@ export const GEMINI_RECOMMENDED_MODELS: GeminiModelPreset[] = [
 export function createDefaultAiPlatformConfig(): AiPlatformConfig {
   return {
     version: 1,
+    byokEnabled: false,
     providers: {
       deepseek: {
         apiKey: '',
@@ -253,6 +271,10 @@ export function createDefaultAiPlatformConfig(): AiPlatformConfig {
         volcSsdVersion: '200',
         volcUsername: '',
         volcAccountId: '',
+      },
+      xfyun: {
+        accent: 'mandarin',
+        enableVoiceprint: true,
       },
     },
     routing: {
@@ -285,6 +307,9 @@ export function normalizeAiPlatformConfig(raw: unknown): AiPlatformConfig {
   const volc = (providers.volcengine_doubao && typeof providers.volcengine_doubao === 'object'
     ? providers.volcengine_doubao
     : {}) as Record<string, unknown>;
+  const xf = (providers.xfyun && typeof providers.xfyun === 'object'
+    ? providers.xfyun
+    : {}) as Record<string, unknown>;
   const routing = (obj.routing && typeof obj.routing === 'object'
     ? obj.routing
     : {}) as Record<string, unknown>;
@@ -292,6 +317,7 @@ export function normalizeAiPlatformConfig(raw: unknown): AiPlatformConfig {
   const asrProvider =
     routing.asrProvider === 'deepseek' ||
     routing.asrProvider === 'volcengine_doubao' ||
+    routing.asrProvider === 'xfyun' ||
     routing.asrProvider === 'local_sensevoice'
       ? routing.asrProvider
       : def.routing.asrProvider;
@@ -303,6 +329,7 @@ export function normalizeAiPlatformConfig(raw: unknown): AiPlatformConfig {
 
   return {
     version: 1,
+    byokEnabled: Boolean(obj.byokEnabled),
     providers: {
       deepseek: {
         apiKey: typeof ds.apiKey === 'string' ? ds.apiKey : def.providers.deepseek.apiKey,
@@ -368,6 +395,16 @@ export function normalizeAiPlatformConfig(raw: unknown): AiPlatformConfig {
             ? volc.volcAccountId
             : def.providers.volcengine_doubao.volcAccountId,
       },
+      xfyun: {
+        accent:
+          typeof xf.accent === 'string' && xf.accent.trim()
+            ? xf.accent.trim()
+            : def.providers.xfyun.accent,
+        enableVoiceprint:
+          typeof xf.enableVoiceprint === 'boolean'
+            ? xf.enableVoiceprint
+            : def.providers.xfyun.enableVoiceprint,
+      },
     },
     routing: {
       asrProvider,
@@ -396,6 +433,15 @@ export function normalizeAiPlatformConfig(raw: unknown): AiPlatformConfig {
 }
 
 let cachedPlatformConfig: AiPlatformConfig | null = null;
+let cachedAllowByok = false;
+
+export function setCachedAllowByok(allow: boolean): void {
+  cachedAllowByok = Boolean(allow);
+}
+
+export function getCachedAllowByok(): boolean {
+  return cachedAllowByok;
+}
 
 export function getCachedAiPlatformConfig(): AiPlatformConfig | null {
   return cachedPlatformConfig;
@@ -472,28 +518,38 @@ export function maskSecretKey(secret: string): string {
   return `${clean.slice(0, 4)}••••••${clean.slice(-4)}`;
 }
 
-export function hasProviderCredentials(
-  config: AiPlatformConfig,
-  providerId: AiProviderId
-): boolean {
-  switch (providerId) {
-    case 'local_sensevoice':
-      return true;
-    case 'deepseek':
-      return Boolean(config.providers.deepseek.apiKey.trim());
-    case 'gemini':
-      return Boolean(config.providers.gemini.apiKey.trim());
-    case 'openai':
-      return Boolean(config.providers.openai.apiKey.trim());
-    case 'volcengine_doubao': {
-      const v = config.providers.volcengine_doubao;
-      return Boolean(
-        v.volcApiKey.trim() ||
-          (v.volcAccessKeyId.trim() && v.volcSecretAccessKey.trim()) ||
-          (v.volcAppId.trim() && v.volcAccessToken.trim())
-      );
-    }
+export interface BackendAiProviderStatus {
+  provider: string;
+  displayName: string;
+  enabled: boolean;
+  configured: boolean;
+  defaultModel?: string;
+}
+
+export async function fetchBackendAiProvidersStatus(
+  baseUrl?: string
+): Promise<BackendAiProviderStatus[] | null> {
+  const target = (baseUrl ?? getCloudBaseUrl()).replace(/\/+$/, '');
+  if (!target) return null;
+  try {
+    const resp = await fetch(`${target}/api/ai/providers`);
+    if (!resp.ok) return null;
+    const data = (await resp.json()) as {
+      ok?: boolean;
+      providers?: BackendAiProviderStatus[];
+    };
+    return Array.isArray(data.providers) ? data.providers : null;
+  } catch {
+    return null;
   }
+}
+
+export function hasProviderCredentials(
+  _config: AiPlatformConfig,
+  _providerId: AiProviderId
+): boolean {
+  // 统一使用后端接口托管密钥，客户端无需填写 Key
+  return true;
 }
 
 export function isFeatureUsingProvider(
@@ -505,15 +561,16 @@ export function isFeatureUsingProvider(
     case 'asr_transcribe':
       return config.routing.asrProvider === providerId;
     case 'speaker_separation':
-      if (providerId === 'volcengine_doubao') {
+      if (providerId === 'volcengine_doubao' || providerId === 'xfyun') {
         return (
-          config.routing.asrProvider === 'volcengine_doubao' &&
+          config.routing.asrProvider === providerId &&
           config.routing.enableSingleFileSpeakerSep
         );
       }
       if (providerId === 'local_sensevoice') {
         return (
-          config.routing.asrProvider !== 'volcengine_doubao' ||
+          (config.routing.asrProvider !== 'volcengine_doubao' &&
+            config.routing.asrProvider !== 'xfyun') ||
           !config.routing.enableSingleFileSpeakerSep
         );
       }
@@ -552,7 +609,8 @@ export function toggleFeatureForProvider(
       if (
         providerId === 'local_sensevoice' ||
         providerId === 'deepseek' ||
-        providerId === 'volcengine_doubao'
+        providerId === 'volcengine_doubao' ||
+        providerId === 'xfyun'
       ) {
         next.routing.asrProvider =
           currentlyActive && providerId !== 'local_sensevoice'
@@ -561,11 +619,11 @@ export function toggleFeatureForProvider(
       }
       break;
     case 'speaker_separation':
-      if (providerId === 'volcengine_doubao') {
+      if (providerId === 'volcengine_doubao' || providerId === 'xfyun') {
         if (currentlyActive) {
           next.routing.enableSingleFileSpeakerSep = false;
         } else {
-          next.routing.asrProvider = 'volcengine_doubao';
+          next.routing.asrProvider = providerId;
           next.routing.enableSingleFileSpeakerSep = true;
         }
       } else if (providerId === 'local_sensevoice') {
@@ -599,33 +657,41 @@ export function toggleFeatureForProvider(
 
 export function buildAsrConfigFromPlatform(
   config: AiPlatformConfig,
-  existing?: AsrConfig
+  existing?: AsrConfig,
+  options?: { allowByok?: boolean }
 ): AsrConfig {
   const v = config.providers.volcengine_doubao;
   const ds = config.providers.deepseek;
+  const useByok = Boolean((options?.allowByok ?? cachedAllowByok) && config.byokEnabled);
+  const authToken = existing?.authToken || loadAccountSession()?.token || '';
   return {
     ...(existing ?? {}),
     provider: config.routing.asrProvider,
-    apiKey: ds.apiKey.trim(),
+    apiKey: useByok ? ds.apiKey.trim() : '',
     baseUrl: ds.asrBaseUrl.trim() || 'https://api.deepseek.com',
     model: existing?.model ?? '',
     fallbackToLocal: config.routing.asrFallbackToLocal,
-    volcApiKey: v.volcApiKey.trim(),
-    volcAccessKeyId: v.volcAccessKeyId.trim(),
-    volcSecretAccessKey: v.volcSecretAccessKey.trim(),
-    volcAppId: v.volcAppId.trim(),
-    volcAccessToken: v.volcAccessToken.trim(),
+    volcApiKey: useByok ? v.volcApiKey.trim() : '',
+    volcAccessKeyId: useByok ? v.volcAccessKeyId.trim() : '',
+    volcSecretAccessKey: useByok ? v.volcSecretAccessKey.trim() : '',
+    volcAppId: useByok ? v.volcAppId.trim() : '',
+    volcAccessToken: useByok ? v.volcAccessToken.trim() : '',
     volcSsdVersion: v.volcSsdVersion,
-    volcUsername: v.volcUsername.trim(),
-    volcAccountId: v.volcAccountId.trim(),
+    volcUsername: useByok ? v.volcUsername.trim() : '',
+    volcAccountId: useByok ? v.volcAccountId.trim() : '',
+    xfyunAccent: existing?.xfyunAccent ?? config.providers.xfyun.accent,
     enableSingleFileSpeakerSep: config.routing.enableSingleFileSpeakerSep,
+    cloudProxyUrl: getCloudBaseUrl(),
+    authToken: authToken || undefined,
+    allowByok: useByok,
   };
 }
 
 export function buildLlmConfigForFeature(
   config: AiPlatformConfig,
   feature: 'transcript_analysis' | 'shownotes_generate' | 'live_correction',
-  fallback?: LlmConfig
+  fallback?: LlmConfig,
+  options?: { allowByok?: boolean }
 ): LlmConfig & { forceLocalOnly?: boolean } {
   const chosen =
     feature === 'transcript_analysis'
@@ -643,36 +709,58 @@ export function buildLlmConfigForFeature(
       forceLocalOnly: true,
     };
   }
+  const authToken = fallback?.authToken || loadAccountSession()?.token || '';
+  const canByok = Boolean((options?.allowByok ?? cachedAllowByok) && config.byokEnabled);
+
   if (chosen === 'gemini') {
+    const key = canByok ? config.providers.gemini.apiKey.trim() : '';
+    const activeByok = canByok && key.length > 0;
     return {
       provider: 'gemini',
-      apiKey: config.providers.gemini.apiKey.trim(),
+      apiKey: key,
       baseUrl: '',
       model: config.providers.gemini.model.trim() || 'gemini-2.5-flash',
+      cloudProxyUrl: getCloudBaseUrl(),
+      preferCloudProxy: !activeByok,
+      authToken: authToken || undefined,
+      allowByok: activeByok,
     };
   }
   if (chosen === 'openai') {
+    const key = canByok ? config.providers.openai.apiKey.trim() : '';
+    const activeByok = canByok && key.length > 0;
     return {
       provider: 'openai',
-      apiKey: config.providers.openai.apiKey.trim(),
+      apiKey: key,
       baseUrl: config.providers.openai.baseUrl.trim() || 'https://api.openai.com/v1',
       model: config.providers.openai.model.trim() || 'gpt-4o-mini',
+      cloudProxyUrl: getCloudBaseUrl(),
+      preferCloudProxy: !activeByok,
+      authToken: authToken || undefined,
+      allowByok: activeByok,
     };
   }
+  const dsKey = canByok ? config.providers.deepseek.apiKey.trim() : '';
+  const activeDsByok = canByok && dsKey.length > 0;
   return {
     provider: 'deepseek',
-    apiKey: config.providers.deepseek.apiKey.trim(),
+    apiKey: dsKey,
     baseUrl: config.providers.deepseek.llmBaseUrl.trim() || 'https://api.deepseek.com/v1',
     model: config.providers.deepseek.model.trim() || 'deepseek-chat',
+    cloudProxyUrl: getCloudBaseUrl(),
+    preferCloudProxy: !activeDsByok,
+    authToken: authToken || undefined,
+    allowByok: activeDsByok,
   };
 }
 
 export function applyPlatformConfigToProjectState(
   state: PodcastProjectState,
-  config: AiPlatformConfig
+  config: AiPlatformConfig,
+  options?: { allowByok?: boolean }
 ): PodcastProjectState {
-  const nextAsr = buildAsrConfigFromPlatform(config, state.asrConfig);
-  const nextLlm = buildLlmConfigForFeature(config, 'transcript_analysis', state.llmConfig);
+  const nextAsr = buildAsrConfigFromPlatform(config, state.asrConfig, options);
+  const nextLlm = buildLlmConfigForFeature(config, 'transcript_analysis', state.llmConfig, options);
   return {
     ...state,
     asrConfig: nextAsr,
@@ -681,6 +769,10 @@ export function applyPlatformConfigToProjectState(
       apiKey: nextLlm.apiKey,
       baseUrl: nextLlm.baseUrl,
       model: nextLlm.model,
+      cloudProxyUrl: nextLlm.cloudProxyUrl || getCloudBaseUrl(),
+      preferCloudProxy: nextLlm.preferCloudProxy ?? true,
+      authToken: nextLlm.authToken || loadAccountSession()?.token || undefined,
+      allowByok: Boolean(nextLlm.allowByok),
     },
   };
 }
@@ -700,13 +792,20 @@ export function clearAllAiPlatformSecrets(config: AiPlatformConfig): AiPlatformC
         volcAppId: '',
         volcAccessToken: '',
       },
+      xfyun: {
+        ...config.providers.xfyun,
+      },
     },
   };
 }
 
 export function countConfiguredProviders(config: AiPlatformConfig): number {
-  const cloudIds: AiProviderId[] = ['deepseek', 'gemini', 'openai', 'volcengine_doubao'];
-  return cloudIds.filter((id) => hasProviderCredentials(config, id)).length;
+  let active = 0;
+  if (config.routing.asrProvider !== 'local_sensevoice') active += 1;
+  if (config.routing.analysisProvider !== 'local_only') active += 1;
+  if (config.routing.shownotesProvider !== 'local_only') active += 1;
+  if (config.routing.liveCorrectionProvider !== 'local_only') active += 1;
+  return active;
 }
 
 /** 移除指定云端平台的凭据，并将指向该平台的功能路由重置为本地默认 */

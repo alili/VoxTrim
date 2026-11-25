@@ -1,0 +1,1005 @@
+import {
+  EpisodePlan,
+  PersonProfile,
+  PersonRole,
+  PlanInterviewTips,
+  PlanMaterialItem,
+  PlanQuestionItem,
+  PlanQuestionStage,
+  PlanTopicSuggestion,
+  PlanningStudioState,
+  RssEpisodeItem,
+  RssShowInfo,
+  ShowProfile,
+} from '../types/planningAndPublish';
+import { LiveSessionPrep } from '../types/liveSession';
+import { SpeakerTrack } from '../types/podcast';
+
+export const PLANNING_STUDIO_STORAGE_KEY = 'podcraft.planningStudio.v1';
+export const PLANNING_LIVE_PREP_HANDOFF_KEY = 'podcraft.planningToLivePrep.v1';
+
+const PERSON_AVATAR_COLORS = [
+  '#3b82f6',
+  '#10b981',
+  '#f59e0b',
+  '#8b5cf6',
+  '#ec4899',
+  '#06b6d4',
+];
+
+export const PERSON_ROLE_LABELS: Record<PersonRole, string> = {
+  host: '主持人',
+  co_host: '常驻主播',
+  guest: '嘉宾',
+};
+
+export const QUESTION_STAGE_LABELS: Record<PlanQuestionStage, string> = {
+  warmup: '破冰开场',
+  core: '核心深挖',
+  counterpoint: '观点碰撞',
+  closing: '收尾金句',
+};
+
+export function createEmptyPlanningState(): PlanningStudioState {
+  return {
+    rssUrl: '',
+    show: null,
+    pastEpisodes: [],
+    shows: [],
+    activeShowId: null,
+    people: [],
+    plans: [],
+    activePlanId: null,
+  };
+}
+
+export function showProfileToRssShowInfo(profile: ShowProfile): RssShowInfo {
+  return {
+    rssUrl: profile.rssUrl || '',
+    title: profile.title,
+    description: profile.description,
+    author: profile.author || '',
+    imageUrl: profile.coverUrl,
+    link: profile.link,
+    language: profile.language,
+    fetchedAt: profile.fetchedAt || profile.updatedAt,
+  };
+}
+
+function normalizeShowProfile(raw: Partial<ShowProfile> & { id?: string }): ShowProfile {
+  const now = new Date().toISOString();
+  const rssUrl = typeof raw.rssUrl === 'string' ? raw.rssUrl.trim() : '';
+  return {
+    id: raw.id || `show_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+    title: typeof raw.title === 'string' && raw.title.trim() ? raw.title.trim() : '未命名播客节目',
+    subtitle: typeof raw.subtitle === 'string' ? raw.subtitle.trim() : undefined,
+    description: typeof raw.description === 'string' ? raw.description : '',
+    author: typeof raw.author === 'string' ? raw.author : '',
+    coverUrl: typeof raw.coverUrl === 'string' ? raw.coverUrl : undefined,
+    rssUrl: rssUrl || undefined,
+    source: raw.source === 'rss' || (!raw.source && Boolean(rssUrl)) ? 'rss' : 'scratch',
+    hostIds: Array.isArray(raw.hostIds) ? raw.hostIds : [],
+    pastEpisodes: Array.isArray(raw.pastEpisodes) ? raw.pastEpisodes : [],
+    link: typeof raw.link === 'string' ? raw.link : undefined,
+    language: typeof raw.language === 'string' ? raw.language : undefined,
+    fetchedAt: typeof raw.fetchedAt === 'string' ? raw.fetchedAt : undefined,
+    createdAt: typeof raw.createdAt === 'string' ? raw.createdAt : now,
+    updatedAt: typeof raw.updatedAt === 'string' ? raw.updatedAt : now,
+  };
+}
+
+export function syncActiveShowFields(state: PlanningStudioState): PlanningStudioState {
+  const shows = Array.isArray(state.shows) ? state.shows : [];
+  if (shows.length === 0) {
+    return {
+      ...state,
+      shows: [],
+      activeShowId: null,
+      rssUrl: '',
+      show: null,
+      pastEpisodes: [],
+    };
+  }
+
+  const matched =
+    state.activeShowId === null
+      ? null
+      : shows.find((s) => s.id === state.activeShowId) || shows[0];
+
+  if (!matched) {
+    return {
+      ...state,
+      shows,
+      activeShowId: null,
+      rssUrl: '',
+      show: null,
+      pastEpisodes: [],
+    };
+  }
+
+  const showPlans = getPlansForShow({ ...state, shows, activeShowId: matched.id }, matched.id);
+  const currentActivePlanValid =
+    state.activePlanId !== null && showPlans.some((p) => p.id === state.activePlanId);
+
+  return {
+    ...state,
+    shows,
+    activeShowId: matched.id,
+    rssUrl: matched.rssUrl || '',
+    show: showProfileToRssShowInfo(matched),
+    pastEpisodes: matched.pastEpisodes,
+    activePlanId: currentActivePlanValid ? state.activePlanId : showPlans[0]?.id ?? null,
+  };
+}
+
+export function migratePlanningStudioState(
+  parsed: Partial<PlanningStudioState>
+): PlanningStudioState {
+  const people = Array.isArray(parsed.people) ? parsed.people : [];
+  const rawPlans = Array.isArray(parsed.plans) ? parsed.plans : [];
+  const legacyEpisodes = Array.isArray(parsed.pastEpisodes) ? parsed.pastEpisodes : [];
+  const legacyRssUrl = typeof parsed.rssUrl === 'string' ? parsed.rssUrl.trim() : '';
+  const legacyShow = parsed.show ?? null;
+
+  let shows: ShowProfile[] = Array.isArray(parsed.shows)
+    ? parsed.shows.map((s) => normalizeShowProfile(s))
+    : [];
+  let activeShowId: string | null | undefined =
+    parsed.activeShowId === null
+      ? null
+      : typeof parsed.activeShowId === 'string'
+      ? parsed.activeShowId
+      : undefined;
+  let plans = rawPlans;
+
+  // Backward compatibility: migrate legacy single-show state (show / rssUrl / pastEpisodes)
+  if (shows.length === 0 && (legacyShow || legacyEpisodes.length > 0 || legacyRssUrl)) {
+    const now = new Date().toISOString();
+    const effectiveRss = legacyRssUrl || legacyShow?.rssUrl || '';
+    const migratedShow: ShowProfile = {
+      id: 'show_migrated_default',
+      title: legacyShow?.title?.trim() || '我的播客节目',
+      description: legacyShow?.description || '',
+      author: legacyShow?.author || '',
+      coverUrl: legacyShow?.imageUrl,
+      rssUrl: effectiveRss || undefined,
+      source: effectiveRss ? 'rss' : 'scratch',
+      hostIds: [],
+      pastEpisodes: legacyEpisodes,
+      link: legacyShow?.link,
+      language: legacyShow?.language,
+      fetchedAt: legacyShow?.fetchedAt,
+      createdAt: legacyShow?.fetchedAt || now,
+      updatedAt: now,
+    };
+    shows = [migratedShow];
+    activeShowId = migratedShow.id;
+    plans = rawPlans.map((p) => (p.showId ? p : { ...p, showId: migratedShow.id }));
+  }
+
+  return syncActiveShowFields({
+    rssUrl: legacyRssUrl,
+    show: legacyShow,
+    pastEpisodes: legacyEpisodes,
+    shows,
+    activeShowId,
+    people,
+    plans,
+    activePlanId: typeof parsed.activePlanId === 'string' ? parsed.activePlanId : null,
+  });
+}
+
+export function loadPlanningStudioState(): PlanningStudioState {
+  try {
+    const raw = window.localStorage.getItem(PLANNING_STUDIO_STORAGE_KEY);
+    if (!raw) return createEmptyPlanningState();
+    const parsed = JSON.parse(raw) as Partial<PlanningStudioState>;
+    return migratePlanningStudioState(parsed);
+  } catch {
+    return createEmptyPlanningState();
+  }
+}
+
+export function savePlanningStudioState(state: PlanningStudioState): void {
+  try {
+    window.localStorage.setItem(PLANNING_STUDIO_STORAGE_KEY, JSON.stringify(state));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+export function createShowFromScratch(params: {
+  title: string;
+  subtitle?: string;
+  description?: string;
+  hostIds?: string[];
+}): ShowProfile {
+  const now = new Date().toISOString();
+  const id = `show_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+  return {
+    id,
+    title: params.title.trim() || '未命名播客节目',
+    subtitle: params.subtitle?.trim() || undefined,
+    description: params.description?.trim() || '',
+    source: 'scratch',
+    hostIds: Array.isArray(params.hostIds) ? [...params.hostIds] : [],
+    pastEpisodes: [],
+    createdAt: now,
+    updatedAt: now,
+  };
+}
+
+export function createShowFromRss(params: {
+  rssUrl: string;
+  title: string;
+  description?: string;
+  author?: string;
+  coverUrl?: string;
+  link?: string;
+  language?: string;
+  fetchedAt?: string;
+  episodes: RssEpisodeItem[];
+}): ShowProfile {
+  const now = new Date().toISOString();
+  const id = `show_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+  return {
+    id,
+    title: params.title.trim() || '未命名 RSS 节目',
+    description: params.description?.trim() || '',
+    author: params.author?.trim() || '',
+    coverUrl: params.coverUrl?.trim() || undefined,
+    rssUrl: params.rssUrl.trim(),
+    source: 'rss',
+    hostIds: [],
+    pastEpisodes: [...params.episodes],
+    link: params.link,
+    language: params.language,
+    fetchedAt: params.fetchedAt || now,
+    createdAt: now,
+    updatedAt: now,
+  };
+}
+
+export function addScratchShowToState(
+  state: PlanningStudioState,
+  params: {
+    title: string;
+    subtitle?: string;
+    description?: string;
+    hostIds?: string[];
+  }
+): PlanningStudioState {
+  const newShow = createShowFromScratch(params);
+  const shows = [...(state.shows ?? []), newShow];
+  return syncActiveShowFields({
+    ...state,
+    shows,
+    activeShowId: newShow.id,
+  });
+}
+
+export function addRssShowToState(
+  state: PlanningStudioState,
+  params: {
+    rssUrl: string;
+    title: string;
+    description?: string;
+    author?: string;
+    coverUrl?: string;
+    link?: string;
+    language?: string;
+    fetchedAt?: string;
+    episodes: RssEpisodeItem[];
+  }
+): PlanningStudioState {
+  const newShow = createShowFromRss(params);
+  const shows = [...(state.shows ?? []), newShow];
+  return syncActiveShowFields({
+    ...state,
+    shows,
+    activeShowId: newShow.id,
+  });
+}
+
+export function selectActiveShow(
+  state: PlanningStudioState,
+  showId: string | null
+): PlanningStudioState {
+  const shows = state.shows ?? [];
+  if (showId === null) {
+    return syncActiveShowFields({
+      ...state,
+      shows,
+      activeShowId: null,
+    });
+  }
+  if (!shows.some((s) => s.id === showId)) {
+    return state;
+  }
+  return syncActiveShowFields({
+    ...state,
+    shows,
+    activeShowId: showId,
+  });
+}
+
+export function deleteShowFromState(
+  state: PlanningStudioState,
+  showId: string
+): PlanningStudioState {
+  const shows = (state.shows ?? []).filter((s) => s.id !== showId);
+  const plans = state.plans.filter((p) => p.showId !== showId);
+  const nextActiveShowId =
+    state.activeShowId === showId ? shows[0]?.id ?? null : state.activeShowId ?? null;
+  return syncActiveShowFields({
+    ...state,
+    shows,
+    plans,
+    activeShowId: nextActiveShowId,
+  });
+}
+
+export function updateShowInState(
+  state: PlanningStudioState,
+  showId: string,
+  patch: Partial<Omit<ShowProfile, 'id' | 'createdAt'>>
+): PlanningStudioState {
+  const now = new Date().toISOString();
+  const shows = (state.shows ?? []).map((s) =>
+    s.id === showId
+      ? {
+          ...s,
+          ...patch,
+          updatedAt: now,
+        }
+      : s
+  );
+  return syncActiveShowFields({
+    ...state,
+    shows,
+  });
+}
+
+export function getActiveShow(state: PlanningStudioState): ShowProfile | null {
+  const shows = state.shows ?? [];
+  if (!state.activeShowId) return null;
+  return shows.find((s) => s.id === state.activeShowId) ?? null;
+}
+
+export function getPlansForShow(
+  state: PlanningStudioState,
+  showId?: string | null
+): EpisodePlan[] {
+  const targetId = showId === undefined ? state.activeShowId : showId;
+  if (!targetId) {
+    const shows = state.shows ?? [];
+    return shows.length === 0 ? state.plans : [];
+  }
+  return state.plans.filter((p) => p.showId === targetId);
+}
+
+export function addPlanToState(
+  state: PlanningStudioState,
+  partial?: Partial<EpisodePlan>
+): PlanningStudioState {
+  const newPlan = createEmptyEpisodePlan({
+    ...partial,
+    showId: partial?.showId ?? state.activeShowId ?? undefined,
+  });
+  return {
+    ...state,
+    plans: [newPlan, ...state.plans],
+    activePlanId: newPlan.id,
+  };
+}
+
+export function createPersonProfile(
+  partial: Partial<PersonProfile> & { name: string; role: PersonRole }
+): PersonProfile {
+  const now = new Date().toISOString();
+  const id = partial.id || `person_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+  const colorIdx = Math.abs(id.split('').reduce((acc, ch) => acc + ch.charCodeAt(0), 0)) % PERSON_AVATAR_COLORS.length;
+  return {
+    id,
+    name: partial.name.trim(),
+    role: partial.role,
+    title: partial.title?.trim() || '',
+    organization: partial.organization?.trim() || '',
+    bio: partial.bio?.trim() || '',
+    expertiseTags: Array.isArray(partial.expertiseTags) ? partial.expertiseTags : [],
+    notableWorks: partial.notableWorks?.trim() || '',
+    socialAccounts: Array.isArray(partial.socialAccounts) ? partial.socialAccounts : [],
+    contact: partial.contact?.trim() || '',
+    notes: partial.notes?.trim() || '',
+    avatarColor: partial.avatarColor || PERSON_AVATAR_COLORS[colorIdx],
+    createdAt: partial.createdAt || now,
+    updatedAt: now,
+  };
+}
+
+export function createEmptyEpisodePlan(partial?: Partial<EpisodePlan>): EpisodePlan {
+  const now = new Date().toISOString();
+  return {
+    id: partial?.id || `plan_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+    showId: partial?.showId,
+    title: partial?.title?.trim() || '未命名新期节目规划',
+    status: partial?.status || 'draft',
+    hostIds: partial?.hostIds || [],
+    guestIds: partial?.guestIds || [],
+    initialIdea: partial?.initialIdea || '',
+    targetAudience: partial?.targetAudience || '',
+    estimatedDurationMin: partial?.estimatedDurationMin || 60,
+    plannedRecordDate: partial?.plannedRecordDate || '',
+    selectedTopicTitle: partial?.selectedTopicTitle || '',
+    topicSuggestions: partial?.topicSuggestions || [],
+    questions: partial?.questions || [],
+    tips: partial?.tips || {
+      guestHighlights: [],
+      pastEpisodeOverlapNotes: '',
+      pacingTips: [],
+      sensitiveAvoidances: [],
+      breakthroughTechniques: [],
+      hostDivisionTips: [],
+    },
+    materials: partial?.materials || [],
+    guestNotes: partial?.guestNotes || '',
+    shareRecord: partial?.shareRecord,
+    createdAt: partial?.createdAt || now,
+    updatedAt: now,
+  };
+}
+
+export function importPeopleFromTracks(
+  existing: PersonProfile[],
+  tracks: SpeakerTrack[]
+): PersonProfile[] {
+  const next = [...existing];
+  const existingNames = new Set(existing.map((p) => p.name.trim().toLowerCase()));
+  for (const track of tracks) {
+    if (track.role === 'bgm' || track.role === 'ref') continue;
+    const cleanName = track.name.trim();
+    if (!cleanName || existingNames.has(cleanName.toLowerCase())) continue;
+    const role: PersonRole =
+      track.role === 'host' ? 'host' : track.role === 'co_host' ? 'co_host' : 'guest';
+    next.push(
+      createPersonProfile({
+        name: cleanName,
+        role,
+        avatarColor: track.color || undefined,
+        notes: '从当前音轨列表导入',
+      })
+    );
+    existingNames.add(cleanName.toLowerCase());
+  }
+  return next;
+}
+
+export function findOverlappingPastEpisodes(
+  keywords: string[],
+  pastEpisodes: RssEpisodeItem[]
+): RssEpisodeItem[] {
+  const cleanKw = keywords
+    .map((k) => k.trim().toLowerCase())
+    .filter((k) => k.length >= 2);
+  if (cleanKw.length === 0 || pastEpisodes.length === 0) return [];
+  const scored: Array<{ ep: RssEpisodeItem; hits: number }> = [];
+  for (const ep of pastEpisodes) {
+    const hay = `${ep.title} ${ep.summary.slice(0, 300)}`.toLowerCase();
+    let hits = 0;
+    for (const kw of cleanKw) {
+      if (hay.includes(kw)) hits += 1;
+    }
+    if (hits > 0) scored.push({ ep, hits });
+  }
+  return scored
+    .sort((a, b) => b.hits - a.hits)
+    .slice(0, 5)
+    .map((x) => x.ep);
+}
+
+/**
+ * 本地智能规则引擎：在未配置云端大模型 Key 时，根据嘉宾背景、领域标签、代表作与过往 RSS 单集，
+ * 生成差异化选题分析、结构化问题列表与提问建议。
+ */
+export function buildLocalEpisodePlanAnalysis(params: {
+  plan: EpisodePlan;
+  hosts: PersonProfile[];
+  guests: PersonProfile[];
+  pastEpisodes: RssEpisodeItem[];
+}): {
+  guestHighlights: string[];
+  pastEpisodeOverlapNotes: string;
+  topicSuggestions: PlanTopicSuggestion[];
+  questions: PlanQuestionItem[];
+  tips: PlanInterviewTips;
+} {
+  const { plan, hosts, guests, pastEpisodes } = params;
+  const primaryGuest = guests[0];
+  const guestName = primaryGuest?.name || '本期嘉宾';
+  const guestDomain =
+    primaryGuest?.expertiseTags.slice(0, 2).join('与') ||
+    primaryGuest?.organization ||
+    plan.initialIdea.trim().slice(0, 18) ||
+    '一线实战';
+
+  const keywordPool = [
+    ...guests.flatMap((g) => g.expertiseTags),
+    ...plan.initialIdea
+      .split(/[\s,，。；;、]+/)
+      .map((s) => s.trim())
+      .filter((s) => s.length >= 2),
+  ];
+  const overlapping = findOverlappingPastEpisodes(keywordPool, pastEpisodes);
+
+  const guestHighlights: string[] = [];
+  for (const g of guests) {
+    const roleDesc = [g.title, g.organization].filter(Boolean).join(' · ');
+    if (roleDesc) {
+      guestHighlights.push(`${g.name}（${roleDesc}）：具备一线决策与实践视角，适合追问真实取舍过程`);
+    }
+    if (g.expertiseTags.length > 0) {
+      guestHighlights.push(`核心擅长领域：${g.expertiseTags.join('、')}`);
+    }
+    if (g.notableWorks) {
+      guestHighlights.push(`代表成果/作品「${g.notableWorks}」可作为具体案例切入点`);
+    }
+  }
+  if (guestHighlights.length === 0) {
+    guestHighlights.push('建议先补充嘉宾头衔、代表作与擅长领域标签，以获得更精准的切入点分析。');
+  }
+
+  const pastEpisodeOverlapNotes =
+    overlapping.length > 0
+      ? `检测到过往节目中有 ${overlapping.length} 期涉及相近关键词（如《${overlapping
+          .map((e) => e.title)
+          .slice(0, 3)
+          .join('》《')}》），建议本期避免重复基础概念科普，直接切入「具体案例复盘」与「反常识一线判断」。`
+      : pastEpisodes.length > 0
+      ? `已比对过往 ${pastEpisodes.length} 期节目，当前方向与过往单集重合度较低，适合作为独立深挖专题。`
+      : '尚未加载节目过往 RSS 单集；加载后可自动识别话题重复度并给出避重建议。';
+
+  const baseSeed = plan.initialIdea.trim() || `${guestName}的${guestDomain}实践`;
+  const topicSuggestions: PlanTopicSuggestion[] = [
+    {
+      id: `topic_${Date.now()}_1`,
+      title: `从实战一线看「${guestDomain}」：${guestName}踩过的坑与关键转折`,
+      angle: `围绕「${baseSeed}」，聚焦具体时间节点上的真实选择与代价`,
+      audienceHook: '听众能直接听到可复用的决策框架，而不是空泛的成功学复盘',
+      differentiation: '避开宏观趋势空谈，用 2-3 个真实决策现场串起整期叙事',
+    },
+    {
+      id: `topic_${Date.now()}_2`,
+      title: `大多数人误解了什么？与 ${guestName} 对谈「${guestDomain}」的反常识`,
+      angle: '以行业常见共识与嘉宾真实经验的冲突作为主轴',
+      audienceHook: '强观点冲突与真实案例对照，适合切片传播与评论区讨论',
+      differentiation: '从争议问题开局，中段用一线数据与细节佐证',
+    },
+    {
+      id: `topic_${Date.now()}_3`,
+      title: `普通人/从业者现在还能入局吗？${guestDomain} 的下一个 12 个月`,
+      angle: '面向目标听众的行动指南与避坑清单',
+      audienceHook: '明确回答听众「听完这期能带走什么判断或方法」',
+      differentiation: '结合嘉宾近期观察与听众常见困惑，给出可落地的判断维度',
+    },
+  ];
+
+  const totalMin = Math.max(20, plan.estimatedDurationMin || 60);
+  const warmupMin = Math.max(5, Math.round(totalMin * 0.12));
+  const coreMin = Math.max(10, Math.round(totalMin * 0.52));
+  const counterMin = Math.max(8, Math.round(totalMin * 0.22));
+  const closingMin = Math.max(5, totalMin - warmupMin - coreMin - counterMin);
+
+  const questions: PlanQuestionItem[] = [
+    {
+      id: `q_${Date.now()}_1`,
+      stage: 'warmup',
+      question: `如果不用头衔和履历介绍自己，你最近半年花最多时间折腾的一件事是什么？`,
+      intent: '打破官宣式自我介绍，快速进入真实工作与生活状态',
+      followUps: ['这件事最初是怎么吸引你的？', '最让你意外的一个阻力是什么？'],
+      estimatedMin: Math.ceil(warmupMin / 2),
+      guestVisible: true,
+    },
+    {
+      id: `q_${Date.now()}_2`,
+      stage: 'warmup',
+      question: `外界提到${guestDomain}时，最常贴在你或你们团队身上的一个标签是什么？你认同吗？`,
+      intent: '建立听众对嘉宾的初始认知，并顺势引出话题主线',
+      followUps: ['有没有一个标签是你特别想撕掉的？'],
+      estimatedMin: Math.floor(warmupMin / 2),
+      guestVisible: true,
+    },
+    {
+      id: `q_${Date.now()}_3`,
+      stage: 'core',
+      question: `回到我们今天聊的「${baseSeed}」，你第一次意识到这件事非做不可（或必须改变）的具体瞬间是什么？`,
+      intent: '挖出有画面感、有细节的转折故事，避免概括性回答',
+      followUps: ['当时周围人的反应是什么？', '如果重来一次，那个节点你会做什么不同选择？'],
+      estimatedMin: Math.round(coreMin * 0.35),
+      guestVisible: true,
+    },
+    {
+      id: `q_${Date.now()}_4`,
+      stage: 'core',
+      question: `在这件事推进过程中，哪一次踩坑或误判让你交了最贵的一笔“学费”？当时怎么扛过来的？`,
+      intent: '获取真实脆弱面与复盘经验，提高节目干货密度',
+      followUps: ['复盘来看，当时忽略了什么信号？', '后来建立了什么机制防止再犯？'],
+      estimatedMin: Math.round(coreMin * 0.35),
+      guestVisible: true,
+    },
+    {
+      id: `q_${Date.now()}_5`,
+      stage: 'core',
+      question: `大家看到的都是结果，但在具体执行上，你每天/每周最看重的关键动作或指标是什么？`,
+      intent: '把抽象方法论拉回可感知的工作流与工具细节',
+      followUps: ['能举一个最近一周的真实工作切片吗？'],
+      estimatedMin: Math.round(coreMin * 0.3),
+      guestVisible: true,
+    },
+    {
+      id: `q_${Date.now()}_6`,
+      stage: 'counterpoint',
+      question: `在${guestDomain}领域，现在行业里很流行一个说法，但你个人其实持保留甚至反对态度的是什么？`,
+      intent: '制造观点张力与深度思辨，形成高光金句',
+      followUps: ['为什么主流会那样认为？', '你的判断边界在哪里？'],
+      estimatedMin: Math.ceil(counterMin / 2),
+      guestVisible: true,
+    },
+    {
+      id: `q_${Date.now()}_7`,
+      stage: 'counterpoint',
+      question: `如果台下坐着一位正准备进入这个领域的新人（或听众），你最想劝他别急着做什么？`,
+      intent: '输出反常识建议，直接服务目标听众',
+      followUps: ['那他第一周应该先验证什么？'],
+      estimatedMin: Math.floor(counterMin / 2),
+      guestVisible: true,
+    },
+    {
+      id: `q_${Date.now()}_8`,
+      stage: 'closing',
+      question: `最后请给我们听友留一样你近期反复推荐的东西——可以是一本书、一部作品、一个工具或一句话。`,
+      intent: '自然收尾并沉淀为 Shownotes 参考资料与听友互动钩子',
+      followUps: ['它最近一次帮到你是什么时候？'],
+      estimatedMin: closingMin,
+      guestVisible: true,
+    },
+  ];
+
+  const hostNames = hosts.map((h) => h.name).filter(Boolean);
+  const tips: PlanInterviewTips = {
+    guestHighlights,
+    pastEpisodeOverlapNotes,
+    pacingTips: [
+      `总时长约 ${totalMin} 分钟：建议前 ${warmupMin} 分钟完成破冰定调，第 ${warmupMin}-${warmupMin + coreMin} 分钟深挖核心案例与踩坑。`,
+      `如果嘉宾在某个案例上聊得特别展开，可适当压缩第 5 题，把时间留给观点碰撞与追问。`,
+    ],
+    sensitiveAvoidances: [
+      '涉及未公开的商业数据、具体合作方敏感信息或前东家内部冲突时，提前与嘉宾确认可公开边界（可提醒剪辑阶段支持消音处理）。',
+      '避免连续追问宏观概念定义，一旦嘉宾开始背书式总结，立刻用「能举个具体例子吗？」拉回故事现场。',
+    ],
+    breakthroughTechniques: [
+      '如果嘉宾回答偏官方，可用「其实很多听众也好奇，当时内部是不是也有不同声音？」降低防备。',
+      '对精彩金句及时给出一句复述确认（如「所以你的意思是……」），既帮听众抓重点，也方便后期做片头高光切片。',
+    ],
+    hostDivisionTips:
+      hostNames.length >= 2
+        ? [
+            `双/多主播分工建议：${hostNames[0]} 负责主线推进与时间节奏把控，${hostNames[1]} 负责听众视角追问与适时反驳补充。`,
+          ]
+        : [
+            '单主播控场建议：在核心深挖段每 10 分钟做一次小结过渡，帮助听众跟上逻辑脉络。',
+          ],
+  };
+
+  return {
+    guestHighlights,
+    pastEpisodeOverlapNotes,
+    topicSuggestions,
+    questions,
+    tips,
+  };
+}
+
+export function buildGuestOutlineSummary(
+  plan: EpisodePlan,
+  hosts: PersonProfile[],
+  guests: PersonProfile[],
+  showTitle?: string
+): {
+  title: string;
+  showTitle: string;
+  hostNames: string[];
+  guestNames: string[];
+  visibleQuestions: PlanQuestionItem[];
+  visibleMaterials: PlanMaterialItem[];
+} {
+  return {
+    title: plan.selectedTopicTitle.trim() || plan.title.trim() || '本期播客录制大纲',
+    showTitle: showTitle?.trim() || '播客节目',
+    hostNames: hosts.map((h) => h.name),
+    guestNames: guests.map((g) => g.name),
+    visibleQuestions: plan.questions.filter((q) => q.guestVisible !== false),
+    visibleMaterials: plan.materials,
+  };
+}
+
+export function formatGuestOutlineMarkdown(
+  plan: EpisodePlan,
+  hosts: PersonProfile[],
+  guests: PersonProfile[],
+  showTitle?: string
+): string {
+  const meta = buildGuestOutlineSummary(plan, hosts, guests, showTitle);
+  const lines: string[] = [
+    `# ${meta.title}`,
+    '',
+    `- **所属节目**：${meta.showTitle}`,
+    `- **主持人**：${meta.hostNames.join('、') || '待定'}`,
+    `- **本期嘉宾**：${meta.guestNames.join('、') || '待定'}`,
+    `- **预计时长**：约 ${plan.estimatedDurationMin || 60} 分钟`,
+    plan.plannedRecordDate ? `- **拟录制时间**：${plan.plannedRecordDate}` : '',
+    '',
+    '## 一、本期对谈方向',
+    plan.initialIdea.trim() || '围绕嘉宾一线实践经历与核心观点展开轻松对谈。',
+    '',
+  ].filter((l) => l !== '');
+
+  if (plan.guestNotes.trim()) {
+    lines.push('## 二、给嘉宾的录前说明', plan.guestNotes.trim(), '');
+  }
+
+  lines.push('## 拟讨论问题提纲（录制时会随对谈自然展开，不必逐字背诵）', '');
+
+  const stageOrder: PlanQuestionStage[] = ['warmup', 'core', 'counterpoint', 'closing'];
+  for (const stage of stageOrder) {
+    const items = meta.visibleQuestions.filter((q) => q.stage === stage);
+    if (items.length === 0) continue;
+    lines.push(`### ${QUESTION_STAGE_LABELS[stage]}`, '');
+    items.forEach((q, idx) => {
+      lines.push(`${idx + 1}. **${q.question}**（约 ${q.estimatedMin} 分钟）`);
+      if (q.followUps.length > 0) {
+        lines.push(`   - 可能追问：${q.followUps.join(' / ')}`);
+      }
+    });
+    lines.push('');
+  }
+
+  if (meta.visibleMaterials.length > 0) {
+    lines.push('## 参考资料与背景链接', '');
+    for (const m of meta.visibleMaterials) {
+      lines.push(`- ${m.title}${m.url ? ` (${m.url})` : ''}${m.summary ? ` — ${m.summary}` : ''}`);
+    }
+    lines.push('');
+  }
+
+  return lines.join('\n');
+}
+
+export function formatGuestOutlinePlainText(
+  plan: EpisodePlan,
+  hosts: PersonProfile[],
+  guests: PersonProfile[],
+  showTitle?: string
+): string {
+  return formatGuestOutlineMarkdown(plan, hosts, guests, showTitle)
+    .replace(/^#{1,3}\s+/gm, '')
+    .replace(/\*\*(.*?)\*\*/g, '$1')
+    .trim();
+}
+
+export function buildGuestOutlineHtml(
+  plan: EpisodePlan,
+  hosts: PersonProfile[],
+  guests: PersonProfile[],
+  showTitle?: string
+): string {
+  const meta = buildGuestOutlineSummary(plan, hosts, guests, showTitle);
+  const esc = (s: string) =>
+    s
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;');
+
+  const stageOrder: PlanQuestionStage[] = ['warmup', 'core', 'counterpoint', 'closing'];
+  const stageSections = stageOrder
+    .map((stage) => {
+      const items = meta.visibleQuestions.filter((q) => q.stage === stage);
+      if (items.length === 0) return '';
+      const lis = items
+        .map(
+          (q) => `
+          <div class="q-card">
+            <div class="q-title">${esc(q.question)} <span class="q-min">约 ${q.estimatedMin} 分钟</span></div>
+            ${
+              q.followUps.length > 0
+                ? `<div class="q-follow">可能追问：${esc(q.followUps.join(' / '))}</div>`
+                : ''
+            }
+          </div>`
+        )
+        .join('');
+      return `<section><h2>${esc(QUESTION_STAGE_LABELS[stage])}</h2>${lis}</section>`;
+    })
+    .join('');
+
+  const materialsHtml =
+    meta.visibleMaterials.length > 0
+      ? `<section><h2>参考资料</h2><ul>${meta.visibleMaterials
+          .map(
+            (m) =>
+              `<li><strong>${esc(m.title)}</strong>${
+                m.url ? ` — <a href="${esc(m.url)}" target="_blank" rel="noreferrer">${esc(m.url)}</a>` : ''
+              }${m.summary ? `<p>${esc(m.summary)}</p>` : ''}</li>`
+          )
+          .join('')}</ul></section>`
+      : '';
+
+  return `<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>${esc(meta.title)} - 嘉宾录制大纲</title>
+  <style>
+    body { font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif; background: #f8fafc; color: #0f172a; margin: 0; padding: 32px 16px; line-height: 1.65; }
+    .container { max-width: 760px; margin: 0 auto; background: #fff; border-radius: 16px; padding: 32px; box-shadow: 0 8px 30px rgba(15,23,42,0.06); border: 1px solid #e2e8f0; }
+    .badge { display: inline-block; font-size: 12px; padding: 4px 10px; border-radius: 999px; background: #eff6ff; color: #1d4ed8; font-weight: 600; margin-bottom: 12px; }
+    h1 { margin: 0 0 12px; font-size: 24px; line-height: 1.35; }
+    .meta { color: #475569; font-size: 14px; margin-bottom: 24px; padding-bottom: 16px; border-bottom: 1px solid #e2e8f0; }
+    h2 { font-size: 17px; margin: 24px 0 12px; color: #1e293b; border-left: 4px solid #3b82f6; padding-left: 10px; }
+    .q-card { background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 10px; padding: 12px 14px; margin-bottom: 10px; }
+    .q-title { font-weight: 600; font-size: 15px; color: #0f172a; }
+    .q-min { font-size: 12px; font-weight: 500; color: #64748b; margin-left: 6px; }
+    .q-follow { font-size: 13px; color: #475569; margin-top: 6px; }
+    .note-box { background: #fffbeb; border: 1px solid #fde68a; border-radius: 10px; padding: 12px 14px; font-size: 14px; color: #78350f; }
+    footer { margin-top: 28px; font-size: 12px; color: #94a3b8; text-align: center; }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <div class="badge">${esc(meta.showTitle)} · 嘉宾录制大纲</div>
+    <h1>${esc(meta.title)}</h1>
+    <div class="meta">
+      主持人：${esc(meta.hostNames.join('、') || '待定')} &nbsp;|&nbsp;
+      嘉宾：${esc(meta.guestNames.join('、') || '待定')} &nbsp;|&nbsp;
+      预计时长：约 ${plan.estimatedDurationMin || 60} 分钟
+      ${plan.plannedRecordDate ? ` &nbsp;|&nbsp; 拟录制：${esc(plan.plannedRecordDate)}` : ''}
+    </div>
+    ${plan.initialIdea.trim() ? `<section><h2>对谈方向</h2><p>${esc(plan.initialIdea.trim())}</p></section>` : ''}
+    ${plan.guestNotes.trim() ? `<section><h2>录前说明</h2><div class="note-box">${esc(plan.guestNotes.trim())}</div></section>` : ''}
+    ${stageSections}
+    ${materialsHtml}
+    <footer>由 声裁 PodCraft Studio 生成 · 仅供本期嘉宾录前沟通参考</footer>
+  </div>
+</body>
+</html>`;
+}
+
+export function buildGuestOutlineCloudSections(
+  plan: EpisodePlan,
+  hosts: PersonProfile[],
+  guests: PersonProfile[],
+  showTitle?: string
+): Array<{
+  id: string;
+  speakerName: string;
+  speakerColor: string;
+  chapterTitle: string;
+  paragraphs: Array<{ id: string; timeLabel: string; text: string }>;
+}> {
+  const meta = buildGuestOutlineSummary(plan, hosts, guests, showTitle);
+  const sections: Array<{
+    id: string;
+    speakerName: string;
+    speakerColor: string;
+    chapterTitle: string;
+    paragraphs: Array<{ id: string; timeLabel: string; text: string }>;
+  }> = [
+    {
+      id: 'outline_overview',
+      speakerName: '节目信息',
+      speakerColor: '#3b82f6',
+      chapterTitle: '本期对谈概览',
+      paragraphs: [
+        {
+          id: 'p_overview_1',
+          timeLabel: '主题',
+          text: `${meta.title}（${meta.showTitle}）`,
+        },
+        {
+          id: 'p_overview_2',
+          timeLabel: '阵容',
+          text: `主持人：${meta.hostNames.join('、') || '待定'}；嘉宾：${meta.guestNames.join('、') || '待定'}；预计时长约 ${plan.estimatedDurationMin || 60} 分钟`,
+        },
+        ...(plan.initialIdea.trim()
+          ? [
+              {
+                id: 'p_overview_3',
+                timeLabel: '方向',
+                text: plan.initialIdea.trim(),
+              },
+            ]
+          : []),
+        ...(plan.guestNotes.trim()
+          ? [
+              {
+                id: 'p_overview_4',
+                timeLabel: '说明',
+                text: plan.guestNotes.trim(),
+              },
+            ]
+          : []),
+      ],
+    },
+  ];
+
+  const stageOrder: PlanQuestionStage[] = ['warmup', 'core', 'counterpoint', 'closing'];
+  for (const stage of stageOrder) {
+    const items = meta.visibleQuestions.filter((q) => q.stage === stage);
+    if (items.length === 0) continue;
+    sections.push({
+      id: `outline_stage_${stage}`,
+      speakerName: QUESTION_STAGE_LABELS[stage],
+      speakerColor: '#10b981',
+      chapterTitle: QUESTION_STAGE_LABELS[stage],
+      paragraphs: items.map((q, idx) => ({
+        id: `p_${q.id}`,
+        timeLabel: `Q${idx + 1} · ${q.estimatedMin}m`,
+        text:
+          q.followUps.length > 0
+            ? `${q.question}\n（可能追问：${q.followUps.join(' / ')}）`
+            : q.question,
+      })),
+    });
+  }
+
+  if (meta.visibleMaterials.length > 0) {
+    sections.push({
+      id: 'outline_materials',
+      speakerName: '参考资料',
+      speakerColor: '#f59e0b',
+      chapterTitle: '背景资料与链接',
+      paragraphs: meta.visibleMaterials.map((m, idx) => ({
+        id: `p_mat_${m.id}`,
+        timeLabel: `#${idx + 1}`,
+        text: `${m.title}${m.url ? ` - ${m.url}` : ''}${m.summary ? `\n${m.summary}` : ''}`,
+      })),
+    });
+  }
+
+  return sections;
+}
+
+export function buildLivePrepFromEpisodePlan(
+  plan: EpisodePlan,
+  hosts: PersonProfile[],
+  guests: PersonProfile[]
+): LiveSessionPrep {
+  const hostName = hosts[0]?.name || '主持人';
+  const guestNames = guests.map((g) => g.name).filter(Boolean);
+  const guestBg = guests
+    .map((g) => `${g.name}${g.title ? `（${g.title}）` : ''}：${g.bio || g.notableWorks || ''}`)
+    .join('\n');
+
+  return {
+    scenario: 'interview',
+    title: plan.selectedTopicTitle.trim() || plan.title.trim() || '新期访谈录制',
+    topic: plan.selectedTopicTitle.trim() || plan.initialIdea.trim() || plan.title,
+    goals: plan.targetAudience.trim() ? `面向听众：${plan.targetAudience.trim()}` : '',
+    counterpartName: guestNames[0] || '嘉宾',
+    counterpartNames: guestNames.length > 0 ? guestNames : undefined,
+    counterpartBackground: guestBg,
+    selfName: hostName,
+    speakerCount: Math.max(2, hosts.length + guests.length),
+    firstSpeakerId: 'sp_self',
+    hasHost: true,
+    asrEngine: 'auto',
+    outline: plan.questions.map((q) => ({
+      id: q.id,
+      text: q.question,
+    })),
+    referenceMaterials: plan.materials
+      .map((m) => `${m.title}${m.summary ? `：${m.summary}` : ''}`)
+      .join('\n'),
+  };
+}

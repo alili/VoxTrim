@@ -83,7 +83,7 @@ function parseArgs() {
 // 打印帮助信息
 function printHelp() {
   console.log(`
-${colors.bold}点波 TapWave 自动打包与版本发布工具${colors.reset}
+${colors.bold}声裁 自动打包与版本发布工具${colors.reset}
 
 用法:
   npm run package [options] [-- "迭代概要"]
@@ -226,7 +226,7 @@ async function main() {
   }
 
   log(`\n======================================================`, colors.bold);
-  log(`   点波 TapWave — 自动化打包与版本发布引擎`, colors.bold);
+  log(`   声裁 — 自动化打包与版本发布引擎`, colors.bold);
   log(`======================================================\n`, colors.bold);
 
   // 1. 读取当前版本号（每天至多产生一个版本号）
@@ -271,7 +271,7 @@ async function main() {
 
   // 5. 补充资源、签名与清除隔离标志
   log(`[5/6] 完善 App Bundle 资源、深度签名与清除隔离 ...`, colors.blue);
-  const appBundle = path.join(ROOT_DIR, 'src-tauri/target/release/bundle/macos/点波 TapWave.app');
+  const appBundle = path.join(ROOT_DIR, 'src-tauri/target/release/bundle/macos/声裁.app');
   if (!fs.existsSync(appBundle)) {
     throw new Error(`找不到构建产物: ${appBundle}`);
   }
@@ -291,14 +291,14 @@ async function main() {
   const appDir = path.join(ROOT_DIR, 'application');
   fs.mkdirSync(appDir, { recursive: true });
 
-  // 覆盖复制到系统的 /Applications/点波 TapWave.app
+  // 覆盖复制到系统的 /Applications/声裁.app（同时清理旧版点波 TapWave.app）
   try {
-    const sysAppPath = '/Applications/点波 TapWave.app';
-    run(`rm -rf "${sysAppPath}"`);
+    const sysAppPath = '/Applications/声裁.app';
+    run(`rm -rf "/Applications/点波 TapWave.app" "${sysAppPath}"`);
     run(`cp -R "${appBundle}" "/Applications/"`);
     run(`codesign --force --deep --sign - "${sysAppPath}"`);
     run(`xattr -cr "${sysAppPath}"`);
-    log(`✔ 已同步覆盖到系统 /Applications/点波 TapWave.app`, colors.green);
+    log(`✔ 已同步覆盖到系统 /Applications/声裁.app`, colors.green);
 
     // 注册 .podcraft 文件关联到 macOS LaunchServices
     const lsreg = '/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister';
@@ -310,13 +310,13 @@ async function main() {
     log(`⚠ 复制到系统 /Applications 遇到权限或非致命限制，跳过`, colors.yellow);
   }
 
-  // 覆盖复制到项目里的 application/点波 TapWave.app
-  const destApp = path.join(appDir, '点波 TapWave.app');
-  run(`rm -rf "${destApp}"`);
+  // 覆盖复制到项目里的 application/声裁.app（同时清理旧版点波 TapWave.app）
+  const destApp = path.join(appDir, '声裁.app');
+  run(`rm -rf "${path.join(appDir, '点波 TapWave.app')}" "${destApp}"`);
   run(`cp -R "${appBundle}" "${appDir}/"`);
   run(`codesign --force --deep --sign - "${destApp}"`);
   run(`xattr -cr "${destApp}"`);
-  log(`✔ 已覆盖 application/点波 TapWave.app`, colors.green);
+  log(`✔ 已覆盖 application/声裁.app`, colors.green);
 
   // 制作 DMG
   const dmgStaging = path.join(ROOT_DIR, 'dist_dmg_staging');
@@ -332,21 +332,21 @@ async function main() {
   const fixScriptContent = `#!/bin/bash
 clear
 echo "=========================================================="
-echo "  点波 TapWave — macOS 首次打开安全授权修复脚本"
+echo "  声裁 — macOS 首次打开安全授权修复脚本"
 echo "=========================================================="
 echo ""
 echo "由于 macOS Gatekeeper 安全机制对未签名独立软件的保护限制，"
 echo "首次打开未通过 App Store 认证的应用可能会提示【已损坏，无法打开】。"
 echo ""
 echo "正在自动清除隔离拦截标志并配置授权..."
-xattr -cr "/Applications/点波 TapWave.app" 2>/dev/null || true
-xattr -rd com.apple.quarantine "/Applications/点波 TapWave.app" 2>/dev/null || true
-codesign --force --deep --sign - "/Applications/点波 TapWave.app" 2>/dev/null || true
-/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f -R -trusted "/Applications/点波 TapWave.app" 2>/dev/null || true
+xattr -cr "/Applications/声裁.app" 2>/dev/null || true
+xattr -rd com.apple.quarantine "/Applications/声裁.app" 2>/dev/null || true
+codesign --force --deep --sign - "/Applications/声裁.app" 2>/dev/null || true
+/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f -R -trusted "/Applications/声裁.app" 2>/dev/null || true
 echo ""
 echo "=========================================================="
 echo "✅ 修复完成！"
-echo "您现在可以直接从【访达 -> 应用程序】或启动台打开「点波 TapWave」了。"
+echo "您现在可以直接从【访达 -> 应用程序】或启动台打开「声裁」了。"
 echo "=========================================================="
 echo ""
 read -p "按回车键退出..."
@@ -355,10 +355,10 @@ read -p "按回车键退出..."
 
   // 安装说明
   const readmeTxtPath = path.join(dmgStaging, '安装与使用说明.txt');
-  const readmeTxtContent = `【点波 TapWave 安装与使用指引 (v${targetVersion})】
+  const readmeTxtContent = `【声裁 安装与使用指引 (v${targetVersion})】
 
 1. 安装方式：
-   将「点波 TapWave」图标拖拽至右侧的「Applications」文件夹即可完成安装。
+   将「声裁」图标拖拽至右侧的「Applications」文件夹即可完成安装。
 
 2. 若打开时提示「已损坏，无法打开。你应该将它移到废纸篓」：
    这是 macOS 系统的安全机制拦截（Gatekeeper Quarantine）。
@@ -388,20 +388,20 @@ read -p "按回车键退出..."
   }
 
   // 生成 DMG 文件
-  const dmgName = `点波 TapWave_${targetVersion}_aarch64.dmg`;
+  const dmgName = `声裁_${targetVersion}_aarch64.dmg`;
   const dmgPath = path.join(appDir, dmgName);
   run(`rm -f "${dmgPath}"`);
-  run(`hdiutil create -volname "点波 TapWave" -srcfolder "${dmgStaging}" -ov -format UDZO "${dmgPath}"`);
+  run(`hdiutil create -volname "声裁" -srcfolder "${dmgStaging}" -ov -format UDZO "${dmgPath}"`);
   run(`codesign --force --sign - "${dmgPath}"`);
   run(`xattr -cr "${dmgPath}"`);
   run(`rm -rf "${dmgStaging}"`);
   log(`✔ 已生成全新 DMG 安装包: application/${dmgName}`, colors.green);
 
   // 生成 ZIP 便携安装包
-  const zipName = `点波 TapWave_${targetVersion}_macOS.zip`;
+  const zipName = `声裁_${targetVersion}_macOS.zip`;
   const zipPath = path.join(appDir, zipName);
   run(`rm -f "${zipPath}"`);
-  run(`cd "${appDir}" && ditto -c -k --keepParent "点波 TapWave.app" "${zipName}"`);
+  run(`cd "${appDir}" && ditto -c -k --keepParent "声裁.app" "${zipName}"`);
   log(`✔ 已生成 ZIP 便携包: application/${zipName}`, colors.green);
 
   log(`\n======================================================`, colors.bold);

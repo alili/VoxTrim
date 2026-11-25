@@ -1,4 +1,4 @@
--- 点波 TapWave Cloudflare D1 数据库初始化脚本
+-- 声裁 Cloudflare D1 数据库初始化脚本
 
 CREATE TABLE IF NOT EXISTS shares (
   share_id TEXT PRIMARY KEY,

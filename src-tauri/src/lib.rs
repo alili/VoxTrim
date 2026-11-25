@@ -24,7 +24,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 use tauri::{AppHandle, Emitter, Manager};
-use video_export::{export_reaper_rpp, mux_wechat_mp4, ExportReaperRequest, MuxWeChatVideoRequest};
+use video_export::{export_reaper_rpp, ExportReaperRequest};
 
 static AUDIO_HTTP_PORT: OnceLock<u16> = OnceLock::new();
 static CUSTOM_MODELS_DIR: OnceLock<std::sync::RwLock<Option<PathBuf>>> = OnceLock::new();
@@ -280,13 +280,6 @@ async fn render_podcast_export(
 #[tauri::command]
 async fn export_daw_project(req: ExportReaperRequest) -> Result<String, String> {
     tauri::async_runtime::spawn_blocking(move || export_reaper_rpp(&req))
-        .await
-        .map_err(|e| e.to_string())?
-}
-
-#[tauri::command]
-async fn export_wechat_video_mp4(req: MuxWeChatVideoRequest) -> Result<String, String> {
-    tauri::async_runtime::spawn_blocking(move || mux_wechat_mp4(&req))
         .await
         .map_err(|e| e.to_string())?
 }
@@ -1674,7 +1667,7 @@ fn do_register_file_association() -> bool {
             "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister",
             "/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/LaunchServices.framework/Versions/A/Support/lsregister",
         ];
-        let mut target_app = "/Applications/点波 TapWave.app".to_string();
+        let mut target_app = "/Applications/声裁.app".to_string();
         if let Ok(exe_p) = std::env::current_exe() {
             if let Some(bundle) = exe_p.ancestors().find(|p| p.extension().and_then(|s| s.to_str()) == Some("app")) {
                 target_app = bundle.to_string_lossy().to_string();
@@ -1814,7 +1807,6 @@ pub fn run() {
             inspect_and_align_tracks,
             render_podcast_export,
             export_daw_project,
-            export_wechat_video_mp4,
             save_project_file,
             save_binary_file,
             load_project_file,
