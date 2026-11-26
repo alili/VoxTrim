@@ -383,9 +383,6 @@ export function buildPlanningSnapshotFromStudio(
       ? people.filter((p) => referencedPersonIds.has(p.id))
       : people;
 
-  // Preserve any extended fields on activePlan (e.g. interviewMap)
-  const extPlan = activePlan as (EpisodePlan & { interviewMap?: unknown }) | undefined;
-
   return {
     showId: activeShow?.id ?? studio.activeShowId ?? null,
     showTitle: activeShow?.title ?? studio.show?.title,
@@ -401,12 +398,13 @@ export function buildPlanningSnapshotFromStudio(
     guestIds: activePlan?.guestIds ? [...activePlan.guestIds] : [],
     people: relevantPeople.map((p) => ({ ...p })),
     initialIdea: activePlan?.initialIdea,
+    guestBackground: activePlan?.guestBackground,
     guestNotes: activePlan?.guestNotes,
     selectedTopicTitle: activePlan?.selectedTopicTitle,
     topicSuggestions: activePlan?.topicSuggestions ? [...activePlan.topicSuggestions] : [],
     questions: activePlan?.questions ? [...activePlan.questions] : [],
     tips: activePlan?.tips ? { ...activePlan.tips } : undefined,
-    interviewMap: extPlan?.interviewMap,
+    interviewMap: activePlan?.interviewMap,
     materials: activePlan?.materials ? [...activePlan.materials] : [],
     targetAudience: activePlan?.targetAudience,
     estimatedDurationMin: activePlan?.estimatedDurationMin,
@@ -521,7 +519,7 @@ export function mergePlanningSnapshotIntoStudio(
             updatedAt: snapshot.updatedAt || now,
           };
 
-    const mergedPlan: EpisodePlan & { interviewMap?: unknown } = {
+    const mergedPlan: EpisodePlan = {
       ...basePlan,
       showId: targetShowId ?? basePlan.showId,
       title: snapshot.planTitle ?? basePlan.title,
@@ -529,20 +527,19 @@ export function mergePlanningSnapshotIntoStudio(
       hostIds: snapshot.hostIds ?? basePlan.hostIds,
       guestIds: snapshot.guestIds ?? basePlan.guestIds,
       initialIdea: snapshot.initialIdea ?? basePlan.initialIdea,
+      guestBackground: snapshot.guestBackground ?? basePlan.guestBackground,
       targetAudience: snapshot.targetAudience ?? basePlan.targetAudience,
       estimatedDurationMin: snapshot.estimatedDurationMin ?? basePlan.estimatedDurationMin,
       plannedRecordDate: snapshot.plannedRecordDate ?? basePlan.plannedRecordDate,
       selectedTopicTitle: snapshot.selectedTopicTitle ?? basePlan.selectedTopicTitle,
       topicSuggestions: snapshot.topicSuggestions ?? basePlan.topicSuggestions,
       questions: snapshot.questions ?? basePlan.questions,
+      interviewMap: snapshot.interviewMap ?? basePlan.interviewMap,
       tips: snapshot.tips ?? basePlan.tips,
       materials: snapshot.materials ?? basePlan.materials,
       guestNotes: snapshot.guestNotes ?? basePlan.guestNotes,
       updatedAt: snapshot.updatedAt || basePlan.updatedAt,
     };
-    if (snapshot.interviewMap !== undefined) {
-      mergedPlan.interviewMap = snapshot.interviewMap;
-    }
 
     if (existingPlanIdx >= 0) {
       nextPlans[existingPlanIdx] = mergedPlan;

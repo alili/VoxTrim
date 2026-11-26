@@ -1,5 +1,6 @@
 import type {
   EpisodePlanStatus,
+  InterviewMapData,
   PersonProfile,
   PlanInterviewTips,
   PlanMaterialItem,
@@ -402,6 +403,8 @@ export interface ProjectPlanningSnapshot {
   people?: PersonProfile[];
   /** 初步对谈想法 */
   initialIdea?: string;
+  /** 嘉宾背景 */
+  guestBackground?: string;
   /** 嘉宾背景 / 采访笔记 */
   guestNotes?: string;
   /** 切入方向（选定方向与候选建议） */
@@ -412,7 +415,7 @@ export interface ProjectPlanningSnapshot {
   /** 访谈提示 */
   tips?: PlanInterviewTips;
   /** 采访地图（多主线与支线结构，兼容扩展） */
-  interviewMap?: unknown;
+  interviewMap?: InterviewMapData;
   /** 相关资料 */
   materials?: PlanMaterialItem[];
   /** 向后兼容旧版字段 */

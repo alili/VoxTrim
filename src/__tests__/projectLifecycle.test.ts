@@ -72,6 +72,7 @@ describe('全周期 .podcraft 工程序列化与向后兼容测试', () => {
           status: 'outlined',
           hostIds: ['p_host'],
           guestIds: ['p_guest'],
+          guestBackground: '前一线音频算法负责人，开源端侧 ASR 贡献者',
           initialIdea: '聊聊为什么端侧推理在播客剪辑里越来越重要',
           targetAudience: '',
           estimatedDurationMin: 45,
@@ -119,12 +120,32 @@ describe('全周期 .podcraft 工程序列化与向后兼容测试', () => {
           guestNotes: '嘉宾曾在 2024 年主导过千万级语音转写架构',
           createdAt: '2026-11-26T10:00:00Z',
           updatedAt: '2026-11-26T10:30:00Z',
-          // 模拟采访地图扩展字段
+          // 采访地图结构
           interviewMap: {
-            mainBranches: [{ id: 'mb_1', title: '端侧语音演进主线', nodeIds: ['q1'] }],
-            sideBranches: [{ id: 'sb_1', title: '商业化支线', trigger: '聊到算力成本时切入' }],
+            tracks: [
+              {
+                id: 'mb_1',
+                name: '端侧语音演进主线',
+                nodes: [
+                  {
+                    id: 'n_1',
+                    title: '开场破冰',
+                    goal: '引出端侧语音动机',
+                    keyQuestion: '最初是什么契机让你开始做端侧语音模型？',
+                    branches: [
+                      {
+                        id: 'sb_1',
+                        label: '商业化支线',
+                        prompt: '聊到算力成本时切入',
+                        tone: 'pivot',
+                      },
+                    ],
+                  },
+                ],
+              },
+            ],
           },
-        } as PlanningStudioState['plans'][number] & { interviewMap: unknown },
+        },
       ],
     };
 
@@ -152,13 +173,11 @@ describe('全周期 .podcraft 工程序列化与向后兼容测试', () => {
     expect(restored.linkedPlanId).toBe('plan_1');
     expect(restored.planningSnapshot?.planTitle).toBe('第 12 期：端侧语音模型实战');
     expect(restored.planningSnapshot?.plannedRecordDate).toBe('2026-12-01');
+    expect(restored.planningSnapshot?.guestBackground).toContain('开源端侧 ASR');
     expect(restored.planningSnapshot?.guestNotes).toContain('千万级语音转写');
     expect(restored.planningSnapshot?.questions?.length).toBe(1);
     expect(restored.planningSnapshot?.materials?.length).toBe(1);
-    expect(restored.planningSnapshot?.interviewMap).toEqual({
-      mainBranches: [{ id: 'mb_1', title: '端侧语音演进主线', nodeIds: ['q1'] }],
-      sideBranches: [{ id: 'sb_1', title: '商业化支线', trigger: '聊到算力成本时切入' }],
-    });
+    expect(restored.planningSnapshot?.interviewMap?.tracks?.[0]?.name).toBe('端侧语音演进主线');
 
     // 验证可将恢复的规划快照重新合并回空白 PlanningStudioState
     const emptyStudio = createEmptyPlanningState();
@@ -172,7 +191,8 @@ describe('全周期 .podcraft 工程序列化与向后兼容测试', () => {
     expect(restoredStudio.shows?.[0].title).toBe('声裁实验室');
     expect(restoredStudio.people.map((p) => p.name)).toEqual(['林深', '陈默']);
     expect(restoredStudio.plans[0].plannedRecordDate).toBe('2026-12-01');
-    expect((restoredStudio.plans[0] as { interviewMap?: unknown }).interviewMap).toBeDefined();
+    expect(restoredStudio.plans[0].guestBackground).toContain('开源端侧 ASR');
+    expect(restoredStudio.plans[0].interviewMap?.tracks?.[0]?.id).toBe('mb_1');
   });
 
   it('完整保存并恢复规划-录制-文稿-剪辑-发布全周期数据并脱敏密钥', () => {
