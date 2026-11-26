@@ -1,3 +1,15 @@
+import type {
+  EpisodePlanStatus,
+  PersonProfile,
+  PlanInterviewTips,
+  PlanMaterialItem,
+  PlanQuestionItem,
+  PlanTopicSuggestion,
+  PublishEpisodeMeta,
+  PublishHistoryRecord,
+  WavPubConfig,
+} from './planningAndPublish';
+
 export type RecordingMode = 'same_room_sync' | 'multi_device_align';
 export type AutoSoloMode = 'natural_ducking' | 'hard_mute' | 'off';
 export type DeClickStrength = 'medium' | 'strong';
@@ -373,10 +385,88 @@ export interface MountedSubtitleInfo {
   mountedAt: string;
 }
 
+export interface ProjectPlanningSnapshot {
+  showId?: string | null;
+  showTitle?: string;
+  showSubtitle?: string;
+  showRssUrl?: string;
+  showDescription?: string;
+  showCoverUrl?: string;
+  planId?: string;
+  planTitle?: string;
+  planStatus?: EpisodePlanStatus;
+  plannedRecordDate?: string;
+  hostIds?: string[];
+  guestIds?: string[];
+  /** 关联的主持人与嘉宾人物库快照 */
+  people?: PersonProfile[];
+  /** 初步对谈想法 */
+  initialIdea?: string;
+  /** 嘉宾背景 / 采访笔记 */
+  guestNotes?: string;
+  /** 切入方向（选定方向与候选建议） */
+  selectedTopicTitle?: string;
+  topicSuggestions?: PlanTopicSuggestion[];
+  /** 问题列表 */
+  questions?: PlanQuestionItem[];
+  /** 访谈提示 */
+  tips?: PlanInterviewTips;
+  /** 采访地图（多主线与支线结构，兼容扩展） */
+  interviewMap?: unknown;
+  /** 相关资料 */
+  materials?: PlanMaterialItem[];
+  /** 向后兼容旧版字段 */
+  targetAudience?: string;
+  estimatedDurationMin?: number;
+  updatedAt?: string;
+}
+
+export interface ProjectLiveTrackSummary {
+  channelIndex: number;
+  speakerId: string;
+  speakerName: string;
+  fileName: string;
+  filePath: string;
+}
+
+export interface ProjectLiveRecordingMeta {
+  sessionId?: string | null;
+  scenario?: string;
+  title?: string;
+  audioFormat?: string;
+  outputDir?: string | null;
+  wavPath?: string | null;
+  sessionJsonPath?: string | null;
+  minutesPath?: string | null;
+  reportPath?: string | null;
+  srtPath?: string | null;
+  elapsedMs?: number;
+  utteranceCount?: number;
+  goldenQuoteCount?: number;
+  speakerNames?: string[];
+  trackFiles?: ProjectLiveTrackSummary[];
+  recordedAt?: string;
+}
+
+export interface ProjectPublishConfig {
+  episodeMeta?: PublishEpisodeMeta;
+  wavPubConfig?: Partial<WavPubConfig>;
+  publishHistory?: PublishHistoryRecord[];
+  lastPublishStatus?: 'draft' | 'published' | 'scheduled' | 'failed';
+  lastPublishedAt?: string;
+  lastPublishedUrl?: string;
+}
+
 export interface PodcastProjectState {
   projectTitle: string;
   projectFilePath?: string;
   linkedPlanId?: string;
+  /** 规划阶段全量快照（关联节目、本期策划、主持人/嘉宾、切入方向、问题列表、采访地图、相关资料等） */
+  planningSnapshot?: ProjectPlanningSnapshot;
+  /** 录制阶段会话摘要与快照元数据 */
+  liveRecordingMeta?: ProjectLiveRecordingMeta;
+  /** 发布阶段配置、封面/季集元数据、wav.pub 配置（脱敏）与发布状态 */
+  publishConfig?: ProjectPublishConfig;
   lastSavedAt?: string;
   savedPlayheadSec?: number;
   workDir?: string;
@@ -437,7 +527,7 @@ export interface PodcastProjectState {
 
 export interface PodCraftProjectFileEnvelope {
   format: 'podcraft-project';
-  version: '2.2';
+  version: '2.2' | '2.3' | string;
   savedAt: string;
   project: PodcastProjectState;
 }

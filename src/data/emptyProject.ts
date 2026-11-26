@@ -1,10 +1,20 @@
 import {
+  BgmClipItem,
   BgmTrackAsset,
   PodCraftProjectFileEnvelope,
   PodcastProjectState,
+  ProjectPlanningSnapshot,
+  ProjectPublishConfig,
   SpeakerRole,
   SpeakerTrack,
+  WorkspaceLayoutMode,
 } from '../types/podcast';
+import type {
+  EpisodePlan,
+  PersonProfile,
+  PlanningStudioState,
+  ShowProfile,
+} from '../types/planningAndPublish';
 import { refineProjectBlocksWithWaveform } from '../engine/waveformAligner';
 import { repairMisalignedHighlights } from '../engine/timelineEngine';
 import { demoteSentenceFinalModalAFillers } from '../engine/fillerRules';
@@ -304,11 +314,270 @@ export function createEmptyProjectState(): PodcastProjectState {
   };
 }
 
+const VALID_WORKSPACE_LAYOUTS = new Set<WorkspaceLayoutMode>([
+  'plan',
+  'record',
+  'transcript',
+  'intro',
+  'multitrack',
+  'outro',
+  'publish',
+]);
+
+function normalizeWorkspaceLayout(layout: unknown): WorkspaceLayoutMode {
+  if (typeof layout === 'string' && VALID_WORKSPACE_LAYOUTS.has(layout as WorkspaceLayoutMode)) {
+    return layout as WorkspaceLayoutMode;
+  }
+  return 'multitrack';
+}
+
+export function sanitizePublishConfigForProjectFile(
+  config?: ProjectPublishConfig
+): ProjectPublishConfig | undefined {
+  if (!config) return undefined;
+  return {
+    ...config,
+    wavPubConfig: config.wavPubConfig
+      ? {
+          ...config.wavPubConfig,
+          apiKey: '',
+          cookie: '',
+          customHeaderValue: '',
+        }
+      : undefined,
+  };
+}
+
+/**
+ * Extracts a portable planning snapshot from PlanningStudioState for embedding in .podcraft files.
+ */
+export function buildPlanningSnapshotFromStudio(
+  studio: PlanningStudioState,
+  preferredPlanId?: string
+): ProjectPlanningSnapshot | undefined {
+  const plans = Array.isArray(studio.plans) ? studio.plans : [];
+  const shows = Array.isArray(studio.shows) ? studio.shows : [];
+  const people = Array.isArray(studio.people) ? studio.people : [];
+
+  const activePlan =
+    (preferredPlanId ? plans.find((p) => p.id === preferredPlanId) : undefined) ??
+    (studio.activePlanId ? plans.find((p) => p.id === studio.activePlanId) : undefined) ??
+    plans[0];
+
+  const activeShow =
+    (activePlan?.showId ? shows.find((s) => s.id === activePlan.showId) : undefined) ??
+    (studio.activeShowId ? shows.find((s) => s.id === studio.activeShowId) : undefined) ??
+    shows[0];
+
+  if (!activePlan && !activeShow && !studio.show && people.length === 0) {
+    return undefined;
+  }
+
+  const referencedPersonIds = new Set<string>([
+    ...(activePlan?.hostIds ?? []),
+    ...(activePlan?.guestIds ?? []),
+    ...(activeShow?.hostIds ?? []),
+  ]);
+  const relevantPeople =
+    referencedPersonIds.size > 0
+      ? people.filter((p) => referencedPersonIds.has(p.id))
+      : people;
+
+  // Preserve any extended fields on activePlan (e.g. interviewMap)
+  const extPlan = activePlan as (EpisodePlan & { interviewMap?: unknown }) | undefined;
+
+  return {
+    showId: activeShow?.id ?? studio.activeShowId ?? null,
+    showTitle: activeShow?.title ?? studio.show?.title,
+    showSubtitle: activeShow?.subtitle,
+    showRssUrl: activeShow?.rssUrl ?? (studio.rssUrl || studio.show?.rssUrl),
+    showDescription: activeShow?.description ?? studio.show?.description,
+    showCoverUrl: activeShow?.coverUrl ?? studio.show?.imageUrl,
+    planId: activePlan?.id,
+    planTitle: activePlan?.title,
+    planStatus: activePlan?.status,
+    plannedRecordDate: activePlan?.plannedRecordDate,
+    hostIds: activePlan?.hostIds ? [...activePlan.hostIds] : [],
+    guestIds: activePlan?.guestIds ? [...activePlan.guestIds] : [],
+    people: relevantPeople.map((p) => ({ ...p })),
+    initialIdea: activePlan?.initialIdea,
+    guestNotes: activePlan?.guestNotes,
+    selectedTopicTitle: activePlan?.selectedTopicTitle,
+    topicSuggestions: activePlan?.topicSuggestions ? [...activePlan.topicSuggestions] : [],
+    questions: activePlan?.questions ? [...activePlan.questions] : [],
+    tips: activePlan?.tips ? { ...activePlan.tips } : undefined,
+    interviewMap: extPlan?.interviewMap,
+    materials: activePlan?.materials ? [...activePlan.materials] : [],
+    targetAudience: activePlan?.targetAudience,
+    estimatedDurationMin: activePlan?.estimatedDurationMin,
+    updatedAt: activePlan?.updatedAt ?? activeShow?.updatedAt ?? new Date().toISOString(),
+  };
+}
+
+/**
+ * Merges a loaded .podcraft planningSnapshot back into PlanningStudioState so the Planning view
+ * immediately restores the associated show, people, and episode plan.
+ */
+export function mergePlanningSnapshotIntoStudio(
+  studio: PlanningStudioState,
+  snapshot?: ProjectPlanningSnapshot,
+  fallbackPlanId?: string
+): PlanningStudioState {
+  if (!snapshot) return studio;
+
+  const now = new Date().toISOString();
+  const nextPeople: PersonProfile[] = Array.isArray(studio.people) ? [...studio.people] : [];
+  for (const snapPerson of snapshot.people ?? []) {
+    if (!snapPerson?.id) continue;
+    const idx = nextPeople.findIndex((p) => p.id === snapPerson.id);
+    if (idx >= 0) {
+      nextPeople[idx] = { ...nextPeople[idx], ...snapPerson };
+    } else {
+      nextPeople.push({ ...snapPerson });
+    }
+  }
+
+  const nextShows: ShowProfile[] = Array.isArray(studio.shows) ? [...studio.shows] : [];
+  let targetShowId = snapshot.showId ?? studio.activeShowId ?? null;
+
+  if (snapshot.showTitle || snapshot.showId) {
+    const resolvedShowId = snapshot.showId || `show_restored_${Date.now()}`;
+    const existingShowIdx = nextShows.findIndex((s) => s.id === resolvedShowId);
+    if (existingShowIdx >= 0) {
+      const existing = nextShows[existingShowIdx];
+      nextShows[existingShowIdx] = {
+        ...existing,
+        title: snapshot.showTitle || existing.title,
+        subtitle: snapshot.showSubtitle ?? existing.subtitle,
+        description: snapshot.showDescription ?? existing.description,
+        coverUrl: snapshot.showCoverUrl ?? existing.coverUrl,
+        rssUrl: snapshot.showRssUrl ?? existing.rssUrl,
+        updatedAt: snapshot.updatedAt || existing.updatedAt,
+      };
+    } else {
+      nextShows.unshift({
+        id: resolvedShowId,
+        title: snapshot.showTitle || '恢复的播客节目',
+        subtitle: snapshot.showSubtitle,
+        description: snapshot.showDescription || '',
+        coverUrl: snapshot.showCoverUrl,
+        rssUrl: snapshot.showRssUrl,
+        source: snapshot.showRssUrl ? 'rss' : 'scratch',
+        hostIds: snapshot.hostIds ?? [],
+        pastEpisodes: [],
+        createdAt: snapshot.updatedAt || now,
+        updatedAt: snapshot.updatedAt || now,
+      });
+    }
+    targetShowId = resolvedShowId;
+  }
+
+  const nextPlans: EpisodePlan[] = Array.isArray(studio.plans) ? [...studio.plans] : [];
+  let targetPlanId = snapshot.planId || fallbackPlanId || studio.activePlanId;
+
+  const hasPlanContent = Boolean(
+    snapshot.planId ||
+      snapshot.planTitle ||
+      snapshot.initialIdea ||
+      snapshot.guestNotes ||
+      snapshot.plannedRecordDate ||
+      (snapshot.questions && snapshot.questions.length > 0) ||
+      (snapshot.topicSuggestions && snapshot.topicSuggestions.length > 0) ||
+      (snapshot.materials && snapshot.materials.length > 0) ||
+      snapshot.interviewMap
+  );
+
+  if (hasPlanContent) {
+    const resolvedPlanId = snapshot.planId || fallbackPlanId || `plan_restored_${Date.now()}`;
+    const existingPlanIdx = nextPlans.findIndex((p) => p.id === resolvedPlanId);
+    const basePlan: EpisodePlan & { interviewMap?: unknown } =
+      existingPlanIdx >= 0
+        ? { ...nextPlans[existingPlanIdx] }
+        : {
+            id: resolvedPlanId,
+            showId: targetShowId ?? undefined,
+            title: snapshot.planTitle || '恢复的本期策划',
+            status: snapshot.planStatus || 'draft',
+            hostIds: [],
+            guestIds: [],
+            initialIdea: '',
+            targetAudience: '',
+            estimatedDurationMin: 45,
+            plannedRecordDate: '',
+            selectedTopicTitle: '',
+            topicSuggestions: [],
+            questions: [],
+            tips: {
+              guestHighlights: [],
+              pastEpisodeOverlapNotes: '',
+              pacingTips: [],
+              sensitiveAvoidances: [],
+              breakthroughTechniques: [],
+              hostDivisionTips: [],
+            },
+            materials: [],
+            guestNotes: '',
+            createdAt: snapshot.updatedAt || now,
+            updatedAt: snapshot.updatedAt || now,
+          };
+
+    const mergedPlan: EpisodePlan & { interviewMap?: unknown } = {
+      ...basePlan,
+      showId: targetShowId ?? basePlan.showId,
+      title: snapshot.planTitle ?? basePlan.title,
+      status: snapshot.planStatus ?? basePlan.status,
+      hostIds: snapshot.hostIds ?? basePlan.hostIds,
+      guestIds: snapshot.guestIds ?? basePlan.guestIds,
+      initialIdea: snapshot.initialIdea ?? basePlan.initialIdea,
+      targetAudience: snapshot.targetAudience ?? basePlan.targetAudience,
+      estimatedDurationMin: snapshot.estimatedDurationMin ?? basePlan.estimatedDurationMin,
+      plannedRecordDate: snapshot.plannedRecordDate ?? basePlan.plannedRecordDate,
+      selectedTopicTitle: snapshot.selectedTopicTitle ?? basePlan.selectedTopicTitle,
+      topicSuggestions: snapshot.topicSuggestions ?? basePlan.topicSuggestions,
+      questions: snapshot.questions ?? basePlan.questions,
+      tips: snapshot.tips ?? basePlan.tips,
+      materials: snapshot.materials ?? basePlan.materials,
+      guestNotes: snapshot.guestNotes ?? basePlan.guestNotes,
+      updatedAt: snapshot.updatedAt || basePlan.updatedAt,
+    };
+    if (snapshot.interviewMap !== undefined) {
+      mergedPlan.interviewMap = snapshot.interviewMap;
+    }
+
+    if (existingPlanIdx >= 0) {
+      nextPlans[existingPlanIdx] = mergedPlan;
+    } else {
+      nextPlans.unshift(mergedPlan);
+    }
+    targetPlanId = resolvedPlanId;
+  }
+
+  return {
+    ...studio,
+    shows: nextShows,
+    activeShowId: targetShowId,
+    people: nextPeople,
+    plans: nextPlans,
+    activePlanId: targetPlanId ?? null,
+    rssUrl: snapshot.showRssUrl ?? studio.rssUrl,
+    show:
+      snapshot.showTitle && targetShowId
+        ? {
+            rssUrl: snapshot.showRssUrl || '',
+            title: snapshot.showTitle,
+            description: snapshot.showDescription || '',
+            author: '',
+            imageUrl: snapshot.showCoverUrl,
+            fetchedAt: snapshot.updatedAt || now,
+          }
+        : studio.show,
+  };
+}
+
 /**
  * Serializes a PodcastProjectState into a portable .podcraft JSON document.
  * Strips transient blob: URLs and in-memory API keys for safety while preserving
- * all file paths, waveform peaks, alignments, transcript edits, cuts, mutes, bleeps,
- * Cold Open highlights, glossary, and WeChat video config.
+ * full lifecycle data: planning, recording metadata, tracks/transcript/editing, and publishing.
  */
 export function serializeProjectToPodcraftJson(
   state: PodcastProjectState,
@@ -329,9 +598,16 @@ export function serializeProjectToPodcraftJson(
     };
   };
 
+  const sanitizedBgmClips: BgmClipItem[] | undefined = Array.isArray(state.bgmClips)
+    ? state.bgmClips.map((clip) => ({
+        ...clip,
+        audioUrl: clip.audioUrl?.startsWith('blob:') ? undefined : clip.audioUrl,
+      }))
+    : undefined;
+
   const envelope: PodCraftProjectFileEnvelope = {
     format: 'podcraft-project',
-    version: '2.2',
+    version: '2.3',
     savedAt,
     project: {
       ...state,
@@ -348,6 +624,8 @@ export function serializeProjectToPodcraftJson(
       introVoiceover: sanitizeBgm(state.introVoiceover),
       introBgm: sanitizeBgm(state.introBgm),
       outroBgm: sanitizeBgm(state.outroBgm),
+      bgmClips: sanitizedBgmClips,
+      publishConfig: sanitizePublishConfigForProjectFile(state.publishConfig),
       llmConfig: {
         ...state.llmConfig,
         apiKey: '', // Never write secret API keys in plain text to project files
@@ -430,6 +708,17 @@ export function parsePodcraftProjectJson(
     };
   };
 
+  const rehydratedBgmClips: BgmClipItem[] | undefined = Array.isArray(rawProject.bgmClips)
+    ? rawProject.bgmClips.map((clip) => {
+        const rehydrated = rehydrateBgm(clip);
+        return {
+          ...clip,
+          ...(rehydrated ?? {}),
+          id: clip.id,
+        };
+      })
+    : undefined;
+
   const effectiveRecordingMode = rawProject.recordingMode ?? base.recordingMode;
   const refinedBlocks = demoteSentenceFinalModalAFillers(
     refineProjectBlocksWithWaveform(
@@ -448,14 +737,7 @@ export function parsePodcraftProjectJson(
       rawProject.savedPlayheadSec >= 0
         ? Number(rawProject.savedPlayheadSec.toFixed(3))
         : 0,
-    workspaceLayout:
-      rawProject.workspaceLayout === 'transcript'
-        ? 'transcript'
-        : rawProject.workspaceLayout === 'intro'
-        ? 'intro'
-        : rawProject.workspaceLayout === 'outro'
-        ? 'outro'
-        : 'multitrack',
+    workspaceLayout: normalizeWorkspaceLayout(rawProject.workspaceLayout),
     waveformSelectionMode:
       rawProject.waveformSelectionMode === 'free' ? 'free' : 'snap',
     cutPrerollEnabled:
@@ -473,6 +755,10 @@ export function parsePodcraftProjectJson(
         ? rawProject.pauseCutJumpEnabled
         : base.pauseCutJumpEnabled ?? true,
     projectFilePath: loadedFilePath ?? rawProject.projectFilePath,
+    linkedPlanId: rawProject.linkedPlanId ?? rawProject.planningSnapshot?.planId,
+    planningSnapshot: rawProject.planningSnapshot,
+    liveRecordingMeta: rawProject.liveRecordingMeta,
+    publishConfig: rawProject.publishConfig,
     subtitleFilePath: rawProject.subtitleFilePath,
     subtitleRelativePath: rawProject.subtitleRelativePath,
     subtitleContentHash: rawProject.subtitleContentHash,
@@ -484,6 +770,7 @@ export function parsePodcraftProjectJson(
     introVoiceover: rehydrateBgm(rawProject.introVoiceover),
     introBgm: rehydrateBgm(rawProject.introBgm),
     outroBgm: rehydrateBgm(rawProject.outroBgm),
+    bgmClips: rehydratedBgmClips,
     blocks: refinedBlocks,
     highlights: Array.isArray(rawProject.highlights)
       ? repairMisalignedHighlights(rawProject.highlights, refinedBlocks)
@@ -503,6 +790,8 @@ export function parsePodcraftProjectJson(
           ? 'deepseek'
           : rawProject.asrConfig?.provider === 'volcengine_doubao'
           ? 'volcengine_doubao'
+          : rawProject.asrConfig?.provider === 'xfyun'
+          ? 'xfyun'
           : 'local_sensevoice',
     },
   };

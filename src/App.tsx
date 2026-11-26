@@ -41,10 +41,16 @@ import {
 } from './data/editingPreferenceProfile';
 import {
   applySpeakerTrackProfileUpdate,
+  buildPlanningSnapshotFromStudio,
   buildPodAudioUrl,
   createEmptyProjectState,
+  mergePlanningSnapshotIntoStudio,
   SPEAKER_ROLE_LABELS,
 } from './data/emptyProject';
+import {
+  loadPlanningStudioState,
+  savePlanningStudioState,
+} from './engine/planningStore';
 import {
   applyTrackMuteSelectionToProject,
   applyWaveformSelectionToBlocks,
@@ -65,6 +71,7 @@ import {
   inspectBrowserAudioFilesWithProgress,
 } from './engine/transcriptBuilder';
 import {
+  buildLiveRecordingMetaFromSnapshot,
   buildPodcastProjectFromLiveSession,
   buildTrackInputsFromLiveSession,
   computeRelativePathFromDir,
@@ -468,6 +475,21 @@ export const App: React.FC = () => {
     }
   }, [leftPaneCollapsed, rightPaneCollapsed, leftPaneWidth, rightPaneWidth, autoSaveEnabled, autoSaveIntervalSec, speakerDeckPosition]);
 
+function attachLatestLifecycleSnapshots(baseState: PodcastProjectState): PodcastProjectState {
+  try {
+    const studio = loadPlanningStudioState();
+    const latestPlanSnap = buildPlanningSnapshotFromStudio(studio, baseState.linkedPlanId);
+    if (!latestPlanSnap) return baseState;
+    return {
+      ...baseState,
+      linkedPlanId: latestPlanSnap.planId ?? baseState.linkedPlanId,
+      planningSnapshot: latestPlanSnap,
+    };
+  } catch {
+    return baseState;
+  }
+}
+
   // 定时自动保存引擎：当检测到工程有修改且满足时间间隔时，静默原地保存磁盘（已有路径）或缓存到本地存储快照
   useEffect(() => {
     if (!autoSaveEnabled || autoSaveIntervalSec <= 0) return;
@@ -475,15 +497,23 @@ export const App: React.FC = () => {
     const intervalId = window.setInterval(async () => {
       if (!isDirtyRef.current || isSavingRef.current) return;
       const curState = stateRef.current;
-      if (!curState || curState.tracks.length === 0) return;
+      const hasLifecycleContent = Boolean(
+        curState &&
+          (curState.tracks.length > 0 ||
+            curState.planningSnapshot ||
+            curState.linkedPlanId ||
+            curState.shownotes ||
+            curState.liveRecordingMeta)
+      );
+      if (!curState || !hasLifecycleContent) return;
 
       isSavingRef.current = true;
       try {
         const currentPlayhead = Number((playheadRef.current ?? 0).toFixed(3));
-        const stateToSave: PodcastProjectState = {
+        const stateToSave = attachLatestLifecycleSnapshots({
           ...curState,
           savedPlayheadSec: Math.max(0, currentPlayhead),
-        };
+        });
 
         if (curState.projectFilePath) {
           const res = await savePodcraftProject(stateToSave, false);
@@ -2039,11 +2069,31 @@ export const App: React.FC = () => {
       audioPreview.requestSeek();
       setSelectedIds(new Set());
       clearUndoHistory();
+      if (loaded.planningSnapshot) {
+        try {
+          const currentStudio = loadPlanningStudioState();
+          const mergedStudio = mergePlanningSnapshotIntoStudio(
+            currentStudio,
+            loaded.planningSnapshot,
+            loaded.linkedPlanId
+          );
+          savePlanningStudioState(mergedStudio);
+        } catch {
+          // ignore planning storage sync error
+        }
+      }
       const normalizedLoaded =
         loaded.workspaceLayout === 'record' ||
         loaded.workspaceLayout === 'intro' ||
         loaded.workspaceLayout === 'outro'
-          ? { ...loaded, workspaceLayout: 'multitrack' as const }
+          ? {
+              ...loaded,
+              workspaceLayout: (loaded.tracks.length > 0
+                ? 'multitrack'
+                : loaded.planningSnapshot
+                ? 'plan'
+                : 'multitrack') as 'multitrack' | 'plan',
+            }
           : loaded;
       setState(applyPlatformConfigToProjectState(normalizedLoaded, aiPlatformConfigRef.current));
       setIsDirty(false);
@@ -2055,19 +2105,25 @@ export const App: React.FC = () => {
           ? `，已自动挂载并同步字幕 ${subInfo.fileName}（更新 ${subInfo.syncedChanges} 处）`
           : `，已自动挂载字幕 ${subInfo.fileName}（${subInfo.cueCount} 条）`
         : '';
+      const planMsg = loaded.planningSnapshot?.planTitle
+        ? `，已恢复规划「${loaded.planningSnapshot.planTitle}」`
+        : '';
       if (clampedTarget > 0) {
         notify(
-          `📂 已打开工程「${loaded.projectTitle}」（共 ${loaded.tracks.length} 轨${subMsg}，游标已重定位至 ${clampedTarget.toFixed(2)}s）`
+          `📂 已打开工程「${loaded.projectTitle}」（共 ${loaded.tracks.length} 轨${planMsg}${subMsg}，游标已重定位至 ${clampedTarget.toFixed(2)}s）`
         );
       } else {
-        notify(`📂 已打开工程「${loaded.projectTitle}」（共 ${loaded.tracks.length} 轨${subMsg}）`);
+        notify(`📂 已打开工程「${loaded.projectTitle}」（共 ${loaded.tracks.length} 轨${planMsg}${subMsg}）`);
       }
     },
     [clearUndoHistory, notify]
   );
 
   const handleNewEmptyProject = () => {
-    if (isDirty && state.tracks.length > 0) {
+    if (
+      isDirty &&
+      (state.tracks.length > 0 || Boolean(state.planningSnapshot?.planId || state.linkedPlanId))
+    ) {
       const ok = window.confirm('当前工程有未保存的修改，确定新建空白工程吗？');
       if (!ok) return;
     }
@@ -2093,14 +2149,16 @@ export const App: React.FC = () => {
       const currentPlayhead = Number(
         (playheadRef.current ?? 0).toFixed(3)
       );
-      const stateToSave: PodcastProjectState = {
+      const stateToSave = attachLatestLifecycleSnapshots({
         ...state,
         savedPlayheadSec: Math.max(0, currentPlayhead),
-      };
+      });
       const res = await savePodcraftProject(stateToSave, saveAs);
       if (!res) return;
       setState((prev) => ({
         ...prev,
+        linkedPlanId: stateToSave.linkedPlanId ?? prev.linkedPlanId,
+        planningSnapshot: stateToSave.planningSnapshot ?? prev.planningSnapshot,
         savedPlayheadSec: stateToSave.savedPlayheadSec,
         projectFilePath: res.savedPath,
         lastSavedAt: res.savedAt,
@@ -2387,6 +2445,7 @@ export const App: React.FC = () => {
         ...prev,
         projectTitle: built.projectTitle,
         projectFilePath: linkedProjPath ?? prev.projectFilePath,
+        liveRecordingMeta: buildLiveRecordingMetaFromSnapshot(liveSnap),
         recordingMode: built.recordingMode,
         workspaceLayout: targetLayout,
         ...(isTranscriptTarget ? { groupingMode: 'text_editor' as const } : {}),

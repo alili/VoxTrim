@@ -31,6 +31,7 @@ import {
   Play,
   Radio,
   RotateCcw,
+  Rocket,
   Save,
   Settings2,
   ShieldCheck,
@@ -40,9 +41,11 @@ import {
   Volume2,
 } from 'lucide-react';
 import { AuxAudioSlot, PodcastProjectState, WorkspaceLayoutMode } from '../types/podcast';
-import { AccountAuthSession } from '../engine/accountAuth';
+import { AccountAuthSession, PointTransaction } from '../engine/accountAuth';
+import { formatSubscriptionDisplay } from '../engine/billingClient';
 import { AuxBgmConfigMenu } from './AuxBgmConfigMenu';
-import { RecentProjectItem, formatRecentTime } from '../engine/recentProjects';
+import { GlobalAiStatusDropdown } from './GlobalAiStatusDropdown';
+import { RecentProjectItem, formatRecentDuration, formatRecentTime } from '../engine/recentProjects';
 import {
   AI_FEATURES_CATALOG,
   AI_PROVIDERS_CATALOG,
@@ -63,6 +66,7 @@ function formatClockTime(timestampMs: number): string {
 
 interface TopStudioBarProps {
   state: PodcastProjectState;
+  isHomeScreen?: boolean;
   isDirty: boolean;
   savedDurationSec: number;
   isPlaying: boolean;
@@ -104,17 +108,22 @@ interface TopStudioBarProps {
   onOpenIntroEditor?: () => void;
   onOpenDepGuide?: () => void;
   onOpenAiPlatform?: () => void;
-  isClientAdmin?: boolean;
+  appVersion?: string;
+  availableUpdateVersion?: string | null;
+  onOpenAppUpdate?: () => void;
   isAiUsagePageOpen?: boolean;
   onOpenAiUsagePage?: () => void;
-  onOpenClientAdminModal?: () => void;
-  onLockClientAdmin?: () => void;
   aiPlatformConfig?: AiPlatformConfig;
+  allowByok?: boolean;
   onSaveAiPlatformConfig?: (nextConfig: AiPlatformConfig) => void | Promise<void>;
   aiConfiguredCount?: number;
   accountSession?: AccountAuthSession | null;
   walletBalancePoints?: number | null;
+  pointsDiscount?: number;
+  walletTransactions?: PointTransaction[];
   subscriptionTier?: 'free' | 'pro' | 'studio';
+  subscriptionPeriodEnd?: string;
+  subscriptionStatus?: 'active' | 'expired';
   onOpenAccountLogin?: () => void;
   onImportBgm?: (slot: AuxAudioSlot) => void;
   onToggleBgmEnabled?: (slot: AuxAudioSlot) => void;
@@ -126,6 +135,7 @@ interface TopStudioBarProps {
 
 export const TopStudioBar: React.FC<TopStudioBarProps> = React.memo(({
   state,
+  isHomeScreen = false,
   isDirty,
   savedDurationSec,
   isPlaying,
@@ -166,17 +176,22 @@ export const TopStudioBar: React.FC<TopStudioBarProps> = React.memo(({
   onOpenIntroEditor,
   onOpenDepGuide,
   onOpenAiPlatform,
-  isClientAdmin = false,
+  appVersion,
+  availableUpdateVersion,
+  onOpenAppUpdate,
   isAiUsagePageOpen = false,
   onOpenAiUsagePage,
-  onOpenClientAdminModal,
-  onLockClientAdmin,
   aiPlatformConfig,
+  allowByok,
   onSaveAiPlatformConfig,
   aiConfiguredCount = 0,
   accountSession = null,
   walletBalancePoints = null,
+  pointsDiscount = 1.0,
+  walletTransactions = [],
   subscriptionTier = 'free',
+  subscriptionPeriodEnd = '',
+  subscriptionStatus,
   onOpenAccountLogin,
   onImportBgm,
   onToggleBgmEnabled,
@@ -214,6 +229,11 @@ export const TopStudioBar: React.FC<TopStudioBarProps> = React.memo(({
   const layoutMode = state.workspaceLayout ?? 'multitrack';
   const liveSnap = useLiveSession();
   const isLiveActive = liveSnap.phase === 'recording' || liveSnap.phase === 'paused';
+  const subDisplay = formatSubscriptionDisplay({
+    tier: subscriptionTier,
+    periodEnd: subscriptionPeriodEnd,
+    status: subscriptionStatus,
+  });
 
   const soloLabel =
     state.autoSoloMode === 'natural_ducking'
@@ -341,8 +361,15 @@ export const TopStudioBar: React.FC<TopStudioBarProps> = React.memo(({
                               className="w-full px-2 py-1.5 rounded-lg hover:bg-zinc-800 text-left transition flex items-start justify-between gap-1 group/item cursor-pointer"
                             >
                               <div className="min-w-0 flex-1">
-                                <div className="font-semibold text-zinc-200 truncate group-hover/item:text-indigo-300">
-                                  {item.title}
+                                <div className="flex items-center gap-1.5 min-w-0">
+                                  <span className="font-semibold text-zinc-200 truncate group-hover/item:text-indigo-300">
+                                    {item.title}
+                                  </span>
+                                  {formatRecentDuration(item.durationSec) && (
+                                    <span className="text-[10px] px-1 py-0.2 rounded bg-zinc-800 text-zinc-300 border border-zinc-700/70 font-mono shrink-0">
+                                      {formatRecentDuration(item.durationSec)}
+                                    </span>
+                                  )}
                                 </div>
                                 <div className="text-[10px] text-zinc-500 truncate font-mono">
                                   {item.filePath}
@@ -1009,11 +1036,6 @@ export const TopStudioBar: React.FC<TopStudioBarProps> = React.memo(({
                 }`}
               >
                 <span>工具</span>
-                {((state.introVoiceover?.enabled ? 1 : 0) +
-                  (state.introBgm?.enabled ? 1 : 0) +
-                  (state.outroBgm?.enabled ? 1 : 0)) > 0 && (
-                  <span className="w-1.5 h-1.5 rounded-full bg-blue-400 inline-block" />
-                )}
               </button>
 
               {openMenu === 'tools' && (
@@ -1229,22 +1251,6 @@ export const TopStudioBar: React.FC<TopStudioBarProps> = React.memo(({
                             })}
                           </div>
 
-                          {isClientAdmin && onOpenAiUsagePage && (
-          <button
-            type="button"
-            onClick={onOpenAiUsagePage}
-            title="打开客户端管理员专属 AI 用量中心 (⌘⇧A)"
-            className={`px-2.5 py-1.5 rounded-lg border text-xs font-medium flex items-center gap-1.5 transition cursor-pointer ${
-              isAiUsagePageOpen
-                ? 'bg-amber-600 border-amber-500 text-white shadow-sm'
-                : 'bg-amber-500/15 hover:bg-amber-500/25 border-amber-500/40 text-amber-200'
-            }`}
-          >
-            <Activity className="w-3.5 h-3.5" />
-            <span>AI 用量</span>
-          </button>
-        )}
-
         {onOpenAiPlatform && (
                             <div className="pt-1.5 border-t border-zinc-800">
                               <button
@@ -1283,72 +1289,52 @@ export const TopStudioBar: React.FC<TopStudioBarProps> = React.memo(({
                     </button>
                   )}
 
-                  {(onOpenClientAdminModal || onOpenAiUsagePage) && (
+                  {onOpenAppUpdate && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setOpenMenu(null);
+                        onOpenAppUpdate();
+                      }}
+                      className={`w-full px-2.5 py-1.5 rounded-lg flex items-center justify-between cursor-pointer transition ${
+                        availableUpdateVersion
+                          ? 'bg-indigo-500/15 hover:bg-indigo-500/25 text-indigo-200'
+                          : 'hover:bg-zinc-800 text-zinc-200'
+                      }`}
+                    >
+                      <span className="flex items-center gap-2">
+                        <Rocket className={`w-3.5 h-3.5 ${availableUpdateVersion ? 'text-indigo-400' : 'text-zinc-400'}`} />
+                        <span>检查客户端更新</span>
+                      </span>
+                      {availableUpdateVersion ? (
+                        <span className="px-1.5 py-0.5 rounded bg-indigo-500/30 border border-indigo-400/40 text-[10px] font-mono text-indigo-200">
+                          新版本 v{availableUpdateVersion}
+                        </span>
+                      ) : (
+                        <span className="text-[10px] font-mono text-zinc-500">
+                          {appVersion ? `v${appVersion}` : '检查 →'}
+                        </span>
+                      )}
+                    </button>
+                  )}
+
+                  {onOpenAiUsagePage && (
                     <>
                       <div className="my-1 border-t border-zinc-800/80" />
-                      {isClientAdmin ? (
-                        <>
-                          {onOpenAiUsagePage && (
-                            <button
-                              type="button"
-                              onClick={() => {
-                                setOpenMenu(null);
-                                onOpenAiUsagePage();
-                              }}
-                              className="w-full px-2.5 py-1.5 rounded-lg hover:bg-amber-500/15 text-amber-200 flex items-center justify-between cursor-pointer transition"
-                            >
-                              <span className="flex items-center gap-2">
-                                <Activity className="w-3.5 h-3.5 text-amber-400" />
-                                <span>AI 用量中心（独立页面）</span>
-                              </span>
-                              <span className="text-[10px] text-amber-400/80">⌘⇧A</span>
-                            </button>
-                          )}
-                          {onOpenClientAdminModal && (
-                            <button
-                              type="button"
-                              onClick={() => {
-                                setOpenMenu(null);
-                                onOpenClientAdminModal();
-                              }}
-                              className="w-full px-2.5 py-1.5 rounded-lg hover:bg-zinc-800 text-zinc-200 flex items-center gap-2 cursor-pointer transition"
-                            >
-                              <ShieldCheck className="w-3.5 h-3.5 text-amber-400" />
-                              <span>管理员口令与权限设置...</span>
-                            </button>
-                          )}
-                          {onLockClientAdmin && (
-                            <button
-                              type="button"
-                              onClick={() => {
-                                setOpenMenu(null);
-                                onLockClientAdmin();
-                              }}
-                              className="w-full px-2.5 py-1.5 rounded-lg hover:bg-rose-500/15 text-rose-300 flex items-center gap-2 cursor-pointer transition"
-                            >
-                              <ShieldCheck className="w-3.5 h-3.5 text-rose-400" />
-                              <span>退出管理员模式</span>
-                            </button>
-                          )}
-                        </>
-                      ) : (
-                        onOpenClientAdminModal && (
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setOpenMenu(null);
-                              onOpenClientAdminModal();
-                            }}
-                            className="w-full px-2.5 py-1.5 rounded-lg hover:bg-amber-500/15 text-zinc-300 hover:text-amber-200 flex items-center justify-between cursor-pointer transition"
-                          >
-                            <span className="flex items-center gap-2">
-                              <ShieldCheck className="w-3.5 h-3.5 text-zinc-400" />
-                              <span>客户端管理员模式...</span>
-                            </span>
-                            <span className="text-[10px] text-zinc-500">⌘⇧A</span>
-                          </button>
-                        )
-                      )}
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setOpenMenu(null);
+                          onOpenAiUsagePage();
+                        }}
+                        className="w-full px-2.5 py-1.5 rounded-lg hover:bg-amber-500/15 text-amber-200 flex items-center justify-between cursor-pointer transition"
+                      >
+                        <span className="flex items-center gap-2">
+                          <Activity className="w-3.5 h-3.5 text-amber-400" />
+                          <span>AI 用量中心（独立页面）</span>
+                        </span>
+                        <span className="text-[10px] text-amber-400/80">⌘⇧A</span>
+                      </button>
                     </>
                   )}
                 </div>
@@ -1356,89 +1342,94 @@ export const TopStudioBar: React.FC<TopStudioBarProps> = React.memo(({
             </div>
           </nav>
 
-          <div className="h-3.5 w-px bg-zinc-800 mx-1 shrink-0" />
+          {!isHomeScreen && (
+            <>
+              <div className="h-3.5 w-px bg-zinc-800 mx-1 shrink-0" />
 
-          {editingTitle ? (
-            <input
-              type="text"
-              value={titleDraft}
-              autoFocus
-              onChange={(e) => setTitleDraft(e.target.value)}
-              onBlur={commitTitle}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter') commitTitle();
-                if (e.key === 'Escape') setEditingTitle(false);
-              }}
-              className="px-2 py-0.5 rounded border border-blue-500 bg-zinc-950 text-xs font-semibold text-zinc-100 w-48 focus:outline-none"
-            />
-          ) : (
-            <button
-              onClick={() => {
-                setTitleDraft(state.projectTitle);
-                setEditingTitle(true);
-              }}
-              title="点击修改工程名称"
-              className="font-semibold text-sm text-zinc-100 hover:text-blue-300 flex items-center gap-1 truncate max-w-[210px] cursor-pointer"
-            >
-              <span className="truncate">{state.projectTitle}</span>
-              <Edit2 className="w-3 h-3 text-zinc-500 shrink-0" />
-            </button>
-          )}
+              {editingTitle ? (
+                <input
+                  type="text"
+                  value={titleDraft}
+                  autoFocus
+                  onChange={(e) => setTitleDraft(e.target.value)}
+                  onBlur={commitTitle}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') commitTitle();
+                    if (e.key === 'Escape') setEditingTitle(false);
+                  }}
+                  className="px-2 py-0.5 rounded border border-blue-500 bg-zinc-950 text-xs font-semibold text-zinc-100 w-48 focus:outline-none"
+                />
+              ) : (
+                <button
+                  onClick={() => {
+                    setTitleDraft(state.projectTitle);
+                    setEditingTitle(true);
+                  }}
+                  title="点击修改工程名称"
+                  className="font-semibold text-sm text-zinc-100 hover:text-blue-300 flex items-center gap-1 truncate max-w-[210px] cursor-pointer"
+                >
+                  <span className="truncate">{state.projectTitle}</span>
+                  <Edit2 className="w-3 h-3 text-zinc-500 shrink-0" />
+                </button>
+              )}
 
-          {isDirty ? (
-            <span
-              title={state.projectFilePath ? `工程路径: ${state.projectFilePath}` : '尚未保存工程文件'}
-              className="px-2 py-0.5 text-[11px] rounded-full bg-amber-500/15 text-amber-300 border border-amber-500/30 font-medium shrink-0 flex items-center gap-1"
-            >
-              <span className="w-1.5 h-1.5 rounded-full bg-amber-400 inline-block" />
-              未保存修改
-            </span>
-          ) : lastAutoSavedAt ? (
-            <span
-              title={`自动保存于 ${formatClockTime(lastAutoSavedAt)}`}
-              className="px-2 py-0.5 text-[11px] rounded-full bg-emerald-500/15 text-emerald-400 border border-emerald-500/30 font-medium shrink-0 flex items-center gap-1"
-            >
-              <Check className="w-3 h-3 text-emerald-400" />
-              <span>自动保存 {formatClockTime(lastAutoSavedAt)}</span>
-            </span>
-          ) : state.lastSavedAt || state.projectFilePath ? (
-            <span
-              title={state.projectFilePath ?? '工程已保存'}
-              className="px-2 py-0.5 text-[11px] rounded-full bg-zinc-800 text-zinc-300 border border-zinc-700 font-medium shrink-0"
-            >
-              ✓ 已保存
-            </span>
-          ) : null}
+              {isDirty ? (
+                <span
+                  title={state.projectFilePath ? `工程路径: ${state.projectFilePath}` : '尚未保存工程文件'}
+                  className="px-2 py-0.5 text-[11px] rounded-full bg-amber-500/15 text-amber-300 border border-amber-500/30 font-medium shrink-0 flex items-center gap-1"
+                >
+                  <span className="w-1.5 h-1.5 rounded-full bg-amber-400 inline-block" />
+                  未保存修改
+                </span>
+              ) : lastAutoSavedAt ? (
+                <span
+                  title={`自动保存于 ${formatClockTime(lastAutoSavedAt)}`}
+                  className="px-2 py-0.5 text-[11px] rounded-full bg-emerald-500/15 text-emerald-400 border border-emerald-500/30 font-medium shrink-0 flex items-center gap-1"
+                >
+                  <Check className="w-3 h-3 text-emerald-400" />
+                  <span>自动保存 {formatClockTime(lastAutoSavedAt)}</span>
+                </span>
+              ) : state.lastSavedAt || state.projectFilePath ? (
+                <span
+                  title={state.projectFilePath ?? '工程已保存'}
+                  className="px-2 py-0.5 text-[11px] rounded-full bg-zinc-800 text-zinc-300 border border-zinc-700 font-medium shrink-0"
+                >
+                  ✓ 已保存
+                </span>
+              ) : null}
 
-          {(state.mountedSubtitleInfo || state.subtitleFilePath) && (
-            <span
-              title={
-                state.mountedSubtitleInfo
-                  ? `已挂载同步字幕: ${state.mountedSubtitleInfo.filePath}（${state.mountedSubtitleInfo.cueCount} 条${
-                      state.mountedSubtitleInfo.builtFromSrt
-                        ? ' · 从 SRT 构建文稿'
-                        : state.mountedSubtitleInfo.syncedChanges > 0
-                        ? ` · 同步更新 ${state.mountedSubtitleInfo.syncedChanges} 处`
-                        : ' · 已对齐'
-                    }）`
-                  : `关联字幕: ${state.subtitleFilePath}`
-              }
-              className="px-2 py-0.5 text-[11px] rounded-full bg-teal-500/15 text-teal-300 border border-teal-500/35 font-medium shrink-0 inline-flex items-center gap-1"
-            >
-              <FileText className="w-3 h-3" />
-              <span>SRT 已挂载</span>
-            </span>
-          )}
+              {(state.mountedSubtitleInfo || state.subtitleFilePath) && (
+                <span
+                  title={
+                    state.mountedSubtitleInfo
+                      ? `已挂载同步字幕: ${state.mountedSubtitleInfo.filePath}（${state.mountedSubtitleInfo.cueCount} 条${
+                          state.mountedSubtitleInfo.builtFromSrt
+                            ? ' · 从 SRT 构建文稿'
+                            : state.mountedSubtitleInfo.syncedChanges > 0
+                            ? ` · 同步更新 ${state.mountedSubtitleInfo.syncedChanges} 处`
+                            : ' · 已对齐'
+                        }）`
+                      : `关联字幕: ${state.subtitleFilePath}`
+                  }
+                  className="px-2 py-0.5 text-[11px] rounded-full bg-teal-500/15 text-teal-300 border border-teal-500/35 font-medium shrink-0 inline-flex items-center gap-1"
+                >
+                  <FileText className="w-3 h-3" />
+                  <span>SRT 已挂载</span>
+                </span>
+              )}
 
-          {hasContent && savedDurationSec > 0 && (
-            <span className="px-2 py-0.5 text-[11px] rounded-full bg-emerald-500/15 text-emerald-400 border border-emerald-500/30 font-medium shrink-0">
-              已精简 {savedDurationSec.toFixed(1)}s
-            </span>
+              {hasContent && savedDurationSec > 0 && (
+                <span className="px-2 py-0.5 text-[11px] rounded-full bg-emerald-500/15 text-emerald-400 border border-emerald-500/30 font-medium shrink-0">
+                  已精简 {savedDurationSec.toFixed(1)}s
+                </span>
+              )}
+            </>
           )}
         </div>
 
         {/* 顶部展开的视图控制工具组：规划 / 录制 / 文稿 / 音轨 / 发布主视图直接切换与侧边栏开关 */}
-        <div className="flex items-center gap-1.5 bg-zinc-950/80 p-0.5 rounded-lg border border-zinc-800 shadow-xs">
+        {!isHomeScreen && (
+          <div className="flex items-center gap-1.5 bg-zinc-950/80 p-0.5 rounded-lg border border-zinc-800 shadow-xs">
           <div className="flex items-center p-0.5 rounded-md bg-zinc-900 border border-zinc-700/60 shadow-inner">
             <button
               type="button"
@@ -1482,51 +1473,19 @@ export const TopStudioBar: React.FC<TopStudioBarProps> = React.memo(({
               <span>📝</span>
               <span>文稿</span>
             </button>
-            <div className="inline-flex items-center rounded bg-zinc-950/60 border border-zinc-800/70 p-0.5 gap-0.5">
-              <button
-                type="button"
-                onClick={() => onSetWorkspaceLayout('intro')}
-                className={`relative px-1.5 py-1 rounded text-xs font-semibold flex items-center justify-center transition cursor-pointer ${
-                  layoutMode === 'intro'
-                    ? 'bg-purple-600 text-white shadow-sm'
-                    : 'text-zinc-400 hover:text-zinc-200 hover:bg-zinc-800/60'
-                }`}
-                title="片头视图：独立多轨编辑金句高光、固定口播与片头BGM (快捷键: ⌥3)"
-              >
-                <span>🎬</span>
-                {(state.coldOpenEnabled || state.introVoiceover?.enabled || state.introBgm?.enabled) && (
-                  <span className="absolute top-0.5 right-0.5 w-1.5 h-1.5 rounded-full bg-emerald-400" />
-                )}
-              </button>
-              <button
-                type="button"
-                onClick={() => onSetWorkspaceLayout('multitrack')}
-                className={`px-2 py-1 rounded text-xs font-semibold flex items-center gap-1 transition cursor-pointer ${
-                  layoutMode === 'multitrack'
-                    ? 'bg-emerald-600 text-white shadow-sm'
-                    : 'text-zinc-400 hover:text-zinc-200 hover:bg-zinc-800/60'
-                }`}
-                title="音轨主视图 (快捷键: ⌥1)"
-              >
-                <span>🎛️</span>
-                <span>音轨</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => onSetWorkspaceLayout('outro')}
-                className={`relative px-1.5 py-1 rounded text-xs font-semibold flex items-center justify-center transition cursor-pointer ${
-                  layoutMode === 'outro'
-                    ? 'bg-emerald-600 text-white shadow-sm'
-                    : 'text-zinc-400 hover:text-zinc-200 hover:bg-zinc-800/60'
-                }`}
-                title="片尾视图：独立编辑片尾 BGM 起止位置、文件截取与自动音量控制 (快捷键: ⌥4)"
-              >
-                <span>🎵</span>
-                {state.outroBgm?.enabled && (
-                  <span className="absolute top-0.5 right-0.5 w-1.5 h-1.5 rounded-full bg-emerald-400" />
-                )}
-              </button>
-            </div>
+            <button
+              type="button"
+              onClick={() => onSetWorkspaceLayout('multitrack')}
+              className={`px-2 py-1 rounded text-xs font-semibold flex items-center gap-1 transition cursor-pointer ${
+                layoutMode === 'multitrack' || layoutMode === 'intro' || layoutMode === 'outro'
+                  ? 'bg-emerald-600 text-white shadow-sm'
+                  : 'text-zinc-400 hover:text-zinc-200 hover:bg-zinc-800/60'
+              }`}
+              title="剪辑主视图：包含片头金句、固定片头、正片多轨、BGM 轨与片尾剪辑 (快捷键: ⌥1)"
+            >
+              <span>🎛️</span>
+              <span>剪辑</span>
+            </button>
             <button
               type="button"
               onClick={() => onSetWorkspaceLayout('publish')}
@@ -1552,36 +1511,57 @@ export const TopStudioBar: React.FC<TopStudioBarProps> = React.memo(({
               <span>REC {formatLiveMmSs(liveSnap.elapsedMs)}</span>
             </button>
           )}
-        </div>
+          </div>
+        )}
       </div>
 
       <div className="flex flex-wrap items-center gap-1.5">
-        {isClientAdmin && onOpenAiUsagePage && (
+        {!isHomeScreen && (
+          <div className="flex items-center rounded-lg border border-emerald-500/35 bg-emerald-500/10 overflow-hidden">
+            <button
+              type="button"
+              onClick={() => onSaveProjectFile(false)}
+              title="保存 .podcraft 工程文件（包含规划、录制、文稿、剪辑与发布全周期信息，快捷键 ⌘S）"
+              className="px-2.5 py-1.5 hover:bg-emerald-500/20 text-emerald-200 text-xs font-medium flex items-center gap-1.5 transition cursor-pointer"
+            >
+              <Save className="w-3.5 h-3.5 text-emerald-400" />
+              <span>保存工程</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => onSaveProjectFile(true)}
+              title="另存为新的 .podcraft 工程文件 (⇧⌘S)"
+              className="px-1.5 py-1.5 border-l border-emerald-500/25 hover:bg-emerald-500/20 text-emerald-300/90 text-[11px] font-medium transition cursor-pointer"
+            >
+              另存为
+            </button>
+          </div>
+        )}
+
+        {availableUpdateVersion && onOpenAppUpdate && (
           <button
             type="button"
-            onClick={onOpenAiUsagePage}
-            title="打开客户端管理员专属 AI 用量中心 (⌘⇧A)"
-            className={`px-2.5 py-1.5 rounded-lg border text-xs font-medium flex items-center gap-1.5 transition cursor-pointer ${
-              isAiUsagePageOpen
-                ? 'bg-amber-600 border-amber-500 text-white shadow-sm'
-                : 'bg-amber-500/15 hover:bg-amber-500/25 border-amber-500/40 text-amber-200'
-            }`}
+            onClick={onOpenAppUpdate}
+            title={`发现新版本 v${availableUpdateVersion}，点击查看更新日志并在线升级`}
+            className="px-2.5 py-1.5 rounded-lg border border-indigo-400/50 bg-indigo-500/20 hover:bg-indigo-500/30 text-indigo-200 text-xs font-semibold flex items-center gap-1.5 transition cursor-pointer animate-pulse"
           >
-            <Activity className="w-3.5 h-3.5" />
-            <span>AI 用量</span>
+            <Rocket className="w-3.5 h-3.5 text-indigo-300" />
+            <span>升级 v{availableUpdateVersion}</span>
           </button>
         )}
 
         {onOpenAiPlatform && (
-          <button
-            onClick={onOpenAiPlatform}
-            title="打开 AI 后端配置：切换各功能项使用的 AI 后端（统一由服务端接口托管密钥）"
-            className="px-2.5 py-1.5 rounded-lg bg-zinc-800 hover:bg-zinc-700 border border-zinc-700 text-zinc-200 text-xs font-medium flex items-center gap-1.5 transition cursor-pointer"
-          >
-            <KeyRound className="w-3.5 h-3.5 text-cyan-400" />
-            <span>AI 配置</span>
-            <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
-          </button>
+          <GlobalAiStatusDropdown
+            onOpenAiPlatform={onOpenAiPlatform}
+            aiPlatformConfig={aiPlatformConfig}
+            allowByok={allowByok}
+            aiConfiguredCount={aiConfiguredCount}
+            walletBalancePoints={walletBalancePoints}
+            pointsDiscount={pointsDiscount}
+            cloudTransactions={walletTransactions}
+            onOpenAiUsagePage={onOpenAiUsagePage}
+            onOpenAccountLogin={onOpenAccountLogin}
+          />
         )}
 
         {onOpenAccountLogin && (
@@ -1590,13 +1570,23 @@ export const TopStudioBar: React.FC<TopStudioBarProps> = React.memo(({
             onClick={onOpenAccountLogin}
             title={
               accountSession
-                ? `已登录账号：${accountSession.user.nickname}（点击查看或退出）`
+                ? `已登录账号：${accountSession.user.nickname} · ${subDisplay.tooltipText}（点击管理订阅与声望）`
                 : '账号登录（邮箱 / GitHub）'
             }
-            className={`px-2.5 py-1.5 rounded-lg border text-xs font-medium flex items-center gap-1.5 transition cursor-pointer ${
-              accountSession
-                ? 'bg-emerald-500/12 hover:bg-emerald-500/20 border-emerald-500/35 text-emerald-200'
-                : 'bg-zinc-800 hover:bg-zinc-700 border-zinc-700 text-zinc-200'
+            className={`px-2 py-1.5 rounded-lg border text-xs font-medium flex items-center gap-1.5 transition cursor-pointer ${
+              !accountSession
+                ? 'bg-zinc-800 hover:bg-zinc-700 border-zinc-700 text-zinc-200'
+                : subscriptionTier === 'studio'
+                  ? `bg-amber-500/15 hover:bg-amber-500/25 border-amber-400/50 text-amber-200${
+                      subDisplay.isExpiringSoon ? ' ring-1 ring-amber-400/60' : ''
+                    }`
+                  : subscriptionTier === 'pro'
+                    ? `bg-purple-500/15 hover:bg-purple-500/25 border-purple-400/50 text-purple-200${
+                        subDisplay.isExpiringSoon ? ' ring-1 ring-amber-400/60' : ''
+                      }`
+                    : subDisplay.isExpired
+                      ? 'bg-rose-500/15 hover:bg-rose-500/25 border-rose-500/40 text-rose-200'
+                      : 'bg-emerald-500/12 hover:bg-emerald-500/20 border-emerald-500/35 text-emerald-200'
             }`}
           >
             {accountSession ? (
@@ -1608,33 +1598,43 @@ export const TopStudioBar: React.FC<TopStudioBarProps> = React.memo(({
                     className="w-4 h-4 rounded-full object-cover"
                   />
                 ) : (
-                  <span className="w-4 h-4 rounded-full bg-emerald-500/30 text-emerald-200 text-[10px] font-semibold flex items-center justify-center">
+                  <span
+                    className={`w-4 h-4 rounded-full text-[10px] font-semibold flex items-center justify-center ${
+                      subscriptionTier === 'studio'
+                        ? 'bg-amber-500/30 text-amber-200'
+                        : subscriptionTier === 'pro'
+                          ? 'bg-purple-500/30 text-purple-200'
+                          : subDisplay.isExpired
+                            ? 'bg-rose-500/30 text-rose-200'
+                            : 'bg-emerald-500/30 text-emerald-200'
+                    }`}
+                  >
                     {accountSession.user.nickname.slice(0, 1)}
                   </span>
                 )}
-                <span className="max-w-[84px] truncate">{accountSession.user.nickname}</span>
+                <span className="max-w-[56px] truncate">{accountSession.user.nickname}</span>
                 <span
-                  className={`px-1.5 py-0.5 rounded text-[10px] font-bold uppercase ${
+                  aria-label={subDisplay.tierBadgeText}
+                  className={`w-2 h-2 rounded-full shrink-0 ${
                     subscriptionTier === 'studio'
-                      ? 'bg-amber-500/25 text-amber-200 border border-amber-400/50'
+                      ? 'bg-amber-400 shadow-[0_0_6px_rgba(251,191,36,0.8)]'
                       : subscriptionTier === 'pro'
-                        ? 'bg-purple-500/25 text-purple-200 border border-purple-400/50'
-                        : 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40'
+                        ? 'bg-purple-400 shadow-[0_0_6px_rgba(192,132,252,0.8)]'
+                        : subDisplay.isExpired
+                          ? 'bg-rose-400'
+                          : 'bg-emerald-400'
                   }`}
-                >
-                  {subscriptionTier}
-                </span>
+                />
                 {typeof walletBalancePoints === 'number' && (
                   <span className="px-1.5 py-0.5 rounded bg-amber-500/15 border border-amber-500/30 text-[10px] font-semibold text-amber-300 tabular-nums">
-                    {walletBalancePoints.toLocaleString()} 声点
+                    {walletBalancePoints.toLocaleString()} 声望
                   </span>
                 )}
-                <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
               </>
             ) : (
               <>
                 <User className="w-3.5 h-3.5 text-indigo-400" />
-                <span>账号登录</span>
+                <span>登录</span>
               </>
             )}
           </button>

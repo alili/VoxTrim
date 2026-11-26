@@ -71,6 +71,7 @@ import {
   UserEntitlements,
   canUseModuleFeature,
 } from '../engine/billingClient';
+import { WeChatArticleStudioPanel } from './WeChatArticleStudioPanel';
 
 interface PublishWorkspaceProps {
   state: PodcastProjectState;
@@ -100,6 +101,7 @@ export const PublishWorkspace: React.FC<PublishWorkspaceProps> = ({
   onSeekToSec,
   onNotify,
 }) => {
+  const [workspaceMode, setWorkspaceMode] = useState<'podcast' | 'wechat_article'>('podcast');
   const [activeSection, setActiveSection] = useState<EditorSectionId>('meta');
   const [rightMode, setRightMode] = useState<RightPaneMode>('wavpub');
   const [previewFormat, setPreviewFormat] = useState<'markdown' | 'html' | 'text'>('markdown');
@@ -117,8 +119,22 @@ export const PublishWorkspace: React.FC<PublishWorkspaceProps> = ({
     references: null,
   });
 
-  // wav.pub 配置与发布状态
-  const [wavConfig, setWavConfig] = useState<WavPubConfig>(() => loadWavPubConfig());
+  // wav.pub 配置与发布状态（优先从工程 publishConfig 恢复，并与本地存储保持同步）
+  const [wavConfig, setWavConfig] = useState<WavPubConfig>(() => {
+    const local = loadWavPubConfig();
+    const proj = state.publishConfig?.wavPubConfig;
+    if (!proj) return local;
+    return {
+      ...local,
+      ...proj,
+      // 密钥类字段优先保留本地安全存储，不被工程文件中的空脱敏值覆盖
+      apiKey: proj.apiKey?.trim() ? proj.apiKey : local.apiKey,
+      cookie: proj.cookie?.trim() ? proj.cookie : local.cookie,
+      customHeaderValue: proj.customHeaderValue?.trim()
+        ? proj.customHeaderValue
+        : local.customHeaderValue,
+    };
+  });
   const [configOpen, setConfigOpen] = useState(() => !loadWavPubConfig().apiKey.trim());
   const [testingConn, setTestingConn] = useState(false);
   const [connStatus, setConnStatus] = useState<{
@@ -127,23 +143,105 @@ export const PublishWorkspace: React.FC<PublishWorkspaceProps> = ({
     snippet?: string;
   } | null>(null);
 
-  const [meta, setMeta] = useState<PublishEpisodeMeta>(() => ({
-    seasonNumber: '',
-    episodeNumber: '',
-    explicit: false,
-    tags: [],
-    audioFilePath: '',
-    publishMode: 'draft',
-    scheduledAt: '',
-    contentFormat: loadWavPubConfig().defaultContentFormat || 'html',
-  }));
+  const [meta, setMeta] = useState<PublishEpisodeMeta>(() => {
+    const projMeta = state.publishConfig?.episodeMeta;
+    return {
+      seasonNumber: projMeta?.seasonNumber ?? '',
+      episodeNumber: projMeta?.episodeNumber ?? '',
+      explicit: projMeta?.explicit ?? false,
+      tags: Array.isArray(projMeta?.tags) ? projMeta.tags : [],
+      coverImageDataUrl: projMeta?.coverImageDataUrl,
+      coverImageFilePath: projMeta?.coverImageFilePath,
+      audioFilePath: projMeta?.audioFilePath ?? '',
+      publishMode: projMeta?.publishMode ?? 'draft',
+      scheduledAt: projMeta?.scheduledAt ?? '',
+      contentFormat:
+        projMeta?.contentFormat ?? (loadWavPubConfig().defaultContentFormat || 'html'),
+    };
+  });
   const [tagsInput, setTagsInput] = useState('');
   const [publishing, setPublishing] = useState(false);
-  const [history, setHistory] = useState<PublishHistoryRecord[]>(() => loadPublishHistory());
+  const [history, setHistory] = useState<PublishHistoryRecord[]>(() => {
+    const projHistory = state.publishConfig?.publishHistory;
+    return Array.isArray(projHistory) && projHistory.length > 0
+      ? projHistory
+      : loadPublishHistory();
+  });
 
   useEffect(() => {
     saveWavPubConfig(wavConfig);
   }, [wavConfig]);
+
+  // 当打开新工程（projectFilePath 或 publishConfig 引用变化）时，从工程恢复发布配置
+  const lastRestoredProjRef = useRef<string | undefined>(state.projectFilePath);
+  useEffect(() => {
+    if (state.projectFilePath !== lastRestoredProjRef.current) {
+      lastRestoredProjRef.current = state.projectFilePath;
+      const proj = state.publishConfig;
+      if (proj?.episodeMeta) {
+        setMeta((prev) => ({ ...prev, ...proj.episodeMeta }));
+      }
+      if (proj?.wavPubConfig) {
+        setWavConfig((prev) => ({
+          ...prev,
+          ...proj.wavPubConfig,
+          apiKey: proj.wavPubConfig?.apiKey?.trim() ? proj.wavPubConfig.apiKey : prev.apiKey,
+          cookie: proj.wavPubConfig?.cookie?.trim() ? proj.wavPubConfig.cookie : prev.cookie,
+          customHeaderValue: proj.wavPubConfig?.customHeaderValue?.trim()
+            ? proj.wavPubConfig.customHeaderValue
+            : prev.customHeaderValue,
+        }));
+      }
+      if (Array.isArray(proj?.publishHistory) && proj.publishHistory.length > 0) {
+        setHistory(proj.publishHistory);
+      }
+    }
+  }, [state.projectFilePath, state.publishConfig]);
+
+  // 将发布阶段配置（脱敏后）同步回 PodcastProjectState，确保 .podcraft 工程保存完整发布信息
+  const lastSyncedPublishJsonRef = useRef<string>('');
+  useEffect(() => {
+    const latestSuccess = history.find((h) => h.status === 'success');
+    const nextPublishConfig = {
+      episodeMeta: meta,
+      wavPubConfig: {
+        baseUrl: wavConfig.baseUrl,
+        authMode: wavConfig.authMode,
+        apiKey: '',
+        cookie: '',
+        customHeaderName: wavConfig.customHeaderName,
+        customHeaderValue: '',
+        podcastId: wavConfig.podcastId,
+        rssUrl: wavConfig.rssUrl,
+        testEndpointPath: wavConfig.testEndpointPath,
+        publishEndpointPath: wavConfig.publishEndpointPath,
+        defaultContentFormat: wavConfig.defaultContentFormat,
+      },
+      publishHistory: history.slice(0, 20),
+      lastPublishStatus: latestSuccess
+        ? meta.publishMode === 'schedule'
+          ? ('scheduled' as const)
+          : meta.publishMode === 'publish'
+          ? ('published' as const)
+          : ('draft' as const)
+        : history[0]?.status === 'failed'
+        ? ('failed' as const)
+        : state.publishConfig?.lastPublishStatus,
+      lastPublishedAt: latestSuccess?.publishedAt ?? state.publishConfig?.lastPublishedAt,
+      lastPublishedUrl: latestSuccess?.episodeUrl ?? state.publishConfig?.lastPublishedUrl,
+    };
+    const serialized = JSON.stringify(nextPublishConfig);
+    if (serialized === lastSyncedPublishJsonRef.current) return;
+    if (JSON.stringify(state.publishConfig ?? null) === serialized) {
+      lastSyncedPublishJsonRef.current = serialized;
+      return;
+    }
+    lastSyncedPublishJsonRef.current = serialized;
+    onUpdateState((prev) => ({
+      ...prev,
+      publishConfig: nextPublishConfig,
+    }));
+  }, [meta, wavConfig, history, state.publishConfig, onUpdateState]);
 
   useEffect(() => {
     if (!exportMenuOpen) return;
@@ -541,6 +639,42 @@ export const PublishWorkspace: React.FC<PublishWorkspaceProps> = ({
 
         {/* 右侧：核心动作组 */}
         <div className="flex items-center gap-2 shrink-0 flex-wrap">
+          <div className="p-0.5 rounded-lg bg-zinc-950 border border-zinc-800 inline-flex items-center text-xs">
+            <button
+              type="button"
+              onClick={() => setWorkspaceMode('podcast')}
+              className={`px-2.5 py-1 rounded-md font-medium transition cursor-pointer ${
+                workspaceMode === 'podcast'
+                  ? 'bg-indigo-600 text-white'
+                  : 'text-zinc-400 hover:text-zinc-200'
+              }`}
+            >
+              播客发布与 Shownotes
+            </button>
+            <button
+              type="button"
+              onClick={() => setWorkspaceMode('wechat_article')}
+              className={`px-2.5 py-1 rounded-md font-medium transition cursor-pointer inline-flex items-center gap-1.5 ${
+                workspaceMode === 'wechat_article'
+                  ? 'bg-amber-500 text-zinc-950 font-bold'
+                  : 'text-zinc-400 hover:text-zinc-200'
+              }`}
+            >
+              <span>公众号长文生成</span>
+              <span
+                className={`px-1 py-0.2 rounded text-[9px] font-bold ${
+                  workspaceMode === 'wechat_article'
+                    ? 'bg-zinc-950/20 text-zinc-950'
+                    : 'bg-amber-500/20 text-amber-300 border border-amber-500/30'
+                }`}
+              >
+                Ultra
+              </span>
+            </button>
+          </div>
+
+          {workspaceMode === 'podcast' && (
+            <>
           <button
             type="button"
             onClick={() => void handleGenerateShownotes()}
@@ -634,11 +768,23 @@ export const PublishWorkspace: React.FC<PublishWorkspaceProps> = ({
               </div>
             )}
           </div>
+            </>
+          )}
         </div>
       </header>
 
-      {/* 主体工作室布局：左编辑（含分组目录）+ 右发布与预览 */}
-      <div className="flex-1 min-h-0 flex overflow-hidden">
+      {workspaceMode === 'wechat_article' ? (
+        <WeChatArticleStudioPanel
+          state={state}
+          timeline={timeline}
+          shownotes={shownotes}
+          entitlements={entitlements}
+          onRequestUpgrade={onRequestUpgrade}
+          onNotify={onNotify}
+        />
+      ) : (
+        /* 主体工作室布局：左编辑（含分组目录）+ 右发布与预览 */
+        <div className="flex-1 min-h-0 flex overflow-hidden">
         {/* 左侧主编辑区 */}
         <div className="flex-1 min-w-0 flex flex-col lg:flex-row border-r border-zinc-800/90 overflow-hidden">
           {/* 分组导航：大屏左侧竖排目录，小屏顶部紧凑导航 */}
@@ -1854,6 +2000,7 @@ export const PublishWorkspace: React.FC<PublishWorkspaceProps> = ({
           )}
         </aside>
       </div>
+      )}
     </div>
   );
 };
