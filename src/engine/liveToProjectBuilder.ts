@@ -3,6 +3,7 @@ import {
   GlossaryItem,
   HighlightClip,
   PodcastProjectState,
+  ProjectLiveRecordingMeta,
   RecordingMode,
   RetakeAttempt,
   SpeakerTrack,
@@ -576,6 +577,38 @@ export function buildFallbackSpeakerTracksFromLiveSession(
   }));
 }
 
+/**
+ * 从实时录制快照提取可持久化的录制阶段摘要元数据。
+ */
+export function buildLiveRecordingMetaFromSnapshot(
+  snap: LiveSessionSnapshot
+): ProjectLiveRecordingMeta {
+  return {
+    sessionId: snap.sessionId ?? null,
+    scenario: snap.scenario,
+    title: snap.title || undefined,
+    audioFormat: snap.audioFormat,
+    outputDir: snap.outputDir ?? null,
+    wavPath: snap.wavPath ?? null,
+    sessionJsonPath: snap.sessionJsonPath ?? null,
+    minutesPath: snap.minutesPath ?? null,
+    reportPath: snap.reportPath ?? null,
+    srtPath: snap.srtPath ?? null,
+    elapsedMs: snap.elapsedMs,
+    utteranceCount: snap.utterances?.length ?? 0,
+    goldenQuoteCount: snap.goldenQuotes?.length ?? 0,
+    speakerNames: (snap.speakers ?? []).map((s) => s.name).filter(Boolean),
+    trackFiles: (snap.trackFiles ?? []).map((tf) => ({
+      channelIndex: tf.channelIndex,
+      speakerId: tf.speakerId,
+      speakerName: tf.speakerName,
+      fileName: tf.fileName,
+      filePath: tf.filePath,
+    })),
+    recordedAt: new Date().toISOString(),
+  };
+}
+
 export interface BuildCompletePodcastProjectOptions {
   snap: LiveSessionSnapshot;
   inspectedTracks: SpeakerTrack[];
@@ -626,6 +659,7 @@ export function buildCompletePodcastProjectStateFromLiveSession(
     ...base,
     projectTitle: built.projectTitle,
     projectFilePath: projectFilePath || snap.projectFilePath || undefined,
+    liveRecordingMeta: buildLiveRecordingMetaFromSnapshot(snap),
     recordingMode: built.recordingMode,
     workspaceLayout: 'multitrack',
     tracks: tracksWithRel,

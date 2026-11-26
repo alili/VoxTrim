@@ -1,3 +1,15 @@
+import type {
+  EpisodePlanStatus,
+  PersonProfile,
+  PlanInterviewTips,
+  PlanMaterialItem,
+  PlanQuestionItem,
+  PlanTopicSuggestion,
+  PublishEpisodeMeta,
+  PublishHistoryRecord,
+  WavPubConfig,
+} from './planningAndPublish';
+
 export type RecordingMode = 'same_room_sync' | 'multi_device_align';
 export type AutoSoloMode = 'natural_ducking' | 'hard_mute' | 'off';
 export type DeClickStrength = 'medium' | 'strong';
@@ -43,6 +55,9 @@ export interface SpeakerTrack {
   solo: boolean;
   muted: boolean;
   isRef?: boolean;
+  voiceprintProfileId?: string;
+  voiceprintFeatureId?: string;
+  voiceprintMatchScore?: number;
 }
 
 export interface RetakeAttempt {
@@ -185,13 +200,16 @@ export interface AsrConfig {
   volcSsdVersion?: '200' | '300';
   volcStreamResourceId?: string;
   enableSingleFileSpeakerSep?: boolean;
+  mergedTrackAsr?: boolean;
+  useSavedXfyunVoiceprints?: boolean;
   cloudProxyUrl?: string;
   authToken?: string;
   allowByok?: boolean;
+  customGatewayName?: string;
 }
 
 export interface LlmConfig {
-  provider: 'gemini' | 'openai' | 'deepseek';
+  provider: 'gemini' | 'openai' | 'deepseek' | 'anthropic';
   apiKey: string;
   baseUrl: string;
   model: string;
@@ -199,6 +217,7 @@ export interface LlmConfig {
   preferCloudProxy?: boolean;
   authToken?: string;
   allowByok?: boolean;
+  customGatewayName?: string;
 }
 
 export interface LoadingProgressState {
@@ -235,12 +254,21 @@ export interface BgmTrackAsset {
   fadeOutMs?: number;
   /** 伴奏轨音量增益 (dB) */
   gainDb?: number;
+  /** 是否开启人声避让（默认 true） */
+  duckingEnabled?: boolean;
+  /** 该 BGM 实例独立避让深度（dB，未设置时沿用全局 bgmDuckDb，默认 -18dB） */
+  duckDb?: number;
   /** 是否静音该 BGM 轨 */
   muted?: boolean;
   /** 是否独奏该 BGM 轨 */
   solo?: boolean;
   /** 波形峰值采样缓存 */
   peaks?: number[];
+}
+
+export interface BgmClipItem extends BgmTrackAsset {
+  /** 唯一实例 ID（支持同一 BGM 文件多次添加，各自独立位置与截取长度） */
+  id: string;
 }
 
 export type CartoonAvatarStyle = 'mic' | 'glasses' | 'headphones' | 'spark' | 'cat' | 'astro';
@@ -356,10 +384,88 @@ export interface MountedSubtitleInfo {
   mountedAt: string;
 }
 
+export interface ProjectPlanningSnapshot {
+  showId?: string | null;
+  showTitle?: string;
+  showSubtitle?: string;
+  showRssUrl?: string;
+  showDescription?: string;
+  showCoverUrl?: string;
+  planId?: string;
+  planTitle?: string;
+  planStatus?: EpisodePlanStatus;
+  plannedRecordDate?: string;
+  hostIds?: string[];
+  guestIds?: string[];
+  /** 关联的主持人与嘉宾人物库快照 */
+  people?: PersonProfile[];
+  /** 初步对谈想法 */
+  initialIdea?: string;
+  /** 嘉宾背景 / 采访笔记 */
+  guestNotes?: string;
+  /** 切入方向（选定方向与候选建议） */
+  selectedTopicTitle?: string;
+  topicSuggestions?: PlanTopicSuggestion[];
+  /** 问题列表 */
+  questions?: PlanQuestionItem[];
+  /** 访谈提示 */
+  tips?: PlanInterviewTips;
+  /** 采访地图（多主线与支线结构，兼容扩展） */
+  interviewMap?: unknown;
+  /** 相关资料 */
+  materials?: PlanMaterialItem[];
+  /** 向后兼容旧版字段 */
+  targetAudience?: string;
+  estimatedDurationMin?: number;
+  updatedAt?: string;
+}
+
+export interface ProjectLiveTrackSummary {
+  channelIndex: number;
+  speakerId: string;
+  speakerName: string;
+  fileName: string;
+  filePath: string;
+}
+
+export interface ProjectLiveRecordingMeta {
+  sessionId?: string | null;
+  scenario?: string;
+  title?: string;
+  audioFormat?: string;
+  outputDir?: string | null;
+  wavPath?: string | null;
+  sessionJsonPath?: string | null;
+  minutesPath?: string | null;
+  reportPath?: string | null;
+  srtPath?: string | null;
+  elapsedMs?: number;
+  utteranceCount?: number;
+  goldenQuoteCount?: number;
+  speakerNames?: string[];
+  trackFiles?: ProjectLiveTrackSummary[];
+  recordedAt?: string;
+}
+
+export interface ProjectPublishConfig {
+  episodeMeta?: PublishEpisodeMeta;
+  wavPubConfig?: Partial<WavPubConfig>;
+  publishHistory?: PublishHistoryRecord[];
+  lastPublishStatus?: 'draft' | 'published' | 'scheduled' | 'failed';
+  lastPublishedAt?: string;
+  lastPublishedUrl?: string;
+}
+
 export interface PodcastProjectState {
   projectTitle: string;
   projectFilePath?: string;
   linkedPlanId?: string;
+  /** 规划阶段全量快照（关联节目、本期策划、主持人/嘉宾、切入方向、问题列表、采访地图、相关资料等） */
+  planningSnapshot?: ProjectPlanningSnapshot;
+  /** 录制阶段会话摘要与快照元数据 */
+  liveRecordingMeta?: ProjectLiveRecordingMeta;
+  /** 发布阶段配置、封面/季集元数据、wav.pub 配置（脱敏）与发布状态 */
+  publishConfig?: ProjectPublishConfig;
   lastSavedAt?: string;
   savedPlayheadSec?: number;
   workDir?: string;
@@ -374,6 +480,10 @@ export interface PodcastProjectState {
   introVoiceover?: BgmTrackAsset | null;
   introBgm?: BgmTrackAsset | null;
   outroBgm?: BgmTrackAsset | null;
+  /** 统一等价的 BGM 片段列表（不区分片头/片尾，可添加多个或同一 BGM 复用多次，各自独立位置与截取长度） */
+  bgmClips?: BgmClipItem[];
+  /** 手动设定的正式内容开始时间（秒，相对于 00:00）；未设置时由片头金句/口播/片头BGM自动决定 */
+  mainContentStartSec?: number;
   aiEpisodeSummary?: string;
   shownotes?: PodcastShownotes;
   playbackRate: number;
@@ -416,7 +526,7 @@ export interface PodcastProjectState {
 
 export interface PodCraftProjectFileEnvelope {
   format: 'podcraft-project';
-  version: '2.2';
+  version: '2.2' | '2.3' | string;
   savedAt: string;
   project: PodcastProjectState;
 }
