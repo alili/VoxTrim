@@ -924,9 +924,60 @@ def encode_pcm16_wav_bytes(samples_f32, sample_rate: int = 16000) -> bytes:
     return buf.getvalue()
 
 
-def build_multipart_wav_body(
-    wav_bytes: bytes,
+def encode_compact_asr_audio(
+    samples_f32, sample_rate: int = 16000, bitrate: str = "32k"
+) -> Tuple[str, bytes]:
+    """
+    Encodes 16kHz mono float32 audio into compact low-bitrate MP3 via FFmpeg/LAME
+    for cloud ASR upload, falling back to 16kHz mono 16-bit PCM WAV if FFmpeg is unavailable.
+    """
+    import numpy as np  # type: ignore
+
+    arr = np.asarray(samples_f32, dtype=np.float32)
+    clipped = np.clip(arr, -1.0, 1.0)
+    pcm16_bytes = (clipped * 32767.0).astype("<i2").tobytes()
+
+    try:
+        proc = subprocess.run(
+            [
+                find_ffmpeg_bin(),
+                "-nostdin",
+                "-loglevel",
+                "error",
+                "-f",
+                "s16le",
+                "-ar",
+                str(int(sample_rate)),
+                "-ac",
+                "1",
+                "-i",
+                "pipe:0",
+                "-codec:a",
+                "libmp3lame",
+                "-b:a",
+                bitrate,
+                "-f",
+                "mp3",
+                "pipe:1",
+            ],
+            input=pcm16_bytes,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=60,
+            check=False,
+        )
+        if proc.returncode == 0 and len(proc.stdout) > 128:
+            return "mp3", proc.stdout
+    except Exception:
+        pass
+
+    return "wav", encode_pcm16_wav_bytes(arr, sample_rate=sample_rate)
+
+
+def build_multipart_audio_body(
+    audio_bytes: bytes,
     filename: str = "speech.wav",
+    content_type: str = "audio/wav",
     extra_fields: Optional[Dict[str, str]] = None,
 ) -> Tuple[bytes, str]:
     """Builds a standard RFC 7578 multipart/form-data body using only Python stdlib."""
@@ -942,16 +993,31 @@ def build_multipart_wav_body(
                 ).encode("utf-8")
             )
     safe_name = os.path.basename(filename or "speech.wav").replace('"', "_")
+    safe_ctype = (content_type or "audio/wav").strip()
     parts.append(
         (
             f"--{boundary}\r\n"
             f'Content-Disposition: form-data; name="file"; filename="{safe_name}"\r\n'
-            f"Content-Type: audio/wav\r\n\r\n"
+            f"Content-Type: {safe_ctype}\r\n\r\n"
         ).encode("utf-8")
     )
-    parts.append(wav_bytes)
+    parts.append(audio_bytes)
     parts.append(f"\r\n--{boundary}--\r\n".encode("utf-8"))
     return b"".join(parts), f"multipart/form-data; boundary={boundary}"
+
+
+def build_multipart_wav_body(
+    wav_bytes: bytes,
+    filename: str = "speech.wav",
+    extra_fields: Optional[Dict[str, str]] = None,
+) -> Tuple[bytes, str]:
+    """Builds a standard RFC 7578 multipart/form-data body for WAV audio."""
+    return build_multipart_audio_body(
+        wav_bytes,
+        filename=filename,
+        content_type="audio/wav",
+        extra_fields=extra_fields,
+    )
 
 
 def _extract_http_error_message(raw_body: str) -> str:
@@ -971,6 +1037,9 @@ def _extract_http_error_message(raw_body: str) -> str:
     return raw_body.strip()[:200]
 
 
+CLOUD_PROXY_USER_AGENT = "VoxTrim-Sidecar/3.1"
+
+
 def _parse_cloud_http_error(http_err: urllib.error.HTTPError) -> RuntimeError:
     raw_body = ""
     try:
@@ -980,21 +1049,27 @@ def _parse_cloud_http_error(http_err: urllib.error.HTTPError) -> RuntimeError:
     detail = _extract_http_error_message(raw_body)
     code = getattr(http_err, "code", 500)
     err_code = ""
+    is_json_error = False
     try:
         obj = json.loads(raw_body)
-        if isinstance(obj, dict) and obj.get("code"):
-            err_code = str(obj.get("code"))
+        if isinstance(obj, dict):
+            if obj.get("code"):
+                err_code = str(obj.get("code"))
+            if obj.get("error") is not None or obj.get("code") is not None:
+                is_json_error = True
     except Exception:
         pass
     if code == 401 or err_code == "AUTH_401":
         msg = detail if "AUTH_401" in detail else f"AUTH_401: {detail or '请先登录声裁账号后使用云端 AI 服务'}"
         return RuntimeError(msg)
     if code == 402 or err_code == "BILLING_402":
-        msg = detail if "BILLING_402" in detail else f"BILLING_402: {detail or '声点余额不足，请先充值或切换免费本地引擎'}"
+        msg = detail if "BILLING_402" in detail else f"BILLING_402: {detail or '声望余额不足，请先充值或切换免费本地引擎'}"
         return RuntimeError(msg)
-    if code == 403 or err_code == "ENTITLEMENT_403":
+    if err_code == "ENTITLEMENT_403" or "ENTITLEMENT_403" in detail or (code == 403 and is_json_error):
         msg = detail if "ENTITLEMENT_403" in detail else f"ENTITLEMENT_403: {detail or '当前订阅等级暂不支持该功能，请升级套餐'}"
         return RuntimeError(msg)
+    if code == 403:
+        return RuntimeError(f"云端代理请求被拒绝 (HTTP 403){': ' + detail if detail else ''}")
     return RuntimeError(f"云端代理服务异常 (HTTP {code}){': ' + detail if detail else ''}")
 
 
@@ -1027,6 +1102,7 @@ def _request_asr_billing_ticket(
         headers={
             "Content-Type": "application/json",
             "Authorization": f"Bearer {clean_token}",
+            "User-Agent": CLOUD_PROXY_USER_AGENT,
         },
         method="POST",
     )
@@ -1062,6 +1138,7 @@ def _settle_asr_billing_ticket(
         headers={
             "Content-Type": "application/json",
             "Authorization": f"Bearer {clean_token}",
+            "User-Agent": CLOUD_PROXY_USER_AGENT,
         },
         method="POST",
     )
@@ -1082,10 +1159,11 @@ def call_deepseek_asr_api(
     auth_token: str = "",
     ticket_id: str = "",
     audio_duration_sec: float = 0.0,
+    audio_format: str = "wav",
 ) -> str:
     """
     Calls DeepSeek ASR API (`POST /v1/tools/asr`) or unified backend proxy (`POST /api/ai/asr`)
-    with a <= 8 MiB / <= 120s WAV chunk.
+    with a <= 8 MiB / <= 120s compact audio chunk (MP3 or fallback PCM16 WAV).
     """
     clean_key = (api_key or "").strip()
     clean_proxy = (cloud_proxy_url or "").strip().rstrip("/")
@@ -1097,17 +1175,24 @@ def call_deepseek_asr_api(
             f"DeepSeek ASR 音频切片超出 8 MiB 限制 ({len(wav_bytes)} bytes)"
         )
 
+    fmt = (audio_format or "wav").strip().lower()
+    chunk_filename = "speech_chunk.mp3" if fmt == "mp3" else "speech_chunk.wav"
+    chunk_ctype = "audio/mpeg" if fmt == "mp3" else "audio/wav"
+
     if clean_proxy and not clean_key:
         proxy_payload: Dict[str, Any] = {
             "provider": "deepseek",
             "audioBase64": base64.b64encode(wav_bytes).decode("ascii"),
-            "fileName": "speech_chunk.wav",
+            "fileName": chunk_filename,
             "model": (model or "").strip(),
             "audioDurationSec": max(1.0, float(audio_duration_sec or 10.0)),
         }
         if ticket_id:
             proxy_payload["ticketId"] = ticket_id
-        headers: Dict[str, str] = {"Content-Type": "application/json"}
+        headers: Dict[str, str] = {
+            "Content-Type": "application/json",
+            "User-Agent": CLOUD_PROXY_USER_AGENT,
+        }
         if clean_token:
             headers["Authorization"] = f"Bearer {clean_token}"
         req = urllib.request.Request(
@@ -1129,8 +1214,11 @@ def call_deepseek_asr_api(
     if url.lower().endswith("/audio/transcriptions"):
         extra_fields = {"model": (model or "whisper-1").strip()}
 
-    body, content_type = build_multipart_wav_body(
-        wav_bytes, filename="speech_chunk.wav", extra_fields=extra_fields
+    body, content_type = build_multipart_audio_body(
+        wav_bytes,
+        filename=chunk_filename,
+        content_type=chunk_ctype,
+        extra_fields=extra_fields,
     )
 
     last_err: Optional[Exception] = None
@@ -1406,9 +1494,9 @@ def transcribe_buffer_with_deepseek(
 
     def _recognize_chunk(seg_idx: int, s_samp: int, e_samp: int) -> Tuple[int, str]:
         chunk = norm_samples[s_samp:e_samp]
-        wav_bytes = encode_pcm16_wav_bytes(chunk, sample_rate=16000)
+        audio_fmt, audio_bytes = encode_compact_asr_audio(chunk, sample_rate=16000)
         text = call_deepseek_asr_api(
-            wav_bytes=wav_bytes,
+            wav_bytes=audio_bytes,
             api_key=api_key,
             base_url=base_url,
             model=model,
@@ -1416,6 +1504,7 @@ def transcribe_buffer_with_deepseek(
             auth_token=auth_token,
             ticket_id=ticket_id,
             audio_duration_sec=max(1.0, len(chunk) / 16000.0),
+            audio_format=audio_fmt,
         )
         return seg_idx, text
 
@@ -1712,47 +1801,7 @@ def resolve_volcengine_speech_apikey(
 
 def encode_samples_for_volcengine(samples_f32, sample_rate: int = 16000) -> Tuple[str, bytes]:
     """Encodes 16kHz float32 audio as compact 32kbps MP3 via FFmpeg, falling back to PCM16 WAV."""
-    import numpy as np  # type: ignore
-
-    arr = np.asarray(samples_f32, dtype=np.float32)
-    clipped = np.clip(arr, -1.0, 1.0)
-    pcm16_bytes = (clipped * 32767.0).astype("<i2").tobytes()
-
-    try:
-        proc = subprocess.run(
-            [
-                find_ffmpeg_bin(),
-                "-nostdin",
-                "-loglevel",
-                "error",
-                "-f",
-                "s16le",
-                "-ar",
-                str(int(sample_rate)),
-                "-ac",
-                "1",
-                "-i",
-                "pipe:0",
-                "-codec:a",
-                "libmp3lame",
-                "-b:a",
-                "32k",
-                "-f",
-                "mp3",
-                "pipe:1",
-            ],
-            input=pcm16_bytes,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            timeout=60,
-            check=False,
-        )
-        if proc.returncode == 0 and len(proc.stdout) > 128:
-            return "mp3", proc.stdout
-    except Exception:
-        pass
-
-    return "wav", encode_pcm16_wav_bytes(arr, sample_rate=sample_rate)
+    return encode_compact_asr_audio(samples_f32, sample_rate=sample_rate, bitrate="32k")
 
 
 def _attach_utterance_punctuation(
@@ -2374,6 +2423,7 @@ def build_separated_speaker_tracks(
     engine_name: str,
     fallback_samples_16k=None,
     output_dir: str = SEPARATED_STEMS_DIR,
+    speaker_meta_map: Optional[Dict[str, Dict[str, Any]]] = None,
 ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
     """
     Splits a single mixed audio file into K complementary 48kHz mono PCM WAV speaker stems
@@ -2452,9 +2502,18 @@ def build_separated_speaker_tracks(
 
     for sp_i, sp_raw_id in enumerate(speaker_order):
         tid = f"sp_{sp_i + 1}"
-        role = "host" if sp_i == 0 else "guest"
-        role_label = "主持人 Host" if sp_i == 0 else "飞行嘉宾 Guest"
-        display_name = (
+        vp_meta = (speaker_meta_map or {}).get(sp_raw_id) or {}
+        default_role = "host" if sp_i == 0 else "guest"
+        raw_role = str(vp_meta.get("role") or "").strip()
+        role = raw_role if raw_role in ("host", "co_host", "guest") else default_role
+        role_label = (
+            "主持人 Host"
+            if role == "host"
+            else "常驻主播 Co-Host"
+            if role == "co_host"
+            else "飞行嘉宾 Guest"
+        )
+        display_name = str(vp_meta.get("name") or "").strip() or (
             f"主持人 (角色{sp_i + 1})" if sp_i == 0 else f"嘉宾 {sp_i} (角色{sp_i + 1})"
         )
         color = SEPARATED_TRACK_COLORS[sp_i % len(SEPARATED_TRACK_COLORS)]
@@ -2468,26 +2527,31 @@ def build_separated_speaker_tracks(
             wf.writeframes(sp_pcm.tobytes())
 
         metrics = _compute_peaks_and_segments_from_48k(sp_pcm)
-        separated_meta.append(
-            {
-                "id": tid,
-                "speakerKey": sp_raw_id,
-                "name": display_name,
-                "role": role,
-                "roleLabel": role_label,
-                "color": color,
-                "filePath": out_wav,
-                "durationMs": metrics["durationMs"],
-                "rawLufs": metrics["rawLufs"],
-                "autoGainDb": 0.0,
-                "syncOffsetMs": 0,
-                "roomToneStartMs": metrics["roomToneStartMs"],
-                "roomToneEndMs": metrics["roomToneEndMs"],
-                "peaks": metrics["peaks"],
-                "detectedSegments": metrics["detectedSegments"],
-                "isRef": False,
-            }
-        )
+        meta_item: Dict[str, Any] = {
+            "id": tid,
+            "speakerKey": sp_raw_id,
+            "name": display_name,
+            "role": role,
+            "roleLabel": role_label,
+            "color": color,
+            "filePath": out_wav,
+            "durationMs": metrics["durationMs"],
+            "rawLufs": metrics["rawLufs"],
+            "autoGainDb": 0.0,
+            "syncOffsetMs": 0,
+            "roomToneStartMs": metrics["roomToneStartMs"],
+            "roomToneEndMs": metrics["roomToneEndMs"],
+            "peaks": metrics["peaks"],
+            "detectedSegments": metrics["detectedSegments"],
+            "isRef": False,
+        }
+        if vp_meta.get("profileId"):
+            meta_item["voiceprintProfileId"] = str(vp_meta["profileId"])
+        if vp_meta.get("featureId"):
+            meta_item["voiceprintFeatureId"] = str(vp_meta["featureId"])
+        if vp_meta.get("score") is not None:
+            meta_item["voiceprintMatchScore"] = float(vp_meta["score"])
+        separated_meta.append(meta_item)
 
         sp_tokens = tokens_by_speaker.get(sp_raw_id, [])
         acoustics = {
@@ -2503,6 +2567,91 @@ def build_separated_speaker_tracks(
         }
 
     return separated_meta, results_by_track
+
+
+def mix_aligned_buffers_16k(
+    buffers: Dict[str, Any],
+    offsets_ms: Dict[str, int],
+) -> Tuple[Any, int]:
+    """Mix multiple 16kHz mono float32 track buffers into a single aligned mono buffer."""
+    import numpy as np
+
+    if not buffers:
+        return np.zeros(0, dtype=np.float32), 0
+    base_offset_ms = min((int(offsets_ms.get(tid, 0)) for tid in buffers.keys()), default=0)
+    max_len = 0
+    placements: List[Tuple[int, Any]] = []
+    for tid, buf in buffers.items():
+        if buf is None or len(buf) == 0:
+            continue
+        rel_ms = int(offsets_ms.get(tid, 0)) - base_offset_ms
+        start_sample = max(0, int(round(rel_ms * 16.0)))
+        end_sample = start_sample + len(buf)
+        if end_sample > max_len:
+            max_len = end_sample
+        placements.append((start_sample, buf))
+    if max_len == 0:
+        return np.zeros(0, dtype=np.float32), base_offset_ms
+    mixed = np.zeros(max_len, dtype=np.float32)
+    for start_sample, buf in placements:
+        mixed[start_sample : start_sample + len(buf)] += buf
+    peak = float(np.max(np.abs(mixed))) if len(mixed) > 0 else 0.0
+    if peak > 0.95:
+        mixed = mixed * (0.95 / peak)
+    return mixed, base_offset_ms
+
+
+def assign_tokens_to_tracks_by_energy(
+    tokens: List[Dict[str, Any]],
+    buffers: Dict[str, Any],
+    offsets_ms: Dict[str, int],
+    track_ids: List[str],
+    base_offset_ms: int = 0,
+) -> Dict[str, List[Dict[str, Any]]]:
+    """Assign tokens recognized from a merged track back to individual speaker tracks by RMS energy."""
+    import numpy as np
+
+    assigned: Dict[str, List[Dict[str, Any]]] = {tid: [] for tid in track_ids}
+    if not track_ids or not tokens:
+        return assigned
+
+    last_tid = track_ids[0]
+    for tok in tokens:
+        s_ms = int(tok.get("startMs", 0))
+        e_ms = int(tok.get("endMs", s_ms + 80))
+        if e_ms <= s_ms:
+            e_ms = s_ms + 80
+        mid_ms = (s_ms + e_ms) // 2
+        win_s_ms = min(s_ms, mid_ms - 60)
+        win_e_ms = max(e_ms, mid_ms + 60)
+
+        best_tid = last_tid
+        best_rms = 0.0
+        for tid in track_ids:
+            buf = buffers.get(tid)
+            if buf is None or len(buf) == 0:
+                continue
+            rel_ms = int(offsets_ms.get(tid, 0)) - base_offset_ms
+            idx_s = max(0, int(round((win_s_ms - rel_ms) * 16.0)))
+            idx_e = min(len(buf), int(round((win_e_ms - rel_ms) * 16.0)))
+            if idx_e <= idx_s:
+                continue
+            seg = buf[idx_s:idx_e]
+            rms = float(np.sqrt(np.mean(seg * seg)))
+            if rms > best_rms:
+                best_rms = rms
+                best_tid = tid
+
+        if best_rms > 1e-6:
+            last_tid = best_tid
+
+        rel_best_ms = int(offsets_ms.get(best_tid, 0)) - base_offset_ms
+        new_tok = dict(tok)
+        new_tok["startMs"] = max(0, s_ms - rel_best_ms)
+        new_tok["endMs"] = max(new_tok["startMs"] + 1, e_ms - rel_best_ms)
+        assigned[best_tid].append(new_tok)
+
+    return assigned
 
 
 def handle_transcribe_stems(payload: Dict[str, Any]) -> Dict[str, Any]:
@@ -2570,6 +2719,31 @@ def handle_transcribe_stems(payload: Dict[str, Any]) -> Dict[str, Any]:
     else:
         clean_buffers = decoded_buffers
 
+    merged_track_asr = bool(asr_config.get("mergedTrackAsr", False)) and len(tracks_to_transcribe) >= 2
+    orig_tracks_to_transcribe = tracks_to_transcribe
+    orig_clean_buffers = clean_buffers
+    orig_track_ids = [
+        str(tr.get("id") or tr.get("speakerId") or f"sp_{idx + 1}")
+        for idx, tr in enumerate(orig_tracks_to_transcribe)
+    ]
+    merged_base_offset_ms = 0
+    if merged_track_asr:
+        emit_progress(61, f"正在合轨混音 {len(orig_tracks_to_transcribe)} 条音轨以节约识别算力...")
+        mixed_buf, merged_base_offset_ms = mix_aligned_buffers_16k(orig_clean_buffers, offsets_map)
+        tracks_to_transcribe = [
+            {
+                "id": "__merged__",
+                "name": "合轨语音",
+                "filePath": orig_tracks_to_transcribe[0].get("filePath", ""),
+            }
+        ]
+        clean_buffers = {"__merged__": mixed_buf}
+        acoustics_map["__merged__"] = acoustics_map.get(orig_track_ids[0], {})
+        total = 1
+        enable_single_sep = False
+        asr_config = dict(asr_config)
+        asr_config["useSavedXfyunVoiceprints"] = False
+
     # Step 3: Transcribe via Volcengine Doubao Speaker Separation, DeepSeek Cloud ASR, or Local SenseVoice
     results_by_track: Dict[str, Any] = {}
     separated_tracks_meta: Optional[List[Dict[str, Any]]] = None
@@ -2587,6 +2761,7 @@ def handle_transcribe_stems(payload: Dict[str, Any]) -> Dict[str, Any]:
     asr_t0 = time.monotonic()
     total_audio_sec = sum(len(buf) / 16000.0 for buf in clean_buffers.values())
     asr_feature = "speaker_separation" if (total == 1 and enable_single_sep) else "asr_transcribe"
+    settled_asr_points: Optional[int] = None
 
     if use_volcengine:
         emit_progress(62, "正在启动火山引擎豆包语音说话人分离 (SSD)...")
@@ -2678,13 +2853,19 @@ def handle_transcribe_stems(payload: Dict[str, Any]) -> Dict[str, Any]:
                     }
             engine_name = "volcengine_doubao"
             if volc_ticket_id:
-                _settle_asr_billing_ticket(
+                volc_settle_res = _settle_asr_billing_ticket(
                     cloud_proxy_url=deepseek_proxy_url,
                     auth_token=auth_token,
                     ticket_id=volc_ticket_id,
                     status="success",
                     billed_duration_sec=total_audio_sec,
                 )
+                if isinstance(volc_settle_res, dict) and isinstance(
+                    volc_settle_res.get("settledPoints"), (int, float)
+                ):
+                    settled_asr_points = max(0, int(volc_settle_res["settledPoints"]))
+            elif has_byok_volc:
+                settled_asr_points = 0
         except Exception as volc_err:
             reason = str(volc_err)
             if volc_ticket_id:
@@ -2704,6 +2885,7 @@ def handle_transcribe_stems(payload: Dict[str, Any]) -> Dict[str, Any]:
                 latency_ms=int((time.monotonic() - asr_t0) * 1000),
                 status="error",
                 error_message=reason,
+                points_spent=0,
             )
             if not fallback_to_local:
                 return {"ok": False, "error": reason}
@@ -2766,13 +2948,19 @@ def handle_transcribe_stems(payload: Dict[str, Any]) -> Dict[str, Any]:
                 }
             engine_name = "deepseek_asr"
             if ds_ticket_id:
-                _settle_asr_billing_ticket(
+                ds_settle_res = _settle_asr_billing_ticket(
                     cloud_proxy_url=deepseek_proxy_url,
                     auth_token=auth_token,
                     ticket_id=ds_ticket_id,
                     status="success",
                     billed_duration_sec=total_audio_sec,
                 )
+                if isinstance(ds_settle_res, dict) and isinstance(
+                    ds_settle_res.get("settledPoints"), (int, float)
+                ):
+                    settled_asr_points = max(0, int(ds_settle_res["settledPoints"]))
+            elif deepseek_key:
+                settled_asr_points = 0
         except Exception as ds_err:
             reason = str(ds_err)
             if ds_ticket_id:
@@ -2792,6 +2980,7 @@ def handle_transcribe_stems(payload: Dict[str, Any]) -> Dict[str, Any]:
                 latency_ms=int((time.monotonic() - asr_t0) * 1000),
                 status="error",
                 error_message=reason,
+                points_spent=0,
             )
             if not fallback_to_local:
                 return {"ok": False, "error": reason}
@@ -2804,6 +2993,9 @@ def handle_transcribe_stems(payload: Dict[str, Any]) -> Dict[str, Any]:
     if use_xfyun:
         emit_progress(63, "正在连接科大讯飞语音听写与声纹识别代理进行转写...")
         xf_ticket_id = ""
+        use_saved_vp = bool(asr_config.get("useSavedXfyunVoiceprints", True))
+        xf_speaker_meta: Dict[str, Dict[str, Any]] = {}
+        matched_tracks_meta: Dict[str, Dict[str, Any]] = {}
         try:
             import xfyun_client
 
@@ -2866,6 +3058,8 @@ def handle_transcribe_stems(payload: Dict[str, Any]) -> Dict[str, Any]:
                             cloud_proxy_url=deepseek_proxy_url,
                             auth_token=auth_token,
                             project_name=str(payload.get("projectName") or "桌面端工程"),
+                            use_saved_voiceprints=use_saved_vp,
+                            speaker_meta_out=xf_speaker_meta,
                         )
                     )
                 except Exception as vp_err:
@@ -2882,18 +3076,45 @@ def handle_transcribe_stems(payload: Dict[str, Any]) -> Dict[str, Any]:
                         tokens_by_speaker=tokens_by_speaker,
                         engine_name=engine_name,
                         fallback_samples_16k=clean_buffers[tid0],
+                        speaker_meta_map=xf_speaker_meta,
                     )
                     if separated_tracks_meta:
                         results_by_track = sep_results
+                elif len(xf_speaker_meta) == 1:
+                    single_meta = next(iter(xf_speaker_meta.values()))
+                    matched_tracks_meta[tid0] = single_meta
+            elif use_saved_vp and deepseek_proxy_url and auth_token:
+                try:
+                    track_inputs = [
+                        {
+                            "trackId": str(tr.get("id") or tr.get("speakerId") or f"sp_{idx + 1}"),
+                            "samples16k": clean_buffers[
+                                str(tr.get("id") or tr.get("speakerId") or f"sp_{idx + 1}")
+                            ],
+                        }
+                        for idx, tr in enumerate(tracks_to_transcribe)
+                    ]
+                    matched_tracks_meta = xfyun_client.identify_tracks_with_xfyun_voiceprint(
+                        track_inputs,
+                        cloud_proxy_url=deepseek_proxy_url,
+                        auth_token=auth_token,
+                        project_name=str(payload.get("projectName") or "桌面端工程"),
+                    )
+                except Exception:
+                    matched_tracks_meta = {}
 
             if xf_ticket_id:
-                _settle_asr_billing_ticket(
+                xf_settle_res = _settle_asr_billing_ticket(
                     cloud_proxy_url=deepseek_proxy_url,
                     auth_token=auth_token,
                     ticket_id=xf_ticket_id,
                     status="success",
                     billed_duration_sec=total_audio_sec,
                 )
+                if isinstance(xf_settle_res, dict) and isinstance(
+                    xf_settle_res.get("settledPoints"), (int, float)
+                ):
+                    settled_asr_points = max(0, int(xf_settle_res["settledPoints"]))
         except Exception as xf_err:
             reason = str(xf_err)
             if xf_ticket_id:
@@ -2913,6 +3134,7 @@ def handle_transcribe_stems(payload: Dict[str, Any]) -> Dict[str, Any]:
                 latency_ms=int((time.monotonic() - asr_t0) * 1000),
                 status="error",
                 error_message=reason,
+                points_spent=0,
             )
             if not fallback_to_local:
                 return {"ok": False, "error": reason}
@@ -2978,6 +3200,26 @@ def handle_transcribe_stems(payload: Dict[str, Any]) -> Dict[str, Any]:
                 if separated_tracks_meta:
                     results_by_track = sep_results
 
+    if merged_track_asr and "__merged__" in results_by_track:
+        merged_entry = results_by_track["__merged__"]
+        merged_tokens = merged_entry.get("tokens") or []
+        merged_engine = str(merged_entry.get("engine") or engine_name)
+        assigned_map = assign_tokens_to_tracks_by_energy(
+            merged_tokens,
+            orig_clean_buffers,
+            offsets_map,
+            orig_track_ids,
+            base_offset_ms=merged_base_offset_ms,
+        )
+        results_by_track = {
+            tid: {
+                "engine": merged_engine,
+                "acoustics": acoustics_map.get(tid, {}),
+                "tokens": assigned_map.get(tid, []),
+            }
+            for tid in orig_track_ids
+        }
+
     resolved_asr_provider = (
         "volcengine_doubao"
         if engine_name == "volcengine_doubao"
@@ -2996,6 +3238,8 @@ def handle_transcribe_stems(payload: Dict[str, Any]) -> Dict[str, Any]:
         if resolved_asr_provider == "deepseek"
         else engine_name
     )
+    if resolved_asr_provider == "local_sensevoice":
+        settled_asr_points = 0
     record_ai_usage(
         category="asr",
         feature=asr_feature,
@@ -3004,6 +3248,7 @@ def handle_transcribe_stems(payload: Dict[str, Any]) -> Dict[str, Any]:
         audio_duration_sec=total_audio_sec,
         latency_ms=int((time.monotonic() - asr_t0) * 1000),
         status="success",
+        points_spent=settled_asr_points,
     )
 
     emit_progress(91, "语音文字与逐字时间戳识别完成，正在组装多轨精剪文稿...")
@@ -3013,9 +3258,13 @@ def handle_transcribe_stems(payload: Dict[str, Any]) -> Dict[str, Any]:
         "tracks": results_by_track,
         "asrModelReady": True,
     }
+    if merged_track_asr:
+        out["mergedTrackAsr"] = True
     if separated_tracks_meta:
         out["separatedTracks"] = separated_tracks_meta
         out["speakerCount"] = len(separated_tracks_meta)
+    if use_xfyun and matched_tracks_meta:
+        out["matchedTracks"] = matched_tracks_meta
     if fallback_used:
         out["fallbackUsed"] = True
         out["fallbackReason"] = fallback_reason
@@ -3056,14 +3305,18 @@ def record_ai_usage(
     status: str = "success",
     error_message: str = "",
     estimated: bool = False,
+    points_spent: Optional[int] = None,
 ) -> None:
     try:
+        env_usage_path = (os.environ.get("TAPWAVE_AI_USAGE_PATH") or "").strip()
+        if not env_usage_path and str(model or "").strip().lower() in ("mock-asr", "mock-model"):
+            return
         p_tok = max(0, int(prompt_tokens or 0))
         c_tok = max(0, int(completion_tokens or 0))
         t_tok = max(0, int(total_tokens or (p_tok + c_tok)))
         if t_tok == 0 and (p_tok > 0 or c_tok > 0):
             t_tok = p_tok + c_tok
-        entry = {
+        entry: Dict[str, Any] = {
             "id": f"u_{int(time.time() * 1000)}_{uuid.uuid4().hex[:6]}",
             "timestampMs": int(time.time() * 1000),
             "category": "asr" if category == "asr" else "llm",
@@ -3079,6 +3332,8 @@ def record_ai_usage(
             "errorMessage": str(error_message or "")[:240],
             "estimated": bool(estimated),
         }
+        if points_spent is not None:
+            entry["pointsSpent"] = max(0, int(points_spent))
         usage_path = _resolve_ai_usage_path()
         parent = os.path.dirname(usage_path)
         if parent:
@@ -3133,7 +3388,10 @@ def call_cloud_llm(
             }
             if response_format == "text":
                 proxy_payload["responseFormat"] = {"type": "text"}
-            proxy_headers: Dict[str, str] = {"Content-Type": "application/json"}
+            proxy_headers: Dict[str, str] = {
+                "Content-Type": "application/json",
+                "User-Agent": CLOUD_PROXY_USER_AGENT,
+            }
             auth_token = str(llm_config.get("authToken") or "").strip()
             if auth_token:
                 proxy_headers["Authorization"] = f"Bearer {auth_token}"
@@ -3150,6 +3408,9 @@ def call_cloud_llm(
                 p_tok = int(usage.get("inputTokens") or 0)
                 c_tok = int(usage.get("outputTokens") or 0)
                 t_tok = int(usage.get("totalTokens") or (p_tok + c_tok))
+                cost_obj = body.get("cost") if isinstance(body.get("cost"), dict) else {}
+                raw_pts = cost_obj.get("pointsSpent")
+                pts_val = max(0, int(raw_pts)) if isinstance(raw_pts, (int, float)) else None
                 record_ai_usage(
                     category="llm",
                     feature=feature,
@@ -3161,6 +3422,7 @@ def call_cloud_llm(
                     latency_ms=int((time.monotonic() - t0) * 1000),
                     status="success",
                     estimated=False,
+                    points_spent=pts_val,
                 )
                 return out_text
         except urllib.error.HTTPError as http_err:
@@ -3177,6 +3439,7 @@ def call_cloud_llm(
                 status="error",
                 error_message=str(parsed_err),
                 estimated=True,
+                points_spent=0,
             )
             raise parsed_err from http_err
         except Exception as exc:
@@ -3192,6 +3455,7 @@ def call_cloud_llm(
                 status="error",
                 error_message=f"Cloudflare Proxy Error: {exc}",
                 estimated=True,
+                points_spent=0,
             )
             if not api_key:
                 raise
@@ -3202,10 +3466,20 @@ def call_cloud_llm(
         if provider == "gemini":
             model = llm_config.get("model") or "gemini-2.5-flash"
             resolved_model = str(model)
-            url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
+            raw_gemini_base = str(
+                llm_config.get("baseUrl") or "https://generativelanguage.googleapis.com/v1beta"
+            ).strip().rstrip("/")
+            if not raw_gemini_base:
+                raw_gemini_base = "https://generativelanguage.googleapis.com/v1beta"
+            elif not (raw_gemini_base.endswith("/v1beta") or raw_gemini_base.endswith("/v1")):
+                raw_gemini_base = f"{raw_gemini_base}/v1beta"
+            url = f"{raw_gemini_base}/models/{model}:generateContent?key={api_key}"
+            gen_cfg: Dict[str, Any] = {"temperature": temperature}
+            if response_format != "text":
+                gen_cfg["responseMimeType"] = "application/json"
             payload: Dict[str, Any] = {
                 "contents": [{"parts": [{"text": prompt}]}],
-                "generationConfig": {"responseMimeType": "application/json", "temperature": temperature},
+                "generationConfig": gen_cfg,
             }
             if system_prompt:
                 payload["systemInstruction"] = {"parts": [{"text": system_prompt}]}
@@ -3239,6 +3513,70 @@ def call_cloud_llm(
                     latency_ms=int((time.monotonic() - t0) * 1000),
                     status="success",
                     estimated=is_est,
+                    points_spent=0,
+                )
+                return out_text
+        elif provider == "anthropic":
+            base_url = (
+                str(llm_config.get("baseUrl") or "https://api.anthropic.com/v1")
+                .strip()
+                .rstrip("/")
+            )
+            model = llm_config.get("model") or "claude-3-7-sonnet-latest"
+            resolved_model = str(model)
+            url = f"{base_url}/messages"
+            sys_msg = (
+                system_prompt
+                if system_prompt
+                else "你是一位专业的中文播客精剪师与语言表达教练，请严格输出合法 JSON。"
+            )
+            payload = {
+                "model": model,
+                "max_tokens": 4096,
+                "temperature": temperature,
+                "system": sys_msg,
+                "messages": [{"role": "user", "content": prompt}],
+            }
+            req = urllib.request.Request(
+                url,
+                data=json.dumps(payload).encode("utf-8"),
+                headers={
+                    "Content-Type": "application/json",
+                    "x-api-key": api_key,
+                    "anthropic-version": "2023-06-01",
+                },
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                body = json.loads(resp.read().decode("utf-8"))
+                blocks = body.get("content") or []
+                out_text = "".join(
+                    str(b.get("text") or "")
+                    for b in blocks
+                    if isinstance(b, dict) and b.get("type") == "text"
+                )
+                usage = body.get("usage") if isinstance(body.get("usage"), dict) else {}
+                p_tok = int(usage.get("input_tokens") or 0)
+                c_tok = int(usage.get("output_tokens") or 0)
+                t_tok = p_tok + c_tok
+                is_est = False
+                if p_tok == 0 and c_tok == 0:
+                    p_tok = estimate_text_tokens(f"{sys_msg}\n{prompt}")
+                    c_tok = estimate_text_tokens(out_text)
+                    t_tok = p_tok + c_tok
+                    is_est = True
+                record_ai_usage(
+                    category="llm",
+                    feature=feature,
+                    provider=provider,
+                    model=resolved_model,
+                    prompt_tokens=p_tok,
+                    completion_tokens=c_tok,
+                    total_tokens=t_tok,
+                    latency_ms=int((time.monotonic() - t0) * 1000),
+                    status="success",
+                    estimated=is_est,
+                    points_spent=0,
                 )
                 return out_text
         else:
@@ -3266,9 +3604,10 @@ def call_cloud_llm(
                     },
                     {"role": "user", "content": prompt},
                 ],
-                "response_format": {"type": "json_object"},
                 "temperature": temperature,
             }
+            if response_format != "text":
+                payload["response_format"] = {"type": "json_object"}
             req = urllib.request.Request(
                 url,
                 data=json.dumps(payload).encode("utf-8"),
@@ -3302,6 +3641,7 @@ def call_cloud_llm(
                     latency_ms=int((time.monotonic() - t0) * 1000),
                     status="success",
                     estimated=is_est,
+                    points_spent=0,
                 )
                 return out_text
     except Exception as exc:
@@ -3317,6 +3657,7 @@ def call_cloud_llm(
             status="error",
             error_message=str(exc),
             estimated=True,
+            points_spent=0,
         )
         raise
 
@@ -3548,7 +3889,8 @@ def resolve_effective_llm_config(payload: Dict[str, Any]) -> Dict[str, Any]:
     if llm_cfg.get("forceLocalOnly") or llm_cfg.get("provider") == "local_only":
         return {"provider": "local_only", "apiKey": "", "forceLocalOnly": True}
 
-    if (llm_cfg.get("apiKey") or "").strip() and not llm_cfg.get("preferCloudProxy"):
+    explicit_forbid_byok = "allowByok" in llm_cfg and not bool(llm_cfg.get("allowByok"))
+    if (llm_cfg.get("apiKey") or "").strip() and not llm_cfg.get("preferCloudProxy") and not explicit_forbid_byok:
         return llm_cfg
 
     req_provider = str(llm_cfg.get("provider") or "deepseek").strip()
@@ -3560,6 +3902,16 @@ def resolve_effective_llm_config(payload: Dict[str, Any]) -> Dict[str, Any]:
         or os.environ.get("VOXTRIM_CLOUD_URL")
         or "https://voxtrim.pages.dev"
     ).strip().rstrip("/")
+    auth_token = str(llm_cfg.get("authToken") or payload.get("authToken") or "").strip()
+    project_name = str(
+        llm_cfg.get("projectName")
+        or payload.get("projectTitle")
+        or payload.get("projectName")
+        or payload.get("planTitle")
+        or payload.get("title")
+        or ""
+    ).strip()
+    client_id = str(llm_cfg.get("clientId") or payload.get("clientId") or "").strip()
 
     return {
         "provider": req_provider,
@@ -3568,6 +3920,10 @@ def resolve_effective_llm_config(payload: Dict[str, Any]) -> Dict[str, Any]:
         "model": str(llm_cfg.get("model") or ""),
         "cloudProxyUrl": cloud_proxy_url,
         "preferCloudProxy": True,
+        "allowByok": False,
+        **({"authToken": auth_token} if auth_token else {}),
+        **({"projectName": project_name} if project_name else {}),
+        **({"clientId": client_id} if client_id else {}),
     }
 
 
@@ -3878,6 +4234,27 @@ def handle_analyze_live_speakers(payload: Dict[str, Any]) -> Dict[str, Any]:
         }
     )
     return {"ok": True, **res}
+
+
+def handle_generate_live_logic_map(payload: Dict[str, Any]) -> Dict[str, Any]:
+    load_dotenv_local()
+    llm_cfg = resolve_effective_llm_config(payload)
+    from live_session import generate_logic_map_with_ai
+
+    return generate_logic_map_with_ai(
+        {
+            "scenario": payload.get("scenario", "interview"),
+            "title": payload.get("title") or "",
+            "prep": payload.get("prep") or {},
+            "speakers": payload.get("speakers") or [],
+            "utterances": payload.get("utterances") or [],
+            "profile": payload.get("profile") or {},
+            "outline": payload.get("outline") or [],
+            "keyPoints": payload.get("keyPoints") or [],
+            "prevLogicMap": payload.get("prevLogicMap"),
+            "llmConfig": llm_cfg,
+        }
+    )
 
 
 def _strip_html_to_text(raw_html: str) -> str:
@@ -4330,9 +4707,104 @@ def handle_wavpub_publish(payload: Dict[str, Any]) -> Dict[str, Any]:
         }
 
 
+def handle_enroll_xfyun_voiceprint(payload: Dict[str, Any]) -> Dict[str, Any]:
+    import xfyun_client
+
+    file_path = str(payload.get("filePath") or "").strip()
+    speaker_name = str(payload.get("speakerName") or "").strip()
+    if not file_path or not os.path.exists(file_path):
+        return {"ok": False, "error": "找不到音频文件，无法提取声纹特征"}
+    if not speaker_name:
+        return {"ok": False, "error": "请先为发言人命名后再保存声纹特征"}
+
+    cloud_proxy_url = str(
+        payload.get("cloudProxyUrl") or os.environ.get("VOXTRIM_CLOUD_URL") or ""
+    ).strip().rstrip("/")
+    auth_token = str(payload.get("authToken") or "").strip()
+    if not cloud_proxy_url or not auth_token:
+        return {"ok": False, "error": "请先登录声裁账号后再保存讯飞声纹特征"}
+
+    samples = decode_audio_16khz_mono_f32(file_path)
+    segments_ms = payload.get("segmentsMs")
+    parsed_segs: Optional[List[Tuple[int, int]]] = None
+    if isinstance(segments_ms, list) and segments_ms:
+        parsed_segs = []
+        for item in segments_ms:
+            if isinstance(item, (list, tuple)) and len(item) >= 2:
+                parsed_segs.append((int(item[0]), int(item[1])))
+
+    audio_b64, sample_duration_ms = xfyun_client.extract_best_speaker_sample_pcm16_b64(
+        samples,
+        segments_ms=parsed_segs,
+    )
+    res = xfyun_client.enroll_xfyun_voiceprint_profile(
+        cloud_proxy_url=cloud_proxy_url,
+        auth_token=auth_token,
+        speaker_name=speaker_name,
+        audio_b64=audio_b64,
+        role=str(payload.get("role") or "guest"),
+        notes=str(payload.get("notes") or ""),
+        sample_duration_ms=sample_duration_ms,
+        source_label=str(payload.get("sourceLabel") or os.path.basename(file_path)),
+        profile_id=str(payload.get("profileId") or ""),
+        feature_id=str(payload.get("featureId") or ""),
+        project_name=str(payload.get("projectName") or "桌面端工程"),
+    )
+    return {
+        "ok": True,
+        "groupId": res.get("groupId"),
+        "profile": res.get("profile"),
+        "sampleDurationMs": sample_duration_ms,
+    }
+
+
+def handle_identify_tracks_with_xfyun_voiceprint(payload: Dict[str, Any]) -> Dict[str, Any]:
+    import xfyun_client
+
+    tracks = payload.get("tracks") or []
+    cloud_proxy_url = str(
+        payload.get("cloudProxyUrl") or os.environ.get("VOXTRIM_CLOUD_URL") or ""
+    ).strip().rstrip("/")
+    auth_token = str(payload.get("authToken") or "").strip()
+    if not cloud_proxy_url or not auth_token:
+        return {"ok": False, "error": "请先登录声裁账号后再使用讯飞声纹库匹配"}
+
+    track_samples: List[Dict[str, Any]] = []
+    for tr in tracks:
+        if not isinstance(tr, dict):
+            continue
+        tid = str(tr.get("id") or "").strip()
+        fpath = str(tr.get("filePath") or "").strip()
+        if not tid or not fpath or not os.path.exists(fpath):
+            continue
+        samples = decode_audio_16khz_mono_f32(fpath)
+        segs_raw = tr.get("segmentsMs")
+        parsed_segs: Optional[List[Tuple[int, int]]] = None
+        if isinstance(segs_raw, list) and segs_raw:
+            parsed_segs = [
+                (int(s[0]), int(s[1]))
+                for s in segs_raw
+                if isinstance(s, (list, tuple)) and len(s) >= 2
+            ]
+        track_samples.append(
+            {"trackId": tid, "samples16k": samples, "segmentsMs": parsed_segs}
+        )
+
+    score_threshold = float(payload.get("scoreThreshold") or 0.65)
+    matches = xfyun_client.identify_tracks_with_xfyun_voiceprint(
+        track_samples,
+        cloud_proxy_url=cloud_proxy_url,
+        auth_token=auth_token,
+        score_threshold=score_threshold,
+        project_name=str(payload.get("projectName") or "桌面端工程"),
+    )
+    return {"ok": True, "matches": matches}
+
+
 def main() -> None:
+    is_live = len(sys.argv) > 1 and sys.argv[1] == "live"
     try:
-        if len(sys.argv) > 1 and sys.argv[1] == "live":
+        if is_live:
             from live_session import run_live_session
 
             run_live_session()
@@ -4355,6 +4827,8 @@ def main() -> None:
             out = handle_generate_shownotes(req)
         elif command == "analyze_live_speakers":
             out = handle_analyze_live_speakers(req)
+        elif command == "generate_live_logic_map":
+            out = handle_generate_live_logic_map(req)
         elif command == "fetch_rss":
             out = handle_fetch_rss(req)
         elif command == "fetch_url_meta":
@@ -4365,12 +4839,25 @@ def main() -> None:
             out = handle_wavpub_test(req)
         elif command == "wavpub_publish":
             out = handle_wavpub_publish(req)
+        elif command == "enroll_xfyun_voiceprint":
+            out = handle_enroll_xfyun_voiceprint(req)
+        elif command == "identify_tracks_with_xfyun_voiceprint":
+            out = handle_identify_tracks_with_xfyun_voiceprint(req)
         else:
             out = {"ok": False, "error": f"Unknown command: {command}"}
 
         print(json.dumps(out, ensure_ascii=False), flush=True)
     except Exception as exc:
-        print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False), flush=True)
+        if is_live:
+            print(
+                json.dumps(
+                    {"type": "error", "message": f"后台录制引擎异常: {exc}", "fatal": True},
+                    ensure_ascii=False,
+                ),
+                flush=True,
+            )
+        else:
+            print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False), flush=True)
 
 
 if __name__ == "__main__":

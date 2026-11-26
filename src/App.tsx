@@ -11,6 +11,7 @@ import {
   loadRecentProjects,
   recordRecentProject,
   removeRecentProject,
+  resolveRecentProjectDurationSec,
   RecentProjectItem,
 } from './engine/recentProjects';
 import {
@@ -47,11 +48,15 @@ import {
 import {
   applyTrackMuteSelectionToProject,
   applyWaveformSelectionToBlocks,
+  computeBgmClipDurationSec,
   findSourceRangeByHighlightText,
   formatMmSs,
   getCachedEditedTimeline,
   mapEditedSecToSourceMs,
   remapPlayheadAfterTimelineEdit,
+  resolveEffectiveBgmClips,
+  resolveHighlightEditedRangeSec,
+  shouldPausePlaybackOnLayoutChange,
   TimelineComputation,
   insertSilenceAtPlayhead,
 } from './engine/timelineEngine';
@@ -117,11 +122,32 @@ import {
   runPythonSidecarAnalysis,
   runPythonSidecarTranscribe,
   cancelPythonSidecarTranscribe,
+  enrollXfyunVoiceprintWithSidecar,
+  identifyTracksWithXfyunVoiceprint,
   savePodcraftProject,
+  SidecarTranscribeResponseDto,
   uploadBrowserAudioFilesForAsr,
   getDependenciesStatus,
 } from './engine/tauriBridge';
+import { XfyunVoiceprintLibraryModal } from './components/XfyunVoiceprintLibraryModal';
+import {
+  collectSpeakerSegmentsMsFromBlocks,
+  deleteXfyunVoiceprintProfile,
+  fetchXfyunVoiceprintLibrary,
+  loadCachedXfyunVoiceprints,
+  updateXfyunVoiceprintProfile,
+  upsertCachedXfyunVoiceprint,
+  XfyunVoiceprintProfile,
+} from './engine/xfyunVoiceprintLibrary';
 import { DependencyGuideModal } from './components/DependencyGuideModal';
+import { AppUpdateModal } from './components/AppUpdateModal';
+import {
+  AppUpdateCheckResult,
+  checkForAppUpdate,
+  FALLBACK_CLIENT_VERSION,
+  getAppVersionInfo,
+  getSkippedUpdateVersion,
+} from './engine/appUpdater';
 import { AiConfigPlatformModal } from './components/AiConfigPlatformModal';
 import { AccountLoginModal } from './components/AccountLoginModal';
 import {
@@ -129,18 +155,15 @@ import {
   isEditedRangeEffectivelySilent,
 } from './engine/cutSilenceDetector';
 import { AiUsagePage } from './components/AiUsagePage';
-import { ClientAdminAuthModal } from './components/ClientAdminAuthModal';
-import {
-  ClientAdminConfig,
-  createDefaultClientAdminConfig,
-  loadClientAdminConfig,
-} from './engine/clientAdminAuth';
 import {
   AccountAuthSession,
+  PointTransaction,
+  UserSubscriptionInfo,
   clearAccountSession,
   fetchUserWallet,
   loadAccountSession,
   saveAccountSession,
+  WALLET_BALANCE_CHANGED_EVENT,
 } from './engine/accountAuth';
 import { getCloudBaseUrl } from './engine/cloudSyncClient';
 import {
@@ -158,6 +181,7 @@ import {
   UserEntitlements,
   canUseModuleFeature,
   fetchUserEntitlements,
+  getEntitlementsForTier,
 } from './engine/billingClient';
 import { RetranscribeConfirmModal } from './components/RetranscribeConfirmModal';
 import {
@@ -179,7 +203,10 @@ import { LeftTrackAndChapterPane } from './components/LeftTrackAndChapterPane';
 import { TranscriptWorkspace } from './components/TranscriptWorkspace';
 import { RightAiWorkbench } from './components/RightAiWorkbench';
 import { WaveformEditorBar } from './components/WaveformEditorBar';
-import { LoadingProgressModal } from './components/LoadingProgressModal';
+import {
+  LoadingProgressModal,
+  resolveAsrEngineDisplayLabel,
+} from './components/LoadingProgressModal';
 import { ShortcutsModal } from './components/ShortcutsModal';
 import { GlobalAuxLibraryModal } from './components/GlobalAuxLibraryModal';
 import {
@@ -340,27 +367,35 @@ export const App: React.FC = () => {
   const [undoDepth, setUndoDepth] = useState(0);
   const [importModalOpen, setImportModalOpen] = useState(false);
   const [retranscribeModalOpen, setRetranscribeModalOpen] = useState(false);
+  const [pendingImportFiles, setPendingImportFiles] = useState<
+    { kind: 'native'; paths: string[] } | { kind: 'browser'; files: File[] } | null
+  >(null);
   const isRetranscribeAbortedRef = useRef(false);
   const [depGuideModalOpen, setDepGuideModalOpen] = useState(false);
+  const [appVersion, setAppVersion] = useState(FALLBACK_CLIENT_VERSION);
+  const [updateModalOpen, setUpdateModalOpen] = useState(false);
+  const [updateChecking, setUpdateChecking] = useState(false);
+  const [updateCheckError, setUpdateCheckError] = useState<string | null>(null);
+  const [updateCheckResult, setUpdateCheckResult] = useState<AppUpdateCheckResult | null>(null);
   const [aiPlatformModalOpen, setAiPlatformModalOpen] = useState(false);
   const [accountLoginModalOpen, setAccountLoginModalOpen] = useState(false);
   const [accountSession, setAccountSession] = useState<AccountAuthSession | null>(() =>
     loadAccountSession()
   );
+  const [voiceprintProfiles, setVoiceprintProfiles] = useState<XfyunVoiceprintProfile[]>(() =>
+    loadCachedXfyunVoiceprints()
+  );
+  const [voiceprintModalOpen, setVoiceprintModalOpen] = useState(false);
+  const [voiceprintLoading, setVoiceprintLoading] = useState(false);
+  const [enrollingTrackId, setEnrollingTrackId] = useState<string | null>(null);
+  const [identifyingVoiceprints, setIdentifyingVoiceprints] = useState(false);
   const [walletBalancePoints, setWalletBalancePoints] = useState<number | null>(null);
+  const [walletTransactions, setWalletTransactions] = useState<PointTransaction[]>([]);
   const [entitlements, setEntitlements] = useState<UserEntitlements>(DEFAULT_FREE_ENTITLEMENTS);
+  const [subscriptionInfo, setSubscriptionInfo] = useState<UserSubscriptionInfo | null>(null);
   const [accountModalTab, setAccountModalTab] = useState<'wallet' | 'plans'>('plans');
   const [accountBannerMsg, setAccountBannerMsg] = useState<string | null>(null);
-  const [clientAdminConfig, setClientAdminConfig] = useState<ClientAdminConfig>(() =>
-    createDefaultClientAdminConfig()
-  );
-  const [isClientAdmin, setIsClientAdmin] = useState(false);
   const [activeAdminPage, setActiveAdminPage] = useState<'none' | 'ai_usage'>('none');
-  const [clientAdminModal, setClientAdminModal] = useState<{
-    open: boolean;
-    mode: 'setup' | 'unlock' | 'manage';
-    openAiUsageAfterUnlock?: boolean;
-  }>({ open: false, mode: 'unlock' });
   const [aiPlatformConfig, setAiPlatformConfig] = useState<AiPlatformConfig>(() =>
     createDefaultAiPlatformConfig()
   );
@@ -398,7 +433,7 @@ export const App: React.FC = () => {
   const browserProjectInputRef = useRef<HTMLInputElement | null>(null);
   const browserAudioInputRef = useRef<HTMLInputElement | null>(null);
   const browserBgmInputRef = useRef<HTMLInputElement | null>(null);
-  const bgmImportSlotRef = useRef<AuxAudioSlot>('intro');
+  const bgmImportSlotRef = useRef<AuxAudioSlot | 'bgm_clip'>('intro');
   const undoStackRef = useRef<PodcastProjectState[]>([]);
   const hiResEnvelopesRef = useRef<Map<string, HiResWaveformEnvelope>>(new Map());
   const hiResRefinedSigRef = useRef<Set<string>>(new Set());
@@ -999,6 +1034,12 @@ export const App: React.FC = () => {
         audioPreview.requestSeek();
         const resolved = resolveEditedPlayheadToSource(nextState, nextTimeline, prerollSec);
         setActivePlaybackTarget(resolved.activeBlockId, resolved.activeTokenId);
+        if (prerollSec >= maxDur - 0.05) {
+          isPlayingRef.current = false;
+          audioPreview.pauseMultiTrackPlayback();
+          setIsPlaying(false);
+          return;
+        }
         isPlayingRef.current = true;
         audioPreview.startFromUserGesture(nextState, nextTimeline, prerollSec, notify);
         setIsPlaying(true);
@@ -1021,6 +1062,12 @@ export const App: React.FC = () => {
         audioPreview.requestSeek();
         const resolved = resolveEditedPlayheadToSource(nextState, nextTimeline, clamped);
         setActivePlaybackTarget(resolved.activeBlockId, resolved.activeTokenId);
+        if (clamped >= maxDur - 0.05) {
+          isPlayingRef.current = false;
+          audioPreview.pauseMultiTrackPlayback();
+          setIsPlaying(false);
+          return;
+        }
         audioPreview.startFromUserGesture(nextState, nextTimeline, clamped, notify);
         setIsPlaying(true);
         return;
@@ -1036,6 +1083,12 @@ export const App: React.FC = () => {
       audioPreview.requestSeek();
       const resolved = resolveEditedPlayheadToSource(nextState, nextTimeline, prerollSec);
       setActivePlaybackTarget(resolved.activeBlockId, resolved.activeTokenId);
+      if (prerollSec >= maxDur - 0.05) {
+        isPlayingRef.current = false;
+        audioPreview.pauseMultiTrackPlayback();
+        setIsPlaying(false);
+        return;
+      }
       audioPreview.startFromUserGesture(nextState, nextTimeline, prerollSec, notify);
       setIsPlaying(true);
     },
@@ -1072,12 +1125,13 @@ export const App: React.FC = () => {
       notify('⚠️ 当前工程可播放时长不足，请先导入音频');
       return;
     }
-    let startSec = playheadRef.current;
+    const startSec = playheadRef.current;
     if (startSec >= timelineRef.current.totalEditedDurationSec - 0.05) {
-      startSec = 0;
-      playheadRef.current = 0;
-      setPlayheadSec(0);
-      audioPreview.requestSeek();
+      const endSec = Number(timelineRef.current.totalEditedDurationSec.toFixed(3));
+      playheadRef.current = endSec;
+      setPlayheadSec(endSec);
+      notify('⏹ 已到达结尾（如需从头播放，请按 0 / Home 回到片头）');
+      return;
     }
     hoverScrubActiveRef.current = false;
     wasPlayingBeforeHoverScrubRef.current = false;
@@ -1185,12 +1239,23 @@ export const App: React.FC = () => {
         (event) => {
           setLoadingProgress((prev) =>
             prev.active
-              ? {
-                  ...prev,
-                  percent: Math.max(prev.percent, event.payload.percent),
-                  stage: event.payload.stage,
-                  message: event.payload.message,
-                }
+              ? (() => {
+                  const rawPct = event.payload.percent;
+                  const mappedPct =
+                    event.payload.stage === 'asr_ai'
+                      ? rawPct <= 60
+                        ? 35
+                        : rawPct >= 91
+                        ? 92
+                        : Math.round(35 + ((rawPct - 60) / (91 - 60)) * (92 - 35))
+                      : rawPct;
+                  return {
+                    ...prev,
+                    percent: Math.max(prev.percent, mappedPct),
+                    stage: event.payload.stage,
+                    message: event.payload.message,
+                  };
+                })()
               : prev
           );
         }
@@ -1215,11 +1280,15 @@ export const App: React.FC = () => {
       return;
     }
 
-    // If user pressed Play at the very end of the timeline, restart cleanly from 00:00
+    // 到达时间轴结尾时停留在结尾处，不再自动跳回片头 00:00
     if (playheadRef.current >= timelineRef.current.totalEditedDurationSec - 0.05) {
-      playheadRef.current = 0;
-      setPlayheadSec(0);
-      audioPreview.requestSeek();
+      const endSec = Number(timelineRef.current.totalEditedDurationSec.toFixed(3));
+      playheadRef.current = endSec;
+      setPlayheadSec(endSec);
+      isPlayingRef.current = false;
+      audioPreview.pauseMultiTrackPlayback();
+      setIsPlaying(false);
+      return;
     }
 
     let rafId = 0;
@@ -1246,9 +1315,15 @@ export const App: React.FC = () => {
 
       if (nextSec >= curTimeline.totalEditedDurationSec) {
         if (playheadRef.current >= curTimeline.totalEditedDurationSec - 0.08) {
-          playheadRef.current = 0;
-          setGlobalPlayheadSec(0);
-          setActivePlaybackTarget(null, null);
+          const endSec = Number(curTimeline.totalEditedDurationSec.toFixed(3));
+          playheadRef.current = endSec;
+          setGlobalPlayheadSec(endSec);
+          const resolvedEnd = resolveEditedPlayheadToSource(curState, curTimeline, endSec);
+          setActivePlaybackTarget(
+            resolvedEnd.inColdOpen ? null : resolvedEnd.activeBlockId,
+            resolvedEnd.inColdOpen ? null : resolvedEnd.activeTokenId
+          );
+          isPlayingRef.current = false;
           setIsPlaying(false);
           audioPreview.pauseMultiTrackPlayback();
           return;
@@ -1358,7 +1433,9 @@ export const App: React.FC = () => {
       inInput ||
       importModalOpen ||
       retranscribeModalOpen ||
+      pendingImportFiles !== null ||
       depGuideModalOpen ||
+      updateModalOpen ||
       aiPlatformModalOpen ||
       subtitleModalOpen ||
       auxLibraryModal.open ||
@@ -1375,9 +1452,9 @@ export const App: React.FC = () => {
 
     if (shortcutsModalOpen) return;
 
-    // 切换视图快捷键: ⌥ 1 (音轨视图) / ⌥ 2 (文稿视图) / ⌥ 3 (片头视图) / ⌥ 4 (片尾视图) / ⌥ 5 (录制视图)
+    // 切换视图快捷键: ⌥ 1 (剪辑视图) / ⌥ 2 (文稿视图) / ⌥ 5 (录制视图) / ⌥ 6 (策划视图) / ⌥ 7 (发布视图)
     if (e.altKey && !e.metaKey && !e.ctrlKey) {
-      if (e.key === '1') {
+      if (e.key === '1' || e.key === '3' || e.key === '4') {
         e.preventDefault();
         mutateProject((p) => ({ ...p, workspaceLayout: 'multitrack' }));
         return;
@@ -1385,16 +1462,6 @@ export const App: React.FC = () => {
       if (e.key === '2') {
         e.preventDefault();
         mutateProject((p) => ({ ...p, workspaceLayout: 'transcript' }));
-        return;
-      }
-      if (e.key === '3') {
-        e.preventDefault();
-        mutateProject((p) => ({ ...p, workspaceLayout: 'intro' }));
-        return;
-      }
-      if (e.key === '4') {
-        e.preventDefault();
-        mutateProject((p) => ({ ...p, workspaceLayout: 'outro' }));
         return;
       }
       if (e.key === '5') {
@@ -1418,15 +1485,7 @@ export const App: React.FC = () => {
     if ((e.metaKey || e.ctrlKey) && !e.altKey) {
       if (e.shiftKey && e.key.toLowerCase() === 'a') {
         e.preventDefault();
-        if (isClientAdmin) {
-          setActiveAdminPage((prev) => (prev === 'ai_usage' ? 'none' : 'ai_usage'));
-        } else {
-          setClientAdminModal({
-            open: true,
-            mode: clientAdminConfig.initialized ? 'unlock' : 'setup',
-            openAiUsageAfterUnlock: true,
-          });
-        }
+        setActiveAdminPage((prev) => (prev === 'ai_usage' ? 'none' : 'ai_usage'));
         return;
       }
       if (e.key === '[' || e.key === '【') {
@@ -1583,48 +1642,316 @@ export const App: React.FC = () => {
 
   useEffect(() => {
     let cancelled = false;
-    loadClientAdminConfig().then((loadedAdmin) => {
-      if (!cancelled) {
-        setClientAdminConfig(loadedAdmin);
-      }
-    });
-    return () => {
-      cancelled = true;
-    };
-  }, []);
-
-  useEffect(() => {
-    let cancelled = false;
     if (!accountSession || accountSession.provider === 'demo' || !accountSession.token) {
       setWalletBalancePoints(null);
+      setWalletTransactions([]);
       setEntitlements(DEFAULT_FREE_ENTITLEMENTS);
+      setSubscriptionInfo(null);
       setCachedAllowByok(false);
       return;
     }
-    fetchUserWallet(getCloudBaseUrl(), accountSession.token)
-      .then((overview) => {
-        if (!cancelled) {
-          setWalletBalancePoints(overview.wallet.balancePoints);
-          if (overview.subscription) {
-            // 同步刷新 entitlements
-            void fetchUserEntitlements(getCloudBaseUrl(), accountSession.token)
-              .then((entRes) => {
-                if (!cancelled) {
-                  setEntitlements(entRes.entitlements);
-                  setCachedAllowByok(entRes.entitlements.allowByok);
-                }
-              })
-              .catch(() => {});
+
+    setState((prev) =>
+      prev.llmConfig && prev.llmConfig.authToken !== accountSession.token
+        ? { ...prev, llmConfig: { ...prev.llmConfig, authToken: accountSession.token } }
+        : prev
+    );
+
+    const refreshWallet = () => {
+      void Promise.allSettled([
+        fetchUserWallet(getCloudBaseUrl(), accountSession.token),
+        fetchUserEntitlements(getCloudBaseUrl(), accountSession.token),
+      ]).then(([walletRes, entRes]) => {
+        if (cancelled) return;
+        if (walletRes.status === 'fulfilled') {
+          setWalletBalancePoints(walletRes.value.wallet.balancePoints);
+          setWalletTransactions(walletRes.value.transactions || []);
+        }
+        if (entRes.status === 'fulfilled') {
+          setEntitlements(entRes.value.entitlements);
+          setSubscriptionInfo(entRes.value.subscription);
+          setCachedAllowByok(entRes.value.entitlements.allowByok);
+          if (walletRes.status === 'rejected' && entRes.value.wallet) {
+            setWalletBalancePoints(entRes.value.wallet.balancePoints);
           }
+        } else if (walletRes.status === 'fulfilled' && walletRes.value.subscription) {
+          const sub = walletRes.value.subscription;
+          setSubscriptionInfo(sub);
+          setEntitlements(getEntitlementsForTier(sub.tier, sub.currentPeriodEnd));
+        }
+      });
+    };
+
+    refreshWallet();
+
+    void fetchXfyunVoiceprintLibrary({
+      cloudBaseUrl: getCloudBaseUrl(),
+      authToken: accountSession.token,
+    })
+      .then((res) => {
+        if (!cancelled) {
+          setVoiceprintProfiles(res.profiles);
         }
       })
-      .catch(() => {
-        // 静默忽略初始化拉取失败
-      });
+      .catch(() => {});
+
+    let debounceTimer: ReturnType<typeof setTimeout> | null = null;
+    const handleWalletChanged = (event: Event) => {
+      const detail = (event as CustomEvent<{ balancePoints?: number }>).detail;
+      if (typeof detail?.balancePoints === 'number' && Number.isFinite(detail.balancePoints)) {
+        if (!cancelled) {
+          setWalletBalancePoints(detail.balancePoints);
+        }
+        return;
+      }
+      if (debounceTimer) clearTimeout(debounceTimer);
+      debounceTimer = setTimeout(() => {
+        if (!cancelled) {
+          refreshWallet();
+        }
+      }, 800);
+    };
+
+    window.addEventListener(WALLET_BALANCE_CHANGED_EVENT, handleWalletChanged);
     return () => {
       cancelled = true;
+      if (debounceTimer) clearTimeout(debounceTimer);
+      window.removeEventListener(WALLET_BALANCE_CHANGED_EVENT, handleWalletChanged);
     };
   }, [accountSession]);
+
+  const applyMatchedVoiceprintsToTracks = useCallback(
+    (
+      tracks: SpeakerTrack[],
+      matchedTracks?: SidecarTranscribeResponseDto['matchedTracks']
+    ): SpeakerTrack[] => {
+      if (!matchedTracks) return tracks;
+      return tracks.map((tr) => {
+        const hit = matchedTracks[tr.id];
+        if (!hit) return tr;
+        const matchedName = String(hit.speakerName || hit.name || '').trim();
+        const role: SpeakerRole =
+          hit.role === 'host' || hit.role === 'co_host' || hit.role === 'guest'
+            ? hit.role
+            : tr.role;
+        return {
+          ...tr,
+          name: matchedName || tr.name,
+          role,
+          roleLabel:
+            role === 'host'
+              ? '主持人 Host'
+              : role === 'co_host'
+              ? '常驻主播 Co-Host'
+              : role === 'guest'
+              ? '飞行嘉宾 Guest'
+              : tr.roleLabel,
+          voiceprintProfileId: hit.profileId ?? tr.voiceprintProfileId,
+          voiceprintFeatureId: hit.featureId ?? tr.voiceprintFeatureId,
+          voiceprintMatchScore:
+            typeof hit.score === 'number' ? hit.score : tr.voiceprintMatchScore,
+        };
+      });
+    },
+    []
+  );
+
+  const handleRefreshVoiceprintLibrary = useCallback(async () => {
+    if (!accountSession?.token) return;
+    setVoiceprintLoading(true);
+    try {
+      const res = await fetchXfyunVoiceprintLibrary({
+        cloudBaseUrl: getCloudBaseUrl(),
+        authToken: accountSession.token,
+      });
+      setVoiceprintProfiles(res.profiles);
+    } catch (err) {
+      notify(err instanceof Error ? err.message : '同步讯飞声纹库失败');
+    } finally {
+      setVoiceprintLoading(false);
+    }
+  }, [accountSession, notify]);
+
+  const handleEnrollTrackVoiceprint = useCallback(
+    async (trackId: string, existingProfileId?: string) => {
+      if (!accountSession?.token || accountSession.provider === 'demo') {
+        notify('请先登录声裁账号后再保存讯飞声纹特征');
+        setAccountLoginModalOpen(true);
+        return;
+      }
+      const tr = stateRef.current.tracks.find((t) => t.id === trackId);
+      if (!tr || !tr.filePath) {
+        notify('找不到该音轨对应的本地音频文件');
+        return;
+      }
+      const cleanName = tr.name.trim();
+      if (!cleanName) {
+        notify('请先为该音轨确认发言人姓名后再保存声纹');
+        return;
+      }
+      const existing =
+        voiceprintProfiles.find((p) => p.id === (existingProfileId || tr.voiceprintProfileId)) ||
+        voiceprintProfiles.find((p) => p.speakerName.trim() === cleanName);
+      const segmentsMs = collectSpeakerSegmentsMsFromBlocks(stateRef.current.blocks, tr.id);
+
+      setEnrollingTrackId(trackId);
+      try {
+        const res = await enrollXfyunVoiceprintWithSidecar({
+          filePath: tr.filePath,
+          speakerName: cleanName,
+          role: tr.role,
+          segmentsMs: segmentsMs.length > 0 ? segmentsMs : undefined,
+          sourceLabel: stateRef.current.projectTitle || tr.sourceFileName || tr.name,
+          profileId: existing?.id,
+          featureId: existing?.featureId || tr.voiceprintFeatureId,
+          projectName: stateRef.current.projectTitle || '桌面端工程',
+        });
+        if (!res.ok || !res.profile) {
+          throw new Error(res.error || '提取并保存讯飞声纹特征失败');
+        }
+        const saved = res.profile;
+        setVoiceprintProfiles((prev) => upsertCachedXfyunVoiceprint(saved, prev));
+        mutateProject(
+          (prev) => ({
+            ...prev,
+            tracks: prev.tracks.map((item) =>
+              item.id === trackId
+                ? {
+                    ...item,
+                    voiceprintProfileId: saved.id,
+                    voiceprintFeatureId: saved.featureId,
+                  }
+                : item
+            ),
+          }),
+          false
+        );
+        notify(
+          `✅ 已保存「${saved.speakerName}」的讯飞声纹特征（样本 ${(
+            (res.sampleDurationMs || saved.sampleDurationMs || 0) / 1000
+          ).toFixed(1)}s），后续工程将自动复用识别`
+        );
+      } catch (err) {
+        notify(err instanceof Error ? err.message : '保存讯飞声纹特征失败');
+      } finally {
+        setEnrollingTrackId(null);
+      }
+    },
+    [accountSession, voiceprintProfiles, mutateProject, notify]
+  );
+
+  const handleIdentifyTracksByVoiceprint = useCallback(async () => {
+    if (!accountSession?.token || accountSession.provider === 'demo') {
+      notify('请先登录声裁账号后再使用声纹库识别');
+      setAccountLoginModalOpen(true);
+      return;
+    }
+    const candidateTracks = stateRef.current.tracks.filter(
+      (t) => !t.isRef && Boolean(t.filePath)
+    );
+    if (candidateTracks.length === 0) {
+      notify('当前工程没有可识别的独立发言人音轨');
+      return;
+    }
+    setIdentifyingVoiceprints(true);
+    try {
+      const res = await identifyTracksWithXfyunVoiceprint({
+        tracks: candidateTracks.map((t) => {
+          const segs = collectSpeakerSegmentsMsFromBlocks(stateRef.current.blocks, t.id);
+          return {
+            id: t.id,
+            filePath: t.filePath!,
+            segmentsMs: segs.length > 0 ? segs : undefined,
+          };
+        }),
+        projectName: stateRef.current.projectTitle || '桌面端工程',
+      });
+      const matches = res.matches || {};
+      const hitEntries = Object.entries(matches);
+      if (hitEntries.length === 0) {
+        notify('未在已保存声纹库中匹配到高置信度发言人');
+        return;
+      }
+      mutateProject(
+        (prev) => ({
+          ...prev,
+          tracks: prev.tracks.map((tr) => {
+            const hit = matches[tr.id];
+            if (!hit || !hit.speakerName) return tr;
+            const role: SpeakerRole =
+              hit.role === 'host' || hit.role === 'co_host' || hit.role === 'guest'
+                ? hit.role
+                : tr.role;
+            return {
+              ...tr,
+              name: hit.speakerName,
+              role,
+              roleLabel:
+                role === 'host'
+                  ? '主持人 Host'
+                  : role === 'co_host'
+                  ? '常驻主播 Co-Host'
+                  : '飞行嘉宾 Guest',
+              voiceprintProfileId: hit.profileId || tr.voiceprintProfileId,
+              voiceprintFeatureId: hit.featureId || tr.voiceprintFeatureId,
+              voiceprintMatchScore: hit.score,
+            };
+          }),
+          highlights: prev.highlights.map((hl) => {
+            const hit = matches[hl.speakerId];
+            return hit?.speakerName ? { ...hl, speakerName: hit.speakerName } : hl;
+          }),
+          shownotes: prev.shownotes
+            ? {
+                ...prev.shownotes,
+                guests: prev.shownotes.guests.map((g) => {
+                  const hit = g.trackId ? matches[g.trackId] : undefined;
+                  return hit?.speakerName ? { ...g, name: hit.speakerName } : g;
+                }),
+              }
+            : prev.shownotes,
+        }),
+        true
+      );
+      const summary = hitEntries
+        .map(([, m]) => `${m.speakerName}(${Math.round((m.score || 0) * 100)}%)`)
+        .join('、');
+      notify(`🎯 讯飞声纹库匹配成功 ${hitEntries.length}/${candidateTracks.length} 条音轨：${summary}`);
+    } catch (err) {
+      notify(err instanceof Error ? err.message : '讯飞声纹库匹配失败');
+    } finally {
+      setIdentifyingVoiceprints(false);
+    }
+  }, [accountSession, mutateProject, notify]);
+
+  const handleUpdateVoiceprintProfile = useCallback(
+    async (
+      profileId: string,
+      patch: { speakerName?: string; role?: SpeakerRole | string; notes?: string }
+    ) => {
+      if (!accountSession?.token) return;
+      const updated = await updateXfyunVoiceprintProfile(profileId, patch, {
+        cloudBaseUrl: getCloudBaseUrl(),
+        authToken: accountSession.token,
+      });
+      setVoiceprintProfiles((prev) => upsertCachedXfyunVoiceprint(updated, prev));
+      notify(`已更新声纹档案「${updated.speakerName}」`);
+    },
+    [accountSession, notify]
+  );
+
+  const handleDeleteVoiceprintProfile = useCallback(
+    async (profileId: string) => {
+      if (!accountSession?.token) return;
+      await deleteXfyunVoiceprintProfile(profileId, {
+        cloudBaseUrl: getCloudBaseUrl(),
+        authToken: accountSession.token,
+      });
+      setVoiceprintProfiles((prev) => prev.filter((p) => p.id !== profileId));
+      notify('已删除该讯飞声纹档案');
+    },
+    [accountSession, notify]
+  );
 
   const openBillingUpgradeModal = useCallback(
     (reason: string, tab: 'plans' | 'wallet' = 'plans') => {
@@ -1678,6 +2005,9 @@ export const App: React.FC = () => {
     clearAccountSession();
     setAccountSession(null);
     setWalletBalancePoints(null);
+    setEntitlements(DEFAULT_FREE_ENTITLEMENTS);
+    setSubscriptionInfo(null);
+    setCachedAllowByok(false);
     setAccountLoginModalOpen(false);
     setState((prev) => ({
       ...prev,
@@ -1710,7 +2040,9 @@ export const App: React.FC = () => {
       setSelectedIds(new Set());
       clearUndoHistory();
       const normalizedLoaded =
-        loaded.workspaceLayout === 'record'
+        loaded.workspaceLayout === 'record' ||
+        loaded.workspaceLayout === 'intro' ||
+        loaded.workspaceLayout === 'outro'
           ? { ...loaded, workspaceLayout: 'multitrack' as const }
           : loaded;
       setState(applyPlatformConfigToProjectState(normalizedLoaded, aiPlatformConfigRef.current));
@@ -1788,11 +2120,10 @@ export const App: React.FC = () => {
               }
             : prev.mountedSubtitleInfo,
       }));
-      recordRecentProject(
-        res.savedPath,
-        stateToSave.projectTitle,
-        stateToSave.tracks?.length
-      );
+      recordRecentProject(res.savedPath, stateToSave.projectTitle, {
+        tracksCount: stateToSave.tracks?.length,
+        durationSec: resolveRecentProjectDurationSec(stateToSave),
+      });
       setRecentProjects(loadRecentProjects());
       setIsDirty(false);
       const srtNote = res.subtitleFilePath
@@ -1830,11 +2161,10 @@ export const App: React.FC = () => {
         }));
         await new Promise((r) => window.setTimeout(r, 140));
         applyLoadedProject(loaded);
-        recordRecentProject(
-          filePath,
-          loaded.projectTitle,
-          loaded.tracks?.length
-        );
+        recordRecentProject(filePath, loaded.projectTitle, {
+          tracksCount: loaded.tracks?.length,
+          durationSec: resolveRecentProjectDurationSec(loaded),
+        });
         setRecentProjects(loadRecentProjects());
       } catch (err) {
         notify(`打开工程失败: ${String(err)}`);
@@ -1916,11 +2246,10 @@ export const App: React.FC = () => {
         await new Promise((r) => window.setTimeout(r, 140));
         applyLoadedProject(loaded);
         if (loaded.projectFilePath) {
-          recordRecentProject(
-            loaded.projectFilePath,
-            loaded.projectTitle,
-            loaded.tracks?.length
-          );
+          recordRecentProject(loaded.projectFilePath, loaded.projectTitle, {
+            tracksCount: loaded.tracks?.length,
+            durationSec: resolveRecentProjectDurationSec(loaded),
+          });
           setRecentProjects(loadRecentProjects());
         }
       } catch (err) {
@@ -1973,10 +2302,15 @@ export const App: React.FC = () => {
 
   // ==================== Import Live Recording Session to Editor ====================
 
-  const handleImportLiveSessionToEditor = async (liveSnap: LiveSessionSnapshot) => {
+  const handleImportLiveSessionToEditor = async (
+    liveSnap: LiveSessionSnapshot,
+    targetLayout: 'transcript' | 'multitrack' = 'multitrack'
+  ) => {
     audioPreview.stopAll();
     setIsPlaying(false);
 
+    const isTranscriptTarget = targetLayout === 'transcript';
+    const targetLabel = isTranscriptTarget ? '文稿视图' : '剪辑台';
     const inputs = buildTrackInputsFromLiveSession(liveSnap);
     if (inputs.length === 0) {
       notify('当前录制没有可导入的音频文件');
@@ -1988,7 +2322,9 @@ export const App: React.FC = () => {
       if (isTauriRuntime()) {
         setLoadingProgress({
           active: true,
-          title: `正在导入 ${inputs.length} 条录制音轨到剪辑台`,
+          title: isTranscriptTarget
+            ? `正在导入 ${inputs.length} 条录制音轨并进入文稿`
+            : `正在导入 ${inputs.length} 条录制音轨到剪辑台`,
           stage: 'live_import',
           percent: 25,
           message: '正在读取录制音频、测量响度与生成波形...',
@@ -2046,12 +2382,14 @@ export const App: React.FC = () => {
           computeRelativePathFromDir(linkedProjDir, tr.filePath || tr.sourceFilePath),
       }));
 
+      setActiveAdminPage('none');
       setState((prev) => ({
         ...prev,
         projectTitle: built.projectTitle,
         projectFilePath: linkedProjPath ?? prev.projectFilePath,
         recordingMode: built.recordingMode,
-        workspaceLayout: 'multitrack',
+        workspaceLayout: targetLayout,
+        ...(isTranscriptTarget ? { groupingMode: 'text_editor' as const } : {}),
         tracks: linkedTracks,
         blocks: built.blocks,
         highlights: built.highlights,
@@ -2067,7 +2405,20 @@ export const App: React.FC = () => {
           computeRelativePathFromDir(linkedProjDir, linkedSrtPath) ?? prev.subtitleRelativePath,
       }));
       if (linkedProjPath) {
-        recordRecentProject(linkedProjPath, built.projectTitle, linkedTracks.length);
+        const nextForRecent = {
+          ...state,
+          projectTitle: built.projectTitle,
+          projectFilePath: linkedProjPath,
+          recordingMode: built.recordingMode,
+          tracks: linkedTracks,
+          blocks: built.blocks,
+          highlights: built.highlights,
+          coldOpenEnabled: built.highlights.length > 0,
+        };
+        recordRecentProject(linkedProjPath, built.projectTitle, {
+          tracksCount: linkedTracks.length,
+          durationSec: resolveRecentProjectDurationSec(nextForRecent),
+        });
         setRecentProjects(loadRecentProjects());
       }
       setIsDirty(!linkedProjPath);
@@ -2075,11 +2426,11 @@ export const App: React.FC = () => {
       const s = built.summaryStats;
       notify(
         isLiveEditAssistSupported(liveSnap.scenario)
-          ? `✓ 已导入 ${s.trackCount} 条独立音轨至剪辑台（重说自动剪除 ${s.appliedRetakes} 处，口语词标记 ${s.markedFillers} 处，金句 ${s.goldenQuotes} 条）`
-          : `✓ 已导入 ${s.trackCount} 条音轨至剪辑台`
+          ? `✓ 已导入 ${s.trackCount} 条独立音轨至${targetLabel}（重说自动剪除 ${s.appliedRetakes} 处，口语词标记 ${s.markedFillers} 处，金句 ${s.goldenQuotes} 条）`
+          : `✓ 已导入 ${s.trackCount} 条音轨至${targetLabel}`
       );
     } catch (err) {
-      notify(`导入剪辑台失败: ${String(err)}`);
+      notify(`导入${targetLabel}失败: ${String(err)}`);
     } finally {
       setLoadingProgress((p) => ({ ...p, active: false }));
     }
@@ -2087,22 +2438,15 @@ export const App: React.FC = () => {
 
   // ==================== Multi-Track Audio Import with Progress Bar ====================
 
-  const handlePickNativeAudioFiles = async () => {
-    if (!isTauriRuntime()) return;
-    try {
-      const { open: openDialog } = await import('@tauri-apps/plugin-dialog');
-      const selected = await openDialog({
-        multiple: true,
-        filters: [
-          {
-            name: '播客音频轨道',
-            extensions: ['wav', 'mp3', 'm4a', 'flac', 'aac', 'ogg', 'mp4'],
-          },
-        ],
-      });
-      if (!selected || (Array.isArray(selected) && selected.length === 0)) return;
-      const paths = Array.isArray(selected) ? selected : [selected];
+  const mapAsrProgressToBalancedPercent = (rawPct: number): number => {
+    if (rawPct <= 60) return 35;
+    if (rawPct >= 91) return 92;
+    return Math.round(35 + ((rawPct - 60) / (91 - 60)) * (92 - 35));
+  };
 
+  const executeNativeAudioImport = async (paths: string[], selectedAsrConfig: AsrConfig) => {
+    if (!isTauriRuntime() || paths.length === 0) return;
+    try {
       audioPreview.stopAll();
       setIsPlaying(false);
 
@@ -2110,10 +2454,11 @@ export const App: React.FC = () => {
         active: true,
         title: `正在导入并识别 ${paths.length} 条音频轨道`,
         stage: 'dsp_inspect',
-        percent: 5,
+        percent: 3,
         message: '正在启动流式音频解码、响度测量与时钟对齐...',
         subDetail: paths.map((p) => p.split(/[/\\]/).pop()).join(' · '),
         startedAtMs: Date.now(),
+        asrProvider: selectedAsrConfig.provider,
       });
 
       const colors = ['#3b82f6', '#10b981', '#a855f7', '#f59e0b', '#ec4899', '#06b6d4'];
@@ -2145,20 +2490,24 @@ export const App: React.FC = () => {
         throw new Error('未能解析所选音频轨道');
       }
 
-      const isDeepSeekAsr = state.asrConfig?.provider === 'deepseek';
-      const isVolcAsr = state.asrConfig?.provider === 'volcengine_doubao';
-      const isXfyunAsr = state.asrConfig?.provider === 'xfyun';
+      const isDeepSeekAsr = selectedAsrConfig.provider === 'deepseek';
+      const isVolcAsr = selectedAsrConfig.provider === 'volcengine_doubao';
+      const isXfyunAsr = selectedAsrConfig.provider === 'xfyun';
+      const isLocalSenseVoice = selectedAsrConfig.provider === 'local_sensevoice';
       setLoadingProgress((prev) => ({
         ...prev,
-        percent: Math.max(prev.percent, 50),
+        percent: Math.max(prev.percent, 34),
         stage: 'asr_transcribe',
+        asrProvider: selectedAsrConfig.provider,
         message: isVolcAsr
           ? '正在调用火山引擎豆包语音说话人分离 (SSD) 识别并拆分子角色...'
           : isXfyunAsr
             ? '正在调用科大讯飞语音听写 (IAT v2) 与声纹识别并拆分子角色...'
             : isDeepSeekAsr
               ? '正在调用 DeepSeek 语音识别 API (/v1/tools/asr) 转写逐字文稿...'
-              : '正在启动 SenseVoice + Silero VAD 神经网络识别语音文字与停顿空白...',
+              : isLocalSenseVoice
+                ? '正在启动 SenseVoice + Silero VAD 神经网络识别语音文字与停顿空白...'
+                : '正在启动语音识别引擎转写语音文字与停顿空白...',
       }));
 
       let sidecarRes: Awaited<ReturnType<typeof runPythonSidecarTranscribe>> = null;
@@ -2173,21 +2522,25 @@ export const App: React.FC = () => {
               ...prev,
               active: true,
               stage: 'asr_ai',
-              percent: Math.max(prev.percent, pct),
+              percent: Math.max(prev.percent, mapAsrProgressToBalancedPercent(pct)),
               message: msg,
             }));
           },
-          state.asrConfig
+          selectedAsrConfig
         );
       } catch (asrErr) {
         asrErrText = String(asrErr);
         sidecarRes = null;
       }
 
-      const finalTracks =
+      const hydratedTracks =
         sidecarRes?.separatedTracks && sidecarRes.separatedTracks.length >= 2
           ? hydrateSeparatedTracks(sidecarRes.separatedTracks, alignedTracks[0])
           : alignedTracks;
+      const finalTracks = applyMatchedVoiceprintsToTracks(
+        hydratedTracks,
+        sidecarRes?.matchedTracks
+      );
 
       setLoadingProgress((prev) => ({
         ...prev,
@@ -2239,12 +2592,9 @@ export const App: React.FC = () => {
         0
       );
       if (recognizedCount > 0) {
-        const engineLabel =
-          sidecarRes?.engine === 'volcengine_doubao'
-            ? '火山引擎豆包语音 (SSD 分角色)'
-            : sidecarRes?.engine === 'deepseek_asr'
-            ? 'DeepSeek ASR'
-            : '本地 SenseVoice';
+        const engineLabel = resolveAsrEngineDisplayLabel(
+          sidecarRes?.engine || selectedAsrConfig.provider
+        );
         const fallbackNote = sidecarRes?.fallbackUsed
           ? `（云端 API 不可用已自动回退本地模型: ${sidecarRes.fallbackReason || ''}）`
           : '';
@@ -2269,8 +2619,34 @@ export const App: React.FC = () => {
     }
   };
 
-  const handlePickBrowserAudioFiles = async (fileList: FileList) => {
+  const handlePickNativeAudioFiles = async () => {
+    if (!isTauriRuntime()) return;
+    try {
+      const { open: openDialog } = await import('@tauri-apps/plugin-dialog');
+      const selected = await openDialog({
+        multiple: true,
+        filters: [
+          {
+            name: '播客音频轨道',
+            extensions: ['wav', 'mp3', 'm4a', 'flac', 'aac', 'ogg', 'mp4'],
+          },
+        ],
+      });
+      if (!selected || (Array.isArray(selected) && selected.length === 0)) return;
+      const paths = Array.isArray(selected) ? selected : [selected];
+      setPendingImportFiles({ kind: 'native', paths });
+    } catch (err) {
+      notify(`选择音频文件失败: ${String(err)}`);
+    }
+  };
+
+  const handlePickBrowserAudioFiles = (fileList: FileList) => {
     const files = Array.from(fileList);
+    if (files.length === 0) return;
+    setPendingImportFiles({ kind: 'browser', files });
+  };
+
+  const executeBrowserAudioImport = async (files: File[], selectedAsrConfig: AsrConfig) => {
     if (files.length === 0) return;
 
     audioPreview.stopAll();
@@ -2285,15 +2661,17 @@ export const App: React.FC = () => {
         message: '正在初始化音频解码引擎...',
         subDetail: files.map((f) => f.name).join(' · '),
         startedAtMs: Date.now(),
+        asrProvider: selectedAsrConfig.provider,
       });
 
       const inspectedTracks: SpeakerTrack[] = await inspectBrowserAudioFilesWithProgress(
         files,
         (pct, msg) => {
+          const scaledPct = Math.round(5 + (Math.max(0, Math.min(100, pct)) / 100) * 17);
           setLoadingProgress((prev) => ({
             ...prev,
             active: true,
-            percent: Math.max(prev.percent, pct),
+            percent: Math.max(prev.percent, scaledPct),
             message: msg,
           }));
         }
@@ -2305,11 +2683,12 @@ export const App: React.FC = () => {
 
       try {
         const uploadedPaths = await uploadBrowserAudioFilesForAsr(files, (pct, msg) => {
+          const scaledPct = Math.round(22 + (Math.max(0, Math.min(100, pct)) / 100) * 12);
           setLoadingProgress((prev) => ({
             ...prev,
             active: true,
             stage: 'asr_upload',
-            percent: Math.max(prev.percent, pct),
+            percent: Math.max(prev.percent, scaledPct),
             message: msg,
           }));
         });
@@ -2320,18 +2699,25 @@ export const App: React.FC = () => {
           }));
         }
 
-        const isDeepSeekAsr = state.asrConfig?.provider === 'deepseek';
-        const isVolcAsr = state.asrConfig?.provider === 'volcengine_doubao';
+        const isDeepSeekAsr = selectedAsrConfig.provider === 'deepseek';
+        const isVolcAsr = selectedAsrConfig.provider === 'volcengine_doubao';
+        const isXfyunAsr = selectedAsrConfig.provider === 'xfyun';
+        const isLocalSenseVoice = selectedAsrConfig.provider === 'local_sensevoice';
         setLoadingProgress((prev) => ({
           ...prev,
           active: true,
           stage: 'asr_transcribe',
-          percent: Math.max(prev.percent, 52),
+          percent: Math.max(prev.percent, 35),
+          asrProvider: selectedAsrConfig.provider,
           message: isVolcAsr
             ? '正在调用火山引擎豆包语音说话人分离 (SSD) 识别并拆分子角色...'
+            : isXfyunAsr
+            ? '正在调用科大讯飞语音听写 (IAT v2) 与声纹识别并拆分子角色...'
             : isDeepSeekAsr
             ? '正在调用 DeepSeek 语音识别 API (/v1/tools/asr) 转写逐字文稿...'
-            : '正在运行本地 SenseVoice + Silero VAD 神经网络识别逐字中文/英文文稿...',
+            : isLocalSenseVoice
+            ? '正在运行本地 SenseVoice + Silero VAD 神经网络识别逐字中文/英文文稿...'
+            : '正在运行语音识别引擎转写逐字中文/英文文稿...',
         }));
 
         sidecarRes = await runPythonSidecarTranscribe(
@@ -2343,21 +2729,25 @@ export const App: React.FC = () => {
               ...prev,
               active: true,
               stage: 'asr_ai',
-              percent: Math.max(prev.percent, pct),
+              percent: Math.max(prev.percent, mapAsrProgressToBalancedPercent(pct)),
               message: msg,
             }));
           },
-          state.asrConfig
+          selectedAsrConfig
         );
       } catch (asrErr) {
         asrErrText = String(asrErr);
         sidecarRes = null;
       }
 
-      const finalTracks =
+      const hydratedTracks =
         sidecarRes?.separatedTracks && sidecarRes.separatedTracks.length >= 2
           ? hydrateSeparatedTracks(sidecarRes.separatedTracks, tracksForProject[0])
           : tracksForProject;
+      const finalTracks = applyMatchedVoiceprintsToTracks(
+        hydratedTracks,
+        sidecarRes?.matchedTracks
+      );
 
       setLoadingProgress((prev) => ({
         ...prev,
@@ -2409,12 +2799,9 @@ export const App: React.FC = () => {
         0
       );
       if (recognizedCount > 0) {
-        const engineLabel =
-          sidecarRes?.engine === 'volcengine_doubao'
-            ? '火山引擎豆包语音 (SSD 分角色)'
-            : sidecarRes?.engine === 'deepseek_asr'
-            ? 'DeepSeek ASR'
-            : '本地 SenseVoice';
+        const engineLabel = resolveAsrEngineDisplayLabel(
+          sidecarRes?.engine || selectedAsrConfig.provider
+        );
         const fallbackNote = sidecarRes?.fallbackUsed
           ? `（云端 API 不可用已自动回退本地模型: ${sidecarRes.fallbackReason || ''}）`
           : '';
@@ -2473,6 +2860,8 @@ export const App: React.FC = () => {
     try {
       const isDeepSeekAsr = activeConfig?.provider === 'deepseek';
       const isVolcAsr = activeConfig?.provider === 'volcengine_doubao';
+      const isXfyunAsr = activeConfig?.provider === 'xfyun';
+      const isLocalSenseVoice = activeConfig?.provider === 'local_sensevoice';
       setLoadingProgress({
         active: true,
         title: `正在重新识别 ${tracksWithPaths.length} 条音频轨道的语音文字`,
@@ -2480,10 +2869,15 @@ export const App: React.FC = () => {
         percent: 28,
         message: isVolcAsr
           ? '正在调用火山引擎豆包语音说话人分离 (SSD) 重新识别与分角色...'
+          : isXfyunAsr
+          ? '正在调用科大讯飞语音听写 (IAT v2) 与声纹识别重新转写...'
           : isDeepSeekAsr
           ? '正在调用 DeepSeek 语音识别 API (/v1/tools/asr) 重新转写...'
-          : '正在启动 SenseVoice + Silero VAD 本地神经网络转写引擎...',
+          : isLocalSenseVoice
+          ? '正在启动 SenseVoice + Silero VAD 本地神经网络转写引擎...'
+          : '正在启动语音识别引擎重新转写...',
         startedAtMs: Date.now(),
+        asrProvider: activeConfig?.provider,
       });
 
       const sidecarRes = await runPythonSidecarTranscribe(
@@ -2507,10 +2901,14 @@ export const App: React.FC = () => {
         return;
       }
 
-      const finalTracks =
+      const hydratedTracks =
         sidecarRes?.separatedTracks && sidecarRes.separatedTracks.length >= 2
           ? hydrateSeparatedTracks(sidecarRes.separatedTracks, state.tracks[0])
           : state.tracks;
+      const finalTracks = applyMatchedVoiceprintsToTracks(
+        hydratedTracks,
+        sidecarRes?.matchedTracks
+      );
 
       setLoadingProgress((prev) => ({
         ...prev,
@@ -2558,12 +2956,9 @@ export const App: React.FC = () => {
         (sum, tr) => sum + (tr.tokens?.length ?? 0),
         0
       );
-      const engineLabel =
-        sidecarRes?.engine === 'volcengine_doubao'
-          ? '火山引擎豆包语音 (SSD 分角色)'
-          : sidecarRes?.engine === 'deepseek_asr'
-          ? 'DeepSeek ASR'
-          : '本地 SenseVoice';
+      const engineLabel = resolveAsrEngineDisplayLabel(
+        sidecarRes?.engine || activeConfig?.provider
+      );
       const fallbackNote = sidecarRes?.fallbackUsed
         ? `（云端 API 不可用已自动回退本地模型: ${sidecarRes.fallbackReason || ''}）`
         : '';
@@ -3733,10 +4128,43 @@ export const App: React.FC = () => {
       }
     });
 
-  const getAuxSlotLabel = (slot: AuxAudioSlot): string =>
-    slot === 'intro_vo' ? '片头固定口播' : slot === 'intro' ? '片头 BGM' : '片尾 BGM';
+  const getAuxSlotLabel = (slot: AuxAudioSlot | 'bgm_clip'): string =>
+    slot === 'intro_vo'
+      ? '片头固定口播'
+      : slot === 'bgm_clip'
+      ? 'BGM 垫乐'
+      : slot === 'intro'
+      ? '片头 BGM'
+      : '片尾 BGM';
 
-  const handleImportBgm = async (slot: AuxAudioSlot) => {
+  const appendBgmClipToProject = useCallback(
+    (asset: BgmTrackAsset) => {
+      const dur = asset.durationSec && asset.durationSec > 0 ? asset.durationSec : 15;
+      const startSec = Number(Math.max(0, playheadRef.current).toFixed(1));
+      const clipDur = Number(Math.min(dur, 20).toFixed(1));
+      const newClip = {
+        ...asset,
+        id: `bgm_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        startOffsetSec: startSec,
+        customDurationSec: clipDur,
+        sourceStartSec: 0,
+        sourceEndSec: Number(dur.toFixed(1)),
+      };
+      mutateProject((prev) => {
+        const existing = resolveEffectiveBgmClips(prev);
+        return {
+          ...prev,
+          bgmClips: [...existing, newClip],
+          introBgm: null,
+          outroBgm: null,
+          bgmWavPath: undefined,
+        };
+      });
+    },
+    [mutateProject]
+  );
+
+  const handleImportBgm = async (slot: AuxAudioSlot | 'bgm_clip') => {
     const slotLabel = getAuxSlotLabel(slot);
     if (isTauriRuntime()) {
       try {
@@ -3763,14 +4191,18 @@ export const App: React.FC = () => {
           durationSec,
           enabled: true,
         };
-        mutateProject((prev) => ({
-          ...prev,
-          ...(slot === 'intro_vo'
-            ? { introVoiceover: asset }
-            : slot === 'intro'
-            ? { introBgm: asset, bgmWavPath: chosen }
-            : { outroBgm: asset }),
-        }));
+        if (slot === 'bgm_clip') {
+          appendBgmClipToProject(asset);
+        } else {
+          mutateProject((prev) => ({
+            ...prev,
+            ...(slot === 'intro_vo'
+              ? { introVoiceover: asset }
+              : slot === 'intro'
+              ? { introBgm: asset, bgmWavPath: chosen }
+              : { outroBgm: asset }),
+          }));
+        }
         notify(`${slot === 'intro_vo' ? '🎙️' : '🎵'} 已导入${slotLabel}：${fileName}`);
       } catch (err) {
         notify(`导入${slotLabel}失败: ${String(err)}`);
@@ -3800,7 +4232,7 @@ export const App: React.FC = () => {
       // Optional server upload for FFmpeg export when running in browser dev mode
     }
 
-    if (toLibraryOnly) {
+    if (toLibraryOnly && slot !== 'bgm_clip') {
       setGlobalAuxItems((prev) =>
         addGlobalAuxItem(
           {
@@ -3825,14 +4257,18 @@ export const App: React.FC = () => {
       enabled: true,
     };
 
-    mutateProject((prev) => ({
-      ...prev,
-      ...(slot === 'intro_vo'
-        ? { introVoiceover: asset }
-        : slot === 'intro'
-        ? { introBgm: asset, bgmWavPath: uploadedPath ?? prev.bgmWavPath }
-        : { outroBgm: asset }),
-    }));
+    if (slot === 'bgm_clip') {
+      appendBgmClipToProject(asset);
+    } else {
+      mutateProject((prev) => ({
+        ...prev,
+        ...(slot === 'intro_vo'
+          ? { introVoiceover: asset }
+          : slot === 'intro'
+          ? { introBgm: asset, bgmWavPath: uploadedPath ?? prev.bgmWavPath }
+          : { outroBgm: asset }),
+      }));
+    }
     notify(`${slot === 'intro_vo' ? '🎙️' : '🎵'} 已导入${slotLabel}：${file.name}`);
   };
 
@@ -3964,6 +4400,11 @@ export const App: React.FC = () => {
           fileName: asset.fileName,
           filePath: asset.filePath,
           durationSec: asset.durationSec,
+          sourceStartSec: asset.sourceStartSec,
+          sourceEndSec: asset.sourceEndSec,
+          customDurationSec: asset.customDurationSec,
+          fadeInMs: asset.fadeInMs,
+          fadeOutMs: asset.fadeOutMs,
         },
         prev
       )
@@ -3971,21 +4412,30 @@ export const App: React.FC = () => {
     notify(`📚 已将「${asset.fileName}」保存到全局${slotLabel}库`);
   };
 
-  const handleApplyGlobalAuxPreset = async (item: GlobalAuxPresetItem) => {
+  const handleApplyGlobalAuxPreset = async (
+    item: GlobalAuxPresetItem,
+    targetSlot?: AuxAudioSlot
+  ) => {
+    const destSlot = targetSlot ?? item.slot;
+    const isCrossSlot = Boolean(targetSlot && targetSlot !== item.slot);
     if (isTauriRuntime() && item.filePath) {
       await ensureNativeAudioServerPort();
     }
-    const asset = toBgmTrackAsset(item);
+    const asset = toBgmTrackAsset(item, { resetTrim: isCrossSlot });
     mutateProject((prev) => ({
       ...prev,
-      ...(item.slot === 'intro_vo'
+      ...(destSlot === 'intro_vo'
         ? { introVoiceover: asset }
-        : item.slot === 'intro'
+        : destSlot === 'intro'
         ? { introBgm: asset, bgmWavPath: asset.filePath ?? prev.bgmWavPath }
         : { outroBgm: asset }),
     }));
-    const slotLabel = getAuxSlotLabel(item.slot);
-    notify(`✨ 已应用全局${slotLabel}：${item.name}`);
+    const slotLabel = getAuxSlotLabel(destSlot);
+    notify(
+      isCrossSlot
+        ? `✨ 已将「${item.name}」应用于${slotLabel}（已重置为独立剪辑长度）`
+        : `✨ 已应用全局${slotLabel}：${item.name}`
+    );
   };
 
   const handleToggleGlobalAuxDefault = (item: GlobalAuxPresetItem) => {
@@ -4005,17 +4455,11 @@ export const App: React.FC = () => {
   };
 
   const handleSeekToHighlight = (hl: HighlightClip) => {
-    const matched = timeline.mappedTokens.find(
-      (m) => !m.token.deleted && m.token.sourceEndMs > hl.sourceStartMs
-    );
-    const targetSec = matched
-      ? matched.editedStartSec
-      : Math.min(
-          Math.max(0, hl.sourceStartMs / 1000),
-          Math.max(0, timeline.totalEditedDurationSec - 0.1)
-        );
-    seekToSec(targetSec);
-    notify(`🎯 已定位到金句片段 @${formatMmSs(hl.sourceStartMs / 1000)}`);
+    const { startSec, endSec } = resolveHighlightEditedRangeSec(timeline, hl);
+    seekToSec(startSec);
+    stableFocusWaveformBlock(startSec, endSec, hl.speakerId, startSec, false);
+    const bodySec = Math.max(0, startSec - (timeline.prefixDurationSec || 0));
+    notify(`🎯 已定位并缩放至金句片段 @${formatMmSs(bodySec)}`);
   };
 
   const handleSeekAndPlay = useCallback(
@@ -4198,10 +4642,15 @@ export const App: React.FC = () => {
   const stableAiAutoFillHighlights = useLatestCallback(() => void handleAiAutoFillHighlights());
   const stableCopyQuotes = useLatestCallback(handleCopyQuotes);
   const stableImportBgm = useLatestCallback((slot: AuxAudioSlot) => void handleImportBgm(slot));
+  const stableAddBgmClip = useLatestCallback(() => void handleImportBgm('bgm_clip'));
   const stableToggleBgmEnabled = useLatestCallback(handleToggleBgmEnabled);
   const stableRemoveBgm = useLatestCallback(handleRemoveBgm);
   const stableToggleBgmSolo = useLatestCallback(() =>
     mutateProject((p) => {
+      if (Array.isArray(p.bgmClips)) {
+        const nextSolo = !p.bgmClips.some((c) => c.solo);
+        return { ...p, bgmClips: p.bgmClips.map((c) => ({ ...c, solo: nextSolo })) };
+      }
       const cur = p.introBgm ?? { fileName: '内置合成垫乐', enabled: true };
       return {
         ...p,
@@ -4211,6 +4660,10 @@ export const App: React.FC = () => {
   );
   const stableToggleBgmMute = useLatestCallback(() =>
     mutateProject((p) => {
+      if (Array.isArray(p.bgmClips)) {
+        const nextMuted = !p.bgmClips.every((c) => c.muted);
+        return { ...p, bgmClips: p.bgmClips.map((c) => ({ ...c, muted: nextMuted })) };
+      }
       const cur = p.introBgm ?? { fileName: '内置合成垫乐', enabled: true };
       return {
         ...p,
@@ -4404,8 +4857,18 @@ export const App: React.FC = () => {
   const stableChangeCutPrerollSec = useLatestCallback(handleChangeCutPrerollSec);
   const stableResetAllEdits = useLatestCallback(handleRestoreAllEdits);
   const handleConfirmRetranscribe = (selectedAsrConfig: AsrConfig) => {
+    const pending = pendingImportFiles;
     setRetranscribeModalOpen(false);
+    setPendingImportFiles(null);
     mutateProject((p) => ({ ...p, asrConfig: selectedAsrConfig }));
+    if (pending) {
+      if (pending.kind === 'native') {
+        void executeNativeAudioImport(pending.paths, selectedAsrConfig);
+      } else {
+        void executeBrowserAudioImport(pending.files, selectedAsrConfig);
+      }
+      return;
+    }
     void handleRetranscribeCurrentTracks(selectedAsrConfig);
   };
   const stableRetranscribe = useLatestCallback(() => {
@@ -4463,6 +4926,15 @@ export const App: React.FC = () => {
     mutateProject((p) => ({ ...p, workspaceLayout: mode }));
   });
   const handleOpenRecordingMode = useLatestCallback((scenario: RecordingScenarioMode) => {
+    if (
+      (scenario === 'chat' || scenario === 'listen') &&
+      !canUseModuleFeature(entitlements, 'multi_scenario_record')
+    ) {
+      const msg = `「${scenario === 'listen' ? '演讲模式 (PPT 提词与导图)' : '聊天模式 (有用信息收集箱)'}」为 Ultra 专业版专属功能`;
+      notify(`🔒 ${msg}`);
+      openBillingUpgradeModal(msg, 'plans');
+      return;
+    }
     setActiveAdminPage('none');
     setPlanTabRequest(null);
     welcomeNavSeqRef.current += 1;
@@ -4576,6 +5048,88 @@ export const App: React.FC = () => {
   });
 
   const hasWorkspaceContent = state.tracks.length > 0;
+  const currentWorkspaceLayout = state.workspaceLayout ?? 'multitrack';
+  const prevWorkspaceLayoutRef = useRef<WorkspaceLayoutMode>(currentWorkspaceLayout);
+  const prevIntroModalOpenRef = useRef<boolean>(introEditorOpen);
+
+  useEffect(() => {
+    const prevLayout = prevWorkspaceLayoutRef.current;
+    const prevIntroOpen = prevIntroModalOpenRef.current;
+    prevWorkspaceLayoutRef.current = currentWorkspaceLayout;
+    prevIntroModalOpenRef.current = introEditorOpen;
+
+    const layoutChanged = shouldPausePlaybackOnLayoutChange(prevLayout, currentWorkspaceLayout);
+    const introModalToggled = prevIntroOpen !== introEditorOpen;
+    const enteringAdminPage = activeAdminPage !== 'none';
+
+    if (layoutChanged || introModalToggled || enteringAdminPage) {
+      if (
+        isPlayingRef.current ||
+        prevLayout === 'intro' ||
+        prevLayout === 'outro' ||
+        prevIntroOpen
+      ) {
+        isPlayingRef.current = false;
+        setIsPlaying(false);
+        audioPreview.pauseMultiTrackPlayback();
+      }
+    }
+  }, [currentWorkspaceLayout, introEditorOpen, activeAdminPage]);
+  const isHomeScreen =
+    activeAdminPage !== 'ai_usage' &&
+    currentWorkspaceLayout !== 'plan' &&
+    currentWorkspaceLayout !== 'publish' &&
+    currentWorkspaceLayout !== 'record' &&
+    !hasWorkspaceContent;
+
+  const handleCheckAppUpdate = useCallback(async (silent = false) => {
+    if (!silent) {
+      setUpdateModalOpen(true);
+    }
+    setUpdateChecking(true);
+    setUpdateCheckError(null);
+    try {
+      const res = await checkForAppUpdate();
+      setAppVersion(res.currentVersion);
+      setUpdateCheckResult(res);
+      if (silent && res.hasUpdate && res.latest) {
+        const skipped = getSkippedUpdateVersion();
+        if (res.latest.isMandatory || skipped !== res.latest.version) {
+          if (res.latest.isMandatory) {
+            setUpdateModalOpen(true);
+          }
+        }
+      }
+    } catch (err) {
+      if (!silent) {
+        setUpdateCheckError(err instanceof Error ? err.message : '检查更新失败');
+      }
+    } finally {
+      setUpdateChecking(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    void getAppVersionInfo()
+      .then((info) => {
+        if (!cancelled && info.version) {
+          setAppVersion(info.version);
+        }
+      })
+      .catch(() => {});
+
+    const timer = window.setTimeout(() => {
+      if (!cancelled) {
+        void handleCheckAppUpdate(true);
+      }
+    }, 2500);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [handleCheckAppUpdate]);
 
   return (
     <div className="h-screen w-screen overflow-hidden flex flex-col bg-zinc-950 text-zinc-100">
@@ -4625,9 +5179,27 @@ export const App: React.FC = () => {
         onCancel={handleCancelRetranscribe}
       />
       <RetranscribeConfirmModal
-        open={retranscribeModalOpen}
+        open={retranscribeModalOpen || pendingImportFiles !== null}
         state={state}
-        onClose={() => setRetranscribeModalOpen(false)}
+        mode={pendingImportFiles ? 'import' : 'retranscribe'}
+        walletBalancePoints={walletBalancePoints}
+        pendingTrackNames={
+          pendingImportFiles
+            ? pendingImportFiles.kind === 'native'
+              ? pendingImportFiles.paths.map((p) => p.split(/[/\\]/).pop() ?? p)
+              : pendingImportFiles.files.map((f) => f.name)
+            : undefined
+        }
+        pendingTrackPaths={
+          pendingImportFiles?.kind === 'native' ? pendingImportFiles.paths : undefined
+        }
+        pendingBrowserFiles={
+          pendingImportFiles?.kind === 'browser' ? pendingImportFiles.files : undefined
+        }
+        onClose={() => {
+          setRetranscribeModalOpen(false);
+          setPendingImportFiles(null);
+        }}
         onConfirm={handleConfirmRetranscribe}
       />
       <ShortcutsModal
@@ -4645,13 +5217,14 @@ export const App: React.FC = () => {
         }}
         onClose={() => setAuxLibraryModal((prev) => ({ ...prev, open: false }))}
         onAddFileToLibrary={(slot) => void handleAddFileToGlobalLibrary(slot)}
-        onApplyPreset={(item) => void handleApplyGlobalAuxPreset(item)}
+        onApplyPreset={(item, targetSlot) => void handleApplyGlobalAuxPreset(item, targetSlot)}
         onToggleDefault={handleToggleGlobalAuxDefault}
         onRemoveItem={handleRemoveGlobalAuxItem}
       />
 
       <TopStudioBar
         state={state}
+        isHomeScreen={isHomeScreen}
         isDirty={isDirty}
         savedDurationSec={timeline.savedDurationSec}
         isPlaying={isPlaying}
@@ -4691,41 +5264,28 @@ export const App: React.FC = () => {
         onOpenGlobalAuxLibrary={(slot) => setAuxLibraryModal({ open: true, slot: slot || 'intro' })}
         onOpenDepGuide={() => setDepGuideModalOpen(true)}
         onOpenAiPlatform={() => setAiPlatformModalOpen(true)}
-        isClientAdmin={isClientAdmin}
+        appVersion={appVersion}
+        availableUpdateVersion={
+          updateCheckResult?.hasUpdate && updateCheckResult.latest
+            ? updateCheckResult.latest.version
+            : null
+        }
+        onOpenAppUpdate={() => {
+          void handleCheckAppUpdate(false);
+        }}
         isAiUsagePageOpen={activeAdminPage === 'ai_usage'}
-        onOpenAiUsagePage={() => {
-          if (isClientAdmin) {
-            setActiveAdminPage('ai_usage');
-          } else {
-            setClientAdminModal({
-              open: true,
-              mode: clientAdminConfig.initialized ? 'unlock' : 'setup',
-              openAiUsageAfterUnlock: true,
-            });
-          }
-        }}
-        onOpenClientAdminModal={() => {
-          if (isClientAdmin) {
-            setClientAdminModal({ open: true, mode: 'manage' });
-          } else {
-            setClientAdminModal({
-              open: true,
-              mode: clientAdminConfig.initialized ? 'unlock' : 'setup',
-              openAiUsageAfterUnlock: false,
-            });
-          }
-        }}
-        onLockClientAdmin={() => {
-          setIsClientAdmin(false);
-          setActiveAdminPage('none');
-          notify('🔒 已退出客户端管理员模式');
-        }}
+        onOpenAiUsagePage={() => setActiveAdminPage('ai_usage')}
         aiPlatformConfig={aiPlatformConfig}
+        allowByok={entitlements.allowByok}
         onSaveAiPlatformConfig={handleSaveAiPlatformConfig}
         aiConfiguredCount={countConfiguredProviders(aiPlatformConfig)}
         accountSession={accountSession}
         walletBalancePoints={walletBalancePoints}
+        pointsDiscount={entitlements.pointsDiscount}
+        walletTransactions={walletTransactions}
         subscriptionTier={entitlements.tier}
+        subscriptionPeriodEnd={subscriptionInfo?.currentPeriodEnd || entitlements.periodEnd || ''}
+        subscriptionStatus={subscriptionInfo?.status}
         onOpenAccountLogin={() => {
           setAccountModalTab('plans');
           setAccountBannerMsg(null);
@@ -4791,6 +5351,8 @@ export const App: React.FC = () => {
                   onCopyQuotes={stableCopyQuotes}
                   onOpenImportModal={stableOpenImportModal}
                   onImportBgm={stableImportBgm}
+                  onAddBgmClip={stableAddBgmClip}
+                  onSeekToSec={stableSeekToSec}
                   onToggleBgmEnabled={stableToggleBgmEnabled}
                   onRemoveBgm={stableRemoveBgm}
                   onOpenGlobalAuxLibrary={(slot) => setAuxLibraryModal({ open: true, slot: slot || 'intro' })}
@@ -4800,6 +5362,15 @@ export const App: React.FC = () => {
                   onCollapsePane={stableToggleLeftPane}
                   onOpenHighlightEditModal={setGlobalEditingHighlight}
                   onOpenIntroEditor={stableSwitchToIntroView}
+                  savedVoiceprintCount={voiceprintProfiles.length}
+                  enrollingTrackId={enrollingTrackId}
+                  identifyingVoiceprints={identifyingVoiceprints}
+                  onOpenVoiceprintLibrary={() => {
+                    setVoiceprintModalOpen(true);
+                    void handleRefreshVoiceprintLibrary();
+                  }}
+                  onEnrollTrackVoiceprint={(trackId) => void handleEnrollTrackVoiceprint(trackId)}
+                  onIdentifyTracksByVoiceprint={() => void handleIdentifyTracksByVoiceprint()}
                 />
               </div>
               <div
@@ -4826,22 +5397,9 @@ export const App: React.FC = () => {
 
         {activeAdminPage === 'ai_usage' ? (
           <AiUsagePage
-            isClientAdmin={isClientAdmin}
-            adminName={clientAdminConfig.adminName}
+            aiPlatformConfig={aiPlatformConfig}
+            allowByok={entitlements.allowByok}
             onBackToStudio={() => setActiveAdminPage('none')}
-            onRequestAdminUnlock={() =>
-              setClientAdminModal({
-                open: true,
-                mode: clientAdminConfig.initialized ? 'unlock' : 'setup',
-                openAiUsageAfterUnlock: true,
-              })
-            }
-            onOpenAdminManage={() => setClientAdminModal({ open: true, mode: 'manage' })}
-            onLockAdmin={() => {
-              setIsClientAdmin(false);
-              setActiveAdminPage('none');
-              notify('🔒 已退出客户端管理员模式');
-            }}
             onNotify={notify}
           />
         ) : (state.workspaceLayout ?? 'multitrack') === 'plan' ? (
@@ -5016,31 +5574,6 @@ export const App: React.FC = () => {
             onSeekAndPlay={stableSeekAndPlay}
             onChangePlaybackRate={stableChangePlaybackRate}
           />
-        ) : (state.workspaceLayout ?? 'multitrack') === 'intro' ? (
-          <Suspense fallback={null}>
-            <LazyIntroEditorModal
-              open
-              embedded
-              state={state}
-              timeline={timeline}
-              onClose={() => stableSetWorkspaceLayout('multitrack')}
-              onUpdateState={mutateProject}
-              onImportBgm={(slot) => void handleImportBgm(slot)}
-              onSeekMainPlayhead={stableSeekToSec}
-              onNotify={notify}
-            />
-          </Suspense>
-        ) : (state.workspaceLayout ?? 'multitrack') === 'outro' ? (
-          <Suspense fallback={null}>
-            <LazyOutroEditorView
-              state={state}
-              timeline={timeline}
-              onClose={() => stableSetWorkspaceLayout('multitrack')}
-              onUpdateState={mutateProject}
-              onImportBgm={(slot) => void handleImportBgm(slot)}
-              onSeekMainPlayhead={stableSeekToSec}
-            />
-          </Suspense>
         ) : (
           <WaveformEditorBar
             isMainStage
@@ -5068,6 +5601,7 @@ export const App: React.FC = () => {
             onToggleBgmSolo={stableToggleBgmSolo}
             onToggleBgmMute={stableToggleBgmMute}
             onImportBgm={stableImportBgm}
+            onAddBgmClip={stableAddBgmClip}
             onRenameSpeakerTrack={stableRenameSpeakerTrack}
             onSelectToken={stableSelectToken}
             onSelectRange={stableSelectRange}
@@ -5095,6 +5629,7 @@ export const App: React.FC = () => {
             onChangeCutPrerollSec={stableChangeCutPrerollSec}
             onUpdateBgmAsset={handleUpdateBgmAsset}
             onUpdateHighlight={stableSaveHighlight}
+            onUpdateState={mutateProject}
             onOpenIntroEditor={stableSwitchToIntroView}
             onNotify={notify}
             cutPoints={allCutPoints}
@@ -5242,6 +5777,11 @@ export const App: React.FC = () => {
             }}
             onRetranscribe={stableRetranscribe}
             onOpenDepGuide={() => setDepGuideModalOpen(true)}
+            savedVoiceprintCount={voiceprintProfiles.length}
+            onOpenVoiceprintLibrary={() => {
+              setVoiceprintModalOpen(true);
+              void handleRefreshVoiceprintLibrary();
+            }}
           />
         </Suspense>
       )}
@@ -5299,6 +5839,17 @@ export const App: React.FC = () => {
         onNotify={notify}
       />
 
+      <AppUpdateModal
+        open={updateModalOpen}
+        currentVersion={appVersion}
+        checkResult={updateCheckResult}
+        checking={updateChecking}
+        checkError={updateCheckError}
+        onRecheck={() => void handleCheckAppUpdate(false)}
+        onClose={() => setUpdateModalOpen(false)}
+        onNotify={notify}
+      />
+
       <AiConfigPlatformModal
         open={aiPlatformModalOpen}
         config={aiPlatformConfig}
@@ -5322,38 +5873,32 @@ export const App: React.FC = () => {
         onLoginSuccess={handleAccountLoginSuccess}
         onLogout={handleAccountLogout}
         onWalletUpdated={(w) => setWalletBalancePoints(w.balancePoints)}
-        onEntitlementsUpdated={(nextEnt) => {
+        onEntitlementsUpdated={(nextEnt, nextSub) => {
           setEntitlements(nextEnt);
           setCachedAllowByok(nextEnt.allowByok);
+          if (nextSub) {
+            setSubscriptionInfo(nextSub);
+          }
         }}
       />
 
-      <ClientAdminAuthModal
-        open={clientAdminModal.open}
-        mode={clientAdminModal.mode}
-        config={clientAdminConfig}
-        onClose={() => setClientAdminModal((prev) => ({ ...prev, open: false }))}
-        onSetupSuccess={(nextCfg) => {
-          setClientAdminConfig(nextCfg);
-          setIsClientAdmin(true);
-          setClientAdminModal((prev) => ({ ...prev, open: false }));
-          if (clientAdminModal.openAiUsageAfterUnlock) {
-            setActiveAdminPage('ai_usage');
-          }
-          notify('🛡️ 已设置并进入客户端管理员模式');
-        }}
-        onUnlockSuccess={() => {
-          setIsClientAdmin(true);
-          setClientAdminModal((prev) => ({ ...prev, open: false }));
-          if (clientAdminModal.openAiUsageAfterUnlock) {
-            setActiveAdminPage('ai_usage');
-          }
-          notify('🛡️ 客户端管理员身份验证通过');
-        }}
-        onUpdateConfig={(nextCfg) => {
-          setClientAdminConfig(nextCfg);
-          notify('管理员设置已更新');
-        }}
+      <XfyunVoiceprintLibraryModal
+        open={voiceprintModalOpen}
+        profiles={voiceprintProfiles}
+        tracks={state.tracks}
+        isLoggedIn={Boolean(accountSession?.token && accountSession.provider !== 'demo')}
+        loading={voiceprintLoading}
+        enrollingTrackId={enrollingTrackId}
+        identifying={identifyingVoiceprints}
+        onClose={() => setVoiceprintModalOpen(false)}
+        onRefresh={() => void handleRefreshVoiceprintLibrary()}
+        onRequestLogin={() => setAccountLoginModalOpen(true)}
+        onEnrollTrack={(trackId, existingProfileId) =>
+          void handleEnrollTrackVoiceprint(trackId, existingProfileId)
+        }
+        onIdentifyTracks={() => void handleIdentifyTracksByVoiceprint()}
+        onUpdateProfile={handleUpdateVoiceprintProfile}
+        onDeleteProfile={handleDeleteVoiceprintProfile}
       />
 
       <SmartCutConfirmModal

@@ -162,15 +162,39 @@ def call_xfyun_voiceprint(
         raise RuntimeError("缺少云端代理地址，无法调用讯飞声纹接口")
     body = dict(payload)
     body["func"] = func
-    req = urllib.request.Request(
-        f"{clean_proxy}/api/ai/xfyun/voiceprint",
-        data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
-        headers={
-            "Content-Type": "application/json",
-            "Authorization": f"Bearer {auth_token.strip()}",
-            "User-Agent": "VoxTrim-Sidecar/3.0",
-        },
+    return _request_cloud_json(
+        url=f"{clean_proxy}/api/ai/xfyun/voiceprint",
+        auth_token=auth_token,
         method="POST",
+        body=body,
+        err_prefix="讯飞声纹代理",
+        timeout_sec=timeout_sec,
+    )
+
+
+def _request_cloud_json(
+    url: str,
+    auth_token: str,
+    method: str = "GET",
+    body: Optional[Dict[str, Any]] = None,
+    err_prefix: str = "云端声纹接口",
+    timeout_sec: float = 15.0,
+) -> Dict[str, Any]:
+    headers = {
+        "Content-Type": "application/json",
+        "Authorization": f"Bearer {auth_token.strip()}",
+        "User-Agent": "VoxTrim-Sidecar/3.1",
+    }
+    data_bytes = (
+        json.dumps(body, ensure_ascii=False).encode("utf-8")
+        if body is not None
+        else None
+    )
+    req = urllib.request.Request(
+        url,
+        data=data_bytes,
+        headers=headers,
+        method=method.upper(),
     )
     try:
         with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
@@ -183,9 +207,111 @@ def call_xfyun_voiceprint(
             msg = err_json.get("error") or err_body
         except Exception:
             msg = err_body
-        raise RuntimeError(f"讯飞声纹代理失败 ({exc.code}): {msg}") from exc
+        raise RuntimeError(f"{err_prefix}失败 ({exc.code}): {msg}") from exc
     except Exception as exc:
-        raise RuntimeError(f"讯飞声纹代理异常: {exc}") from exc
+        raise RuntimeError(f"{err_prefix}异常: {exc}") from exc
+
+
+def fetch_saved_xfyun_voiceprints(
+    cloud_proxy_url: str,
+    auth_token: str,
+    timeout_sec: float = 12.0,
+) -> List[Dict[str, Any]]:
+    clean_proxy = cloud_proxy_url.strip().rstrip("/")
+    clean_token = auth_token.strip()
+    if not clean_proxy or not clean_token:
+        return []
+    try:
+        res = _request_cloud_json(
+            url=f"{clean_proxy}/api/ai/xfyun/voiceprints",
+            auth_token=clean_token,
+            method="GET",
+            err_prefix="获取已保存声纹库",
+            timeout_sec=timeout_sec,
+        )
+        profiles = res.get("profiles")
+        return list(profiles) if isinstance(profiles, list) else []
+    except Exception:
+        return []
+
+
+def enroll_xfyun_voiceprint_profile(
+    cloud_proxy_url: str,
+    auth_token: str,
+    speaker_name: str,
+    audio_b64: str,
+    role: str = "guest",
+    notes: str = "",
+    sample_duration_ms: int = 0,
+    source_label: str = "",
+    profile_id: str = "",
+    feature_id: str = "",
+    project_name: str = "桌面端工程",
+    timeout_sec: float = 20.0,
+) -> Dict[str, Any]:
+    clean_proxy = cloud_proxy_url.strip().rstrip("/")
+    clean_token = auth_token.strip()
+    if not clean_proxy:
+        raise RuntimeError("缺少云端代理地址，无法保存讯飞声纹特征")
+    if not clean_token:
+        raise RuntimeError("请先登录声裁账号后再保存讯飞声纹特征")
+    body: Dict[str, Any] = {
+        "speakerName": speaker_name.strip(),
+        "role": (role or "guest").strip() or "guest",
+        "notes": notes.strip(),
+        "audioBase64": audio_b64,
+        "encoding": "raw",
+        "sampleRate": 16000,
+        "channels": 1,
+        "bitDepth": 16,
+        "sampleDurationMs": int(max(0, sample_duration_ms)),
+        "sourceLabel": source_label.strip(),
+        "projectName": project_name,
+    }
+    if profile_id.strip():
+        body["profileId"] = profile_id.strip()
+    if feature_id.strip():
+        body["featureId"] = feature_id.strip()
+    return _request_cloud_json(
+        url=f"{clean_proxy}/api/ai/xfyun/voiceprints/enroll",
+        auth_token=clean_token,
+        method="POST",
+        body=body,
+        err_prefix="保存讯飞声纹特征",
+        timeout_sec=timeout_sec,
+    )
+
+
+def match_xfyun_voiceprint_profiles(
+    cloud_proxy_url: str,
+    auth_token: str,
+    audio_b64: str,
+    top_k: int = 3,
+    project_name: str = "桌面端工程",
+    timeout_sec: float = 15.0,
+) -> List[Dict[str, Any]]:
+    clean_proxy = cloud_proxy_url.strip().rstrip("/")
+    clean_token = auth_token.strip()
+    if not clean_proxy or not clean_token or not audio_b64:
+        return []
+    res = _request_cloud_json(
+        url=f"{clean_proxy}/api/ai/xfyun/voiceprints/match",
+        auth_token=clean_token,
+        method="POST",
+        body={
+            "audioBase64": audio_b64,
+            "encoding": "raw",
+            "sampleRate": 16000,
+            "channels": 1,
+            "bitDepth": 16,
+            "topK": max(1, min(10, int(top_k))),
+            "projectName": project_name,
+        },
+        err_prefix="检索已保存讯飞声纹",
+        timeout_sec=timeout_sec,
+    )
+    matches = res.get("matches")
+    return list(matches) if isinstance(matches, list) else []
 
 
 def transcribe_pcm16_chunk_with_xfyun_iat(
@@ -196,14 +322,16 @@ def transcribe_pcm16_chunk_with_xfyun_iat(
     language: str = "zh_cn",
     vad_eos: int = 5000,
     timeout_sec: float = 30.0,
+    audio_encoding: str = "raw",
 ) -> str:
     if not pcm16_bytes:
         return ""
     ws = SimpleWebSocket.connect(ws_url, timeout=10.0)
     pages: Dict[int, str] = {}
     final_text = ""
+    encoding_mode = "lame" if str(audio_encoding or "").strip().lower() == "lame" else "raw"
     try:
-        frame_size = 1280 * 8  # 320ms of 16kHz PCM16
+        frame_size = 1280 * 4 if encoding_mode == "lame" else 1280 * 8  # 320ms raw or compact MP3 frames
         total_len = len(pcm16_bytes)
         offset = 0
         first_frame = True
@@ -227,7 +355,7 @@ def transcribe_pcm16_chunk_with_xfyun_iat(
                     "data": {
                         "status": 0,
                         "format": "audio/L16;rate=16000",
-                        "encoding": "raw",
+                        "encoding": encoding_mode,
                         "audio": audio_b64,
                     },
                 }
@@ -237,7 +365,7 @@ def transcribe_pcm16_chunk_with_xfyun_iat(
                     "data": {
                         "status": 1,
                         "format": "audio/L16;rate=16000",
-                        "encoding": "raw",
+                        "encoding": encoding_mode,
                         "audio": audio_b64,
                     }
                 }
@@ -253,7 +381,7 @@ def transcribe_pcm16_chunk_with_xfyun_iat(
                     "data": {
                         "status": 2,
                         "format": "audio/L16;rate=16000",
-                        "encoding": "raw",
+                        "encoding": encoding_mode,
                         "audio": "",
                     }
                 }
@@ -320,17 +448,24 @@ def transcribe_buffer_with_xfyun(
 
     def _recognize_chunk(seg_idx: int, s_samp: int, e_samp: int) -> Tuple[int, str]:
         chunk = norm_samples[s_samp:e_samp]
-        pcm16 = np.clip(np.rint(chunk * 32767.0), -32768, 32767).astype("<i2").tobytes()
+        audio_fmt, audio_bytes = podcraft_ai.encode_compact_asr_audio(chunk, sample_rate=16000)
+        if audio_fmt == "mp3":
+            payload_bytes = audio_bytes
+            audio_encoding = "lame"
+        else:
+            payload_bytes = np.clip(np.rint(chunk * 32767.0), -32768, 32767).astype("<i2").tobytes()
+            audio_encoding = "raw"
         if seg_idx == 0 and initial_app_id and initial_ws_url:
             app_id, ws_url = initial_app_id, initial_ws_url
         else:
             app_id, ws_url = request_xfyun_iat_auth(cloud_proxy_url, auth_token)
         text = transcribe_pcm16_chunk_with_xfyun_iat(
-            pcm16_bytes=pcm16,
+            pcm16_bytes=payload_bytes,
             app_id=app_id,
             ws_url=ws_url,
             accent=accent,
             language=language,
+            audio_encoding=audio_encoding,
         )
         return seg_idx, text
 
@@ -423,6 +558,139 @@ def _extract_best_voiceprint_pcm16_b64(samples_16k, start_ms: int, end_ms: int) 
     return base64.b64encode(pcm16).decode("ascii")
 
 
+def extract_best_speaker_sample_pcm16_b64(
+    samples_16k,
+    segments_ms: Optional[List[Tuple[int, int]]] = None,
+    target_sec: float = 4.5,
+    min_sec: float = 1.0,
+    max_sec: float = 5.0,
+    min_rms: float = 0.003,
+) -> Tuple[str, int]:
+    """
+    Extracts a clean 16kHz PCM16 voiceprint sample (default 1.0s~5.0s) from confirmed
+    speaker segments or a whole track. Raises RuntimeError if insufficient voiced speech.
+    """
+    import numpy as np  # type: ignore
+
+    if samples_16k is None or len(samples_16k) == 0:
+        raise RuntimeError("音频为空，无法提取声纹特征")
+
+    sr = 16000
+    total_len = len(samples_16k)
+    min_samples = max(1600, int(round(min_sec * sr)))
+    max_samples = max(min_samples, int(round(max_sec * sr)))
+    target_samples = min(max_samples, max(min_samples, int(round(target_sec * sr))))
+    chosen_chunks: List[Any] = []
+
+    if segments_ms:
+        candidates: List[Tuple[float, Any]] = []
+        for seg_item in segments_ms:
+            if not seg_item or len(seg_item) < 2:
+                continue
+            s_ms, e_ms = int(seg_item[0]), int(seg_item[1])
+            s_samp = max(0, int(round((s_ms / 1000.0) * sr)))
+            e_samp = min(total_len, int(round((e_ms / 1000.0) * sr)))
+            if e_samp - s_samp < int(0.3 * sr):
+                continue
+            chunk = samples_16k[s_samp:e_samp]
+            rms = float(np.sqrt(np.mean(chunk * chunk)))
+            if rms <= max(0.001, min_rms):
+                continue
+            candidates.append((rms, chunk))
+
+        # Prefer a single continuous voiced segment >= 3.0s
+        long_candidates = [c for c in candidates if len(c[1]) >= int(3.0 * sr)]
+        if long_candidates:
+            best_rms, best_chunk = max(long_candidates, key=lambda x: x[0])
+            _ = best_rms
+            if len(best_chunk) <= max_samples:
+                chosen_chunks = [best_chunk]
+            else:
+                win_len = target_samples
+                best_off = 0
+                best_win_energy = -1.0
+                step = int(0.5 * sr)
+                for off in range(0, len(best_chunk) - win_len + 1, step):
+                    win = best_chunk[off : off + win_len]
+                    peak = float(np.max(np.abs(win)))
+                    if peak >= 0.995:
+                        continue
+                    e = float(np.mean(win * win))
+                    if e > best_win_energy:
+                        best_win_energy = e
+                        best_off = off
+                chosen_chunks = [best_chunk[best_off : best_off + win_len]]
+        elif candidates:
+            # Concatenate highest-energy segments up to target_samples
+            candidates.sort(key=lambda x: x[0], reverse=True)
+            accum_len = 0
+            for _rms, chunk in candidates:
+                need = target_samples - accum_len
+                if need <= 0:
+                    break
+                piece = chunk[:need] if len(chunk) > need else chunk
+                chosen_chunks.append(piece)
+                accum_len += len(piece)
+    else:
+        win_len = min(total_len, target_samples)
+        if win_len >= min_samples:
+            step = max(int(0.5 * sr), (total_len - win_len) // 600 if total_len > win_len else 1)
+            best_off = 0
+            best_score = -1.0
+            offsets = list(range(0, max(1, total_len - win_len + 1), step))
+            if not offsets:
+                offsets = [0]
+            for off in offsets:
+                win = samples_16k[off : off + win_len]
+                peak = float(np.max(np.abs(win)))
+                rms = float(np.sqrt(np.mean(win * win)))
+                voiced_ratio = float(np.mean(np.abs(win) > 0.015))
+                clip_penalty = 0.5 if peak >= 0.995 else 1.0
+                score = rms * (0.4 + voiced_ratio) * clip_penalty
+                if score > best_score:
+                    best_score = score
+                    best_off = off
+            chosen_chunks = [samples_16k[best_off : best_off + win_len]]
+
+    if not chosen_chunks:
+        raise RuntimeError("该发言人有效清晰人声不足 1 秒，无法提取声纹特征")
+
+    if len(chosen_chunks) == 1:
+        selected = np.asarray(chosen_chunks[0], dtype=np.float32)
+    else:
+        fade_len = min(int(0.015 * sr), 240)
+        pieces: List[Any] = []
+        for idx, ch in enumerate(chosen_chunks):
+            arr = np.asarray(ch, dtype=np.float32).copy()
+            if idx > 0 and len(arr) > fade_len * 2:
+                ramp = np.linspace(0.0, 1.0, fade_len, dtype=np.float32)
+                arr[:fade_len] *= ramp
+            if idx < len(chosen_chunks) - 1 and len(arr) > fade_len * 2:
+                ramp_out = np.linspace(1.0, 0.0, fade_len, dtype=np.float32)
+                arr[-fade_len:] *= ramp_out
+            pieces.append(arr)
+        selected = np.concatenate(pieces)
+
+    if len(selected) < min_samples:
+        raise RuntimeError("该发言人有效清晰人声不足 1 秒，无法提取声纹特征")
+
+    rms_val = float(np.sqrt(np.mean(selected * selected)))
+    if rms_val < min_rms:
+        raise RuntimeError("该发言人语音音量过低或为静音，无法提取有效声纹特征")
+
+    # Mild gain normalization to target RMS ~0.12 without clipping
+    if rms_val > 1e-4:
+        gain = min(4.0, 0.12 / rms_val)
+        peak = float(np.max(np.abs(selected)))
+        if peak * gain > 0.92:
+            gain = 0.92 / max(peak, 1e-4)
+        selected = selected * gain
+
+    pcm16 = np.clip(np.rint(selected * 32767.0), -32768, 32767).astype("<i2").tobytes()
+    duration_ms = int(round((len(selected) / float(sr)) * 1000.0))
+    return base64.b64encode(pcm16).decode("ascii"), duration_ms
+
+
 def diarize_single_track_with_xfyun_voiceprint(
     samples_16k,
     raw_tokens: List[Dict[str, Any]],
@@ -431,10 +699,14 @@ def diarize_single_track_with_xfyun_voiceprint(
     max_speakers: int = 6,
     score_threshold: float = 0.62,
     project_name: str = "桌面端工程",
+    use_saved_voiceprints: bool = True,
+    saved_score_threshold: float = 0.65,
+    speaker_meta_out: Optional[Dict[str, Dict[str, Any]]] = None,
 ) -> Tuple[List[str], List[Tuple[int, int, str]], Dict[str, List[Dict[str, Any]]]]:
     """
-    Uses iFLYTEK s782b4996 voiceprint API (createGroup / createFeature / searchFea / deleteGroup)
-    to cluster single-file utterances into speakers.
+    Uses iFLYTEK s782b4996 voiceprint API to cluster single-file utterances into speakers,
+    reusing user's saved persistent voiceprints when available and lazily creating a temporary
+    group only for unknown speakers.
     """
     if not raw_tokens:
         return [], [], {}
@@ -443,20 +715,31 @@ def diarize_single_track_with_xfyun_voiceprint(
     if len(groups) < 2:
         return [], [], {}
 
-    group_id = f"vt_{hashlib.sha1(f'{time.time()}_{len(raw_tokens)}'.encode('utf-8')).hexdigest()[:12]}"
-    call_xfyun_voiceprint(
-        cloud_proxy_url,
-        auth_token,
-        "createGroup",
-        {
-            "groupId": group_id,
-            "groupName": "VoxTrim Diarize Temp",
-            "groupInfo": project_name[:80],
-        },
-    )
+    saved_profiles: List[Dict[str, Any]] = []
+    if use_saved_voiceprints and cloud_proxy_url.strip() and auth_token.strip():
+        saved_profiles = fetch_saved_xfyun_voiceprints(cloud_proxy_url, auth_token)
 
+    group_id = f"vt_{hashlib.sha1(f'{time.time()}_{len(raw_tokens)}'.encode('utf-8')).hexdigest()[:12]}"
+    temp_group_created = False
+    temp_speaker_ids: List[str] = []
     speaker_order: List[str] = []
     assigned_speakers: List[Optional[str]] = [None] * len(groups)
+
+    def _ensure_temp_group() -> None:
+        nonlocal temp_group_created
+        if temp_group_created:
+            return
+        call_xfyun_voiceprint(
+            cloud_proxy_url,
+            auth_token,
+            "createGroup",
+            {
+                "groupId": group_id,
+                "groupName": "VoxTrim Diarize Temp",
+                "groupInfo": project_name[:80],
+            },
+        )
+        temp_group_created = True
 
     try:
         for idx, grp in enumerate(groups):
@@ -467,7 +750,43 @@ def diarize_single_track_with_xfyun_voiceprint(
                 continue
 
             audio_b64 = _extract_best_voiceprint_pcm16_b64(samples_16k, s_ms, e_ms)
-            if not speaker_order:
+
+            # 1. Try matching against user's saved persistent voiceprint library first
+            if saved_profiles:
+                try:
+                    saved_matches = match_xfyun_voiceprint_profiles(
+                        cloud_proxy_url,
+                        auth_token,
+                        audio_b64=audio_b64,
+                        top_k=min(3, len(saved_profiles)),
+                        project_name=project_name,
+                    )
+                except Exception:
+                    saved_matches = []
+                if saved_matches:
+                    top_match = saved_matches[0]
+                    top_score = float(top_match.get("score") or 0.0)
+                    top_fid = str(top_match.get("featureId") or "").strip()
+                    if top_fid and top_score >= saved_score_threshold:
+                        spk_key = f"vp_{top_fid}"
+                        if spk_key not in speaker_order:
+                            speaker_order.append(spk_key)
+                        assigned_speakers[idx] = spk_key
+                        if speaker_meta_out is not None:
+                            prev_meta = speaker_meta_out.get(spk_key)
+                            if not prev_meta or top_score > float(prev_meta.get("score") or 0.0):
+                                speaker_meta_out[spk_key] = {
+                                    "name": str(top_match.get("speakerName") or spk_key),
+                                    "role": str(top_match.get("role") or "guest"),
+                                    "featureId": top_fid,
+                                    "profileId": str(top_match.get("profileId") or ""),
+                                    "score": round(top_score, 4),
+                                }
+                        continue
+
+            # 2. Fallback to ephemeral per-file speaker clustering
+            _ensure_temp_group()
+            if not temp_speaker_ids:
                 spk_id = "spk_1"
                 call_xfyun_voiceprint(
                     cloud_proxy_url,
@@ -485,7 +804,9 @@ def diarize_single_track_with_xfyun_voiceprint(
                         "projectName": project_name,
                     },
                 )
-                speaker_order.append(spk_id)
+                temp_speaker_ids.append(spk_id)
+                if spk_id not in speaker_order:
+                    speaker_order.append(spk_id)
                 assigned_speakers[idx] = spk_id
                 continue
 
@@ -495,7 +816,7 @@ def diarize_single_track_with_xfyun_voiceprint(
                 "searchFea",
                 {
                     "groupId": group_id,
-                    "topK": min(3, len(speaker_order)),
+                    "topK": min(3, len(temp_speaker_ids)),
                     "audioBase64": audio_b64,
                     "encoding": "raw",
                     "sampleRate": 16000,
@@ -512,7 +833,7 @@ def diarize_single_track_with_xfyun_voiceprint(
             if best_fid and best_score >= score_threshold:
                 assigned_speakers[idx] = best_fid
             elif len(speaker_order) < max_speakers and dur_ms >= 2200:
-                spk_id = f"spk_{len(speaker_order) + 1}"
+                spk_id = f"spk_{len(temp_speaker_ids) + 1}"
                 call_xfyun_voiceprint(
                     cloud_proxy_url,
                     auth_token,
@@ -520,7 +841,7 @@ def diarize_single_track_with_xfyun_voiceprint(
                     {
                         "groupId": group_id,
                         "featureId": spk_id,
-                        "featureInfo": f"Speaker {len(speaker_order) + 1} ({s_ms}ms)",
+                        "featureInfo": f"Speaker {len(temp_speaker_ids) + 1} ({s_ms}ms)",
                         "audioBase64": audio_b64,
                         "encoding": "raw",
                         "sampleRate": 16000,
@@ -529,22 +850,25 @@ def diarize_single_track_with_xfyun_voiceprint(
                         "projectName": project_name,
                     },
                 )
-                speaker_order.append(spk_id)
+                temp_speaker_ids.append(spk_id)
+                if spk_id not in speaker_order:
+                    speaker_order.append(spk_id)
                 assigned_speakers[idx] = spk_id
             elif best_fid:
                 assigned_speakers[idx] = best_fid
             else:
-                assigned_speakers[idx] = speaker_order[0]
+                assigned_speakers[idx] = temp_speaker_ids[0]
     finally:
-        try:
-            call_xfyun_voiceprint(
-                cloud_proxy_url,
-                auth_token,
-                "deleteGroup",
-                {"groupId": group_id},
-            )
-        except Exception:
-            pass
+        if temp_group_created:
+            try:
+                call_xfyun_voiceprint(
+                    cloud_proxy_url,
+                    auth_token,
+                    "deleteGroup",
+                    {"groupId": group_id},
+                )
+            except Exception:
+                pass
 
     if len(speaker_order) < 2:
         return [], [], {}
@@ -570,3 +894,54 @@ def diarize_single_track_with_xfyun_voiceprint(
             tokens_by_speaker[sp].append(t_copy)
 
     return speaker_order, segments, tokens_by_speaker
+
+
+def identify_tracks_with_xfyun_voiceprint(
+    tracks_samples: List[Dict[str, Any]],
+    cloud_proxy_url: str,
+    auth_token: str,
+    score_threshold: float = 0.65,
+    project_name: str = "桌面端工程",
+) -> Dict[str, Dict[str, Any]]:
+    """
+    Matches each track's audio against the user's saved persistent xfyun voiceprint library.
+    Each item in `tracks_samples` should have `trackId`, `samples16k`, and optional `segmentsMs`.
+    """
+    results: Dict[str, Dict[str, Any]] = {}
+    if not tracks_samples:
+        return results
+    saved_profiles = fetch_saved_xfyun_voiceprints(cloud_proxy_url, auth_token)
+    if not saved_profiles:
+        return results
+
+    for item in tracks_samples:
+        tid = str(item.get("trackId") or "").strip()
+        samples = item.get("samples16k")
+        if not tid or samples is None:
+            continue
+        try:
+            audio_b64, _dur_ms = extract_best_speaker_sample_pcm16_b64(
+                samples,
+                segments_ms=item.get("segmentsMs"),
+            )
+            matches = match_xfyun_voiceprint_profiles(
+                cloud_proxy_url,
+                auth_token,
+                audio_b64=audio_b64,
+                top_k=3,
+                project_name=project_name,
+            )
+            if matches:
+                top = matches[0]
+                score = float(top.get("score") or 0.0)
+                if score >= score_threshold:
+                    results[tid] = {
+                        "profileId": str(top.get("profileId") or ""),
+                        "featureId": str(top.get("featureId") or ""),
+                        "speakerName": str(top.get("speakerName") or ""),
+                        "role": str(top.get("role") or "guest"),
+                        "score": round(score, 4),
+                    }
+        except Exception:
+            continue
+    return results

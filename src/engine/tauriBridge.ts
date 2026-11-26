@@ -1,12 +1,24 @@
 import { invoke } from '@tauri-apps/api/core';
-import { buildEdlKeepSegments, computeEditedTimeline, resolveEffectiveHighlightGapSec } from './timelineEngine';
+import {
+  buildEdlKeepSegments,
+  computeBgmClipDurationSec,
+  computeEditedTimeline,
+  resolveEffectiveHighlightGapSec,
+} from './timelineEngine';
 import {
   AsrConfig,
   DetectedSpeechSegmentDto,
   GlossaryItem,
+  LlmConfig,
   PodcastProjectState,
+  SpeakerRole,
   SpeakerTrack,
 } from '../types/podcast';
+import {
+  upsertCachedXfyunVoiceprint,
+  XfyunVoiceprintMatchItem,
+  XfyunVoiceprintProfile,
+} from './xfyunVoiceprintLibrary';
 import type {
   PersonProfile,
   PlanInterviewTips,
@@ -43,7 +55,10 @@ import {
   parseSubtitleDocument,
 } from './subtitleAligner';
 import {
+  LiveAiLogicMap,
   LiveContentDuplicateHint,
+  LiveOutlineItem,
+  LiveProfile,
   LiveScenario,
   LiveSessionPrep,
   LiveSpeaker,
@@ -55,7 +70,8 @@ import {
   getCachedAiPlatformConfig,
   getCachedAllowByok,
 } from './aiPlatformConfig';
-import { loadAccountSession } from './accountAuth';
+import { loadAccountSession, notifyWalletBalanceChanged } from './accountAuth';
+import { notifyAiUsageUpdated } from './aiUsageStore';
 import {
   estimateTokensFromText,
   getCloudBaseUrl,
@@ -161,6 +177,113 @@ export async function inspectAndAlignNativeTracks(
   });
 }
 
+const ASR_PROXY_SAMPLE_RATE = 16000;
+const ASR_PROXY_MIN_COMPRESS_BYTES = 1024 * 1024; // 1 MiB
+
+function encodeMono16kWavBlob(monoSamples: Float32Array, sampleRate: number = ASR_PROXY_SAMPLE_RATE): Blob {
+  const numSamples = monoSamples.length;
+  const dataByteLength = numSamples * 2;
+  const buffer = new ArrayBuffer(44 + dataByteLength);
+  const view = new DataView(buffer);
+
+  const writeAscii = (offset: number, str: string) => {
+    for (let i = 0; i < str.length; i++) {
+      view.setUint8(offset + i, str.charCodeAt(i));
+    }
+  };
+
+  writeAscii(0, 'RIFF');
+  view.setUint32(4, 36 + dataByteLength, true);
+  writeAscii(8, 'WAVE');
+  writeAscii(12, 'fmt ');
+  view.setUint32(16, 16, true); // PCM chunk size
+  view.setUint16(20, 1, true); // PCM format
+  view.setUint16(22, 1, true); // mono
+  view.setUint32(24, sampleRate, true);
+  view.setUint32(28, sampleRate * 2, true); // byte rate
+  view.setUint16(32, 2, true); // block align
+  view.setUint16(34, 16, true); // bits per sample
+  writeAscii(36, 'data');
+  view.setUint32(40, dataByteLength, true);
+
+  let offset = 44;
+  for (let i = 0; i < numSamples; i++) {
+    const s = Math.max(-1, Math.min(1, monoSamples[i]));
+    view.setInt16(offset, s < 0 ? s * 0x8000 : s * 0x7fff, true);
+    offset += 2;
+  }
+
+  return new Blob([buffer], { type: 'audio/wav' });
+}
+
+/**
+ * Downmixes and resamples large/lossless browser audio files into a lightweight 16kHz mono
+ * 16-bit PCM WAV proxy before uploading for ASR, falling back to the original file if smaller
+ * or if Web Audio API is unavailable.
+ */
+export async function compressBrowserAudioFileForAsr(
+  file: File
+): Promise<{ blob: Blob; fileName: string; compressed: boolean }> {
+  const lower = file.name.toLowerCase();
+  const isLossless =
+    lower.endsWith('.wav') ||
+    lower.endsWith('.flac') ||
+    lower.endsWith('.aiff') ||
+    lower.endsWith('.aif') ||
+    lower.endsWith('.pcm');
+  if (!isLossless && file.size < ASR_PROXY_MIN_COMPRESS_BYTES) {
+    return { blob: file, fileName: file.name, compressed: false };
+  }
+
+  const AudioCtx =
+    typeof window !== 'undefined'
+      ? window.AudioContext ||
+        (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext
+      : undefined;
+  const OfflineCtx =
+    typeof window !== 'undefined'
+      ? window.OfflineAudioContext ||
+        (window as unknown as { webkitOfflineAudioContext?: typeof OfflineAudioContext })
+          .webkitOfflineAudioContext
+      : undefined;
+
+  if (!AudioCtx || !OfflineCtx) {
+    return { blob: file, fileName: file.name, compressed: false };
+  }
+
+  let decodeCtx: AudioContext | null = null;
+  try {
+    const arrayBuf = await file.arrayBuffer();
+    decodeCtx = new AudioCtx();
+    const decoded = await decodeCtx.decodeAudioData(arrayBuf.slice(0));
+    const targetFrames = Math.max(1, Math.ceil(decoded.duration * ASR_PROXY_SAMPLE_RATE));
+    const offline = new OfflineCtx(1, targetFrames, ASR_PROXY_SAMPLE_RATE);
+    const src = offline.createBufferSource();
+    src.buffer = decoded;
+    src.connect(offline.destination);
+    src.start(0);
+    const rendered = await offline.startRendering();
+    const monoWav = encodeMono16kWavBlob(rendered.getChannelData(0), ASR_PROXY_SAMPLE_RATE);
+    if (monoWav.size > 0 && monoWav.size < file.size) {
+      const stem = file.name.replace(/\.[^.]+$/, '') || 'audio';
+      return {
+        blob: monoWav,
+        fileName: `${stem}.asr_proxy.wav`,
+        compressed: true,
+      };
+    }
+  } catch {
+    // Fallback cleanly to original file if browser decode/resample fails
+  } finally {
+    try {
+      await decodeCtx?.close();
+    } catch {
+      // ignore close errors
+    }
+  }
+  return { blob: file, fileName: file.name, compressed: false };
+}
+
 export async function uploadBrowserAudioFilesForAsr(
   files: File[],
   onProgress?: (pct: number, msg: string) => void
@@ -170,12 +293,17 @@ export async function uploadBrowserAudioFilesForAsr(
   for (let i = 0; i < files.length; i++) {
     const f = files[i];
     onProgress?.(
-      50 + Math.round(((i + 0.5) / files.length) * 8),
-      `正在准备神经网络语音识别音频缓存 (${i + 1}/${files.length}): ${f.name} ...`
+      50 + Math.round(((i + 0.25) / files.length) * 8),
+      `正在生成轻量化语音识别代理音频 (${i + 1}/${files.length}): ${f.name} ...`
     );
-    const resp = await fetch(`/api/upload-track?name=${encodeURIComponent(f.name)}`, {
+    const proxy = await compressBrowserAudioFileForAsr(f);
+    onProgress?.(
+      50 + Math.round(((i + 0.6) / files.length) * 8),
+      `正在上传语音识别代理音频 (${i + 1}/${files.length}): ${proxy.fileName} ...`
+    );
+    const resp = await fetch(`/api/upload-track?name=${encodeURIComponent(proxy.fileName)}`, {
       method: 'POST',
-      body: f,
+      body: proxy.blob,
     });
     if (!resp.ok) {
       throw new Error(`上传本地识别缓存失败 (${resp.status})`);
@@ -206,6 +334,9 @@ export interface SidecarSeparatedTrackDto {
   peaks: number[];
   detectedSegments?: DetectedSpeechSegmentDto[];
   isRef?: boolean;
+  voiceprintProfileId?: string;
+  voiceprintFeatureId?: string;
+  voiceprintMatchScore?: number;
 }
 
 export interface SidecarCapabilitiesDto {
@@ -270,6 +401,9 @@ export function hydrateSeparatedTracks(
     solo: false,
     muted: false,
     isRef: false,
+    voiceprintProfileId: item.voiceprintProfileId,
+    voiceprintFeatureId: item.voiceprintFeatureId,
+    voiceprintMatchScore: item.voiceprintMatchScore,
   }));
 }
 
@@ -279,6 +413,17 @@ export interface SidecarTranscribeResponseDto {
   engine?: string;
   tracks: Record<string, SidecarTrackTranscribeDto>;
   separatedTracks?: SidecarSeparatedTrackDto[];
+  matchedTracks?: Record<
+    string,
+    {
+      profileId?: string;
+      featureId?: string;
+      speakerName?: string;
+      name?: string;
+      role?: SpeakerRole;
+      score?: number;
+    }
+  >;
   speakerCount?: number;
   asrModelReady?: boolean;
   fallbackUsed?: boolean;
@@ -341,7 +486,10 @@ export async function runPythonSidecarTranscribe(
           volcAccessToken: asrConfig.volcAccessToken ?? '',
           volcResourceId: asrConfig.volcResourceId ?? '',
           volcSsdVersion: asrConfig.volcSsdVersion ?? '200',
+          xfyunAccent: asrConfig.xfyunAccent ?? 'mandarin',
           enableSingleFileSpeakerSep: asrConfig.enableSingleFileSpeakerSep ?? true,
+          mergedTrackAsr: Boolean(asrConfig.mergedTrackAsr),
+          useSavedXfyunVoiceprints: asrConfig.useSavedXfyunVoiceprints ?? true,
           cloudProxyUrl: asrConfig.cloudProxyUrl || getCloudBaseUrl(),
           authToken: asrConfig.authToken || loadAccountSession()?.token || '',
           allowByok: Boolean(asrConfig.allowByok ?? (getCachedAllowByok() && getCachedAiPlatformConfig()?.byokEnabled)),
@@ -431,6 +579,10 @@ export async function runPythonSidecarTranscribe(
   if (parsed.ok === false) {
     throw new Error(parsed.error || '语音识别服务执行失败');
   }
+  if (asrProvider !== 'local_sensevoice') {
+    notifyWalletBalanceChanged();
+  }
+  notifyAiUsageUpdated();
   reportAiTelemetry({
     projectName: tracksWithPaths[0]?.name || '播客转写',
     feature: 'asr_transcribe',
@@ -460,18 +612,32 @@ export async function runPythonSidecarTranscribe(
   }
 }
 
+function resolveSidecarLlmConfig(
+  feature: 'transcript_analysis' | 'shownotes_generate' | 'live_correction',
+  fallbackLlm: LlmConfig
+): LlmConfig & { forceLocalOnly?: boolean } {
+  const platformCfg = getCachedAiPlatformConfig();
+  if (platformCfg) {
+    return buildLlmConfigForFeature(platformCfg, feature, fallbackLlm);
+  }
+  const hasKey = Boolean(fallbackLlm.apiKey?.trim());
+  const allowByok = fallbackLlm.allowByok ?? hasKey;
+  const preferCloudProxy = fallbackLlm.preferCloudProxy ?? (!hasKey || !allowByok);
+  const authToken = fallbackLlm.authToken || loadAccountSession()?.token || undefined;
+  return {
+    ...fallbackLlm,
+    apiKey: allowByok && !preferCloudProxy ? fallbackLlm.apiKey : '',
+    cloudProxyUrl: fallbackLlm.cloudProxyUrl || getCloudBaseUrl(),
+    preferCloudProxy,
+    allowByok,
+    ...(authToken ? { authToken } : {}),
+  };
+}
+
 export async function runPythonSidecarAnalysis(
   state: PodcastProjectState
 ): Promise<Record<string, unknown> | null> {
-  const platformCfg = getCachedAiPlatformConfig();
-  const routedLlm = platformCfg
-    ? buildLlmConfigForFeature(platformCfg, 'transcript_analysis', state.llmConfig)
-    : state.llmConfig;
-  const effectiveLlm =
-    ('forceLocalOnly' in routedLlm && routedLlm.forceLocalOnly) ||
-    routedLlm.apiKey.trim()
-      ? routedLlm
-      : state.llmConfig;
+  const effectiveLlm = resolveSidecarLlmConfig('transcript_analysis', state.llmConfig);
   const payload = {
     command: 'analyze_transcript',
     tracks: state.tracks,
@@ -537,6 +703,10 @@ export async function runPythonSidecarAnalysis(
       result = (await resp.json()) as Record<string, unknown>;
     }
 
+    if (provider !== 'local_sensevoice') {
+      notifyWalletBalanceChanged();
+      notifyAiUsageUpdated();
+    }
     reportAiTelemetry({
       projectName: state.projectTitle,
       feature: 'transcript_analysis',
@@ -591,15 +761,7 @@ export async function runPythonSidecarShownotes(
   state: PodcastProjectState,
   srtTranscript: string
 ): Promise<SidecarShownotesResponse | null> {
-  const platformCfg = getCachedAiPlatformConfig();
-  const routedLlm = platformCfg
-    ? buildLlmConfigForFeature(platformCfg, 'shownotes_generate', state.llmConfig)
-    : state.llmConfig;
-  const effectiveLlm =
-    ('forceLocalOnly' in routedLlm && routedLlm.forceLocalOnly) ||
-    routedLlm.apiKey.trim()
-      ? routedLlm
-      : state.llmConfig;
+  const effectiveLlm = resolveSidecarLlmConfig('shownotes_generate', state.llmConfig);
   const payload = {
     command: 'generate_shownotes',
     projectTitle: state.projectTitle,
@@ -647,6 +809,10 @@ export async function runPythonSidecarShownotes(
       result = (await resp.json()) as SidecarShownotesResponse;
     }
 
+    if (provider !== 'local_sensevoice' && result?.shownotes) {
+      notifyWalletBalanceChanged();
+      notifyAiUsageUpdated();
+    }
     reportAiTelemetry({
       projectName: state.projectTitle,
       feature: 'shownotes_generate',
@@ -707,19 +873,7 @@ export async function analyzeLiveSpeakersByContent(params: {
   allowNewSpeakers?: boolean;
   projectState: PodcastProjectState;
 }): Promise<SidecarLiveSpeakerAnalysisResponseDto> {
-  const platformCfg = getCachedAiPlatformConfig();
-  const routedLlm = platformCfg
-    ? buildLlmConfigForFeature(
-        platformCfg,
-        'transcript_analysis',
-        params.projectState.llmConfig
-      )
-    : params.projectState.llmConfig;
-  const effectiveLlm =
-    ('forceLocalOnly' in routedLlm && routedLlm.forceLocalOnly) ||
-    routedLlm.apiKey.trim()
-      ? routedLlm
-      : params.projectState.llmConfig;
+  const effectiveLlm = resolveSidecarLlmConfig('transcript_analysis', params.projectState.llmConfig);
 
   const payload = {
     command: 'analyze_live_speakers',
@@ -767,6 +921,10 @@ export async function analyzeLiveSpeakersByContent(params: {
       result = (await resp.json()) as SidecarLiveSpeakerAnalysisResponseDto;
     }
 
+    if (provider !== 'local_sensevoice' && result.ok !== false) {
+      notifyWalletBalanceChanged();
+      notifyAiUsageUpdated();
+    }
     reportAiTelemetry({
       projectName: params.projectState.projectTitle || '录制模式分析',
       feature: 'live_speaker_analysis',
@@ -783,6 +941,104 @@ export async function analyzeLiveSpeakersByContent(params: {
     reportAiTelemetry({
       projectName: params.projectState.projectTitle || '录制模式分析',
       feature: 'live_speaker_analysis',
+      provider,
+      model,
+      inputTokens,
+      outputTokens: 0,
+      latencyMs: Date.now() - startedAt,
+      status: 'error',
+      errorMessage: err instanceof Error ? err.message : String(err),
+    });
+    throw err;
+  }
+}
+
+export interface SidecarLiveLogicMapResponseDto {
+  ok: boolean;
+  logicMap?: LiveAiLogicMap;
+  engine?: string;
+  error?: string;
+}
+
+export async function generateLiveLogicMapWithAi(params: {
+  scenario: LiveScenario;
+  title: string;
+  prep: LiveSessionPrep | null;
+  speakers: LiveSpeaker[];
+  utterances: LiveUtterance[];
+  profile: LiveProfile;
+  outline: LiveOutlineItem[];
+  keyPoints: string[];
+  prevLogicMap?: LiveAiLogicMap | null;
+  projectState: PodcastProjectState;
+}): Promise<SidecarLiveLogicMapResponseDto> {
+  const effectiveLlm = resolveSidecarLlmConfig('transcript_analysis', params.projectState.llmConfig);
+
+  const payload = {
+    command: 'generate_live_logic_map',
+    scenario: params.scenario,
+    title: params.title,
+    prep: params.prep ?? {},
+    speakers: params.speakers,
+    utterances: params.utterances.map((u) => ({
+      id: u.id,
+      text: u.text,
+      startMs: u.startMs,
+      endMs: u.endMs,
+      speakerId: u.speakerId,
+    })),
+    profile: params.profile,
+    outline: params.outline,
+    keyPoints: params.keyPoints,
+    prevLogicMap: params.prevLogicMap ?? null,
+    llmConfig: effectiveLlm,
+  };
+  const payloadJson = JSON.stringify(payload);
+  const startedAt = Date.now();
+  const provider =
+    'forceLocalOnly' in effectiveLlm && effectiveLlm.forceLocalOnly
+      ? 'local_sensevoice'
+      : effectiveLlm.provider || 'deepseek';
+  const model = effectiveLlm.model || provider;
+  const inputTokens = estimateTokensFromText(payloadJson);
+
+  try {
+    let result: SidecarLiveLogicMapResponseDto;
+    if (isTauriRuntime()) {
+      const rawJson = await invoke<string>('run_ai_sidecar', { payloadJson });
+      result = JSON.parse(rawJson) as SidecarLiveLogicMapResponseDto;
+    } else {
+      const resp = await fetch('/api/sidecar', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: payloadJson,
+      });
+      if (!resp.ok) {
+        throw new Error(`AI 生成逻辑连接导图失败 (HTTP_${resp.status})`);
+      }
+      result = (await resp.json()) as SidecarLiveLogicMapResponseDto;
+    }
+
+    if (provider !== 'local_sensevoice' && result.ok !== false) {
+      notifyWalletBalanceChanged();
+      notifyAiUsageUpdated();
+    }
+    reportAiTelemetry({
+      projectName: params.projectState.projectTitle || params.title || '逻辑连接导图',
+      feature: 'live_insight',
+      provider,
+      model,
+      inputTokens,
+      outputTokens: estimateTokensFromText(JSON.stringify(result)),
+      latencyMs: Date.now() - startedAt,
+      status: result.ok === false ? 'error' : 'success',
+      errorMessage: result.error,
+    });
+    return result;
+  } catch (err) {
+    reportAiTelemetry({
+      projectName: params.projectState.projectTitle || params.title || '逻辑连接导图',
+      feature: 'live_insight',
       provider,
       model,
       inputTokens,
@@ -1514,8 +1770,9 @@ export async function exportMasteredPodcastAudio(
             mutedTrackIds: h.mutedTrackIds ?? [],
           })),
           bgmWavPath:
-            (state.introBgm?.enabled ? state.introBgm.filePath : undefined) ||
-            null,
+            Array.isArray(state.bgmClips)
+              ? null
+              : (state.introBgm?.enabled ? state.introBgm.filePath : undefined) || null,
           introLeadInMs: 2000,
           outroTailMs: 2000,
           normalGainDb: -6.0,
@@ -1529,6 +1786,9 @@ export async function exportMasteredPodcastAudio(
             ? Math.round(
                 (typeof state.introBgm.customDurationSec === 'number' && state.introBgm.customDurationSec > 0
                   ? state.introBgm.customDurationSec
+                  : typeof state.introBgm.sourceEndSec === 'number' &&
+                    state.introBgm.sourceEndSec > Math.max(0, state.introBgm.sourceStartSec ?? 0) + 0.05
+                  ? state.introBgm.sourceEndSec - Math.max(0, state.introBgm.sourceStartSec ?? 0)
                   : typeof state.introBgm.durationSec === 'number' && state.introBgm.durationSec > 0
                   ? state.introBgm.durationSec
                   : 10) * 1000
@@ -1550,6 +1810,7 @@ export async function exportMasteredPodcastAudio(
               : null,
         },
         outroBgm: (() => {
+          if (Array.isArray(state.bgmClips)) return null;
           if (!state.outroBgm?.enabled || !state.outroBgm.filePath) return null;
           const timeline = computeEditedTimeline(state);
           const totalDur = Math.max(1, state.outroBgm.durationSec ?? 15);
@@ -1559,17 +1820,18 @@ export async function exportMasteredPodcastAudio(
             typeof state.outroBgm.customDurationSec === 'number' && state.outroBgm.customDurationSec > 0
               ? state.outroBgm.customDurationSec
               : Number(((srcEnd - srcStart) * 1.2).toFixed(1));
+          const bodyEndSec = Math.max(0, timeline.prefixDurationSec + timeline.editedBodyDurationSec);
           const totalEditedSec = Math.max(0, timeline.totalEditedDurationSec);
           const effStartSec =
             typeof state.outroBgm.startOffsetSec === 'number' && state.outroBgm.startOffsetSec >= 0
-              ? Math.min(Math.max(0, totalEditedSec - 0.5), state.outroBgm.startOffsetSec)
+              ? state.outroBgm.startOffsetSec
               : Math.max(0, totalEditedSec - effDurSec);
           return {
             enabled: true,
             bgmWavPath: state.outroBgm.filePath,
             durationMs: Math.round(effDurSec * 1000),
             startOffsetMs: Math.round(effStartSec * 1000),
-            offsetFromEndMs: Math.round((totalEditedSec - effStartSec) * 1000),
+            offsetFromEndMs: Math.round((bodyEndSec - effStartSec) * 1000),
             sourceStartMs: Math.round(srcStart * 1000),
             sourceEndMs: Math.round(srcEnd * 1000),
             fadeInMs: state.outroBgm.fadeInMs ?? 1000,
@@ -1578,6 +1840,42 @@ export async function exportMasteredPodcastAudio(
             duckedGainDb: state.bgmDuckDb,
           };
         })(),
+        bgmClips: Array.isArray(state.bgmClips)
+          ? state.bgmClips
+              .filter((c) => c.enabled && Boolean(c.filePath))
+              .map((c) => {
+                const totalDur = Math.max(1, c.durationSec ?? 15);
+                const srcStart = Math.max(0, Math.min(totalDur - 0.5, c.sourceStartSec ?? 0));
+                const srcEnd = Math.max(
+                  srcStart + 0.5,
+                  Math.min(totalDur, c.sourceEndSec ?? totalDur)
+                );
+                const effDurSec = computeBgmClipDurationSec(c);
+                const effStartSec = Math.max(0, c.startOffsetSec ?? 0);
+                const clipDuckEnabled = c.duckingEnabled !== false;
+                const clipDuckDb =
+                  typeof c.duckDb === 'number' && Number.isFinite(c.duckDb)
+                    ? c.duckDb
+                    : state.bgmDuckDb;
+                const normalGainDb = -6.0 + (c.gainDb ?? 0);
+                const duckedGainDb = clipDuckEnabled
+                  ? clipDuckDb + (c.gainDb ?? 0)
+                  : normalGainDb;
+                return {
+                  enabled: true,
+                  bgmWavPath: c.filePath!,
+                  durationMs: Math.round(effDurSec * 1000),
+                  startOffsetMs: Math.round(effStartSec * 1000),
+                  offsetFromEndMs: null,
+                  sourceStartMs: Math.round(srcStart * 1000),
+                  sourceEndMs: Math.round(srcEnd * 1000),
+                  fadeInMs: c.fadeInMs ?? 800,
+                  fadeOutMs: c.fadeOutMs ?? 800,
+                  normalGainDb,
+                  duckedGainDb,
+                };
+              })
+          : [],
       },
     });
     return res.outputPath;
@@ -1853,19 +2151,7 @@ export async function runPythonSidecarAnalyzeEpisodePlan(params: {
   materials: PlanMaterialItem[];
   projectState: PodcastProjectState;
 }): Promise<SidecarEpisodePlanAnalysisDto> {
-  const platformCfg = getCachedAiPlatformConfig();
-  const routedLlm = platformCfg
-    ? buildLlmConfigForFeature(
-        platformCfg,
-        'transcript_analysis',
-        params.projectState.llmConfig
-      )
-    : params.projectState.llmConfig;
-  const effectiveLlm =
-    ('forceLocalOnly' in routedLlm && routedLlm.forceLocalOnly) ||
-    routedLlm.apiKey.trim()
-      ? routedLlm
-      : params.projectState.llmConfig;
+  const effectiveLlm = resolveSidecarLlmConfig('transcript_analysis', params.projectState.llmConfig);
 
   const payload = {
     command: 'analyze_episode_plan',
@@ -1893,6 +2179,10 @@ export async function runPythonSidecarAnalyzeEpisodePlan(params: {
       payload,
       'AI 选题与问题分析失败'
     );
+    if (provider !== 'local_sensevoice' && result.ok !== false) {
+      notifyWalletBalanceChanged();
+      notifyAiUsageUpdated();
+    }
     reportAiTelemetry({
       projectName: params.planTitle || '节目规划分析',
       feature: 'episode_plan_generate',
@@ -1955,5 +2245,75 @@ export async function runPythonSidecarWavPubPublish(
   return callSidecarJson<SidecarWavPubPublishResponseDto>(
     { command: 'wavpub_publish', config, episode },
     'wav.pub 发布请求失败'
+  );
+}
+
+export interface EnrollXfyunVoiceprintSidecarResponse {
+  ok: boolean;
+  groupId?: string;
+  profile?: XfyunVoiceprintProfile;
+  sampleDurationMs?: number;
+  error?: string;
+}
+
+export async function enrollXfyunVoiceprintWithSidecar(params: {
+  filePath: string;
+  speakerName: string;
+  role?: SpeakerRole | string;
+  notes?: string;
+  segmentsMs?: Array<[number, number]>;
+  sourceLabel?: string;
+  profileId?: string;
+  featureId?: string;
+  projectName?: string;
+}): Promise<EnrollXfyunVoiceprintSidecarResponse> {
+  const res = await callSidecarJson<EnrollXfyunVoiceprintSidecarResponse>(
+    {
+      command: 'enroll_xfyun_voiceprint',
+      filePath: params.filePath,
+      speakerName: params.speakerName,
+      role: params.role ?? 'guest',
+      notes: params.notes ?? '',
+      segmentsMs: params.segmentsMs,
+      sourceLabel: params.sourceLabel ?? '',
+      profileId: params.profileId ?? '',
+      featureId: params.featureId ?? '',
+      projectName: params.projectName ?? '桌面端工程',
+      cloudProxyUrl: getCloudBaseUrl(),
+      authToken: loadAccountSession()?.token || '',
+    },
+    '提取并保存讯飞声纹特征失败'
+  );
+  if (res.ok && res.profile) {
+    upsertCachedXfyunVoiceprint(res.profile);
+  }
+  return res;
+}
+
+export interface IdentifyTracksXfyunVoiceprintResponse {
+  ok: boolean;
+  matches: Record<string, XfyunVoiceprintMatchItem>;
+  error?: string;
+}
+
+export async function identifyTracksWithXfyunVoiceprint(params: {
+  tracks: Array<{
+    id: string;
+    filePath: string;
+    segmentsMs?: Array<[number, number]>;
+  }>;
+  scoreThreshold?: number;
+  projectName?: string;
+}): Promise<IdentifyTracksXfyunVoiceprintResponse> {
+  return callSidecarJson<IdentifyTracksXfyunVoiceprintResponse>(
+    {
+      command: 'identify_tracks_with_xfyun_voiceprint',
+      tracks: params.tracks,
+      scoreThreshold: params.scoreThreshold ?? 0.65,
+      projectName: params.projectName ?? '桌面端工程',
+      cloudProxyUrl: getCloudBaseUrl(),
+      authToken: loadAccountSession()?.token || '',
+    },
+    '讯飞声纹库匹配失败'
   );
 }

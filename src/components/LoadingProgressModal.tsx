@@ -12,10 +12,10 @@ const STAGE_DISPLAY_LABELS: Record<string, string> = {
   inspect_track: '提取轨道波形与声学分段',
   align_clock: '多轨时钟偏移自动对齐',
   web_decode: '音频流解码与波形提取',
-  asr_upload: '准备本地语音识别缓存',
-  asr_transcribe: '神经网络逐字语音识别',
-  asr_retranscribe: '重新执行神经网络语音识别',
-  asr_ai: 'SenseVoice 神经网络转写中',
+  asr_upload: '准备语音识别音频缓存',
+  asr_transcribe: '语音识别引擎逐字转写',
+  asr_retranscribe: '重新执行语音识别转写',
+  asr_ai: '语音识别引擎转写中',
   timeline_build: '组装逐字对话流与动态时间轴',
   timeline_rebuild: '重建精剪对话流与空白胶囊',
   open_dialog: '选择工程文件',
@@ -29,13 +29,56 @@ const STAGE_DISPLAY_LABELS: Record<string, string> = {
   done: '全部处理已完成',
 };
 
+/**
+ * Formats elapsed seconds into strict `MM:SS` (`XX:XX`) clock notation.
+ */
+export function formatElapsedClock(elapsedSec: number): string {
+  const totalSeconds = Number.isFinite(elapsedSec) ? Math.max(0, Math.floor(elapsedSec)) : 0;
+  const minutes = Math.floor(totalSeconds / 60);
+  const seconds = totalSeconds % 60;
+  return `${String(minutes).padStart(2, '0')}:${String(seconds).padStart(2, '0')}`;
+}
+
+/**
+ * Maps ASR provider or sidecar engine identifiers (including `xf_iat` / `xfyun_iat`)
+ * into consistent user-facing engine labels.
+ */
+export function resolveAsrEngineDisplayLabel(engineOrProvider?: string): string {
+  const key = String(engineOrProvider || '').trim().toLowerCase();
+  if (key === 'volcengine_doubao') return '火山引擎豆包语音 (SSD 分角色)';
+  if (key === 'deepseek' || key === 'deepseek_asr') return 'DeepSeek ASR';
+  if (key === 'xfyun' || key === 'xfyun_iat' || key === 'xf_iat') return '科大讯飞语音听写 (IAT)';
+  if (key === 'local_sensevoice' || key === 'sensevoice' || key === 'paraformer_zh') {
+    return '本地 SenseVoice';
+  }
+  return '语音识别引擎';
+}
+
+export function resolveAsrStageLabel(stage: string, asrProvider?: string): string {
+  if (stage === 'asr_ai') {
+    const key = String(asrProvider || '').trim().toLowerCase();
+    if (key === 'volcengine_doubao') return '火山引擎豆包语音识别中';
+    if (key === 'deepseek' || key === 'deepseek_asr') return 'DeepSeek 云端语音识别中';
+    if (key === 'xfyun' || key === 'xfyun_iat' || key === 'xf_iat') return '科大讯飞语音识别中';
+    if (key === 'local_sensevoice' || key === 'sensevoice' || key === 'paraformer_zh') {
+      return 'SenseVoice 神经网络转写中';
+    }
+    return STAGE_DISPLAY_LABELS.asr_ai;
+  }
+  return STAGE_DISPLAY_LABELS[stage] || stage || '处理中';
+}
+
 interface PipelineStepItem {
   label: string;
   thresholdPct: number;
   donePct: number;
 }
 
-function getPipelineSteps(stage: string, title: string): PipelineStepItem[] {
+export function getPipelineSteps(
+  stage: string,
+  title: string,
+  asrProvider?: string
+): PipelineStepItem[] {
   if (
     stage.startsWith('project_') ||
     stage === 'open_dialog' ||
@@ -57,10 +100,22 @@ function getPipelineSteps(stage: string, title: string): PipelineStepItem[] {
       { label: '-16 LUFS 响度标准化封装', thresholdPct: 85, donePct: 100 },
     ];
   }
+  const providerKey = String(asrProvider || '').trim().toLowerCase();
+  const asrStepLabel =
+    providerKey === 'volcengine_doubao'
+      ? '多轨防串音分离与火山引擎豆包识别'
+      : providerKey === 'deepseek' || providerKey === 'deepseek_asr'
+      ? '多轨防串音分离与 DeepSeek 逐字识别'
+      : providerKey === 'xfyun' || providerKey === 'xfyun_iat' || providerKey === 'xf_iat'
+      ? '多轨防串音分离与科大讯飞逐字识别'
+      : providerKey === 'local_sensevoice' || providerKey === 'sensevoice' || providerKey === 'paraformer_zh'
+      ? '多轨防串音分离与 SenseVoice 逐字识别'
+      : '多轨防串音分离与语音逐字识别';
+
   return [
     { label: '读取音轨与流式解码', thresholdPct: 1, donePct: 26 },
     { label: '波形峰值提取、响度测量与时钟对齐', thresholdPct: 26, donePct: 50 },
-    { label: '多轨防串音分离与 SenseVoice 逐字识别', thresholdPct: 50, donePct: 91 },
+    { label: asrStepLabel, thresholdPct: 50, donePct: 91 },
     { label: '构建空白胶囊、情绪曲线与多轨时间轴', thresholdPct: 91, donePct: 100 },
   ];
 }
@@ -85,8 +140,8 @@ export const LoadingProgressModal: React.FC<LoadingProgressModalProps> = ({ prog
 
   const clampedPct = Math.max(0, Math.min(100, Math.round(progress.percent)));
   const isDone = clampedPct >= 100 || progress.stage === 'done';
-  const stageText = STAGE_DISPLAY_LABELS[progress.stage] || progress.stage || '处理中';
-  const steps = getPipelineSteps(progress.stage, progress.title);
+  const stageText = resolveAsrStageLabel(progress.stage, progress.asrProvider);
+  const steps = getPipelineSteps(progress.stage, progress.title, progress.asrProvider);
 
   const isThreeSteps = steps.length === 3;
 
@@ -114,7 +169,7 @@ export const LoadingProgressModal: React.FC<LoadingProgressModalProps> = ({ prog
                   当前阶段：{stageText}
                 </span>
                 <span className="font-mono tabular-nums text-zinc-400">
-                  已用时 {elapsedSec.toFixed(1)}s
+                  已用时间 {formatElapsedClock(elapsedSec)}
                 </span>
               </div>
             </div>

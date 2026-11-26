@@ -43,6 +43,9 @@ export interface SpeakerTrack {
   solo: boolean;
   muted: boolean;
   isRef?: boolean;
+  voiceprintProfileId?: string;
+  voiceprintFeatureId?: string;
+  voiceprintMatchScore?: number;
 }
 
 export interface RetakeAttempt {
@@ -185,13 +188,16 @@ export interface AsrConfig {
   volcSsdVersion?: '200' | '300';
   volcStreamResourceId?: string;
   enableSingleFileSpeakerSep?: boolean;
+  mergedTrackAsr?: boolean;
+  useSavedXfyunVoiceprints?: boolean;
   cloudProxyUrl?: string;
   authToken?: string;
   allowByok?: boolean;
+  customGatewayName?: string;
 }
 
 export interface LlmConfig {
-  provider: 'gemini' | 'openai' | 'deepseek';
+  provider: 'gemini' | 'openai' | 'deepseek' | 'anthropic';
   apiKey: string;
   baseUrl: string;
   model: string;
@@ -199,6 +205,7 @@ export interface LlmConfig {
   preferCloudProxy?: boolean;
   authToken?: string;
   allowByok?: boolean;
+  customGatewayName?: string;
 }
 
 export interface LoadingProgressState {
@@ -209,6 +216,7 @@ export interface LoadingProgressState {
   message: string;
   subDetail?: string;
   startedAtMs?: number;
+  asrProvider?: AsrProvider | string;
 }
 
 export type AuxAudioSlot = 'intro_vo' | 'intro' | 'outro';
@@ -235,12 +243,21 @@ export interface BgmTrackAsset {
   fadeOutMs?: number;
   /** 伴奏轨音量增益 (dB) */
   gainDb?: number;
+  /** 是否开启人声避让（默认 true） */
+  duckingEnabled?: boolean;
+  /** 该 BGM 实例独立避让深度（dB，未设置时沿用全局 bgmDuckDb，默认 -18dB） */
+  duckDb?: number;
   /** 是否静音该 BGM 轨 */
   muted?: boolean;
   /** 是否独奏该 BGM 轨 */
   solo?: boolean;
   /** 波形峰值采样缓存 */
   peaks?: number[];
+}
+
+export interface BgmClipItem extends BgmTrackAsset {
+  /** 唯一实例 ID（支持同一 BGM 文件多次添加，各自独立位置与截取长度） */
+  id: string;
 }
 
 export type CartoonAvatarStyle = 'mic' | 'glasses' | 'headphones' | 'spark' | 'cat' | 'astro';
@@ -374,6 +391,10 @@ export interface PodcastProjectState {
   introVoiceover?: BgmTrackAsset | null;
   introBgm?: BgmTrackAsset | null;
   outroBgm?: BgmTrackAsset | null;
+  /** 统一等价的 BGM 片段列表（不区分片头/片尾，可添加多个或同一 BGM 复用多次，各自独立位置与截取长度） */
+  bgmClips?: BgmClipItem[];
+  /** 手动设定的正式内容开始时间（秒，相对于 00:00）；未设置时由片头金句/口播/片头BGM自动决定 */
+  mainContentStartSec?: number;
   aiEpisodeSummary?: string;
   shownotes?: PodcastShownotes;
   playbackRate: number;
