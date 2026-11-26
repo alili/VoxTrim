@@ -51,10 +51,15 @@ import {
   queryWechatPayOrder,
 } from './_lib/wechatPay';
 import {
+  buildUserVoiceprintGroupId,
   buildXfyunIatAuth,
   callXfyunVoiceprint,
+  ensureXfyunVoiceprintGroup,
+  extractVoiceprintScoreList,
+  generateVoiceprintFeatureId,
   isXfyunConfigured,
   resolveXfyunCredentials,
+  XfyunCredentials,
   XfyunVoiceprintFunc,
 } from './_lib/xfyun';
 import { DEFAULT_PRICING_RULES, DEFAULT_USD_TO_CNY, estimateCostFromRules } from './_lib/pricing';
@@ -82,41 +87,12 @@ interface Env {
   WECHAT_PAY_APIV3_KEY?: string;
   WECHAT_PAY_APP_ID?: string;
   WECHAT_PAY_NOTIFY_URL?: string;
-  SMARTSALES_API_BASE?: string;
-  VOXTRIM_BRIDGE_SECRET?: string;
-  WECHAT_MINI_ENV_VERSION?: string;
-  ALLOW_MINIPROGRAM_SANDBOX_PAY?: string;
   DEEPSEEK_API_KEY?: string;
   GEMINI_API_KEY?: string;
   OPENAI_API_KEY?: string;
   XFYUN_APP_ID?: string;
   XFYUN_API_KEY?: string;
   XFYUN_API_SECRET?: string;
-}
-
-const DEFAULT_VOXTRIM_BRIDGE_SECRET = 'vx_ss_bridge_2026_k9m4p7q2';
-
-function getBridgeSecret(env: Env): string {
-  return (env.VOXTRIM_BRIDGE_SECRET || DEFAULT_VOXTRIM_BRIDGE_SECRET).trim();
-}
-
-function verifyBridgeRequest(request: Request, env: Env): boolean {
-  const expected = getBridgeSecret(env);
-  if (!expected) return false;
-  const provided = (request.headers.get('X-VoxTrim-Bridge-Secret') || '').trim();
-  return Boolean(provided) && provided === expected;
-}
-
-function getSmartSalesApiBase(env: Env): string {
-  return (env.SMARTSALES_API_BASE || 'https://crm.defu.wang').trim().replace(/\/+$/, '');
-}
-
-function generateShortOutTradeNo(): string {
-  const ts36 = Date.now().toString(36);
-  const randBytes = new Uint8Array(3);
-  crypto.getRandomValues(randBytes);
-  const randHex = Array.from(randBytes, (b) => b.toString(16).padStart(2, '0')).join('');
-  return `vt${ts36}${randHex}`;
 }
 
 const DEFAULT_AI_PROVIDER_CONFIGS: Array<{
@@ -156,6 +132,160 @@ const DEFAULT_AI_PROVIDER_CONFIGS: Array<{
     defaultModel: 'iat-v2+s782b4996',
   },
 ];
+
+async function ensureXfyunVoiceprintTable(db: D1Database): Promise<void> {
+  await db
+    .prepare(
+      `CREATE TABLE IF NOT EXISTS xfyun_voiceprint_profiles (
+        id TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL,
+        group_id TEXT NOT NULL,
+        feature_id TEXT NOT NULL,
+        speaker_name TEXT NOT NULL,
+        role TEXT NOT NULL DEFAULT 'guest',
+        notes TEXT NOT NULL DEFAULT '',
+        sample_duration_ms INTEGER NOT NULL DEFAULT 0,
+        source_label TEXT NOT NULL DEFAULT '',
+        xfyun_sid TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        UNIQUE(user_id, feature_id)
+      )`
+    )
+    .run();
+  await db
+    .prepare(
+      `CREATE INDEX IF NOT EXISTS idx_xfyun_vp_user ON xfyun_voiceprint_profiles(user_id, updated_at DESC)`
+    )
+    .run();
+}
+
+async function ensureAppReleasesTable(db: D1Database): Promise<void> {
+  await db
+    .prepare(
+      `CREATE TABLE IF NOT EXISTS app_releases (
+        id TEXT PRIMARY KEY,
+        version TEXT NOT NULL,
+        platform TEXT NOT NULL DEFAULT 'macos-aarch64',
+        channel TEXT NOT NULL DEFAULT 'stable',
+        download_url TEXT NOT NULL,
+        dmg_url TEXT NOT NULL DEFAULT '',
+        sha256 TEXT NOT NULL DEFAULT '',
+        file_size INTEGER NOT NULL DEFAULT 0,
+        release_notes TEXT NOT NULL DEFAULT '',
+        is_mandatory INTEGER NOT NULL DEFAULT 0,
+        is_active INTEGER NOT NULL DEFAULT 1,
+        published_at TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      )`
+    )
+    .run();
+  await db
+    .prepare(
+      `CREATE INDEX IF NOT EXISTS idx_app_releases_platform_active ON app_releases(platform, is_active, published_at DESC)`
+    )
+    .run();
+}
+
+function compareSemverStr(a: string, b: string): number {
+  const parse = (v: string) =>
+    v
+      .trim()
+      .replace(/^v/i, '')
+      .split('-')[0]
+      .split('.')
+      .map((n) => parseInt(n, 10) || 0);
+  const pa = parse(a);
+  const pb = parse(b);
+  const len = Math.max(pa.length, pb.length, 3);
+  for (let i = 0; i < len; i++) {
+    const da = pa[i] ?? 0;
+    const db = pb[i] ?? 0;
+    if (da > db) return 1;
+    if (da < db) return -1;
+  }
+  return 0;
+}
+
+function mapAppReleaseRow(row: {
+  id: string;
+  version: string;
+  platform: string;
+  channel: string;
+  download_url: string;
+  dmg_url?: string;
+  sha256?: string;
+  file_size?: number;
+  release_notes?: string;
+  is_mandatory?: number;
+  is_active?: number;
+  published_at: string;
+  created_at: string;
+  updated_at: string;
+}) {
+  return {
+    id: String(row.id),
+    version: String(row.version),
+    platform: String(row.platform || 'macos-aarch64'),
+    channel: String(row.channel || 'stable'),
+    downloadUrl: String(row.download_url || ''),
+    dmgUrl: String(row.dmg_url || ''),
+    sha256: String(row.sha256 || ''),
+    fileSize: Number(row.file_size || 0),
+    releaseNotes: String(row.release_notes || ''),
+    isMandatory: Boolean(row.is_mandatory),
+    isActive: Boolean(row.is_active),
+    publishedAt: String(row.published_at || ''),
+    createdAt: String(row.created_at || ''),
+    updatedAt: String(row.updated_at || ''),
+  };
+}
+
+async function resolveEnabledXfyunCreds(
+  db: D1Database,
+  env: Env
+): Promise<{ creds: XfyunCredentials | null; disabled: boolean }> {
+  await ensureAiProviderKeysTable(db);
+  const keyRow = await db
+    .prepare(`SELECT api_key, extra_json, enabled FROM ai_provider_keys WHERE provider = 'xfyun'`)
+    .first<{ api_key?: string; extra_json?: string; enabled?: number }>();
+  if (keyRow && Number(keyRow.enabled ?? 1) === 0) {
+    return { creds: null, disabled: true };
+  }
+  return { creds: resolveXfyunCredentials(env, keyRow), disabled: false };
+}
+
+interface XfyunVoiceprintRow {
+  id: string;
+  user_id: string;
+  group_id: string;
+  feature_id: string;
+  speaker_name: string;
+  role: string;
+  notes: string;
+  sample_duration_ms: number;
+  source_label: string;
+  xfyun_sid: string;
+  created_at: string;
+  updated_at: string;
+}
+
+function mapXfyunVoiceprintRow(row: XfyunVoiceprintRow) {
+  return {
+    id: row.id,
+    groupId: row.group_id,
+    featureId: row.feature_id,
+    speakerName: row.speaker_name,
+    role: row.role,
+    notes: row.notes,
+    sampleDurationMs: Number(row.sample_duration_ms || 0),
+    sourceLabel: row.source_label || '',
+    xfyunSid: row.xfyun_sid || '',
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
 
 async function ensureAiProviderKeysTable(db: D1Database): Promise<void> {
   await db
@@ -1479,7 +1609,7 @@ export const onRequest: PagesFunction<Env> = async (context) => {
         if (wallet.balancePoints < directEstimatedPts) {
           return jsonResponse(
             {
-              error: `BILLING_402: 声点余额不足，本次转写预计需要 ${directEstimatedPts} 声点，当前可用 ${wallet.balancePoints} 声点`,
+              error: `BILLING_402: 声望余额不足，本次转写预计需要 ${directEstimatedPts} 声望，当前可用 ${wallet.balancePoints} 声望`,
               code: 'BILLING_402',
               requiredPoints: directEstimatedPts,
               availablePoints: wallet.balancePoints,
@@ -1500,8 +1630,15 @@ export const onRequest: PagesFunction<Env> = async (context) => {
       const asrBase = rawBase.toLowerCase().endsWith('/v1') ? rawBase.slice(0, -3) : rawBase;
       const asrUrl = `${asrBase}/v1/tools/asr`;
 
+      const uploadFileName = (body.fileName || 'speech_chunk.wav').trim();
+      const lowerFileName = uploadFileName.toLowerCase();
+      const uploadMimeType = lowerFileName.endsWith('.mp3')
+        ? 'audio/mpeg'
+        : lowerFileName.endsWith('.ogg') || lowerFileName.endsWith('.opus')
+        ? 'audio/ogg'
+        : 'audio/wav';
       const form = new FormData();
-      form.append('file', new Blob([bytes], { type: 'audio/wav' }), body.fileName || 'speech_chunk.wav');
+      form.append('file', new Blob([bytes], { type: uploadMimeType }), uploadFileName);
       if (body.model && body.model.trim()) {
         form.append('model', body.model.trim());
       }
@@ -1567,7 +1704,7 @@ export const onRequest: PagesFunction<Env> = async (context) => {
       }
     }
 
-    // 6.46 大音频 ASR 计费票据申请（预冻声点，支持分片 DeepSeek 代理或火山豆包直传）
+    // 6.46 大音频 ASR 计费票据申请（预冻声望，支持分片 DeepSeek 代理或火山豆包直传）
     if (path === '/api/ai/asr/ticket' && request.method === 'POST') {
       const userId = await requireUser(request, env);
       if (!userId) {
@@ -1619,7 +1756,7 @@ export const onRequest: PagesFunction<Env> = async (context) => {
       if (wallet.balancePoints < estimatedPoints) {
         return jsonResponse(
           {
-            error: `BILLING_402: 声点余额不足，本次转写预估需冻结 ${estimatedPoints} 声点，当前可用 ${wallet.balancePoints} 声点`,
+            error: `BILLING_402: 声望余额不足，本次转写预估需冻结 ${estimatedPoints} 声望，当前可用 ${wallet.balancePoints} 声望`,
             code: 'BILLING_402',
             requiredPoints: estimatedPoints,
             availablePoints: wallet.balancePoints,
@@ -1852,7 +1989,7 @@ export const onRequest: PagesFunction<Env> = async (context) => {
       });
     }
 
-    // 6.48 调用前预估声点消耗
+    // 6.48 调用前预估声望消耗
     if (path === '/api/ai/estimate' && request.method === 'POST') {
       const userId = await requireUser(request, env);
       if (!userId) {
@@ -2042,6 +2179,395 @@ export const onRequest: PagesFunction<Env> = async (context) => {
       }
     }
 
+    // 6.50 获取当前用户的持久化讯飞声纹发言人列表
+    if (path === '/api/ai/xfyun/voiceprints' && request.method === 'GET') {
+      const userId = await requireUser(request, env);
+      if (!userId) {
+        return jsonResponse({ error: 'AUTH_401: 请先登录声裁账号后查看声纹库', code: 'AUTH_401' }, 401);
+      }
+      await ensureXfyunVoiceprintTable(db);
+      const groupId = await buildUserVoiceprintGroupId(userId);
+      const { results } = await db
+        .prepare(
+          `SELECT id, user_id, group_id, feature_id, speaker_name, role, notes, sample_duration_ms, source_label, xfyun_sid, created_at, updated_at
+           FROM xfyun_voiceprint_profiles
+           WHERE user_id = ?
+           ORDER BY updated_at DESC`
+        )
+        .bind(userId)
+        .all<XfyunVoiceprintRow>();
+      return jsonResponse({
+        ok: true,
+        groupId,
+        profiles: (results || []).map(mapXfyunVoiceprintRow),
+      });
+    }
+
+    // 6.51 用已确认发言人注册或更新讯飞声纹特征并持久化
+    if (path === '/api/ai/xfyun/voiceprints/enroll' && request.method === 'POST') {
+      const userId = await requireUser(request, env);
+      if (!userId) {
+        return jsonResponse({ error: 'AUTH_401: 请先登录声裁账号后保存声纹特征', code: 'AUTH_401' }, 401);
+      }
+      const { creds, disabled } = await resolveEnabledXfyunCreds(db, env);
+      if (disabled) {
+        return errorResponse('服务商 xfyun 已被管理员禁用', 403);
+      }
+      if (!creds) {
+        return errorResponse('后台尚未配置科大讯飞 APPID / APIKey / APISecret', 503);
+      }
+      await ensureXfyunVoiceprintTable(db);
+
+      const body = (await request.json()) as {
+        speakerName?: string;
+        role?: string;
+        notes?: string;
+        audioBase64?: string;
+        encoding?: string;
+        sampleRate?: number;
+        channels?: number;
+        bitDepth?: number;
+        sampleDurationMs?: number;
+        sourceLabel?: string;
+        profileId?: string;
+        featureId?: string;
+        projectName?: string;
+        clientId?: string;
+      };
+      const speakerName = String(body.speakerName || '').trim();
+      const audioBase64 = String(body.audioBase64 || '').trim();
+      if (!speakerName || !audioBase64) {
+        return errorResponse('缺少 speakerName 或 audioBase64 参数', 400);
+      }
+      const role = String(body.role || 'guest').trim() || 'guest';
+      const notes = String(body.notes || '').trim();
+      const sourceLabel = String(body.sourceLabel || '').trim();
+      const sampleDurationMs = Math.max(0, Math.round(Number(body.sampleDurationMs || 0)));
+      const groupId = await buildUserVoiceprintGroupId(userId);
+      const featureInfo = `${speakerName}${role ? ` (${role})` : ''}`.slice(0, 120);
+
+      let existingRow: XfyunVoiceprintRow | null = null;
+      if (body.profileId) {
+        existingRow = await db
+          .prepare(
+            `SELECT id, user_id, group_id, feature_id, speaker_name, role, notes, sample_duration_ms, source_label, xfyun_sid, created_at, updated_at
+             FROM xfyun_voiceprint_profiles WHERE id = ? AND user_id = ?`
+          )
+          .bind(String(body.profileId).trim(), userId)
+          .first<XfyunVoiceprintRow>();
+      } else if (body.featureId) {
+        existingRow = await db
+          .prepare(
+            `SELECT id, user_id, group_id, feature_id, speaker_name, role, notes, sample_duration_ms, source_label, xfyun_sid, created_at, updated_at
+             FROM xfyun_voiceprint_profiles WHERE feature_id = ? AND user_id = ?`
+          )
+          .bind(String(body.featureId).trim(), userId)
+          .first<XfyunVoiceprintRow>();
+      }
+
+      const featureId = existingRow?.feature_id || generateVoiceprintFeatureId();
+      const t0 = Date.now();
+      try {
+        await ensureXfyunVoiceprintGroup(
+          creds,
+          groupId,
+          'VoxTrim Speakers',
+          `user:${userId.slice(0, 24)}`
+        );
+
+        let vpRes;
+        if (existingRow) {
+          try {
+            vpRes = await callXfyunVoiceprint(creds, {
+              func: 'updateFeature',
+              groupId,
+              featureId,
+              featureInfo,
+              audioBase64,
+              encoding: body.encoding || 'raw',
+              sampleRate: body.sampleRate || 16000,
+              channels: body.channels || 1,
+              bitDepth: body.bitDepth || 16,
+            });
+          } catch {
+            vpRes = await callXfyunVoiceprint(creds, {
+              func: 'createFeature',
+              groupId,
+              featureId,
+              featureInfo,
+              audioBase64,
+              encoding: body.encoding || 'raw',
+              sampleRate: body.sampleRate || 16000,
+              channels: body.channels || 1,
+              bitDepth: body.bitDepth || 16,
+            });
+          }
+        } else {
+          vpRes = await callXfyunVoiceprint(creds, {
+            func: 'createFeature',
+            groupId,
+            featureId,
+            featureInfo,
+            audioBase64,
+            encoding: body.encoding || 'raw',
+            sampleRate: body.sampleRate || 16000,
+            channels: body.channels || 1,
+            bitDepth: body.bitDepth || 16,
+          });
+        }
+
+        const now = new Date().toISOString();
+        const profileId = existingRow?.id || `vp_${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}`;
+        const createdAt = existingRow?.created_at || now;
+        await db
+          .prepare(
+            `INSERT OR REPLACE INTO xfyun_voiceprint_profiles
+              (id, user_id, group_id, feature_id, speaker_name, role, notes, sample_duration_ms, source_label, xfyun_sid, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          )
+          .bind(
+            profileId,
+            userId,
+            groupId,
+            featureId,
+            speakerName,
+            role,
+            notes,
+            sampleDurationMs,
+            sourceLabel,
+            vpRes.sid || '',
+            createdAt,
+            now
+          )
+          .run();
+
+        await recordAiLogToD1(db, {
+          clientId: body.clientId,
+          projectName: body.projectName,
+          feature: 'speaker_separation',
+          provider: 'xfyun',
+          model: 's782b4996',
+          latencyMs: Date.now() - t0,
+          status: 'success',
+        }).catch(() => {});
+
+        return jsonResponse({
+          ok: true,
+          groupId,
+          profile: {
+            id: profileId,
+            groupId,
+            featureId,
+            speakerName,
+            role,
+            notes,
+            sampleDurationMs,
+            sourceLabel,
+            xfyunSid: vpRes.sid || '',
+            createdAt,
+            updatedAt: now,
+          },
+        });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        await recordAiLogToD1(db, {
+          clientId: body.clientId,
+          projectName: body.projectName,
+          feature: 'speaker_separation',
+          provider: 'xfyun',
+          model: 's782b4996',
+          latencyMs: Date.now() - t0,
+          status: 'error',
+          errorMessage: msg,
+        }).catch(() => {});
+        return errorResponse(msg, 502);
+      }
+    }
+
+    // 6.52 在持久化声纹库中进行 1:N 声纹检索匹配
+    if (path === '/api/ai/xfyun/voiceprints/match' && request.method === 'POST') {
+      const userId = await requireUser(request, env);
+      if (!userId) {
+        return jsonResponse({ error: 'AUTH_401: 请先登录声裁账号后使用声纹检索', code: 'AUTH_401' }, 401);
+      }
+      const { creds, disabled } = await resolveEnabledXfyunCreds(db, env);
+      if (disabled) {
+        return errorResponse('服务商 xfyun 已被管理员禁用', 403);
+      }
+      if (!creds) {
+        return errorResponse('后台尚未配置科大讯飞 APPID / APIKey / APISecret', 503);
+      }
+      await ensureXfyunVoiceprintTable(db);
+
+      const body = (await request.json()) as {
+        audioBase64?: string;
+        encoding?: string;
+        sampleRate?: number;
+        channels?: number;
+        bitDepth?: number;
+        topK?: number;
+        minScore?: number;
+        projectName?: string;
+        clientId?: string;
+      };
+      const audioBase64 = String(body.audioBase64 || '').trim();
+      if (!audioBase64) {
+        return errorResponse('缺少 audioBase64 音频数据', 400);
+      }
+
+      const groupId = await buildUserVoiceprintGroupId(userId);
+      const { results: profileRows } = await db
+        .prepare(
+          `SELECT id, user_id, group_id, feature_id, speaker_name, role, notes, sample_duration_ms, source_label, xfyun_sid, created_at, updated_at
+           FROM xfyun_voiceprint_profiles WHERE user_id = ?`
+        )
+        .bind(userId)
+        .all<XfyunVoiceprintRow>();
+      const profiles = profileRows || [];
+      if (profiles.length === 0) {
+        return jsonResponse({
+          ok: true,
+          groupId,
+          profilesCount: 0,
+          matches: [],
+        });
+      }
+
+      const profileByFid = new Map<string, XfyunVoiceprintRow>();
+      for (const row of profiles) {
+        profileByFid.set(row.feature_id, row);
+      }
+
+      const t0 = Date.now();
+      try {
+        const vpRes = await callXfyunVoiceprint(creds, {
+          func: 'searchFea',
+          groupId,
+          topK: Math.min(10, Math.max(1, Number(body.topK || profiles.length))),
+          audioBase64,
+          encoding: body.encoding || 'raw',
+          sampleRate: body.sampleRate || 16000,
+          channels: body.channels || 1,
+          bitDepth: body.bitDepth || 16,
+        });
+        const minScore = typeof body.minScore === 'number' ? body.minScore : -1;
+        const scoreItems = extractVoiceprintScoreList(vpRes.result);
+        const matches = scoreItems
+          .map((item) => {
+            const matchedRow = profileByFid.get(item.featureId);
+            if (!matchedRow) return null;
+            if (item.score < minScore) return null;
+            return {
+              profileId: matchedRow.id,
+              featureId: matchedRow.feature_id,
+              speakerName: matchedRow.speaker_name,
+              role: matchedRow.role,
+              notes: matchedRow.notes,
+              score: item.score,
+            };
+          })
+          .filter((x): x is NonNullable<typeof x> => x !== null);
+
+        await recordAiLogToD1(db, {
+          clientId: body.clientId,
+          projectName: body.projectName,
+          feature: 'speaker_separation',
+          provider: 'xfyun',
+          model: 's782b4996',
+          latencyMs: Date.now() - t0,
+          status: 'success',
+        }).catch(() => {});
+
+        return jsonResponse({
+          ok: true,
+          groupId,
+          profilesCount: profiles.length,
+          matches,
+        });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        await recordAiLogToD1(db, {
+          clientId: body.clientId,
+          projectName: body.projectName,
+          feature: 'speaker_separation',
+          provider: 'xfyun',
+          model: 's782b4996',
+          latencyMs: Date.now() - t0,
+          status: 'error',
+          errorMessage: msg,
+        }).catch(() => {});
+        return errorResponse(msg, 502);
+      }
+    }
+
+    // 6.53 更新/删除指定已保存声纹档案
+    if (path.startsWith('/api/ai/xfyun/voiceprints/') && (request.method === 'PATCH' || request.method === 'DELETE')) {
+      const tail = path.slice('/api/ai/xfyun/voiceprints/'.length);
+      if (tail && !tail.includes('/')) {
+        const userId = await requireUser(request, env);
+        if (!userId) {
+          return jsonResponse({ error: 'AUTH_401: 请先登录声裁账号', code: 'AUTH_401' }, 401);
+        }
+        await ensureXfyunVoiceprintTable(db);
+        const existing = await db
+          .prepare(
+            `SELECT id, user_id, group_id, feature_id, speaker_name, role, notes, sample_duration_ms, source_label, xfyun_sid, created_at, updated_at
+             FROM xfyun_voiceprint_profiles WHERE id = ? AND user_id = ?`
+          )
+          .bind(tail, userId)
+          .first<XfyunVoiceprintRow>();
+        if (!existing) {
+          return errorResponse('未找到对应的声纹档案', 404);
+        }
+
+        if (request.method === 'PATCH') {
+          const body = (await request.json()) as {
+            speakerName?: string;
+            role?: string;
+            notes?: string;
+          };
+          const speakerName =
+            body.speakerName !== undefined ? String(body.speakerName).trim() || existing.speaker_name : existing.speaker_name;
+          const role = body.role !== undefined ? String(body.role).trim() || existing.role : existing.role;
+          const notes = body.notes !== undefined ? String(body.notes).trim() : existing.notes;
+          const now = new Date().toISOString();
+          await db
+            .prepare(
+              `UPDATE xfyun_voiceprint_profiles
+               SET speaker_name = ?, role = ?, notes = ?, updated_at = ?
+               WHERE id = ? AND user_id = ?`
+            )
+            .bind(speakerName, role, notes, now, tail, userId)
+            .run();
+          return jsonResponse({
+            ok: true,
+            profile: mapXfyunVoiceprintRow({
+              ...existing,
+              speaker_name: speakerName,
+              role,
+              notes,
+              updated_at: now,
+            }),
+          });
+        }
+
+        // DELETE: 尽量同步删除讯飞云端特征，再删除 D1 记录
+        const { creds } = await resolveEnabledXfyunCreds(db, env);
+        if (creds) {
+          await callXfyunVoiceprint(creds, {
+            func: 'deleteFeature',
+            groupId: existing.group_id,
+            featureId: existing.feature_id,
+          }).catch(() => {});
+        }
+        await db
+          .prepare(`DELETE FROM xfyun_voiceprint_profiles WHERE id = ? AND user_id = ?`)
+          .bind(tail, userId)
+          .run();
+        return jsonResponse({ ok: true, deletedId: tail });
+      }
+    }
+
     // 6.5 Cloudflare 托管 AI 请求代理（读取后台配置的 Key，转发并实时记录 AI 成本）
     if (path === '/api/ai/chat' && request.method === 'POST') {
       await ensureAiProviderKeysTable(db);
@@ -2103,6 +2629,16 @@ export const onRequest: PagesFunction<Env> = async (context) => {
       await ensurePointsTables(db);
       const wallet = await ensureUserWallet(db, userId);
       const { entitlements } = await getUserEntitlements(db, userId);
+      if (feature === 'wechat_article_generate' && !entitlements.allowWechatArticle) {
+        return jsonResponse(
+          {
+            error: 'ENTITLEMENT_403: 「公众号长文生成」为 Ultra 专业版专属功能，请升级 Ultra 版后使用',
+            code: 'ENTITLEMENT_403',
+            requiredTier: 'studio',
+          },
+          403
+        );
+      }
       if (!isModelAllowedForTier(entitlements.tier, provider, model)) {
         return jsonResponse(
           {
@@ -2141,7 +2677,7 @@ export const onRequest: PagesFunction<Env> = async (context) => {
       if (wallet.balancePoints < Math.max(1, preflightMinPoints)) {
         return jsonResponse(
           {
-            error: `BILLING_402: 声点余额不足，本次调用预估需要 ${preflightMinPoints} 声点，当前可用 ${wallet.balancePoints} 声点`,
+            error: `BILLING_402: 声望余额不足，本次调用预估需要 ${preflightMinPoints} 声望，当前可用 ${wallet.balancePoints} 声望`,
             code: 'BILLING_402',
             requiredPoints: preflightMinPoints,
             availablePoints: wallet.balancePoints,
@@ -2417,7 +2953,8 @@ export const onRequest: PagesFunction<Env> = async (context) => {
              substr(created_at, 1, 10) as date,
              COUNT(*) as requests,
              COALESCE(SUM(estimated_cost_cny), 0) as cost_cny,
-             COALESCE(SUM(estimated_cost_usd), 0) as cost_usd
+             COALESCE(SUM(estimated_cost_usd), 0) as cost_usd,
+             COALESCE(SUM(points_spent), 0) as points_spent
            FROM ai_request_logs ${whereSql}
            GROUP BY substr(created_at, 1, 10)
            ORDER BY date ASC`
@@ -2490,12 +3027,24 @@ export const onRequest: PagesFunction<Env> = async (context) => {
           totalAudioSec: Number(Number(summaryRow?.total_audio_sec || 0).toFixed(1)),
           avgLatencyMs: Math.round(Number(summaryRow?.avg_latency_ms || 0)),
         },
-        dailyTrend: (dailyRows || []).map((r) => ({
-          date: String(r.date),
-          requests: Number(r.requests || 0),
-          costCny: Number(Number(r.cost_cny || 0).toFixed(4)),
-          costUsd: Number(Number(r.cost_usd || 0).toFixed(4)),
-        })),
+        dailyTrend: (dailyRows || []).map((r) => {
+          const costCny = Number(Number(r.cost_cny || 0).toFixed(4));
+          const pointsSpent = Number(r.points_spent || 0);
+          const revenueCny = Number((pointsSpent / POINTS_PER_CNY).toFixed(4));
+          const grossProfitCny = Number((revenueCny - costCny).toFixed(4));
+          const grossMarginPct =
+            revenueCny > 0 ? Number(((grossProfitCny / revenueCny) * 100).toFixed(1)) : 0;
+          return {
+            date: String(r.date),
+            requests: Number(r.requests || 0),
+            costCny,
+            costUsd: Number(Number(r.cost_usd || 0).toFixed(4)),
+            pointsSpent,
+            revenueCny,
+            grossProfitCny,
+            grossMarginPct,
+          };
+        }),
         byProvider: (providerRows || []).map((r) => ({
           provider: String(r.provider),
           requests: Number(r.requests || 0),
@@ -2809,7 +3358,6 @@ export const onRequest: PagesFunction<Env> = async (context) => {
       const userId = await requireUser(request, env);
       if (!userId) return errorResponse('未登录或登录已过期', 401);
 
-      await ensureAuthTables(db);
       await ensurePointsTables(db);
       await ensureUserWallet(db, userId);
 
@@ -2828,94 +3376,25 @@ export const onRequest: PagesFunction<Env> = async (context) => {
       const subscriptionTier = subPlan ? subPlan.tier : '';
       const billingCycle = subPlan ? subPlan.billingCycle : '';
 
-      const outTradeNo = generateShortOutTradeNo();
+      const randBytes = new Uint8Array(4);
+      crypto.getRandomValues(randBytes);
+      const randHex = Array.from(randBytes, (b) => b.toString(16).padStart(2, '0')).join('');
+      const outTradeNo = `vt_${Date.now()}_${randHex}`;
       const nowIso = new Date().toISOString();
 
-      const userRow = await db
-        .prepare('SELECT id, email, github_login, nickname, avatar_url FROM users WHERE id = ?')
-        .bind(userId)
-        .first<Record<string, unknown>>();
-      const voxtrimUser = userRow
-        ? {
-            id: String(userRow.id || userId),
-            nickname: String(userRow.nickname || '声裁用户'),
-            email: typeof userRow.email === 'string' ? userRow.email : '',
-            githubLogin: typeof userRow.github_login === 'string' ? userRow.github_login : '',
-          }
-        : {
-            id: userId,
-            nickname: '声裁用户',
-            email: '',
-            githubLogin: '',
-          };
-
-      const miniProgramPage = 'pages/voxtrim-vip/index';
-      const miniProgramScene = `o=${outTradeNo}`;
-      const miniProgramEnvVersion = (env.WECHAT_MINI_ENV_VERSION || 'release').trim();
-
-      let mode: 'miniprogram' | 'wechat_v3' | 'sandbox' = 'sandbox';
-      let payChannel: 'miniprogram' | 'wechat_native' | 'sandbox' = 'sandbox';
-      let codeUrl = '';
-      let sunCodeDataUrl = '';
-      let sunCodeError = '';
-      let nativePayError = '';
+      let mode: 'wechat_v3' | 'sandbox' = 'sandbox';
+      let codeUrl = `weixin://wxpay/bizpayurl?pr=VOXTRIM_SANDBOX_${outTradeNo}`;
 
       if (isWechatPayConfigured(env)) {
-        try {
-          const notifyUrl = (env.WECHAT_PAY_NOTIFY_URL || `${url.origin}/api/pay/wechat/notify`).trim();
-          const nativeRes = await createNativePayOrder(env, {
-            outTradeNo,
-            description: `声裁 VoxTrim - ${orderName}`,
-            amountFen,
-            notifyUrl,
-          });
-          codeUrl = nativeRes.codeUrl;
-          mode = 'wechat_v3';
-          payChannel = 'wechat_native';
-        } catch (err) {
-          nativePayError = err instanceof Error ? err.message : String(err);
-        }
-      }
-
-      if (!codeUrl) {
-        codeUrl = `miniprogram://${miniProgramPage}?scene=${miniProgramScene}`;
-        try {
-          const smartSalesBase = getSmartSalesApiBase(env);
-          const controller = new AbortController();
-          const timer = setTimeout(() => controller.abort(), 8000);
-          try {
-            const wxCodeResp = await fetch(`${smartSalesBase}/api/c/voxtrim/wxacode`, {
-              method: 'POST',
-              headers: {
-                'Content-Type': 'application/json',
-                'X-VoxTrim-Bridge-Secret': getBridgeSecret(env),
-              },
-              body: JSON.stringify({
-                page: miniProgramPage,
-                scene: miniProgramScene,
-                envVersion: miniProgramEnvVersion,
-                width: 430,
-              }),
-              signal: controller.signal,
-            });
-            const wxCodeJson = (await wxCodeResp.json().catch(() => ({}))) as {
-              success?: boolean;
-              data?: { qrcodeDataUrl?: string; envVersion?: string };
-              message?: string;
-            };
-            if (wxCodeResp.ok && wxCodeJson.success && wxCodeJson.data?.qrcodeDataUrl) {
-              sunCodeDataUrl = wxCodeJson.data.qrcodeDataUrl;
-              mode = 'miniprogram';
-              payChannel = 'miniprogram';
-            } else {
-              sunCodeError = wxCodeJson.message || `生成小程序太阳码失败 (HTTP ${wxCodeResp.status})`;
-            }
-          } finally {
-            clearTimeout(timer);
-          }
-        } catch (err) {
-          sunCodeError = err instanceof Error ? err.message : String(err);
-        }
+        const notifyUrl = (env.WECHAT_PAY_NOTIFY_URL || `${url.origin}/api/pay/wechat/notify`).trim();
+        const nativeRes = await createNativePayOrder(env, {
+          outTradeNo,
+          description: `声裁 VoxTrim - ${orderName}`,
+          amountFen,
+          notifyUrl,
+        });
+        codeUrl = nativeRes.codeUrl;
+        mode = 'wechat_v3';
       }
 
       await db
@@ -2943,7 +3422,6 @@ export const onRequest: PagesFunction<Env> = async (context) => {
         {
           ok: true,
           mode,
-          payChannel,
           outTradeNo,
           packageId: targetId,
           orderType,
@@ -2953,236 +3431,10 @@ export const onRequest: PagesFunction<Env> = async (context) => {
           amountFen,
           points,
           codeUrl,
-          nativePayError: nativePayError || undefined,
-          sunCodeDataUrl,
-          sunCodeError: sunCodeError || undefined,
-          miniProgramPage,
-          miniProgramScene,
-          miniProgramEnvVersion,
-          voxtrimUser,
           status: 'pending',
         },
         201
       );
-    }
-
-    if (path === '/api/pay/miniprogram/order-info' && request.method === 'GET') {
-      if (!verifyBridgeRequest(request, env)) {
-        return errorResponse('未授权的桥接请求', 401);
-      }
-      await ensureAuthTables(db);
-      await ensurePointsTables(db);
-
-      const outTradeNoParam = (url.searchParams.get('outTradeNo') || '').trim();
-      const userIdParam = (url.searchParams.get('userId') || '').trim();
-      const accountParam = (url.searchParams.get('account') || '').trim();
-
-      let orderRow: Record<string, unknown> | null = null;
-      if (outTradeNoParam) {
-        orderRow = await db
-          .prepare('SELECT * FROM wechat_pay_orders WHERE out_trade_no = ?')
-          .bind(outTradeNoParam)
-          .first<Record<string, unknown>>();
-        if (!orderRow) {
-          return errorResponse('未找到对应的声裁支付订单', 404);
-        }
-      }
-
-      let targetUserId = orderRow ? String(orderRow.user_id || '').trim() : userIdParam;
-      let userRow: Record<string, unknown> | null = null;
-
-      if (targetUserId) {
-        userRow = await db
-          .prepare('SELECT id, email, github_login, nickname, avatar_url FROM users WHERE id = ?')
-          .bind(targetUserId)
-          .first<Record<string, unknown>>();
-      } else if (accountParam) {
-        const normalized = accountParam.toLowerCase();
-        userRow = await db
-          .prepare(
-            `SELECT id, email, github_login, nickname, avatar_url
-             FROM users
-             WHERE id = ? OR LOWER(email) = ? OR LOWER(github_login) = ?
-             LIMIT 1`
-          )
-          .bind(accountParam, normalized, normalized)
-          .first<Record<string, unknown>>();
-        if (userRow) {
-          targetUserId = String(userRow.id || '').trim();
-        }
-      }
-
-      if (!targetUserId || !userRow) {
-        return errorResponse('未找到对应的声裁用户，请检查用户 ID 或注册邮箱', 404);
-      }
-
-      const wallet = await ensureUserWallet(db, targetUserId);
-      const { subscription, entitlements } = await getUserEntitlements(db, targetUserId);
-
-      let order: ReturnType<typeof mapOrderRow> & { packageName?: string } | null = null;
-      if (orderRow) {
-        const mapped = mapOrderRow(orderRow);
-        const matchedPkg = RECHARGE_PACKAGES.find((p) => p.id === mapped.packageId);
-        const matchedSub = SUBSCRIPTION_PLANS.find((s) => s.id === mapped.packageId);
-        order = {
-          ...mapped,
-          packageName: matchedSub?.name || matchedPkg?.name || mapped.packageId,
-        };
-      }
-
-      return jsonResponse({
-        ok: true,
-        user: {
-          id: String(userRow.id || targetUserId),
-          nickname: String(userRow.nickname || '声裁用户'),
-          email: typeof userRow.email === 'string' ? userRow.email : '',
-          githubLogin: typeof userRow.github_login === 'string' ? userRow.github_login : '',
-          avatarUrl: typeof userRow.avatar_url === 'string' ? userRow.avatar_url : '',
-        },
-        subscription,
-        entitlements,
-        wallet,
-        order,
-        subscriptionPlans: SUBSCRIPTION_PLANS,
-        packages: RECHARGE_PACKAGES,
-      });
-    }
-
-    if (path === '/api/pay/miniprogram/notify' && request.method === 'POST') {
-      if (!verifyBridgeRequest(request, env)) {
-        return errorResponse('未授权的桥接回调请求', 401);
-      }
-      await ensureAuthTables(db);
-      await ensurePointsTables(db);
-
-      const body = (await request.json().catch(() => ({}))) as {
-        voxtrimOutTradeNo?: string;
-        voxtrimUserId?: string;
-        packageId?: string;
-        amountFen?: number;
-        wxOutTradeNo?: string;
-        transactionId?: string;
-        paidAt?: string;
-        isMock?: boolean;
-      };
-
-      if (body.isMock === true && env.ALLOW_MINIPROGRAM_SANDBOX_PAY === 'false') {
-        return errorResponse('当前环境已禁止小程序模拟支付入账', 403);
-      }
-
-      const voxtrimUserId = (body.voxtrimUserId || '').trim();
-      const packageId = (body.packageId || '').trim();
-      const voxtrimOutTradeNo = (body.voxtrimOutTradeNo || '').trim();
-      const wxOutTradeNo = (body.wxOutTradeNo || '').trim();
-      const transactionId = (body.transactionId || '').trim() || `MP_${wxOutTradeNo || Date.now()}`;
-      const paidAt = (body.paidAt || '').trim() || new Date().toISOString();
-
-      if (!voxtrimUserId || !packageId) {
-        return errorResponse('缺少 voxtrimUserId 或 packageId', 400);
-      }
-
-      const userExists = await db
-        .prepare('SELECT id FROM users WHERE id = ?')
-        .bind(voxtrimUserId)
-        .first<{ id: string }>();
-      if (!userExists) {
-        return errorResponse('目标声裁用户不存在', 404);
-      }
-
-      const pkg = RECHARGE_PACKAGES.find((p) => p.id === packageId);
-      const subPlan = SUBSCRIPTION_PLANS.find((s) => s.id === packageId);
-      if (!pkg && !subPlan) {
-        return errorResponse('无效的声裁套餐或充值包 ID', 400);
-      }
-
-      const expectedAmountFen = subPlan ? subPlan.amountFen : pkg!.amountFen;
-      if (Number(body.amountFen || 0) < expectedAmountFen) {
-        return errorResponse('实付金额低于商品定价，拒绝入账', 400);
-      }
-
-      const orderType = subPlan ? 'subscription' : 'points_pack';
-      const points = subPlan ? subPlan.monthlyGrantPoints : pkg!.points;
-      const subscriptionTier = subPlan ? subPlan.tier : '';
-      const billingCycle = subPlan ? subPlan.billingCycle : '';
-      const nowIso = new Date().toISOString();
-
-      let targetOutTradeNo = voxtrimOutTradeNo;
-      if (targetOutTradeNo) {
-        const existingOrder = await db
-          .prepare('SELECT * FROM wechat_pay_orders WHERE out_trade_no = ?')
-          .bind(targetOutTradeNo)
-          .first<Record<string, unknown>>();
-        if (!existingOrder || String(existingOrder.user_id || '') !== voxtrimUserId) {
-          targetOutTradeNo = '';
-        } else if (String(existingOrder.status || '') !== 'paid' && String(existingOrder.package_id || '') !== packageId) {
-          await db
-            .prepare(
-              `UPDATE wechat_pay_orders
-               SET package_id = ?, order_type = ?, subscription_tier = ?, billing_cycle = ?, amount_fen = ?, points = ?, updated_at = ?
-               WHERE out_trade_no = ? AND status != 'paid'`
-            )
-            .bind(
-              packageId,
-              orderType,
-              subscriptionTier,
-              billingCycle,
-              expectedAmountFen,
-              points,
-              nowIso,
-              targetOutTradeNo
-            )
-            .run();
-        }
-      }
-
-      if (!targetOutTradeNo) {
-        targetOutTradeNo = wxOutTradeNo ? `mp_${wxOutTradeNo}` : generateShortOutTradeNo();
-        const existingMpOrder = await db
-          .prepare('SELECT out_trade_no FROM wechat_pay_orders WHERE out_trade_no = ?')
-          .bind(targetOutTradeNo)
-          .first<{ out_trade_no: string }>();
-        if (!existingMpOrder) {
-          await db
-            .prepare(
-              `INSERT INTO wechat_pay_orders
-               (out_trade_no, user_id, package_id, order_type, subscription_tier, billing_cycle, amount_fen, points, status, code_url, transaction_id, paid_at, created_at, updated_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, '', '', ?, ?)`
-            )
-            .bind(
-              targetOutTradeNo,
-              voxtrimUserId,
-              packageId,
-              orderType,
-              subscriptionTier,
-              billingCycle,
-              expectedAmountFen,
-              points,
-              `miniprogram://pages/voxtrim-vip/index?uid=${voxtrimUserId}&pkg=${packageId}`,
-              nowIso,
-              nowIso
-            )
-            .run();
-        }
-      }
-
-      const credited = await creditRechargeOrder(db, {
-        outTradeNo: targetOutTradeNo,
-        transactionId,
-        paidAt,
-      });
-      if (!credited) {
-        return errorResponse('小程序订单入账失败', 500);
-      }
-
-      const wallet = await ensureUserWallet(db, voxtrimUserId);
-      const { subscription, entitlements } = await getUserEntitlements(db, voxtrimUserId);
-      return jsonResponse({
-        ok: true,
-        order: credited.order,
-        wallet,
-        subscription,
-        entitlements,
-      });
     }
 
     if (path === '/api/pay/wechat/sandbox-confirm' && request.method === 'POST') {
@@ -3503,6 +3755,475 @@ export const onRequest: PagesFunction<Env> = async (context) => {
       });
     }
 
+    if (path === '/api/admin/user-detail' && request.method === 'GET') {
+      const admin = await requireAdmin(request, env);
+      if (!admin) return errorResponse('需要管理员权限', 401);
+
+      const userId = (url.searchParams.get('userId') || '').trim();
+      if (!userId) return errorResponse('缺少 userId 参数', 400);
+
+      await ensureAuthTables(db);
+      await ensurePointsTables(db);
+
+      const range = url.searchParams.get('range') || '30d';
+      const todayPrefix = new Date().toISOString().slice(0, 10);
+      let sinceIso = '';
+      if (range === '7d') {
+        sinceIso = new Date(Date.now() - 7 * 86400 * 1000).toISOString();
+      } else if (range === '30d') {
+        sinceIso = new Date(Date.now() - 30 * 86400 * 1000).toISOString();
+      } else if (range === '90d') {
+        sinceIso = new Date(Date.now() - 90 * 86400 * 1000).toISOString();
+      }
+
+      const userRow = await db
+        .prepare(
+          `SELECT
+             u.id,
+             u.nickname,
+             u.email,
+             u.email_verified,
+             u.github_login,
+             u.avatar_url,
+             u.auth_provider,
+             u.last_login_at,
+             u.created_at,
+             COALESCE(s.tier, 'free') as tier,
+             COALESCE(s.billing_cycle, 'none') as billing_cycle,
+             COALESCE(s.status, 'active') as subscription_status,
+             COALESCE(s.current_period_start, '') as current_period_start,
+             COALESCE(s.current_period_end, '') as period_end,
+             COALESCE(w.balance_points, 0) as balance_points,
+             COALESCE(w.monthly_grant_points, 0) as monthly_grant_points,
+             COALESCE(w.monthly_grant_expires_at, '') as monthly_grant_expires_at,
+             COALESCE(w.bonus_points, 0) as bonus_points,
+             COALESCE(w.recharged_points, 0) as recharged_points,
+             COALESCE(w.frozen_points, 0) as frozen_points,
+             COALESCE(w.total_recharged_points, 0) as total_recharged_points,
+             COALESCE(w.total_recharged_fen, 0) as total_recharged_fen,
+             COALESCE(w.total_spent_points, 0) as total_spent_points,
+             COALESCE(t.today_spent_points, 0) as today_spent_points
+           FROM users u
+           LEFT JOIN user_subscriptions s ON u.id = s.user_id
+           LEFT JOIN user_wallets w ON u.id = w.user_id
+           LEFT JOIN (
+             SELECT user_id, SUM(ABS(points_delta)) as today_spent_points
+             FROM point_transactions
+             WHERE tx_type = 'spend' AND substr(created_at, 1, 10) = ?
+             GROUP BY user_id
+           ) t ON u.id = t.user_id
+           WHERE u.id = ?`
+        )
+        .bind(todayPrefix, userId)
+        .first<Record<string, unknown>>();
+
+      if (!userRow) {
+        return errorResponse('用户不存在', 404);
+      }
+
+      const txRangeClause = sinceIso ? 'AND created_at >= ?' : '';
+      const txBindings = sinceIso ? [userId, sinceIso] : [userId];
+
+      const { results: dailyRows } = await db
+        .prepare(
+          `SELECT
+             substr(created_at, 1, 10) as date,
+             SUM(CASE WHEN tx_type = 'spend' THEN ABS(points_delta) ELSE 0 END) as spent_points,
+             SUM(CASE WHEN tx_type = 'recharge' THEN points_delta ELSE 0 END) as recharged_points,
+             SUM(CASE WHEN tx_type = 'bonus' THEN points_delta ELSE 0 END) as bonus_points,
+             SUM(CASE WHEN tx_type = 'adjust' THEN points_delta ELSE 0 END) as adjust_points,
+             SUM(CASE WHEN tx_type = 'spend' THEN 1 ELSE 0 END) as spend_count,
+             SUM(CASE WHEN tx_type = 'recharge' THEN 1 ELSE 0 END) as recharge_count
+           FROM point_transactions
+           WHERE user_id = ? ${txRangeClause}
+           GROUP BY substr(created_at, 1, 10)
+           ORDER BY date ASC`
+        )
+        .bind(...txBindings)
+        .all<Record<string, unknown>>();
+
+      const { results: txTypeRows } = await db
+        .prepare(
+          `SELECT
+             tx_type,
+             COUNT(*) as cnt,
+             SUM(ABS(points_delta)) as total_points
+           FROM point_transactions
+           WHERE user_id = ? ${txRangeClause}
+           GROUP BY tx_type`
+        )
+        .bind(...txBindings)
+        .all<Record<string, unknown>>();
+
+      const { results: recentTxRows } = await db
+        .prepare(
+          `SELECT
+             pt.*,
+             l.provider as log_provider,
+             l.model as log_model
+           FROM point_transactions pt
+           LEFT JOIN ai_request_logs l ON pt.related_id = l.id
+           WHERE pt.user_id = ?
+           ORDER BY pt.created_at DESC
+           LIMIT 50`
+        )
+        .bind(userId)
+        .all<Record<string, unknown>>();
+
+      const aiRangeClause = sinceIso ? 'AND created_at >= ?' : '';
+      const aiBindings = sinceIso ? [userId, sinceIso] : [userId];
+
+      const aiSummaryRow = await db
+        .prepare(
+          `SELECT
+             COUNT(*) as total_requests,
+             SUM(CASE WHEN status = 'success' THEN 1 ELSE 0 END) as success_requests,
+             SUM(CASE WHEN status = 'error' THEN 1 ELSE 0 END) as error_requests,
+             COALESCE(SUM(points_spent), 0) as total_points_spent,
+             COALESCE(SUM(estimated_cost_cny), 0) as total_cost_cny,
+             COALESCE(SUM(input_tokens), 0) as total_input_tokens,
+             COALESCE(SUM(output_tokens), 0) as total_output_tokens,
+             COALESCE(SUM(audio_duration_sec), 0) as total_audio_sec,
+             COALESCE(AVG(latency_ms), 0) as avg_latency_ms
+           FROM ai_request_logs
+           WHERE user_id = ? ${aiRangeClause}`
+        )
+        .bind(...aiBindings)
+        .first<Record<string, unknown>>();
+
+      const { results: featureRows } = await db
+        .prepare(
+          `SELECT
+             feature,
+             COUNT(*) as requests,
+             COALESCE(SUM(points_spent), 0) as spent_points,
+             COALESCE(SUM(estimated_cost_cny), 0) as cost_cny
+           FROM ai_request_logs
+           WHERE user_id = ? ${aiRangeClause}
+           GROUP BY feature
+           ORDER BY spent_points DESC, requests DESC`
+        )
+        .bind(...aiBindings)
+        .all<Record<string, unknown>>();
+
+      const { results: providerRows } = await db
+        .prepare(
+          `SELECT
+             provider,
+             COUNT(*) as requests,
+             COALESCE(SUM(points_spent), 0) as spent_points,
+             COALESCE(SUM(estimated_cost_cny), 0) as cost_cny,
+             COALESCE(SUM(input_tokens + output_tokens), 0) as tokens,
+             COALESCE(SUM(audio_duration_sec), 0) as audio_sec
+           FROM ai_request_logs
+           WHERE user_id = ? ${aiRangeClause}
+           GROUP BY provider
+           ORDER BY requests DESC`
+        )
+        .bind(...aiBindings)
+        .all<Record<string, unknown>>();
+
+      const { results: modelRows } = await db
+        .prepare(
+          `SELECT
+             provider,
+             model,
+             COUNT(*) as requests,
+             COALESCE(SUM(points_spent), 0) as spent_points,
+             COALESCE(SUM(estimated_cost_cny), 0) as cost_cny,
+             COALESCE(SUM(input_tokens + output_tokens), 0) as tokens,
+             COALESCE(SUM(audio_duration_sec), 0) as audio_sec
+           FROM ai_request_logs
+           WHERE user_id = ? ${aiRangeClause}
+           GROUP BY provider, model
+           ORDER BY spent_points DESC, requests DESC`
+        )
+        .bind(...aiBindings)
+        .all<Record<string, unknown>>();
+
+      const { results: projectRows } = await db
+        .prepare(
+          `SELECT
+             COALESCE(NULLIF(TRIM(project_name), ''), '未命名工程') as project_name,
+             COUNT(*) as requests,
+             COALESCE(SUM(points_spent), 0) as spent_points,
+             COALESCE(SUM(estimated_cost_cny), 0) as cost_cny,
+             MAX(created_at) as last_used_at
+           FROM ai_request_logs
+           WHERE user_id = ? ${aiRangeClause}
+           GROUP BY COALESCE(NULLIF(TRIM(project_name), ''), '未命名工程')
+           ORDER BY spent_points DESC, requests DESC
+           LIMIT 30`
+        )
+        .bind(...aiBindings)
+        .all<Record<string, unknown>>();
+
+      const { results: recentLogRows } = await db
+        .prepare(
+          `SELECT * FROM ai_request_logs
+           WHERE user_id = ?
+           ORDER BY created_at DESC
+           LIMIT 20`
+        )
+        .bind(userId)
+        .all<Record<string, unknown>>();
+
+      const totalRequests = Number(aiSummaryRow?.total_requests || 0);
+      const successRequests = Number(aiSummaryRow?.success_requests || 0);
+
+      const nickname = String(userRow.nickname || '声裁用户');
+      const email = String(userRow.email || '');
+      const githubLogin = String(userRow.github_login || '');
+
+      return jsonResponse({
+        user: {
+          id: String(userRow.id),
+          nickname,
+          email,
+          emailVerified: Number(userRow.email_verified || 0) === 1,
+          githubLogin,
+          avatarUrl: String(userRow.avatar_url || ''),
+          authProvider: userRow.auth_provider === 'github' ? 'github' : 'email',
+          tier: String(userRow.tier || 'free') as 'free' | 'pro' | 'studio',
+          billingCycle: String(userRow.billing_cycle || 'none'),
+          subscriptionStatus: String(userRow.subscription_status || 'active'),
+          currentPeriodStart: String(userRow.current_period_start || ''),
+          periodEnd: String(userRow.period_end || ''),
+          balancePoints: Number(userRow.balance_points || 0),
+          monthlyGrantPoints: Number(userRow.monthly_grant_points || 0),
+          monthlyGrantExpiresAt: String(userRow.monthly_grant_expires_at || ''),
+          bonusPoints: Number(userRow.bonus_points || 0),
+          rechargedPoints: Number(userRow.recharged_points || 0),
+          frozenPoints: Number(userRow.frozen_points || 0),
+          totalRechargedPoints: Number(userRow.total_recharged_points || 0),
+          totalRechargedFen: Number(userRow.total_recharged_fen || 0),
+          totalSpentPoints: Number(userRow.total_spent_points || 0),
+          todaySpentPoints: Number(userRow.today_spent_points || 0),
+          lastLoginAt: String(userRow.last_login_at || ''),
+          createdAt: String(userRow.created_at || ''),
+        },
+        aiSummary: {
+          totalRequests,
+          successRequests,
+          errorRequests: Number(aiSummaryRow?.error_requests || 0),
+          successRate: totalRequests > 0 ? Math.round((successRequests / totalRequests) * 1000) / 10 : 100,
+          totalPointsSpent: Number(aiSummaryRow?.total_points_spent || 0),
+          totalCostCny: Number(Number(aiSummaryRow?.total_cost_cny || 0).toFixed(4)),
+          totalInputTokens: Number(aiSummaryRow?.total_input_tokens || 0),
+          totalOutputTokens: Number(aiSummaryRow?.total_output_tokens || 0),
+          totalAudioSec: Number(Number(aiSummaryRow?.total_audio_sec || 0).toFixed(1)),
+          avgLatencyMs: Math.round(Number(aiSummaryRow?.avg_latency_ms || 0)),
+        },
+        dailyTrend: (dailyRows || []).map((r) => ({
+          date: String(r.date),
+          spentPoints: Number(r.spent_points || 0),
+          rechargedPoints: Number(r.recharged_points || 0),
+          bonusPoints: Number(r.bonus_points || 0),
+          adjustPoints: Number(r.adjust_points || 0),
+          spendCount: Number(r.spend_count || 0),
+          rechargeCount: Number(r.recharge_count || 0),
+        })),
+        byFeature: (featureRows || []).map((r) => ({
+          feature: String(r.feature),
+          requests: Number(r.requests || 0),
+          spentPoints: Number(r.spent_points || 0),
+          costCny: Number(Number(r.cost_cny || 0).toFixed(4)),
+        })),
+        byProvider: (providerRows || []).map((r) => ({
+          provider: String(r.provider),
+          requests: Number(r.requests || 0),
+          spentPoints: Number(r.spent_points || 0),
+          costCny: Number(Number(r.cost_cny || 0).toFixed(4)),
+          tokens: Number(r.tokens || 0),
+          audioSec: Number(Number(r.audio_sec || 0).toFixed(1)),
+        })),
+        byModel: (modelRows || []).map((r) => ({
+          provider: String(r.provider),
+          model: String(r.model || ''),
+          requests: Number(r.requests || 0),
+          spentPoints: Number(r.spent_points || 0),
+          costCny: Number(Number(r.cost_cny || 0).toFixed(4)),
+          tokens: Number(r.tokens || 0),
+          audioSec: Number(Number(r.audio_sec || 0).toFixed(1)),
+        })),
+        byProject: (projectRows || []).map((r) => ({
+          projectName: String(r.project_name || '未命名工程'),
+          requests: Number(r.requests || 0),
+          spentPoints: Number(r.spent_points || 0),
+          costCny: Number(Number(r.cost_cny || 0).toFixed(4)),
+          lastUsedAt: String(r.last_used_at || ''),
+        })),
+        byTxType: (txTypeRows || []).map((r) => ({
+          txType: String(r.tx_type) as 'bonus' | 'recharge' | 'spend' | 'adjust',
+          count: Number(r.cnt || 0),
+          totalPoints: Number(r.total_points || 0),
+        })),
+        recentTransactions: (recentTxRows || []).map((r) => ({
+          ...mapTransactionRow(r),
+          userNickname: nickname,
+          userEmail: email,
+          userGithubLogin: githubLogin,
+          provider: r.log_provider ? String(r.log_provider) : '',
+          model: r.log_model ? String(r.log_model) : '',
+        })),
+        recentLogs: (recentLogRows || []).map((r) => ({
+          id: String(r.id),
+          createdAt: String(r.created_at),
+          clientId: String(r.client_id),
+          projectName: String(r.project_name),
+          feature: String(r.feature) as AiFeatureId,
+          provider: String(r.provider) as AiProviderId,
+          model: String(r.model),
+          inputTokens: Number(r.input_tokens || 0),
+          outputTokens: Number(r.output_tokens || 0),
+          audioDurationSec: Number(r.audio_duration_sec || 0),
+          estimatedCostUsd: Number(r.estimated_cost_usd || 0),
+          estimatedCostCny: Number(r.estimated_cost_cny || 0),
+          latencyMs: Number(r.latency_ms || 0),
+          status: r.status === 'error' ? 'error' : 'success',
+          errorMessage: r.error_message ? String(r.error_message) : '',
+          pointsSpent: Number(r.points_spent || 0),
+        })),
+      });
+    }
+
+    if (
+      (path === '/api/admin/user-detail/spend-transactions' ||
+        path === '/api/admin/user-detail/ai-logs') &&
+      request.method === 'GET'
+    ) {
+      const admin = await requireAdmin(request, env);
+      if (!admin) return errorResponse('需要管理员权限', 401);
+
+      const userId = (url.searchParams.get('userId') || '').trim();
+      if (!userId) return errorResponse('缺少 userId 参数', 400);
+
+      await ensureAuthTables(db);
+      await ensurePointsTables(db);
+
+      const pageRaw = Number(url.searchParams.get('page') || 1);
+      const pageSizeRaw = Number(url.searchParams.get('pageSize') || 15);
+      const pageSize = Math.min(100, Math.max(1, Number.isFinite(pageSizeRaw) ? Math.trunc(pageSizeRaw) : 15));
+      const requestedPage = Math.max(1, Number.isFinite(pageRaw) ? Math.trunc(pageRaw) : 1);
+
+      const startIso = (url.searchParams.get('startIso') || '').trim();
+      const endIso = (url.searchParams.get('endIso') || '').trim();
+      const startDate = (url.searchParams.get('startDate') || '').trim();
+      const endDate = (url.searchParams.get('endDate') || '').trim();
+
+      const effectiveStart = startIso || (startDate ? `${startDate}T00:00:00.000Z` : '');
+      const effectiveEnd = endIso || (endDate ? `${endDate}T23:59:59.999Z` : '');
+
+      if (path === '/api/admin/user-detail/spend-transactions') {
+        const whereParts = ["pt.user_id = ?", "pt.tx_type = 'spend'"];
+        const bindings: unknown[] = [userId];
+        if (effectiveStart) {
+          whereParts.push('pt.created_at >= ?');
+          bindings.push(effectiveStart);
+        }
+        if (effectiveEnd) {
+          whereParts.push('pt.created_at <= ?');
+          bindings.push(effectiveEnd);
+        }
+        const whereSql = whereParts.join(' AND ');
+
+        const countRow = await db
+          .prepare(`SELECT COUNT(*) as total FROM point_transactions pt WHERE ${whereSql}`)
+          .bind(...bindings)
+          .first<{ total: number }>();
+        const total = Number(countRow?.total || 0);
+        const totalPages = Math.max(1, Math.ceil(total / pageSize));
+        const page = Math.min(requestedPage, totalPages);
+        const offset = (page - 1) * pageSize;
+
+        const { results: rows } = await db
+          .prepare(
+            `SELECT
+               pt.*,
+               l.provider as log_provider,
+               l.model as log_model
+             FROM point_transactions pt
+             LEFT JOIN ai_request_logs l ON pt.related_id = l.id
+             WHERE ${whereSql}
+             ORDER BY pt.created_at DESC
+             LIMIT ? OFFSET ?`
+          )
+          .bind(...bindings, pageSize, offset)
+          .all<Record<string, unknown>>();
+
+        return jsonResponse({
+          items: (rows || []).map((r) => ({
+            ...mapTransactionRow(r),
+            userNickname: '',
+            userEmail: '',
+            userGithubLogin: '',
+            provider: r.log_provider ? String(r.log_provider) : '',
+            model: r.log_model ? String(r.log_model) : '',
+          })),
+          total,
+          page,
+          pageSize,
+          totalPages,
+        });
+      }
+
+      const whereParts = ['user_id = ?'];
+      const bindings: unknown[] = [userId];
+      if (effectiveStart) {
+        whereParts.push('created_at >= ?');
+        bindings.push(effectiveStart);
+      }
+      if (effectiveEnd) {
+        whereParts.push('created_at <= ?');
+        bindings.push(effectiveEnd);
+      }
+      const whereSql = whereParts.join(' AND ');
+
+      const countRow = await db
+        .prepare(`SELECT COUNT(*) as total FROM ai_request_logs WHERE ${whereSql}`)
+        .bind(...bindings)
+        .first<{ total: number }>();
+      const total = Number(countRow?.total || 0);
+      const totalPages = Math.max(1, Math.ceil(total / pageSize));
+      const page = Math.min(requestedPage, totalPages);
+      const offset = (page - 1) * pageSize;
+
+      const { results: rows } = await db
+        .prepare(
+          `SELECT * FROM ai_request_logs
+           WHERE ${whereSql}
+           ORDER BY created_at DESC
+           LIMIT ? OFFSET ?`
+        )
+        .bind(...bindings, pageSize, offset)
+        .all<Record<string, unknown>>();
+
+      return jsonResponse({
+        items: (rows || []).map((r) => ({
+          id: String(r.id),
+          createdAt: String(r.created_at),
+          clientId: String(r.client_id),
+          projectName: String(r.project_name),
+          feature: String(r.feature) as AiFeatureId,
+          provider: String(r.provider) as AiProviderId,
+          model: String(r.model),
+          inputTokens: Number(r.input_tokens || 0),
+          outputTokens: Number(r.output_tokens || 0),
+          audioDurationSec: Number(r.audio_duration_sec || 0),
+          estimatedCostUsd: Number(r.estimated_cost_usd || 0),
+          estimatedCostCny: Number(r.estimated_cost_cny || 0),
+          latencyMs: Number(r.latency_ms || 0),
+          status: r.status === 'error' ? 'error' : 'success',
+          errorMessage: r.error_message ? String(r.error_message) : '',
+          pointsSpent: Number(r.points_spent || 0),
+        })),
+        total,
+        page,
+        pageSize,
+        totalPages,
+      });
+    }
+
     if (path === '/api/admin/users-points/adjust' && request.method === 'POST') {
       const admin = await requireAdmin(request, env);
       if (!admin) return errorResponse('需要管理员权限', 401);
@@ -3632,6 +4353,214 @@ export const onRequest: PagesFunction<Env> = async (context) => {
       });
       const wallet = await ensureUserWallet(db, userId);
       return jsonResponse({ ok: true, subscription: sub, wallet });
+    }
+
+    // 16. 客户端在线升级：公开检查最新版本接口
+    if (path === '/api/app/latest' && request.method === 'GET') {
+      await ensureAppReleasesTable(db);
+      const platform = (url.searchParams.get('platform') || 'macos-aarch64').trim();
+      const channel = (url.searchParams.get('channel') || 'stable').trim();
+      const currentVersion = (url.searchParams.get('currentVersion') || '').trim();
+
+      const { results } = await db
+        .prepare(
+          `SELECT * FROM app_releases
+           WHERE is_active = 1 AND channel = ? AND (platform = ? OR platform = 'all')
+           ORDER BY published_at DESC
+           LIMIT 50`
+        )
+        .bind(channel, platform)
+        .all();
+
+      const rows = (results || []) as Array<{
+        id: string;
+        version: string;
+        platform: string;
+        channel: string;
+        download_url: string;
+        dmg_url?: string;
+        sha256?: string;
+        file_size?: number;
+        release_notes?: string;
+        is_mandatory?: number;
+        is_active?: number;
+        published_at: string;
+        created_at: string;
+        updated_at: string;
+      }>;
+
+      if (rows.length === 0) {
+        return jsonResponse({
+          hasRelease: false,
+          hasUpdate: false,
+          latest: null,
+        });
+      }
+
+      rows.sort((a, b) => {
+        const cmp = compareSemverStr(b.version, a.version);
+        if (cmp !== 0) return cmp;
+        return String(b.published_at).localeCompare(String(a.published_at));
+      });
+
+      const latest = mapAppReleaseRow(rows[0]);
+      const hasUpdate = currentVersion
+        ? compareSemverStr(latest.version, currentVersion) > 0
+        : true;
+
+      return jsonResponse({
+        hasRelease: true,
+        hasUpdate,
+        latest,
+      });
+    }
+
+    // 17. 管理员：客户端版本列表 / 发布 / 更新 / 删除
+    if (path === '/api/admin/app-releases' && request.method === 'GET') {
+      const admin = await requireAdmin(request, env);
+      if (!admin) return errorResponse('需要管理员权限', 401);
+      await ensureAppReleasesTable(db);
+      const { results } = await db
+        .prepare(`SELECT * FROM app_releases ORDER BY created_at DESC LIMIT 100`)
+        .all();
+      const items = (results || []).map((row) => mapAppReleaseRow(row as never));
+      items.sort((a, b) => compareSemverStr(b.version, a.version));
+      return jsonResponse({ items });
+    }
+
+    if (path === '/api/admin/app-releases' && request.method === 'POST') {
+      const admin = await requireAdmin(request, env);
+      if (!admin) return errorResponse('需要管理员权限', 401);
+      await ensureAppReleasesTable(db);
+      const body = (await request.json()) as {
+        version?: string;
+        platform?: string;
+        channel?: string;
+        downloadUrl?: string;
+        dmgUrl?: string;
+        sha256?: string;
+        fileSize?: number;
+        releaseNotes?: string;
+        isMandatory?: boolean;
+        isActive?: boolean;
+      };
+      const version = (body.version || '').trim().replace(/^v/i, '');
+      const downloadUrl = (body.downloadUrl || '').trim();
+      if (!/^\d+\.\d+\.\d+(-[a-zA-Z0-9.-]+)?$/.test(version)) {
+        return errorResponse('版本号格式无效，请使用如 3.1.1 的语义化版本号', 400);
+      }
+      if (!downloadUrl || !/^https?:\/\//i.test(downloadUrl)) {
+        return errorResponse('请提供有效的 http(s) 更新包下载地址', 400);
+      }
+      const platform = (body.platform || 'macos-aarch64').trim();
+      const channel = (body.channel || 'stable').trim();
+      const dmgUrl = (body.dmgUrl || '').trim();
+      const sha256 = (body.sha256 || '').trim().toLowerCase();
+      const fileSize = Math.max(0, Math.round(Number(body.fileSize || 0)));
+      const releaseNotes = (body.releaseNotes || '').trim();
+      const isMandatory = body.isMandatory ? 1 : 0;
+      const isActive = body.isActive === false ? 0 : 1;
+      const nowIso = new Date().toISOString();
+      const id = `rel_${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}`;
+
+      await db
+        .prepare(
+          `INSERT INTO app_releases
+           (id, version, platform, channel, download_url, dmg_url, sha256, file_size, release_notes, is_mandatory, is_active, published_at, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        )
+        .bind(
+          id,
+          version,
+          platform,
+          channel,
+          downloadUrl,
+          dmgUrl,
+          sha256,
+          fileSize,
+          releaseNotes,
+          isMandatory,
+          isActive,
+          nowIso,
+          nowIso,
+          nowIso
+        )
+        .run();
+
+      const created = await db
+        .prepare(`SELECT * FROM app_releases WHERE id = ?`)
+        .bind(id)
+        .first();
+      return jsonResponse({ ok: true, item: created ? mapAppReleaseRow(created as never) : null });
+    }
+
+    const adminReleaseMatch = path.match(/^\/api\/admin\/app-releases\/([^/]+)$/);
+    if (adminReleaseMatch && request.method === 'PUT') {
+      const admin = await requireAdmin(request, env);
+      if (!admin) return errorResponse('需要管理员权限', 401);
+      await ensureAppReleasesTable(db);
+      const id = decodeURIComponent(adminReleaseMatch[1]);
+      const existing = await db
+        .prepare(`SELECT * FROM app_releases WHERE id = ?`)
+        .bind(id)
+        .first();
+      if (!existing) {
+        return errorResponse('版本记录不存在', 404);
+      }
+      const prev = mapAppReleaseRow(existing as never);
+      const body = (await request.json()) as {
+        version?: string;
+        platform?: string;
+        channel?: string;
+        downloadUrl?: string;
+        dmgUrl?: string;
+        sha256?: string;
+        fileSize?: number;
+        releaseNotes?: string;
+        isMandatory?: boolean;
+        isActive?: boolean;
+      };
+      const version = (body.version ?? prev.version).trim().replace(/^v/i, '');
+      const downloadUrl = (body.downloadUrl ?? prev.downloadUrl).trim();
+      if (!/^\d+\.\d+\.\d+(-[a-zA-Z0-9.-]+)?$/.test(version)) {
+        return errorResponse('版本号格式无效', 400);
+      }
+      if (!downloadUrl || !/^https?:\/\//i.test(downloadUrl)) {
+        return errorResponse('请提供有效的 http(s) 更新包下载地址', 400);
+      }
+      const nowIso = new Date().toISOString();
+      await db
+        .prepare(
+          `UPDATE app_releases
+           SET version = ?, platform = ?, channel = ?, download_url = ?, dmg_url = ?, sha256 = ?, file_size = ?, release_notes = ?, is_mandatory = ?, is_active = ?, updated_at = ?
+           WHERE id = ?`
+        )
+        .bind(
+          version,
+          (body.platform ?? prev.platform).trim(),
+          (body.channel ?? prev.channel).trim(),
+          downloadUrl,
+          (body.dmgUrl ?? prev.dmgUrl).trim(),
+          (body.sha256 ?? prev.sha256).trim().toLowerCase(),
+          Math.max(0, Math.round(Number(body.fileSize ?? prev.fileSize))),
+          (body.releaseNotes ?? prev.releaseNotes).trim(),
+          (body.isMandatory ?? prev.isMandatory) ? 1 : 0,
+          (body.isActive ?? prev.isActive) ? 1 : 0,
+          nowIso,
+          id
+        )
+        .run();
+      const updated = await db.prepare(`SELECT * FROM app_releases WHERE id = ?`).bind(id).first();
+      return jsonResponse({ ok: true, item: updated ? mapAppReleaseRow(updated as never) : null });
+    }
+
+    if (adminReleaseMatch && request.method === 'DELETE') {
+      const admin = await requireAdmin(request, env);
+      if (!admin) return errorResponse('需要管理员权限', 401);
+      await ensureAppReleasesTable(db);
+      const id = decodeURIComponent(adminReleaseMatch[1]);
+      await db.prepare(`DELETE FROM app_releases WHERE id = ?`).bind(id).run();
+      return jsonResponse({ ok: true });
     }
 
     return errorResponse('未找到对应的 API 路由', 404);

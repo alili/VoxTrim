@@ -117,6 +117,8 @@ class DeepSeekAsrTests(unittest.TestCase):
                 wav_frames = 0
                 wav_rate = 0
                 wav_channels = 0
+                audio_format = ""
+                payload_size = 0
                 for part in msg.walk():
                     disp = part.get("Content-Disposition", "")
                     if "form-data" not in disp:
@@ -125,16 +127,26 @@ class DeepSeekAsrTests(unittest.TestCase):
                     part_names.append(name)
                     if name == "file":
                         payload = part.get_payload(decode=True) or b""
-                        with wave.open(io.BytesIO(payload), "rb") as wf:
-                            wav_rate = wf.getframerate()
-                            wav_channels = wf.getnchannels()
-                            wav_frames = wf.getnframes()
+                        payload_size = len(payload)
+                        fname = (part.get_filename() or "").lower()
+                        if fname.endswith(".mp3") or payload[:3] == b"ID3" or (
+                            len(payload) >= 2 and payload[0] == 0xFF and (payload[1] & 0xE0) == 0xE0
+                        ):
+                            audio_format = "mp3"
+                        else:
+                            audio_format = "wav"
+                            with wave.open(io.BytesIO(payload), "rb") as wf:
+                                wav_rate = wf.getframerate()
+                                wav_channels = wf.getnchannels()
+                                wav_frames = wf.getnframes()
 
                 captured.append(
                     {
                         "path": self.path,
                         "auth": auth,
                         "parts": part_names,
+                        "audio_format": audio_format,
+                        "payload_size": payload_size,
                         "wav_frames": wav_frames,
                         "wav_rate": wav_rate,
                         "wav_channels": wav_channels,
@@ -212,9 +224,12 @@ class DeepSeekAsrTests(unittest.TestCase):
             self.assertEqual(captured[0]["path"], "/v1/tools/asr")
             self.assertEqual(captured[0]["auth"], "Bearer sk-mock-deepseek-123")
             self.assertEqual(captured[0]["parts"], ["file"])
-            self.assertEqual(captured[0]["wav_rate"], 16000)
-            self.assertEqual(captured[0]["wav_channels"], 1)
-            self.assertGreater(captured[0]["wav_frames"], 16000)
+            self.assertIn(captured[0]["audio_format"], ("mp3", "wav"))
+            self.assertGreater(captured[0]["payload_size"], 128)
+            if captured[0]["audio_format"] == "wav":
+                self.assertEqual(captured[0]["wav_rate"], 16000)
+                self.assertEqual(captured[0]["wav_channels"], 1)
+                self.assertGreater(captured[0]["wav_frames"], 16000)
 
             tokens = res["tracks"]["sp_1"]["tokens"]
             self.assertGreater(len(tokens), 8)
@@ -326,6 +341,28 @@ class DeepSeekAsrTests(unittest.TestCase):
             server.server_close()
             if tmp_wav and os.path.exists(tmp_wav):
                 os.unlink(tmp_wav)
+
+    def test_compact_asr_audio_mp3_and_wav_fallback(self) -> None:
+        from unittest.mock import patch
+
+        sr = 16000
+        t = np.linspace(0, 3.0, sr * 3, endpoint=False, dtype=np.float32)
+        samples = 0.4 * np.sin(2 * np.pi * 220.0 * t)
+        raw_wav = podcraft_ai.encode_pcm16_wav_bytes(samples, sample_rate=sr)
+
+        fmt, data = podcraft_ai.encode_compact_asr_audio(samples, sample_rate=sr)
+        self.assertIn(fmt, ("mp3", "wav"))
+        if fmt == "mp3":
+            self.assertLess(len(data), len(raw_wav) // 3)
+
+        # Force ffmpeg unavailable -> must cleanly fall back to 16kHz mono 16-bit WAV
+        with patch.object(podcraft_ai, "find_ffmpeg_bin", side_effect=FileNotFoundError("no ffmpeg")):
+            fb_fmt, fb_data = podcraft_ai.encode_compact_asr_audio(samples, sample_rate=sr)
+        self.assertEqual(fb_fmt, "wav")
+        with wave.open(io.BytesIO(fb_data), "rb") as wf:
+            self.assertEqual(wf.getnchannels(), 1)
+            self.assertEqual(wf.getsampwidth(), 2)
+            self.assertEqual(wf.getframerate(), 16000)
 
 
 if __name__ == "__main__":
