@@ -1,5 +1,10 @@
 import {
   EpisodePlan,
+  InterviewMapBranch,
+  InterviewMapBranchTone,
+  InterviewMapData,
+  InterviewMapNode,
+  InterviewMapTrack,
   PersonProfile,
   PersonRole,
   PlanInterviewTips,
@@ -39,6 +44,59 @@ export const QUESTION_STAGE_LABELS: Record<PlanQuestionStage, string> = {
   counterpoint: '观点碰撞',
   closing: '收尾金句',
 };
+
+export const INTERVIEW_MAP_TRACK_COLORS = [
+  '#3b82f6',
+  '#10b981',
+  '#f59e0b',
+  '#8b5cf6',
+  '#ec4899',
+];
+
+export const INTERVIEW_MAP_BRANCH_TONE_LABELS: Record<InterviewMapBranchTone, string> = {
+  deepen: '深挖细节',
+  pivot: '话题转折',
+  counter: '观点碰撞',
+  story: '案例故事',
+};
+
+export function createEmptyInterviewMapBranch(
+  partial?: Partial<InterviewMapBranch>
+): InterviewMapBranch {
+  return {
+    id: partial?.id || `br_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+    label: partial?.label ?? '如果嘉宾提及关键转折或争议',
+    prompt: partial?.prompt ?? '当时具体的取舍标准是什么？有没有差点放弃的瞬间？',
+    tone: partial?.tone || 'deepen',
+  };
+}
+
+export function createEmptyInterviewMapNode(
+  partial?: Partial<InterviewMapNode>
+): InterviewMapNode {
+  return {
+    id: partial?.id || `node_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+    title: partial?.title ?? '新采访节点',
+    goal: partial?.goal ?? '',
+    keyQuestion: partial?.keyQuestion ?? '',
+    branches: Array.isArray(partial?.branches) ? partial.branches : [],
+  };
+}
+
+export function createEmptyInterviewMapTrack(
+  partial?: Partial<InterviewMapTrack>,
+  trackIndex = 0
+): InterviewMapTrack {
+  return {
+    id: partial?.id || `track_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+    name: partial?.name ?? `主线 ${trackIndex + 1}`,
+    summary: partial?.summary ?? '',
+    color:
+      partial?.color ||
+      INTERVIEW_MAP_TRACK_COLORS[trackIndex % INTERVIEW_MAP_TRACK_COLORS.length],
+    nodes: Array.isArray(partial?.nodes) ? partial.nodes : [],
+  };
+}
 
 export function createEmptyPlanningState(): PlanningStudioState {
   return {
@@ -426,13 +484,15 @@ export function createEmptyEpisodePlan(partial?: Partial<EpisodePlan>): EpisodeP
     status: partial?.status || 'draft',
     hostIds: partial?.hostIds || [],
     guestIds: partial?.guestIds || [],
+    guestBackground: partial?.guestBackground || '',
     initialIdea: partial?.initialIdea || '',
     targetAudience: partial?.targetAudience || '',
-    estimatedDurationMin: partial?.estimatedDurationMin || 60,
+    estimatedDurationMin: partial?.estimatedDurationMin ?? 60,
     plannedRecordDate: partial?.plannedRecordDate || '',
     selectedTopicTitle: partial?.selectedTopicTitle || '',
     topicSuggestions: partial?.topicSuggestions || [],
     questions: partial?.questions || [],
+    interviewMap: partial?.interviewMap || { tracks: [], notes: '' },
     tips: partial?.tips || {
       guestHighlights: [],
       pastEpisodeOverlapNotes: '',
@@ -498,6 +558,174 @@ export function findOverlappingPastEpisodes(
 }
 
 /**
+ * 根据嘉宾背景、初步想法与问题列表，生成多主线 + 可能支线的采访地图。
+ */
+export function buildLocalInterviewMap(params: {
+  plan: EpisodePlan;
+  hosts: PersonProfile[];
+  guests: PersonProfile[];
+  questions?: PlanQuestionItem[];
+  topicSuggestions?: PlanTopicSuggestion[];
+}): InterviewMapData {
+  const { plan, guests, questions = plan.questions, topicSuggestions = plan.topicSuggestions } = params;
+  const primaryGuest = guests[0];
+  const guestName = primaryGuest?.name || '嘉宾';
+  const guestDomain =
+    primaryGuest?.expertiseTags.slice(0, 2).join('与') ||
+    primaryGuest?.organization ||
+    plan.initialIdea.trim().slice(0, 18) ||
+    '一线实战';
+  const baseSeed = plan.initialIdea.trim() || `${guestName}的${guestDomain}实践`;
+  const nowId = Date.now();
+
+  const warmupQ = questions.find((q) => q.stage === 'warmup')?.question;
+  const coreQs = questions.filter((q) => q.stage === 'core');
+  const counterQ = questions.find((q) => q.stage === 'counterpoint')?.question;
+  const closingQ = questions.find((q) => q.stage === 'closing')?.question;
+  const firstAngle = topicSuggestions[0]?.angle;
+
+  const tracks: InterviewMapTrack[] = [
+    {
+      id: `track_${nowId}_1`,
+      name: '主线一：破冰与个人转折',
+      summary: `快速建立信任，从 ${guestName} 的真实近况与关键转折切入`,
+      color: INTERVIEW_MAP_TRACK_COLORS[0],
+      nodes: [
+        {
+          id: `node_${nowId}_1_1`,
+          title: '现状切片与破冰',
+          goal: '避开官宣履历，用具体在做的事打开话匣子',
+          keyQuestion:
+            warmupQ ||
+            `如果不用头衔介绍自己，你最近半年花最多时间折腾的一件事是什么？`,
+          branches: [
+            {
+              id: `br_${nowId}_1_1a`,
+              label: '嘉宾聊到跨界/意外选择',
+              prompt: '当时周围人的反应是什么？是什么让你决定不顾阻力也要试一试？',
+              tone: 'story',
+            },
+            {
+              id: `br_${nowId}_1_1b`,
+              label: '嘉宾回答偏官方或简短',
+              prompt: '能把这件事拆解到最近一周某天下午的一个具体工作瞬间吗？',
+              tone: 'deepen',
+            },
+          ],
+        },
+        {
+          id: `node_${nowId}_1_2`,
+          title: '切入「初步想法」的起点',
+          goal: firstAngle || `自然过渡到本期核心主题「${baseSeed}」`,
+          keyQuestion:
+            coreQs[0]?.question ||
+            `回到「${baseSeed}」，最初是哪个具体信号让你意识到这件事非做不可？`,
+          branches: [
+            {
+              id: `br_${nowId}_1_2a`,
+              label: '提及某个关键人物或贵人',
+              prompt: '对方当时说了哪句话或做了什么决定，直接改变了你的判断？',
+              tone: 'story',
+            },
+          ],
+        },
+      ],
+    },
+    {
+      id: `track_${nowId}_2`,
+      name: '主线二：一线实战与踩坑复盘',
+      summary: '聚焦真实决策现场、代价与可复用方法论',
+      color: INTERVIEW_MAP_TRACK_COLORS[1],
+      nodes: [
+        {
+          id: `node_${nowId}_2_1`,
+          title: '最贵的一次“学费”',
+          goal: '获取真实脆弱面与一线避坑细节',
+          keyQuestion:
+            coreQs[1]?.question ||
+            `在推进「${baseSeed}」时，哪一次误判或踩坑代价最大？当时怎么扛过来的？`,
+          branches: [
+            {
+              id: `br_${nowId}_2_1a`,
+              label: '涉及团队或合作分歧',
+              prompt: '复盘来看，当时忽略了什么早期信号？后来建立了什么机制防止再犯？',
+              tone: 'deepen',
+            },
+            {
+              id: `br_${nowId}_2_1b`,
+              label: '如果嘉宾轻描淡写带过',
+              prompt: '当时最坏的局面是什么？有没有哪一刻真的想过要停掉？',
+              tone: 'pivot',
+            },
+          ],
+        },
+        {
+          id: `node_${nowId}_2_2`,
+          title: '日常执行的关键动作',
+          goal: '把抽象经验拉回可感知的工作流与判断标准',
+          keyQuestion:
+            coreQs[2]?.question ||
+            `抛开宏大叙事，你在具体执行上每天/每周最盯紧的指标或动作是什么？`,
+          branches: [
+            {
+              id: `br_${nowId}_2_2a`,
+              label: '提及具体工具、数据或工作流',
+              prompt: '这个做法适合小团队/个人直接照搬吗？边界条件在哪里？',
+              tone: 'deepen',
+            },
+          ],
+        },
+      ],
+    },
+    {
+      id: `track_${nowId}_3`,
+      name: '主线三：反常识碰撞与收尾金句',
+      summary: '制造观点张力，沉淀听众可带走的判断与推荐',
+      color: INTERVIEW_MAP_TRACK_COLORS[2],
+      nodes: [
+        {
+          id: `node_${nowId}_3_1`,
+          title: '行业共识的反面',
+          goal: '形成有传播度的观点冲突与思辨',
+          keyQuestion:
+            counterQ ||
+            `在${guestDomain}领域，现在行业很流行一个说法，但你个人其实持保留态度的是什么？`,
+          branches: [
+            {
+              id: `br_${nowId}_3_1a`,
+              label: '嘉宾给出锋利或争议观点',
+              prompt: '那主流派的逻辑漏洞在哪？你的这套反常识判断在什么前提下会失效？',
+              tone: 'counter',
+            },
+          ],
+        },
+        {
+          id: `node_${nowId}_3_2`,
+          title: '给听众的行动锚点与推荐',
+          goal: '自然收尾并沉淀 Shownotes 参考资料',
+          keyQuestion:
+            closingQ ||
+            `最后请给听友留一样你近期反复推荐的东西——可以是一本书、一部作品或一句话。`,
+          branches: [
+            {
+              id: `br_${nowId}_3_2a`,
+              label: '嘉宾推荐了书/作品/工具',
+              prompt: '它最近一次真正帮到你解决具体问题，是在什么场景下？',
+              tone: 'story',
+            },
+          ],
+        },
+      ],
+    },
+  ];
+
+  return {
+    tracks,
+    notes: '录制时可根据嘉宾状态在三条主线间灵活跳转；遇到高能回答优先沿虚线支线深挖 1-2 轮。',
+  };
+}
+
+/**
  * 本地智能规则引擎：在未配置云端大模型 Key 时，根据嘉宾背景、领域标签、代表作与过往 RSS 单集，
  * 生成差异化选题分析、结构化问题列表与提问建议。
  */
@@ -511,19 +739,26 @@ export function buildLocalEpisodePlanAnalysis(params: {
   pastEpisodeOverlapNotes: string;
   topicSuggestions: PlanTopicSuggestion[];
   questions: PlanQuestionItem[];
+  interviewMap: InterviewMapData;
   tips: PlanInterviewTips;
 } {
   const { plan, hosts, guests, pastEpisodes } = params;
   const primaryGuest = guests[0];
   const guestName = primaryGuest?.name || '本期嘉宾';
+  const customGuestBg = (plan.guestBackground || '').trim();
   const guestDomain =
     primaryGuest?.expertiseTags.slice(0, 2).join('与') ||
     primaryGuest?.organization ||
     plan.initialIdea.trim().slice(0, 18) ||
+    customGuestBg.slice(0, 18) ||
     '一线实战';
 
   const keywordPool = [
     ...guests.flatMap((g) => g.expertiseTags),
+    ...customGuestBg
+      .split(/[\s,，。；;、]+/)
+      .map((s) => s.trim())
+      .filter((s) => s.length >= 2),
     ...plan.initialIdea
       .split(/[\s,，。；;、]+/)
       .map((s) => s.trim())
@@ -532,6 +767,9 @@ export function buildLocalEpisodePlanAnalysis(params: {
   const overlapping = findOverlappingPastEpisodes(keywordPool, pastEpisodes);
 
   const guestHighlights: string[] = [];
+  if (customGuestBg) {
+    guestHighlights.push(`本期嘉宾背景补充：${customGuestBg.slice(0, 140)}${customGuestBg.length > 140 ? '...' : ''}`);
+  }
   for (const g of guests) {
     const roleDesc = [g.title, g.organization].filter(Boolean).join(' · ');
     if (roleDesc) {
@@ -545,7 +783,7 @@ export function buildLocalEpisodePlanAnalysis(params: {
     }
   }
   if (guestHighlights.length === 0) {
-    guestHighlights.push('建议先补充嘉宾头衔、代表作与擅长领域标签，以获得更精准的切入点分析。');
+    guestHighlights.push('建议先补充嘉宾背景、头衔、代表作或擅长领域标签，以获得更精准的切入点分析。');
   }
 
   const pastEpisodeOverlapNotes =
@@ -690,11 +928,20 @@ export function buildLocalEpisodePlanAnalysis(params: {
           ],
   };
 
+  const interviewMap = buildLocalInterviewMap({
+    plan,
+    hosts,
+    guests,
+    questions,
+    topicSuggestions,
+  });
+
   return {
     guestHighlights,
     pastEpisodeOverlapNotes,
     topicSuggestions,
     questions,
+    interviewMap,
     tips,
   };
 }
@@ -713,7 +960,7 @@ export function buildGuestOutlineSummary(
   visibleMaterials: PlanMaterialItem[];
 } {
   return {
-    title: plan.selectedTopicTitle.trim() || plan.title.trim() || '本期播客录制大纲',
+    title: (plan.selectedTopicTitle || '').trim() || plan.title.trim() || '本期播客录制大纲',
     showTitle: showTitle?.trim() || '播客节目',
     hostNames: hosts.map((h) => h.name),
     guestNames: guests.map((g) => g.name),
@@ -977,15 +1224,19 @@ export function buildLivePrepFromEpisodePlan(
 ): LiveSessionPrep {
   const hostName = hosts[0]?.name || '主持人';
   const guestNames = guests.map((g) => g.name).filter(Boolean);
-  const guestBg = guests
+  const profileGuestBg = guests
     .map((g) => `${g.name}${g.title ? `（${g.title}）` : ''}：${g.bio || g.notableWorks || ''}`)
     .join('\n');
+  const guestBg = [plan.guestBackground?.trim(), profileGuestBg.trim()]
+    .filter(Boolean)
+    .join('\n');
+  const resolvedTitle = (plan.selectedTopicTitle || '').trim() || plan.title.trim() || '新期访谈录制';
 
   return {
     scenario: 'interview',
-    title: plan.selectedTopicTitle.trim() || plan.title.trim() || '新期访谈录制',
-    topic: plan.selectedTopicTitle.trim() || plan.initialIdea.trim() || plan.title,
-    goals: plan.targetAudience.trim() ? `面向听众：${plan.targetAudience.trim()}` : '',
+    title: resolvedTitle,
+    topic: (plan.selectedTopicTitle || '').trim() || plan.initialIdea.trim() || plan.title,
+    goals: (plan.targetAudience || '').trim() ? `面向听众：${(plan.targetAudience || '').trim()}` : '',
     counterpartName: guestNames[0] || '嘉宾',
     counterpartNames: guestNames.length > 0 ? guestNames : undefined,
     counterpartBackground: guestBg,

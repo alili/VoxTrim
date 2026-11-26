@@ -118,6 +118,36 @@ export interface EpisodePlanShareRecord {
   updatedAt: string;
 }
 
+export type InterviewMapBranchTone = 'deepen' | 'pivot' | 'counter' | 'story';
+
+export interface InterviewMapBranch {
+  id: string;
+  label: string;
+  prompt: string;
+  tone?: InterviewMapBranchTone;
+}
+
+export interface InterviewMapNode {
+  id: string;
+  title: string;
+  goal: string;
+  keyQuestion: string;
+  branches: InterviewMapBranch[];
+}
+
+export interface InterviewMapTrack {
+  id: string;
+  name: string;
+  summary?: string;
+  color?: string;
+  nodes: InterviewMapNode[];
+}
+
+export interface InterviewMapData {
+  tracks: InterviewMapTrack[];
+  notes?: string;
+}
+
 export interface EpisodePlan {
   id: string;
   showId?: string;
@@ -125,13 +155,15 @@ export interface EpisodePlan {
   status: EpisodePlanStatus;
   hostIds: string[];
   guestIds: string[];
+  guestBackground?: string;
   initialIdea: string;
-  targetAudience: string;
-  estimatedDurationMin: number;
+  targetAudience?: string;
+  estimatedDurationMin?: number;
   plannedRecordDate: string;
-  selectedTopicTitle: string;
+  selectedTopicTitle?: string;
   topicSuggestions: PlanTopicSuggestion[];
   questions: PlanQuestionItem[];
+  interviewMap?: InterviewMapData;
   tips: PlanInterviewTips;
   materials: PlanMaterialItem[];
   guestNotes: string;

@@ -5,8 +5,13 @@ import {
   addScratchShowToState,
   buildGuestOutlineCloudSections,
   buildGuestOutlineHtml,
+  buildLivePrepFromEpisodePlan,
   buildLocalEpisodePlanAnalysis,
+  buildLocalInterviewMap,
   createEmptyEpisodePlan,
+  createEmptyInterviewMapBranch,
+  createEmptyInterviewMapNode,
+  createEmptyInterviewMapTrack,
   createEmptyPlanningState,
   createPersonProfile,
   deleteShowFromState,
@@ -422,5 +427,78 @@ describe('planningStore & wavpubClient', () => {
     expect(emptyMigrated.shows).toEqual([]);
     expect(emptyMigrated.activeShowId).toBeNull();
     expect(emptyMigrated.people).toEqual([]);
+  });
+
+  it('supports guestBackground, optional legacy fields, and multi-track interviewMap with branches', () => {
+    const host = createPersonProfile({ name: '主播林', role: 'host' });
+    const guest = createPersonProfile({
+      name: '陈博士',
+      role: 'guest',
+      title: '语音算法负责人',
+      organization: '开源声学',
+    });
+
+    const plan = createEmptyEpisodePlan({
+      title: '端侧语音模型的演进',
+      plannedRecordDate: '2026-12-05',
+      guestBackground: '十年语音识别研发经验，主导过多个开源降噪与流式 ASR 项目。',
+      initialIdea: '聊聊端侧小模型如何替代云端大模型做实时转写',
+    });
+    delete plan.targetAudience;
+    delete plan.estimatedDurationMin;
+    delete plan.selectedTopicTitle;
+
+    const analysis = buildLocalEpisodePlanAnalysis({
+      plan,
+      hosts: [host],
+      guests: [guest],
+      pastEpisodes: [],
+    });
+
+    expect(analysis.topicSuggestions.length).toBeGreaterThanOrEqual(3);
+    expect(analysis.questions.length).toBeGreaterThanOrEqual(6);
+    expect(analysis.tips.guestHighlights.some((h) => h.includes('十年语音识别研发经验'))).toBe(
+      true
+    );
+    expect(analysis.interviewMap.tracks.length).toBeGreaterThanOrEqual(3);
+    expect(analysis.interviewMap.tracks[0].nodes.length).toBeGreaterThanOrEqual(2);
+    expect(analysis.interviewMap.tracks[0].nodes[0].branches.length).toBeGreaterThanOrEqual(1);
+
+    // Standalone interview map helper + manual node/branch constructors
+    const standaloneMap = buildLocalInterviewMap({
+      plan,
+      hosts: [host],
+      guests: [guest],
+      questions: analysis.questions,
+      topicSuggestions: analysis.topicSuggestions,
+    });
+    expect(standaloneMap.tracks).toHaveLength(3);
+
+    const customBranch = createEmptyInterviewMapBranch({
+      label: '如果提到端侧功耗瓶颈',
+      prompt: '在手机端持续跑 1 小时录音，发热和电量如何控制？',
+      tone: 'deepen',
+    });
+    const customNode = createEmptyInterviewMapNode({
+      title: '端侧功耗与延迟取舍',
+      goal: '挖出工程落地细节',
+      keyQuestion: '真实设备上的首字延迟能压到多少？',
+      branches: [customBranch],
+    });
+    const customTrack = createEmptyInterviewMapTrack({
+      name: '主线四：工程落地硬指标',
+      nodes: [customNode],
+    });
+    expect(customTrack.nodes[0].branches[0].label).toBe('如果提到端侧功耗瓶颈');
+
+    // Backward-compatible outline & live prep generation when optional fields are omitted
+    const md = formatGuestOutlineMarkdown(plan, [host], [guest], '技术播客');
+    expect(md).toContain('端侧语音模型的演进');
+    expect(md).toContain('2026-12-05');
+
+    const livePrep = buildLivePrepFromEpisodePlan(plan, [host], [guest]);
+    expect(livePrep.title).toBe('端侧语音模型的演进');
+    expect(livePrep.counterpartBackground).toContain('十年语音识别研发经验');
+    expect(livePrep.goals).toBe('');
   });
 });

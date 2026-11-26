@@ -10,9 +10,11 @@ import {
   Eye,
   EyeOff,
   FileText,
+  GitBranch,
   Globe,
   LayoutGrid,
   Link2,
+  Map as MapIcon,
   Mic,
   Plus,
   Radio,
@@ -30,12 +32,15 @@ import { PodcastProjectState } from '../types/podcast';
 import {
   EpisodePlan,
   EpisodePlanStatus,
+  InterviewMapBranchTone,
+  InterviewMapData,
   PersonProfile,
   PersonRole,
   PlanMaterialItem,
   PlanMaterialType,
   PlanQuestionItem,
   PlanQuestionStage,
+  PlanTopicSuggestion,
   PlanningStudioState,
   RssEpisodeItem,
 } from '../types/planningAndPublish';
@@ -46,7 +51,11 @@ import {
   buildGuestOutlineCloudSections,
   buildGuestOutlineHtml,
   buildLocalEpisodePlanAnalysis,
+  buildLocalInterviewMap,
   createEmptyEpisodePlan,
+  createEmptyInterviewMapBranch,
+  createEmptyInterviewMapNode,
+  createEmptyInterviewMapTrack,
   createPersonProfile,
   deleteShowFromState,
   formatGuestOutlineMarkdown,
@@ -54,6 +63,8 @@ import {
   getActiveShow,
   getPlansForShow,
   importPeopleFromTracks,
+  INTERVIEW_MAP_BRANCH_TONE_LABELS,
+  INTERVIEW_MAP_TRACK_COLORS,
   loadPlanningStudioState,
   PERSON_ROLE_LABELS,
   QUESTION_STAGE_LABELS,
@@ -86,7 +97,13 @@ import {
 export type PlanningNavTab = 'plan' | 'rss' | 'people';
 type TopLevelView = 'workspace' | 'people';
 type WorkspaceSubView = 'plan' | 'rss';
-type PlanDetailTab = 'topics' | 'questions' | 'tips' | 'materials';
+type PlanDetailTab = 'topics' | 'questions' | 'map' | 'materials' | 'tips';
+
+function toDateInputValue(raw?: string): string {
+  if (!raw) return '';
+  const match = raw.trim().match(/^(\d{4}-\d{2}-\d{2})/);
+  return match ? match[1] : '';
+}
 
 interface PlanningWorkspaceProps {
   projectState: PodcastProjectState;
@@ -242,6 +259,12 @@ export const PlanningWorkspace: React.FC<PlanningWorkspaceProps> = ({
   const [editingPerson, setEditingPerson] = useState<PersonProfile | null>(null);
   const [personTagsDraft, setPersonTagsDraft] = useState('');
 
+  // 单集内快速新增主持人/嘉宾
+  const [quickAddRole, setQuickAddRole] = useState<'host' | 'guest' | null>(null);
+  const [quickAddName, setQuickAddName] = useState('');
+  const [quickAddTitle, setQuickAddTitle] = useState('');
+  const [quickAddBio, setQuickAddBio] = useState('');
+
   // AI 分析状态
   const [analyzingPlan, setAnalyzingPlan] = useState(false);
 
@@ -373,7 +396,7 @@ export const PlanningWorkspace: React.FC<PlanningWorkspaceProps> = ({
   const handleCreateShowFromRss = (payload: CreateRssShowPayload) => {
     if (shows.length >= entitlements.maxShows) {
       const tierLabel = entitlements.tier === 'pro' ? 'Pro 创作版' : 'Free 免费版';
-      const msg = `${tierLabel}最多管理 ${entitlements.maxShows} 档节目，升级 Studio 工作室版可管理无限节目`;
+      const msg = `${tierLabel}最多管理 ${entitlements.maxShows} 档节目，升级 Ultra 专业版可管理无限节目`;
       onNotify(`🔒 ${msg}`);
       onRequestUpgrade?.(msg, 'plans');
       return;
@@ -396,7 +419,7 @@ export const PlanningWorkspace: React.FC<PlanningWorkspaceProps> = ({
   const handleCreateShowFromScratch = (payload: CreateScratchShowPayload) => {
     if (shows.length >= entitlements.maxShows) {
       const tierLabel = entitlements.tier === 'pro' ? 'Pro 创作版' : 'Free 免费版';
-      const msg = `${tierLabel}最多管理 ${entitlements.maxShows} 档节目，升级 Studio 工作室版可管理无限节目`;
+      const msg = `${tierLabel}最多管理 ${entitlements.maxShows} 档节目，升级 Ultra 专业版可管理无限节目`;
       onNotify(`🔒 ${msg}`);
       onRequestUpgrade?.(msg, 'plans');
       return;
@@ -575,17 +598,130 @@ export const PlanningWorkspace: React.FC<PlanningWorkspaceProps> = ({
     setWorkspaceSubView('plan');
   };
 
+  const handleQuickAddPerson = () => {
+    if (!quickAddRole || !activePlan) return;
+    const cleanName = quickAddName.trim();
+    if (!cleanName) {
+      onNotify(`请输入${quickAddRole === 'host' ? '主持人' : '嘉宾'}姓名`);
+      return;
+    }
+    const created = createPersonProfile({
+      name: cleanName,
+      role: quickAddRole,
+      title: quickAddTitle.trim(),
+      bio: quickAddBio.trim(),
+    });
+    setStudio((prev) => ({
+      ...prev,
+      people: [created, ...prev.people],
+      plans: prev.plans.map((p) => {
+        if (p.id !== activePlan.id) return p;
+        const nextHostIds =
+          quickAddRole === 'host' && !p.hostIds.includes(created.id)
+            ? [...p.hostIds, created.id]
+            : p.hostIds;
+        const nextGuestIds =
+          quickAddRole === 'guest' && !p.guestIds.includes(created.id)
+            ? [...p.guestIds, created.id]
+            : p.guestIds;
+        const nextGuestBg =
+          quickAddRole === 'guest' && quickAddBio.trim() && !(p.guestBackground || '').trim()
+            ? `${created.name}${created.title ? `（${created.title}）` : ''}：${quickAddBio.trim()}`
+            : p.guestBackground;
+        return {
+          ...p,
+          hostIds: nextHostIds,
+          guestIds: nextGuestIds,
+          guestBackground: nextGuestBg,
+          updatedAt: new Date().toISOString(),
+        };
+      }),
+    }));
+    setQuickAddName('');
+    setQuickAddTitle('');
+    setQuickAddBio('');
+    setQuickAddRole(null);
+    onNotify(`✅ 已新增并选中${quickAddRole === 'host' ? '主持人' : '嘉宾'}「${created.name}」`);
+  };
+
+  const handleFillGuestBackgroundFromSelection = () => {
+    if (!activePlan || selectedGuests.length === 0) {
+      onNotify('请先在左侧选择至少一位嘉宾');
+      return;
+    }
+    const summary = selectedGuests
+      .map((g) => {
+        const header = [g.name, g.title, g.organization].filter(Boolean).join(' · ');
+        const details = [g.bio, g.notableWorks ? `代表作：${g.notableWorks}` : '']
+          .filter(Boolean)
+          .join('；');
+        return details ? `${header}：${details}` : header;
+      })
+      .filter(Boolean)
+      .join('\n');
+    updateActivePlan((prev) => ({
+      ...prev,
+      guestBackground: summary,
+    }));
+    onNotify('✅ 已从所选嘉宾档案带入背景');
+  };
+
+  const updateInterviewMap = (updater: (prevMap: InterviewMapData) => InterviewMapData) => {
+    updateActivePlan((prev) => ({
+      ...prev,
+      interviewMap: updater(prev.interviewMap || { tracks: [], notes: '' }),
+    }));
+  };
+
+  const handleAddBlankTopicSuggestion = () => {
+    const newTopic: PlanTopicSuggestion = {
+      id: `topic_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
+      title: '新切入方向',
+      angle: '',
+      audienceHook: '',
+      differentiation: '',
+    };
+    updateActivePlan((prev) => ({
+      ...prev,
+      topicSuggestions: [...prev.topicSuggestions, newTopic],
+    }));
+  };
+
+  const handleGenerateInterviewMapOnly = () => {
+    if (!activePlan) return;
+    const generated = buildLocalInterviewMap({
+      plan: activePlan,
+      hosts: selectedHosts,
+      guests: selectedGuests,
+      questions: activePlan.questions,
+      topicSuggestions: activePlan.topicSuggestions,
+    });
+    updateActivePlan((prev) => ({
+      ...prev,
+      interviewMap: generated,
+    }));
+    onNotify('🗺️ 已根据当前嘉宾背景、想法与问题生成多主线采访地图');
+  };
+
   const handleAnalyzePlan = async () => {
     if (!activePlan) return;
     setAnalyzingPlan(true);
     try {
       let appliedCloud = false;
+      const combinedIdea = [
+        activePlan.initialIdea.trim(),
+        (activePlan.guestBackground || '').trim()
+          ? `【嘉宾背景】${(activePlan.guestBackground || '').trim()}`
+          : '',
+      ]
+        .filter(Boolean)
+        .join('\n\n');
       try {
         const res = await runPythonSidecarAnalyzeEpisodePlan({
           planTitle: activePlan.title,
-          initialIdea: activePlan.initialIdea,
-          targetAudience: activePlan.targetAudience,
-          estimatedDurationMin: activePlan.estimatedDurationMin,
+          initialIdea: combinedIdea,
+          targetAudience: activePlan.targetAudience || '',
+          estimatedDurationMin: activePlan.estimatedDurationMin ?? 60,
           show: studio.show,
           hosts: selectedHosts,
           guests: selectedGuests,
@@ -617,11 +753,19 @@ export const PlanningWorkspace: React.FC<PlanningWorkspaceProps> = ({
             estimatedMin: Number(q.estimatedMin) > 0 ? Number(q.estimatedMin) : 6,
             guestVisible: q.guestVisible !== false,
           }));
+          const generatedMap = buildLocalInterviewMap({
+            plan: activePlan,
+            hosts: selectedHosts,
+            guests: selectedGuests,
+            questions: questions.length > 0 ? questions : activePlan.questions,
+            topicSuggestions: topics.length > 0 ? topics : activePlan.topicSuggestions,
+          });
           updateActivePlan((prev) => ({
             ...prev,
             status: prev.status === 'draft' ? 'outlined' : prev.status,
             topicSuggestions: topics.length > 0 ? topics : prev.topicSuggestions,
             questions: questions.length > 0 ? questions : prev.questions,
+            interviewMap: generatedMap,
             tips: {
               guestHighlights: a.guestHighlights || prev.tips.guestHighlights,
               pastEpisodeOverlapNotes:
@@ -636,7 +780,7 @@ export const PlanningWorkspace: React.FC<PlanningWorkspaceProps> = ({
             },
           }));
           appliedCloud = true;
-          onNotify(`✨ 已由 ${res.engine || '云端 AI'} 生成选题分析、问题列表与提问建议`);
+          onNotify(`✨ 已由 ${res.engine || '云端 AI'} 生成切入方向、问题列表与采访地图`);
         }
       } catch {
         // 回退本地规则生成
@@ -654,9 +798,10 @@ export const PlanningWorkspace: React.FC<PlanningWorkspaceProps> = ({
           status: prev.status === 'draft' ? 'outlined' : prev.status,
           topicSuggestions: local.topicSuggestions,
           questions: local.questions,
+          interviewMap: local.interviewMap,
           tips: local.tips,
         }));
-        onNotify('✨ 已根据嘉宾背景与过往单集完成本地智能选题与大纲生成');
+        onNotify('✨ 已根据嘉宾背景与过往单集生成切入方向、问题列表与采访地图');
       }
     } finally {
       setAnalyzingPlan(false);
@@ -777,7 +922,7 @@ export const PlanningWorkspace: React.FC<PlanningWorkspaceProps> = ({
       }
       const record = await shareEpisodeOutlineToCloud({
         planId: activePlan.id,
-        title: activePlan.selectedTopicTitle.trim() || activePlan.title,
+        title: (activePlan.selectedTopicTitle || '').trim() || activePlan.title,
         subtitle: `${showTitle || '播客节目'} · 嘉宾录制大纲`,
         speakers:
           speakers.length > 0
@@ -1665,7 +1810,7 @@ export const PlanningWorkspace: React.FC<PlanningWorkspaceProps> = ({
                         className="px-3.5 py-1.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white text-xs font-semibold flex items-center gap-1.5 cursor-pointer shadow-sm"
                       >
                         <Sparkles className={`w-3.5 h-3.5 ${analyzingPlan ? 'animate-spin' : ''}`} />
-                        <span>{analyzingPlan ? '分析生成中...' : 'AI 分析选题与问题'}</span>
+                        <span>{analyzingPlan ? 'AI 生成中...' : 'AI 生成切入方向 / 问题 / 地图'}</span>
                       </button>
                       <button
                         type="button"
@@ -1691,26 +1836,108 @@ export const PlanningWorkspace: React.FC<PlanningWorkspaceProps> = ({
                     </div>
                   </div>
 
-                  {/* 参与人选择与基础设定 */}
+                  {/* 参与人选择与本期核心设定 */}
                   <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
                     <div className="p-4 rounded-2xl border border-zinc-800 bg-zinc-900/50 space-y-3">
-                      <div className="flex items-center justify-between">
+                      <div className="flex items-center justify-between gap-2 flex-wrap">
                         <span className="text-xs font-bold text-zinc-200 flex items-center gap-1.5">
                           <Mic className="w-3.5 h-3.5 text-blue-400" />
                           <span>选择主持人与嘉宾</span>
                         </span>
-                        <button
-                          type="button"
-                          onClick={() => setTopView('people')}
-                          className="text-[11px] text-emerald-400 hover:underline cursor-pointer"
-                        >
-                          + 前往嘉宾库管理
-                        </button>
+                        <div className="flex items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setQuickAddRole((prev) => (prev === 'host' ? null : 'host'));
+                              setQuickAddName('');
+                              setQuickAddTitle('');
+                              setQuickAddBio('');
+                            }}
+                            className="px-2 py-0.5 rounded-lg border border-blue-500/40 bg-blue-500/10 hover:bg-blue-500/20 text-[11px] text-blue-300 cursor-pointer"
+                          >
+                            + 快速新增主持人
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setQuickAddRole((prev) => (prev === 'guest' ? null : 'guest'));
+                              setQuickAddName('');
+                              setQuickAddTitle('');
+                              setQuickAddBio('');
+                            }}
+                            className="px-2 py-0.5 rounded-lg border border-emerald-500/40 bg-emerald-500/10 hover:bg-emerald-500/20 text-[11px] text-emerald-300 cursor-pointer"
+                          >
+                            + 快速新增嘉宾
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setTopView('people')}
+                            className="text-[11px] text-zinc-400 hover:text-emerald-400 hover:underline cursor-pointer"
+                          >
+                            人物库
+                          </button>
+                        </div>
                       </div>
+
+                      {quickAddRole && (
+                        <div className="p-3 rounded-xl border border-indigo-500/40 bg-zinc-950/90 space-y-2">
+                          <div className="flex items-center justify-between">
+                            <span className="text-[11px] font-semibold text-indigo-300">
+                              快速新增{quickAddRole === 'host' ? '主持人' : '嘉宾'}（同步存入人物库并选中）
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => setQuickAddRole(null)}
+                              className="text-zinc-500 hover:text-zinc-200 cursor-pointer"
+                            >
+                              <X className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                            <input
+                              type="text"
+                              value={quickAddName}
+                              onChange={(e) => setQuickAddName(e.target.value)}
+                              placeholder="姓名 *"
+                              className="px-2.5 py-1.5 rounded-lg bg-zinc-900 border border-zinc-700 text-xs text-zinc-100"
+                            />
+                            <input
+                              type="text"
+                              value={quickAddTitle}
+                              onChange={(e) => setQuickAddTitle(e.target.value)}
+                              placeholder="头衔 / 机构（可选）"
+                              className="px-2.5 py-1.5 rounded-lg bg-zinc-900 border border-zinc-700 text-xs text-zinc-100"
+                            />
+                          </div>
+                          <input
+                            type="text"
+                            value={quickAddBio}
+                            onChange={(e) => setQuickAddBio(e.target.value)}
+                            placeholder="人物简介 / 核心背景（可选）"
+                            className="w-full px-2.5 py-1.5 rounded-lg bg-zinc-900 border border-zinc-700 text-xs text-zinc-100"
+                          />
+                          <div className="flex justify-end gap-2">
+                            <button
+                              type="button"
+                              onClick={() => setQuickAddRole(null)}
+                              className="px-2.5 py-1 rounded-lg border border-zinc-700 text-[11px] text-zinc-300 cursor-pointer"
+                            >
+                              取消
+                            </button>
+                            <button
+                              type="button"
+                              onClick={handleQuickAddPerson}
+                              className="px-3 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-[11px] font-semibold cursor-pointer"
+                            >
+                              添加并选中
+                            </button>
+                          </div>
+                        </div>
+                      )}
 
                       {studio.people.length === 0 ? (
                         <div className="text-xs text-zinc-500 py-3">
-                          暂无已注册人物，请先到顶部「嘉宾库」注册或从音轨导入。
+                          暂无已注册人物，可点击上方「+ 快速新增主持人 / 嘉宾」或前往「嘉宾库」。
                         </div>
                       ) : (
                         <div className="space-y-2">
@@ -1796,8 +2023,50 @@ export const PlanningWorkspace: React.FC<PlanningWorkspaceProps> = ({
 
                     <div className="p-4 rounded-2xl border border-zinc-800 bg-zinc-900/50 space-y-3">
                       <div>
+                        <label className="block text-[11px] text-zinc-400 mb-1">拟定录制日期</label>
+                        <input
+                          type="date"
+                          value={toDateInputValue(activePlan.plannedRecordDate)}
+                          onChange={(e) =>
+                            updateActivePlan((prev) => ({
+                              ...prev,
+                              plannedRecordDate: e.target.value,
+                            }))
+                          }
+                          className="w-full px-3 py-1.5 rounded-xl bg-zinc-950 border border-zinc-700 text-xs text-zinc-100 [color-scheme:dark]"
+                        />
+                      </div>
+
+                      <div>
+                        <div className="flex items-center justify-between mb-1">
+                          <label className="text-[11px] text-zinc-400">嘉宾背景</label>
+                          {selectedGuests.length > 0 && (
+                            <button
+                              type="button"
+                              onClick={handleFillGuestBackgroundFromSelection}
+                              className="text-[11px] text-emerald-400 hover:underline cursor-pointer"
+                            >
+                              从所选嘉宾档案带入
+                            </button>
+                          )}
+                        </div>
+                        <textarea
+                          rows={2}
+                          value={activePlan.guestBackground || ''}
+                          onChange={(e) =>
+                            updateActivePlan((prev) => ({
+                              ...prev,
+                              guestBackground: e.target.value,
+                            }))
+                          }
+                          placeholder="输入本期嘉宾的经历、代表作品、近期动态或适合追问的切入背景..."
+                          className="w-full px-3 py-2 rounded-xl bg-zinc-950 border border-zinc-700 text-xs text-zinc-100"
+                        />
+                      </div>
+
+                      <div>
                         <label className="block text-[11px] text-zinc-400 mb-1">
-                          初步对谈想法 / 主题方向
+                          初步对谈想法
                         </label>
                         <textarea
                           rows={2}
@@ -1809,79 +2078,21 @@ export const PlanningWorkspace: React.FC<PlanningWorkspaceProps> = ({
                           className="w-full px-3 py-2 rounded-xl bg-zinc-950 border border-zinc-700 text-xs text-zinc-100"
                         />
                       </div>
-                      <div className="grid grid-cols-3 gap-2.5">
-                        <div className="col-span-1">
-                          <label className="block text-[11px] text-zinc-400 mb-1">预计时长(分)</label>
-                          <input
-                            type="number"
-                            min={15}
-                            max={240}
-                            value={activePlan.estimatedDurationMin}
-                            onChange={(e) =>
-                              updateActivePlan((prev) => ({
-                                ...prev,
-                                estimatedDurationMin: Number(e.target.value) || 60,
-                              }))
-                            }
-                            className="w-full px-2.5 py-1.5 rounded-lg bg-zinc-950 border border-zinc-700 text-xs text-zinc-100"
-                          />
-                        </div>
-                        <div className="col-span-2">
-                          <label className="block text-[11px] text-zinc-400 mb-1">目标听众</label>
-                          <input
-                            type="text"
-                            value={activePlan.targetAudience}
-                            onChange={(e) =>
-                              updateActivePlan((prev) => ({ ...prev, targetAudience: e.target.value }))
-                            }
-                            placeholder="例如：一线产品经理、独立创作者"
-                            className="w-full px-2.5 py-1.5 rounded-lg bg-zinc-950 border border-zinc-700 text-xs text-zinc-100"
-                          />
-                        </div>
-                      </div>
-                      <div className="grid grid-cols-2 gap-2.5">
-                        <div>
-                          <label className="block text-[11px] text-zinc-400 mb-1">拟定录制日期</label>
-                          <input
-                            type="text"
-                            value={activePlan.plannedRecordDate}
-                            onChange={(e) =>
-                              updateActivePlan((prev) => ({
-                                ...prev,
-                                plannedRecordDate: e.target.value,
-                              }))
-                            }
-                            placeholder="例如：2026-12-01 20:00"
-                            className="w-full px-2.5 py-1.5 rounded-lg bg-zinc-950 border border-zinc-700 text-xs text-zinc-100"
-                          />
-                        </div>
-                        <div>
-                          <label className="block text-[11px] text-zinc-400 mb-1">最终采纳选题</label>
-                          <input
-                            type="text"
-                            value={activePlan.selectedTopicTitle}
-                            onChange={(e) =>
-                              updateActivePlan((prev) => ({
-                                ...prev,
-                                selectedTopicTitle: e.target.value,
-                              }))
-                            }
-                            placeholder="从下方选题中采纳或手动输入"
-                            className="w-full px-2.5 py-1.5 rounded-lg bg-zinc-950 border border-zinc-700 text-xs text-zinc-100"
-                          />
-                        </div>
-                      </div>
                     </div>
                   </div>
 
                   {/* 子 Tab 切换 */}
-                  <div className="flex items-center gap-1.5 border-b border-zinc-800 pb-2">
+                  <div className="flex items-center gap-1.5 border-b border-zinc-800 pb-2 flex-wrap">
                     {(
                       [
-                        { id: 'topics', label: `选题分析 (${activePlan.topicSuggestions.length})` },
+                        { id: 'topics', label: `切入方向 (${activePlan.topicSuggestions.length})` },
                         { id: 'questions', label: `问题列表 (${activePlan.questions.length})` },
-                        { id: 'tips', label: '提问建议与控场策略' },
+                        {
+                          id: 'map',
+                          label: `采访地图 (${activePlan.interviewMap?.tracks?.length || 0} 主线)`,
+                        },
                         { id: 'materials', label: `相关资料 (${activePlan.materials.length})` },
+                        { id: 'tips', label: '控场与录前说明' },
                       ] as const
                     ).map((tab) => (
                       <button
@@ -1899,9 +2110,23 @@ export const PlanningWorkspace: React.FC<PlanningWorkspaceProps> = ({
                     ))}
                   </div>
 
-                  {/* SubTab 1: 选题分析 */}
+                  {/* SubTab 1: 切入方向（AI 生成 + 手动编辑） */}
                   {planSubTab === 'topics' && (
                     <div className="space-y-4">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="text-xs text-zinc-400">
+                          支持由 AI 一键分析生成，也可手动添加或直接编辑每个切入方向的标题、角度与差异化。
+                        </div>
+                        <button
+                          type="button"
+                          onClick={handleAddBlankTopicSuggestion}
+                          className="px-3 py-1.5 rounded-lg border border-indigo-500/40 bg-indigo-500/15 hover:bg-indigo-500/25 text-indigo-300 text-xs font-semibold flex items-center gap-1 cursor-pointer"
+                        >
+                          <Plus className="w-3.5 h-3.5" />
+                          <span>添加切入方向</span>
+                        </button>
+                      </div>
+
                       {activePlan.tips.pastEpisodeOverlapNotes && (
                         <div className="p-3.5 rounded-xl border border-amber-500/35 bg-amber-500/10 text-xs text-amber-200 leading-relaxed">
                           <span className="font-bold">过往单集避重分析：</span>
@@ -1922,11 +2147,11 @@ export const PlanningWorkspace: React.FC<PlanningWorkspaceProps> = ({
 
                       {activePlan.topicSuggestions.length === 0 ? (
                         <div className="p-10 rounded-2xl border border-dashed border-zinc-800 text-center text-xs text-zinc-500">
-                          点击右上角「AI 分析选题与问题」，系统将结合嘉宾背景与过往单集生成备选切入选题。
+                          暂无切入方向，可点击「AI 生成切入方向 / 问题 / 地图」或右上角「+ 添加切入方向」手动编写。
                         </div>
                       ) : (
-                        <div className="grid grid-cols-1 md:grid-cols-3 gap-3.5">
-                          {activePlan.topicSuggestions.map((t) => {
+                        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3.5">
+                          {activePlan.topicSuggestions.map((t, idx) => {
                             const adopted = activePlan.selectedTopicTitle === t.title;
                             return (
                               <div
@@ -1937,21 +2162,112 @@ export const PlanningWorkspace: React.FC<PlanningWorkspaceProps> = ({
                                     : 'border-zinc-800 bg-zinc-900/60'
                                 }`}
                               >
-                                <div className="space-y-2">
-                                  <div className="text-sm font-bold text-zinc-100 leading-snug">
-                                    {t.title}
+                                <div className="space-y-2.5">
+                                  <div className="flex items-center justify-between gap-2">
+                                    <span className="text-[10px] font-bold uppercase tracking-wider text-indigo-300">
+                                      切入方向 #{idx + 1}
+                                    </span>
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        updateActivePlan((prev) => ({
+                                          ...prev,
+                                          topicSuggestions: prev.topicSuggestions.filter(
+                                            (item) => item.id !== t.id
+                                          ),
+                                        }))
+                                      }
+                                      className="p-1 text-zinc-500 hover:text-rose-400 cursor-pointer"
+                                      title="删除该切入方向"
+                                    >
+                                      <Trash2 className="w-3.5 h-3.5" />
+                                    </button>
                                   </div>
-                                  <div className="text-xs text-zinc-300">
-                                    <span className="text-zinc-500">切入角度：</span>
-                                    {t.angle}
+
+                                  <input
+                                    type="text"
+                                    value={t.title}
+                                    onChange={(e) => {
+                                      const val = e.target.value;
+                                      updateActivePlan((prev) => ({
+                                        ...prev,
+                                        selectedTopicTitle:
+                                          prev.selectedTopicTitle === t.title
+                                            ? val
+                                            : prev.selectedTopicTitle,
+                                        topicSuggestions: prev.topicSuggestions.map((item) =>
+                                          item.id === t.id ? { ...item, title: val } : item
+                                        ),
+                                      }));
+                                    }}
+                                    placeholder="切入方向标题"
+                                    className="w-full px-2.5 py-1.5 rounded-lg bg-zinc-950 border border-zinc-700 text-xs font-bold text-zinc-100"
+                                  />
+
+                                  <div>
+                                    <label className="block text-[10px] text-zinc-500 mb-0.5">
+                                      切入角度
+                                    </label>
+                                    <textarea
+                                      rows={2}
+                                      value={t.angle}
+                                      onChange={(e) =>
+                                        updateActivePlan((prev) => ({
+                                          ...prev,
+                                          topicSuggestions: prev.topicSuggestions.map((item) =>
+                                            item.id === t.id
+                                              ? { ...item, angle: e.target.value }
+                                              : item
+                                          ),
+                                        }))
+                                      }
+                                      placeholder="核心切入视角..."
+                                      className="w-full px-2.5 py-1.5 rounded-lg bg-zinc-950 border border-zinc-800 text-xs text-zinc-200"
+                                    />
                                   </div>
-                                  <div className="text-xs text-zinc-300">
-                                    <span className="text-zinc-500">听众钩子：</span>
-                                    {t.audienceHook}
+
+                                  <div>
+                                    <label className="block text-[10px] text-zinc-500 mb-0.5">
+                                      听众钩子
+                                    </label>
+                                    <input
+                                      type="text"
+                                      value={t.audienceHook}
+                                      onChange={(e) =>
+                                        updateActivePlan((prev) => ({
+                                          ...prev,
+                                          topicSuggestions: prev.topicSuggestions.map((item) =>
+                                            item.id === t.id
+                                              ? { ...item, audienceHook: e.target.value }
+                                              : item
+                                          ),
+                                        }))
+                                      }
+                                      placeholder="为什么听众会点进来听..."
+                                      className="w-full px-2.5 py-1 rounded-lg bg-zinc-950 border border-zinc-800 text-xs text-zinc-300"
+                                    />
                                   </div>
-                                  <div className="text-xs text-zinc-400">
-                                    <span className="text-zinc-500">差异化：</span>
-                                    {t.differentiation}
+
+                                  <div>
+                                    <label className="block text-[10px] text-zinc-500 mb-0.5">
+                                      差异化亮点
+                                    </label>
+                                    <input
+                                      type="text"
+                                      value={t.differentiation}
+                                      onChange={(e) =>
+                                        updateActivePlan((prev) => ({
+                                          ...prev,
+                                          topicSuggestions: prev.topicSuggestions.map((item) =>
+                                            item.id === t.id
+                                              ? { ...item, differentiation: e.target.value }
+                                              : item
+                                          ),
+                                        }))
+                                      }
+                                      placeholder="与常规访谈的不同之处..."
+                                      className="w-full px-2.5 py-1 rounded-lg bg-zinc-950 border border-zinc-800 text-xs text-zinc-300"
+                                    />
                                   </div>
                                 </div>
                                 <button
@@ -1959,7 +2275,7 @@ export const PlanningWorkspace: React.FC<PlanningWorkspaceProps> = ({
                                   onClick={() =>
                                     updateActivePlan((prev) => ({
                                       ...prev,
-                                      selectedTopicTitle: t.title,
+                                      selectedTopicTitle: adopted ? '' : t.title,
                                     }))
                                   }
                                   className={`w-full py-1.5 rounded-lg text-xs font-semibold cursor-pointer ${
@@ -1968,7 +2284,7 @@ export const PlanningWorkspace: React.FC<PlanningWorkspaceProps> = ({
                                       : 'bg-zinc-800 hover:bg-zinc-700 text-zinc-200'
                                   }`}
                                 >
-                                  {adopted ? '✓ 已采纳为本期主题' : '采纳为本期主题'}
+                                  {adopted ? '✓ 已设为本期主方向' : '设为本期主方向'}
                                 </button>
                               </div>
                             );
@@ -2178,7 +2494,584 @@ export const PlanningWorkspace: React.FC<PlanningWorkspaceProps> = ({
                     </div>
                   )}
 
-                  {/* SubTab 3: 提问建议与控场策略 */}
+                  {/* SubTab 3: 采访地图（多主线 + 可能支线可视化路线图） */}
+                  {planSubTab === 'map' && (
+                    <div className="space-y-4">
+                      <div className="p-4 rounded-2xl border border-zinc-800 bg-zinc-900/60 flex flex-wrap items-center justify-between gap-3">
+                        <div>
+                          <div className="text-xs font-bold text-zinc-100 flex items-center gap-1.5">
+                            <MapIcon className="w-4 h-4 text-indigo-400" />
+                            <span>采访地图（多主线 + 可能支线）</span>
+                          </div>
+                          <p className="text-[11px] text-zinc-400 mt-0.5">
+                            规划多条并行的对谈主线与关键节点，并为每个节点预设“如果嘉宾聊到……”的支线追问路径。
+                          </p>
+                        </div>
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <button
+                            type="button"
+                            onClick={handleGenerateInterviewMapOnly}
+                            className="px-3 py-1.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
+                          >
+                            <Sparkles className="w-3.5 h-3.5" />
+                            <span>AI 生成/刷新路线图</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              updateInterviewMap((prevMap) => {
+                                const idx = prevMap.tracks.length;
+                                const newTrack = createEmptyInterviewMapTrack(
+                                  {
+                                    name: `主线 ${idx + 1}：新对谈主线`,
+                                    nodes: [
+                                      createEmptyInterviewMapNode({
+                                        title: '起始节点',
+                                        goal: '引出本主线核心话题',
+                                      }),
+                                    ],
+                                  },
+                                  idx
+                                );
+                                return { ...prevMap, tracks: [...prevMap.tracks, newTrack] };
+                              })
+                            }
+                            className="px-3 py-1.5 rounded-xl border border-emerald-500/40 bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-300 text-xs font-semibold flex items-center gap-1 cursor-pointer"
+                          >
+                            <Plus className="w-3.5 h-3.5" />
+                            <span>新增主线</span>
+                          </button>
+                        </div>
+                      </div>
+
+                      <div className="p-3 rounded-xl border border-zinc-800 bg-zinc-900/40 flex items-center gap-2">
+                        <span className="text-[11px] font-semibold text-zinc-400 shrink-0">
+                          路线图控场备注:
+                        </span>
+                        <input
+                          type="text"
+                          value={activePlan.interviewMap?.notes || ''}
+                          onChange={(e) =>
+                            updateInterviewMap((prevMap) => ({
+                              ...prevMap,
+                              notes: e.target.value,
+                            }))
+                          }
+                          placeholder="例如：主线之间可根据嘉宾状态随时跳转，遇到高能故事优先走虚线支线..."
+                          className="flex-1 bg-transparent text-xs text-zinc-200 focus:outline-none"
+                        />
+                      </div>
+
+                      {!activePlan.interviewMap || activePlan.interviewMap.tracks.length === 0 ? (
+                        <div className="p-10 rounded-2xl border border-dashed border-zinc-800 text-center space-y-3">
+                          <div className="text-xs text-zinc-500">
+                            暂无采访地图，可点击「AI 生成/刷新路线图」自动生成多主线与支线，或点击「+ 新增主线」手动绘制。
+                          </div>
+                        </div>
+                      ) : (
+                        <div className="space-y-4">
+                          {activePlan.interviewMap.tracks.map((track, trackIdx) => {
+                            const trackColor =
+                              track.color ||
+                              INTERVIEW_MAP_TRACK_COLORS[
+                                trackIdx % INTERVIEW_MAP_TRACK_COLORS.length
+                              ];
+                            return (
+                              <div
+                                key={track.id}
+                                className="rounded-2xl border border-zinc-800 bg-zinc-900/50 overflow-hidden"
+                              >
+                                {/* 主线头部 */}
+                                <div
+                                  className="px-4 py-3 border-b border-zinc-800 bg-zinc-900/90 flex flex-wrap items-center justify-between gap-2"
+                                  style={{ borderLeft: `4px solid ${trackColor}` }}
+                                >
+                                  <div className="flex items-center gap-2.5 flex-1 min-w-[240px]">
+                                    <span
+                                      className="w-2.5 h-2.5 rounded-full shrink-0"
+                                      style={{ backgroundColor: trackColor }}
+                                    />
+                                    <input
+                                      type="text"
+                                      value={track.name}
+                                      onChange={(e) =>
+                                        updateInterviewMap((prevMap) => ({
+                                          ...prevMap,
+                                          tracks: prevMap.tracks.map((tr) =>
+                                            tr.id === track.id
+                                              ? { ...tr, name: e.target.value }
+                                              : tr
+                                          ),
+                                        }))
+                                      }
+                                      className="flex-1 bg-zinc-950/80 border border-zinc-700 rounded-lg px-2.5 py-1 text-xs font-bold text-zinc-100"
+                                    />
+                                    <input
+                                      type="text"
+                                      value={track.summary || ''}
+                                      onChange={(e) =>
+                                        updateInterviewMap((prevMap) => ({
+                                          ...prevMap,
+                                          tracks: prevMap.tracks.map((tr) =>
+                                            tr.id === track.id
+                                              ? { ...tr, summary: e.target.value }
+                                              : tr
+                                          ),
+                                        }))
+                                      }
+                                      placeholder="主线脉络说明（可选）"
+                                      className="hidden md:block flex-1 bg-zinc-950/60 border border-zinc-800 rounded-lg px-2.5 py-1 text-[11px] text-zinc-300"
+                                    />
+                                  </div>
+
+                                  <div className="flex items-center gap-2">
+                                    <div className="flex items-center gap-1">
+                                      {INTERVIEW_MAP_TRACK_COLORS.map((c) => (
+                                        <button
+                                          key={c}
+                                          type="button"
+                                          onClick={() =>
+                                            updateInterviewMap((prevMap) => ({
+                                              ...prevMap,
+                                              tracks: prevMap.tracks.map((tr) =>
+                                                tr.id === track.id ? { ...tr, color: c } : tr
+                                              ),
+                                            }))
+                                          }
+                                          style={{ backgroundColor: c }}
+                                          className={`w-3.5 h-3.5 rounded-full cursor-pointer ${
+                                            trackColor === c ? 'ring-2 ring-white/80' : 'opacity-50'
+                                          }`}
+                                          title="切换主线颜色"
+                                        />
+                                      ))}
+                                    </div>
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        updateInterviewMap((prevMap) => ({
+                                          ...prevMap,
+                                          tracks: prevMap.tracks.map((tr) =>
+                                            tr.id === track.id
+                                              ? {
+                                                  ...tr,
+                                                  nodes: [
+                                                    ...tr.nodes,
+                                                    createEmptyInterviewMapNode({
+                                                      title: `节点 ${tr.nodes.length + 1}`,
+                                                    }),
+                                                  ],
+                                                }
+                                              : tr
+                                          ),
+                                        }))
+                                      }
+                                      className="px-2.5 py-1 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-[11px] text-zinc-200 font-medium cursor-pointer"
+                                    >
+                                      + 添加节点
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        updateInterviewMap((prevMap) => ({
+                                          ...prevMap,
+                                          tracks: prevMap.tracks.filter((tr) => tr.id !== track.id),
+                                        }))
+                                      }
+                                      className="p-1 text-zinc-500 hover:text-rose-400 cursor-pointer"
+                                      title="删除该主线"
+                                    >
+                                      <Trash2 className="w-3.5 h-3.5" />
+                                    </button>
+                                  </div>
+                                </div>
+
+                                {/* 主线节点可视化横向路线图 */}
+                                <div className="p-4 overflow-x-auto">
+                                  {track.nodes.length === 0 ? (
+                                    <div className="py-6 text-center text-xs text-zinc-500">
+                                      当前主线暂无节点，点击右上角「+ 添加节点」开始绘制。
+                                    </div>
+                                  ) : (
+                                    <div className="flex items-start gap-3 min-w-max">
+                                      {track.nodes.map((node, nodeIdx) => (
+                                        <React.Fragment key={node.id}>
+                                          <div className="w-80 shrink-0 space-y-2.5">
+                                            {/* 主线节点卡片 */}
+                                            <div
+                                              className="p-3.5 rounded-xl border border-zinc-700/80 bg-zinc-950/90 space-y-2 shadow-sm"
+                                              style={{ borderTop: `3px solid ${trackColor}` }}
+                                            >
+                                              <div className="flex items-center justify-between gap-1.5">
+                                                <span
+                                                  className="px-1.5 py-0.5 rounded text-[10px] font-bold text-white"
+                                                  style={{ backgroundColor: trackColor }}
+                                                >
+                                                  {String(nodeIdx + 1).padStart(2, '0')}
+                                                </span>
+                                                <input
+                                                  type="text"
+                                                  value={node.title}
+                                                  onChange={(e) =>
+                                                    updateInterviewMap((prevMap) => ({
+                                                      ...prevMap,
+                                                      tracks: prevMap.tracks.map((tr) =>
+                                                        tr.id === track.id
+                                                          ? {
+                                                              ...tr,
+                                                              nodes: tr.nodes.map((nd) =>
+                                                                nd.id === node.id
+                                                                  ? { ...nd, title: e.target.value }
+                                                                  : nd
+                                                              ),
+                                                            }
+                                                          : tr
+                                                      ),
+                                                    }))
+                                                  }
+                                                  placeholder="节点名称"
+                                                  className="flex-1 min-w-0 bg-transparent border-b border-zinc-800 focus:border-indigo-500 px-1 py-0.5 text-xs font-bold text-zinc-100 focus:outline-none"
+                                                />
+                                                <div className="flex items-center gap-0.5 shrink-0">
+                                                  {nodeIdx > 0 && (
+                                                    <button
+                                                      type="button"
+                                                      onClick={() =>
+                                                        updateInterviewMap((prevMap) => ({
+                                                          ...prevMap,
+                                                          tracks: prevMap.tracks.map((tr) => {
+                                                            if (tr.id !== track.id) return tr;
+                                                            const next = [...tr.nodes];
+                                                            const [moved] = next.splice(nodeIdx, 1);
+                                                            next.splice(nodeIdx - 1, 0, moved);
+                                                            return { ...tr, nodes: next };
+                                                          }),
+                                                        }))
+                                                      }
+                                                      className="p-0.5 text-zinc-500 hover:text-zinc-200 cursor-pointer"
+                                                      title="前移节点"
+                                                    >
+                                                      ←
+                                                    </button>
+                                                  )}
+                                                  {nodeIdx < track.nodes.length - 1 && (
+                                                    <button
+                                                      type="button"
+                                                      onClick={() =>
+                                                        updateInterviewMap((prevMap) => ({
+                                                          ...prevMap,
+                                                          tracks: prevMap.tracks.map((tr) => {
+                                                            if (tr.id !== track.id) return tr;
+                                                            const next = [...tr.nodes];
+                                                            const [moved] = next.splice(nodeIdx, 1);
+                                                            next.splice(nodeIdx + 1, 0, moved);
+                                                            return { ...tr, nodes: next };
+                                                          }),
+                                                        }))
+                                                      }
+                                                      className="p-0.5 text-zinc-500 hover:text-zinc-200 cursor-pointer"
+                                                      title="后移节点"
+                                                    >
+                                                      →
+                                                    </button>
+                                                  )}
+                                                  <button
+                                                    type="button"
+                                                    onClick={() =>
+                                                      updateInterviewMap((prevMap) => ({
+                                                        ...prevMap,
+                                                        tracks: prevMap.tracks.map((tr) =>
+                                                          tr.id === track.id
+                                                            ? {
+                                                                ...tr,
+                                                                nodes: tr.nodes.filter(
+                                                                  (nd) => nd.id !== node.id
+                                                                ),
+                                                              }
+                                                            : tr
+                                                        ),
+                                                      }))
+                                                    }
+                                                    className="p-0.5 text-zinc-500 hover:text-rose-400 cursor-pointer"
+                                                    title="删除节点"
+                                                  >
+                                                    <Trash2 className="w-3 h-3" />
+                                                  </button>
+                                                </div>
+                                              </div>
+
+                                              <input
+                                                type="text"
+                                                value={node.goal}
+                                                onChange={(e) =>
+                                                  updateInterviewMap((prevMap) => ({
+                                                    ...prevMap,
+                                                    tracks: prevMap.tracks.map((tr) =>
+                                                      tr.id === track.id
+                                                        ? {
+                                                            ...tr,
+                                                            nodes: tr.nodes.map((nd) =>
+                                                              nd.id === node.id
+                                                                ? { ...nd, goal: e.target.value }
+                                                                : nd
+                                                            ),
+                                                          }
+                                                        : tr
+                                                    ),
+                                                  }))
+                                                }
+                                                placeholder="节点目标 / 切入意图..."
+                                                className="w-full px-2 py-1 rounded bg-zinc-900 border border-zinc-800 text-[11px] text-zinc-300"
+                                              />
+
+                                              <textarea
+                                                rows={2}
+                                                value={node.keyQuestion}
+                                                onChange={(e) =>
+                                                  updateInterviewMap((prevMap) => ({
+                                                    ...prevMap,
+                                                    tracks: prevMap.tracks.map((tr) =>
+                                                      tr.id === track.id
+                                                        ? {
+                                                            ...tr,
+                                                            nodes: tr.nodes.map((nd) =>
+                                                              nd.id === node.id
+                                                                ? {
+                                                                    ...nd,
+                                                                    keyQuestion: e.target.value,
+                                                                  }
+                                                                : nd
+                                                            ),
+                                                          }
+                                                        : tr
+                                                    ),
+                                                  }))
+                                                }
+                                                placeholder="核心主问题..."
+                                                className="w-full px-2 py-1 rounded bg-zinc-900 border border-zinc-800 text-xs text-zinc-100 leading-snug"
+                                              />
+
+                                              <div className="flex items-center justify-between pt-0.5">
+                                                <span className="text-[10px] text-zinc-500">
+                                                  可能支线 ({node.branches.length})
+                                                </span>
+                                                <button
+                                                  type="button"
+                                                  onClick={() =>
+                                                    updateInterviewMap((prevMap) => ({
+                                                      ...prevMap,
+                                                      tracks: prevMap.tracks.map((tr) =>
+                                                        tr.id === track.id
+                                                          ? {
+                                                              ...tr,
+                                                              nodes: tr.nodes.map((nd) =>
+                                                                nd.id === node.id
+                                                                  ? {
+                                                                      ...nd,
+                                                                      branches: [
+                                                                        ...nd.branches,
+                                                                        createEmptyInterviewMapBranch(),
+                                                                      ],
+                                                                    }
+                                                                  : nd
+                                                              ),
+                                                            }
+                                                          : tr
+                                                      ),
+                                                    }))
+                                                  }
+                                                  className="px-2 py-0.5 rounded border border-zinc-700 hover:border-indigo-500/50 bg-zinc-900 text-[10px] text-indigo-300 flex items-center gap-1 cursor-pointer"
+                                                >
+                                                  <GitBranch className="w-2.5 h-2.5" />
+                                                  <span>+ 添加支线</span>
+                                                </button>
+                                              </div>
+                                            </div>
+
+                                            {/* 节点的可能支线列表 */}
+                                            {node.branches.length > 0 && (
+                                              <div className="pl-4 ml-3 border-l-2 border-dashed border-zinc-700 space-y-2">
+                                                {node.branches.map((br) => (
+                                                  <div
+                                                    key={br.id}
+                                                    className="p-2.5 rounded-xl border border-zinc-800 bg-zinc-950/70 space-y-1.5 relative"
+                                                  >
+                                                    <div className="flex items-center justify-between gap-1.5">
+                                                      <div className="flex items-center gap-1.5">
+                                                        <GitBranch className="w-3 h-3 text-amber-400 shrink-0" />
+                                                        <select
+                                                          value={br.tone || 'deepen'}
+                                                          onChange={(e) =>
+                                                            updateInterviewMap((prevMap) => ({
+                                                              ...prevMap,
+                                                              tracks: prevMap.tracks.map((tr) =>
+                                                                tr.id === track.id
+                                                                  ? {
+                                                                      ...tr,
+                                                                      nodes: tr.nodes.map((nd) =>
+                                                                        nd.id === node.id
+                                                                          ? {
+                                                                              ...nd,
+                                                                              branches:
+                                                                                nd.branches.map(
+                                                                                  (b) =>
+                                                                                    b.id === br.id
+                                                                                      ? {
+                                                                                          ...b,
+                                                                                          tone: e
+                                                                                            .target
+                                                                                            .value as InterviewMapBranchTone,
+                                                                                        }
+                                                                                      : b
+                                                                                ),
+                                                                            }
+                                                                          : nd
+                                                                      ),
+                                                                    }
+                                                                  : tr
+                                                              ),
+                                                            }))
+                                                          }
+                                                          className="px-1.5 py-0.5 rounded bg-zinc-900 border border-zinc-700 text-[10px] text-amber-300"
+                                                        >
+                                                          {Object.entries(
+                                                            INTERVIEW_MAP_BRANCH_TONE_LABELS
+                                                          ).map(([k, v]) => (
+                                                            <option key={k} value={k}>
+                                                              {v}
+                                                            </option>
+                                                          ))}
+                                                        </select>
+                                                      </div>
+                                                      <button
+                                                        type="button"
+                                                        onClick={() =>
+                                                          updateInterviewMap((prevMap) => ({
+                                                            ...prevMap,
+                                                            tracks: prevMap.tracks.map((tr) =>
+                                                              tr.id === track.id
+                                                                ? {
+                                                                    ...tr,
+                                                                    nodes: tr.nodes.map((nd) =>
+                                                                      nd.id === node.id
+                                                                        ? {
+                                                                            ...nd,
+                                                                            branches:
+                                                                              nd.branches.filter(
+                                                                                (b) =>
+                                                                                  b.id !== br.id
+                                                                              ),
+                                                                          }
+                                                                        : nd
+                                                                    ),
+                                                                  }
+                                                                : tr
+                                                            ),
+                                                          }))
+                                                        }
+                                                        className="text-zinc-500 hover:text-rose-400 cursor-pointer"
+                                                        title="删除支线"
+                                                      >
+                                                        <X className="w-3 h-3" />
+                                                      </button>
+                                                    </div>
+                                                    <input
+                                                      type="text"
+                                                      value={br.label}
+                                                      onChange={(e) =>
+                                                        updateInterviewMap((prevMap) => ({
+                                                          ...prevMap,
+                                                          tracks: prevMap.tracks.map((tr) =>
+                                                            tr.id === track.id
+                                                              ? {
+                                                                  ...tr,
+                                                                  nodes: tr.nodes.map((nd) =>
+                                                                    nd.id === node.id
+                                                                      ? {
+                                                                          ...nd,
+                                                                          branches: nd.branches.map(
+                                                                            (b) =>
+                                                                              b.id === br.id
+                                                                                ? {
+                                                                                    ...b,
+                                                                                    label:
+                                                                                      e.target
+                                                                                        .value,
+                                                                                  }
+                                                                                : b
+                                                                          ),
+                                                                        }
+                                                                      : nd
+                                                                  ),
+                                                                }
+                                                              : tr
+                                                          ),
+                                                        }))
+                                                      }
+                                                      placeholder="触发条件（如：嘉宾聊到某争议）"
+                                                      className="w-full px-2 py-1 rounded bg-zinc-900 border border-zinc-800 text-[11px] font-medium text-zinc-200"
+                                                    />
+                                                    <textarea
+                                                      rows={2}
+                                                      value={br.prompt}
+                                                      onChange={(e) =>
+                                                        updateInterviewMap((prevMap) => ({
+                                                          ...prevMap,
+                                                          tracks: prevMap.tracks.map((tr) =>
+                                                            tr.id === track.id
+                                                              ? {
+                                                                  ...tr,
+                                                                  nodes: tr.nodes.map((nd) =>
+                                                                    nd.id === node.id
+                                                                      ? {
+                                                                          ...nd,
+                                                                          branches: nd.branches.map(
+                                                                            (b) =>
+                                                                              b.id === br.id
+                                                                                ? {
+                                                                                    ...b,
+                                                                                    prompt:
+                                                                                      e.target
+                                                                                        .value,
+                                                                                  }
+                                                                                : b
+                                                                          ),
+                                                                        }
+                                                                      : nd
+                                                                  ),
+                                                                }
+                                                              : tr
+                                                          ),
+                                                        }))
+                                                      }
+                                                      placeholder="支线追问 / 展开方向..."
+                                                      className="w-full px-2 py-1 rounded bg-zinc-900 border border-zinc-800 text-[11px] text-zinc-300"
+                                                    />
+                                                  </div>
+                                                ))}
+                                              </div>
+                                            )}
+                                          </div>
+
+                                          {nodeIdx < track.nodes.length - 1 && (
+                                            <div className="pt-12 text-zinc-500 font-bold text-base select-none shrink-0">
+                                              →
+                                            </div>
+                                          )}
+                                        </React.Fragment>
+                                      ))}
+                                    </div>
+                                  )}
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {/* SubTab 5: 提问建议与控场策略 */}
                   {planSubTab === 'tips' && (
                     <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                       {(
