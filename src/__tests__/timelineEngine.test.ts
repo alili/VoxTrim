@@ -7,6 +7,7 @@ import {
   serializeProjectToPodcraftJson,
 } from '../data/emptyProject';
 import {
+  applyStripSilenceToBlocks,
   applyTrackMuteSelectionToProject,
   applyWaveformSelectionToBlocks,
   buildEdlKeepSegments,
@@ -14,6 +15,7 @@ import {
   buildVisibleWordTimelineAnnotations,
   coalesceChronologicalBlocks,
   computeEditedTimeline,
+  computeStripSilenceDurationSec,
   computeAutoScrollViewStartRatio,
   computeWaveformFocusViewport,
   computeWordGapSnapPointsSec,
@@ -23,6 +25,9 @@ import {
   PLAYHEAD_AUTO_SCROLL_ANCHOR,
   projectSourceRangesMsToEditedRatios,
   remapPlayheadAfterTimelineEdit,
+  resolveEffectiveBgmClips,
+  resolveHighlightEditedRangeSec,
+  shouldSkipCutPreroll,
   snapRangeToWordGaps,
   snapSourceMsToWaveformValley,
   splitLexicalUnits,
@@ -3325,5 +3330,281 @@ describe('PodCraft Clean Workspace, Project Persistence & Timeline Engine', () =
     expect(findParagraphHintAtSec(segments, 1.5)?.segment.id).toBe(segments[0].id);
     expect(findParagraphHintAtSec(segments, 4.0)?.segment.id).toBe(segments[1].id);
     expect(findParagraphHintAtSec(segments, 12.0)).toBeNull();
+  });
+
+  it('resolves highlight edited start/end accurately with prefix offset & cuts and computes focus zoom', () => {
+    const state = createEmptyProjectState();
+    state.coldOpenEnabled = false;
+    state.introVoiceover = {
+      enabled: true,
+      fileName: 'intro.wav',
+      filePath: '',
+      durationSec: 5,
+    };
+    state.tracks = [
+      {
+        id: 'sp_host',
+        name: '主持',
+        role: 'host',
+        roleLabel: '主持人',
+        color: '#3b82f6',
+        filePath: '',
+        rawLufs: -18,
+        autoGainDb: 0,
+        syncOffsetMs: 0,
+        roomToneStartMs: 0,
+        roomToneEndMs: 0,
+        peaks: [],
+        solo: false,
+        muted: false,
+      },
+    ];
+    state.blocks = [
+      {
+        blockId: 'blk_hl',
+        speakerId: 'sp_host',
+        chapterTitle: '正片',
+        tokens: [
+          {
+            id: 't_del',
+            type: 'word',
+            text: '废话',
+            durationSec: 2.0,
+            origDurationSec: 2.0,
+            sourceStartMs: 0,
+            sourceEndMs: 2000,
+            deleted: true,
+          },
+          {
+            id: 't_keep',
+            type: 'word',
+            text: '这句是核心金句内容',
+            durationSec: 4.0,
+            origDurationSec: 4.0,
+            sourceStartMs: 2000,
+            sourceEndMs: 6000,
+          },
+          {
+            id: 't_tail',
+            type: 'word',
+            text: '后面还有很多内容',
+            durationSec: 120.0,
+            origDurationSec: 120.0,
+            sourceStartMs: 6000,
+            sourceEndMs: 126000,
+          },
+        ],
+      },
+    ];
+
+    const tl = computeEditedTimeline(state);
+    // 前 2s 被删且有 5s 片头口播，所以 source 2000ms~6000ms 对应编辑态 5.0s~9.0s
+    const range = resolveHighlightEditedRangeSec(tl, {
+      sourceStartMs: 2000,
+      sourceEndMs: 6000,
+      durationSec: 4.0,
+    });
+    expect(range.startSec).toBeCloseTo(5.0, 2);
+    expect(range.endSec).toBeCloseTo(9.0, 2);
+
+    // 扣除 bodyOffsetSec (5s) 后传入 computeWaveformFocusViewport，游标在 0s（金句开头），且自动放大
+    const bodyStart = range.startSec - tl.prefixDurationSec;
+    const bodyEnd = range.endSec - tl.prefixDurationSec;
+    const focus = computeWaveformFocusViewport({
+      blockStartSec: bodyStart,
+      blockEndSec: bodyEnd,
+      totalSec: tl.editedBodyDurationSec,
+      maxZoom: 200,
+      anchorSec: bodyStart,
+      preserveHigherZoom: false,
+    });
+    expect(focus.seekSec).toBeCloseTo(0, 2);
+    expect(focus.zoom).toBeGreaterThan(10);
+
+    // 已被整段剪除的金句也应安全兜底返回有效正数区间
+    const deletedFallback = resolveHighlightEditedRangeSec(tl, {
+      sourceStartMs: 500,
+      sourceEndMs: 1500,
+      durationSec: 1.0,
+    });
+    expect(deletedFallback.startSec).toBeGreaterThanOrEqual(tl.prefixDurationSec);
+    expect(deletedFallback.endSec).toBeGreaterThan(deletedFallback.startSec);
+  });
+
+  it('supports custom mainContentStartSec, introBgm startOffsetSec, and outroBgm tail extension', () => {
+    const state = createTestFixtureState();
+    state.coldOpenEnabled = false;
+    state.introBgm = {
+      fileName: 'intro.mp3',
+      filePath: '/tmp/intro.mp3',
+      durationSec: 20,
+      customDurationSec: 12,
+      startOffsetSec: 2,
+      enabled: true,
+    };
+    // 未指定 mainContentStartSec 时，由 introBgmStart(2) + introBgmDur(12) = 14s 决定正式内容开始
+    const tlAuto = computeEditedTimeline(state);
+    expect(tlAuto.prefixDurationSec).toBeCloseTo(14, 2);
+
+    // 手动设定正式内容开始时间为 8.5s（片头 BGM 可自然铺垫进正片开头）
+    state.mainContentStartSec = 8.5;
+    const tlManual = computeEditedTimeline(state);
+    expect(tlManual.prefixDurationSec).toBeCloseTo(8.5, 2);
+
+    // 设定片尾 BGM 位置与长度超出正片末尾，总时长自动延伸
+    const bodyEnd = tlManual.prefixDurationSec + tlManual.editedBodyDurationSec;
+    state.outroBgm = {
+      fileName: 'outro.mp3',
+      filePath: '/tmp/outro.mp3',
+      durationSec: 30,
+      startOffsetSec: bodyEnd - 2,
+      customDurationSec: 10,
+      enabled: true,
+    };
+    const tlOutro = computeEditedTimeline(state);
+    expect(tlOutro.totalEditedDurationSec).toBeCloseTo(bodyEnd + 8, 2);
+
+    // 若片头/任意 BGM 拖动位置+长度超出当前片尾，同样延长节目总时长
+    state.outroBgm = undefined;
+    state.introBgm = {
+      fileName: 'intro.mp3',
+      filePath: '/tmp/intro.mp3',
+      durationSec: 30,
+      startOffsetSec: bodyEnd + 3,
+      customDurationSec: 10,
+      enabled: true,
+    };
+    const tlIntroExtended = computeEditedTimeline(state);
+    expect(tlIntroExtended.totalEditedDurationSec).toBeCloseTo(bodyEnd + 13, 2);
+  });
+
+  it('supports multiple equivalent bgmClips including reusing the same BGM file with independent positions and slices', () => {
+    const state = createTestFixtureState();
+    state.coldOpenEnabled = false;
+    const tlBase = computeEditedTimeline(state);
+    const bodyEnd = tlBase.prefixDurationSec + tlBase.editedBodyDurationSec;
+
+    state.bgmClips = [
+      {
+        id: 'bgm_a',
+        fileName: 'theme.mp3',
+        filePath: '/tmp/theme.mp3',
+        durationSec: 60,
+        startOffsetSec: 0,
+        customDurationSec: 8,
+        sourceStartSec: 2,
+        sourceEndSec: 10,
+        enabled: true,
+      },
+      {
+        id: 'bgm_b',
+        fileName: 'theme.mp3',
+        filePath: '/tmp/theme.mp3',
+        durationSec: 60,
+        startOffsetSec: bodyEnd - 1,
+        customDurationSec: 12,
+        sourceStartSec: 20,
+        sourceEndSec: 32,
+        enabled: true,
+      },
+    ];
+    const clips = resolveEffectiveBgmClips(state);
+    expect(clips).toHaveLength(2);
+    expect(clips[0].sourceStartSec).toBe(2);
+    expect(clips[1].sourceStartSec).toBe(20);
+
+    const tlWithClips = computeEditedTimeline(state);
+    expect(tlWithClips.totalEditedDurationSec).toBeCloseTo(bodyEnd + 11, 2);
+  });
+});
+
+describe('strip silence jitter & preroll settings', () => {
+  it('computes deterministic strip silence duration within avgTargetSec ± jitterSec', () => {
+    const exact = computeStripSilenceDurationSec('tok_a', 3.0, 0.5, 0);
+    expect(exact).toBeCloseTo(0.5, 5);
+
+    const d1 = computeStripSilenceDurationSec('tok_a', 3.0, 0.5, 0.2);
+    const d1Again = computeStripSilenceDurationSec('tok_a', 3.0, 0.5, 0.2);
+    expect(d1).toBe(d1Again);
+    expect(d1).toBeGreaterThanOrEqual(0.3);
+    expect(d1).toBeLessThanOrEqual(0.7);
+
+    // Clamps to [0.05, origDurationSec]
+    const clampedMin = computeStripSilenceDurationSec('tok_min', 3.0, 0.01, 0.1);
+    expect(clampedMin).toBeGreaterThanOrEqual(0.05);
+    const clampedOrig = computeStripSilenceDurationSec('tok_short', 0.25, 0.6, 0.2);
+    expect(clampedOrig).toBeLessThanOrEqual(0.25);
+
+    // Different token IDs produce varied durations when jitter > 0
+    const samples = Array.from({ length: 12 }, (_, i) =>
+      computeStripSilenceDurationSec(`silence_tok_${i}`, 3.0, 0.5, 0.2)
+    );
+    expect(new Set(samples).size).toBeGreaterThan(1);
+  });
+
+  it('applies strip silence with jitter to blocks and restores original duration when disabled', () => {
+    const state = createEmptyProjectState();
+    state.blocks = [
+      {
+        blockId: 'blk_1',
+        speakerId: 'spk_1',
+        chapterTitle: '',
+        tokens: [
+          {
+            id: 'w_1',
+            type: 'word',
+            text: '你好',
+            sourceStartMs: 0,
+            sourceEndMs: 600,
+            durationSec: 0.6,
+            origDurationSec: 0.6,
+          },
+          {
+            id: 'sil_1',
+            type: 'silence',
+            text: '',
+            sourceStartMs: 600,
+            sourceEndMs: 3000,
+            durationSec: 2.4,
+            origDurationSec: 2.4,
+          },
+        ],
+      },
+    ];
+
+    const shortened = applyStripSilenceToBlocks(state.blocks, [], undefined, true, 0.45, 0.15);
+    const silShort = shortened[0].tokens[1];
+    expect(silShort.durationSec).toBeGreaterThanOrEqual(0.3);
+    expect(silShort.durationSec).toBeLessThanOrEqual(0.6);
+    expect(silShort.durationSec).toBeLessThan(2.4);
+
+    const restored = applyStripSilenceToBlocks(shortened, [], undefined, false, 0.45, 0.15);
+    expect(restored[0].tokens[1].durationSec).toBe(2.4);
+  });
+
+  it('enforces preroll rules for snap vs free cut modes', () => {
+    // 吸附剪辑默认都要回跳（即使是空白剪辑）
+    expect(shouldSkipCutPreroll({ freeCutBlankPrerollEnabled: false }, true, 'snap')).toBe(false);
+    expect(shouldSkipCutPreroll({ freeCutBlankPrerollEnabled: false }, false, 'snap')).toBe(false);
+
+    // 自由剪辑：有声片段总是回跳；空白片段取决于 freeCutBlankPrerollEnabled
+    expect(shouldSkipCutPreroll({ freeCutBlankPrerollEnabled: false }, false, 'free')).toBe(false);
+    expect(shouldSkipCutPreroll({ freeCutBlankPrerollEnabled: false }, true, 'free')).toBe(true);
+    expect(shouldSkipCutPreroll({ freeCutBlankPrerollEnabled: true }, true, 'free')).toBe(false);
+  });
+
+  it('persists stripSilenceJitterSec and freeCutBlankPrerollEnabled in .podcraft JSON', () => {
+    const state = createEmptyProjectState();
+    state.stripSilenceTargetSec = 0.65;
+    state.stripSilenceJitterSec = 0.25;
+    state.pauseCutJumpEnabled = false;
+    state.freeCutBlankPrerollEnabled = true;
+
+    const json = serializeProjectToPodcraftJson(state);
+    const parsed = parsePodcraftProjectJson(json);
+    expect(parsed.stripSilenceTargetSec).toBeCloseTo(0.65, 5);
+    expect(parsed.stripSilenceJitterSec).toBeCloseTo(0.25, 5);
+    expect(parsed.pauseCutJumpEnabled).toBe(false);
+    expect(parsed.freeCutBlankPrerollEnabled).toBe(true);
   });
 });

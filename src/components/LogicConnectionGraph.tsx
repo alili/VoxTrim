@@ -11,6 +11,7 @@ import {
   Layers,
   Link2,
   ListTree,
+  Loader2,
   Maximize2,
   Minimize2,
   Network,
@@ -20,6 +21,8 @@ import {
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
+import { useContextMenu, type ContextMenuItem } from './contextMenu';
+import { copyTextToClipboard } from '../engine/tauriBridge';
 import {
   LogicConnectionMap,
   LogicRelationType,
@@ -39,6 +42,10 @@ interface LogicConnectionGraphProps {
   logicMap: LogicConnectionMap;
   onJumpToMs: (ms: number) => void;
   onQuestionAction?: (questionId: string, action: 'adopted' | 'dismissed') => void;
+  onGenerateAi?: () => void;
+  isGeneratingAi?: boolean;
+  aiError?: string | null;
+  canGenerateAi?: boolean;
 }
 
 type GraphViewMode = 'structured' | 'mindmap';
@@ -120,7 +127,12 @@ export const LogicConnectionGraph: React.FC<LogicConnectionGraphProps> = ({
   logicMap,
   onJumpToMs,
   onQuestionAction,
+  onGenerateAi,
+  isGeneratingAi = false,
+  aiError = null,
+  canGenerateAi = true,
 }) => {
+  const { openContextMenuFromEvent } = useContextMenu();
   const viewportRef = useRef<HTMLDivElement | null>(null);
   const branchCardRefs = useRef<Map<string, HTMLDivElement>>(new Map());
 
@@ -529,6 +541,52 @@ export const LogicConnectionGraph: React.FC<LogicConnectionGraphProps> = ({
         {/* 右侧聚合脉络卡片 */}
         <div className="flex-1 min-w-0 pb-3 space-y-2">
           <div
+            onContextMenu={(e) => {
+              const items: ContextMenuItem[] = [
+                {
+                  type: 'header',
+                  id: `hdr-branch-${branch.id}`,
+                  label: `脉络 #${branch.index} · ${theme.label}`,
+                  meta: branch.evidenceMs > 0 ? formatLiveMmSs(branch.evidenceMs) : undefined,
+                },
+                {
+                  type: 'action',
+                  id: 'branch-jump',
+                  label: '跳转至录制时间点',
+                  icon: ArrowRight,
+                  tone: 'primary',
+                  disabled: branch.evidenceMs <= 0,
+                  onSelect: () => handleJumpToMs(branch.evidenceMs),
+                },
+                {
+                  type: 'action',
+                  id: 'branch-copy',
+                  label: '复制观点与摘要',
+                  icon: Copy,
+                  onSelect: () => {
+                    const text = [branch.headline, branch.summary].filter(Boolean).join('\n');
+                    void copyTextToClipboard(text);
+                  },
+                },
+              ];
+              if (branch.subItems.length > 0) {
+                const isSubExpanded = !collapsedIds.has(branch.id);
+                items.push({
+                  type: 'action',
+                  id: 'branch-toggle',
+                  label: isSubExpanded ? '收起子节点' : '展开子节点',
+                  icon: isSubExpanded ? ChevronRight : ChevronDown,
+                  onSelect: () =>
+                    setCollapsedIds((prev) => {
+                      const next = new Set(prev);
+                      if (next.has(branch.id)) next.delete(branch.id);
+                      else next.add(branch.id);
+                      return next;
+                    }),
+                });
+              }
+              openContextMenuFromEvent(e, items);
+            }}
             className={`relative rounded-xl border transition-all duration-200 overflow-hidden ${
               theme.card
             } ${isHighlighted ? 'ring-2 ring-cyan-400/80 shadow-[0_0_20px_rgba(34,211,238,0.18)]' : ''}`}
@@ -856,6 +914,20 @@ export const LogicConnectionGraph: React.FC<LogicConnectionGraphProps> = ({
               <span className="text-zinc-600">|</span>
             </>
           )}
+          <span
+            className={`px-1.5 py-0.5 rounded border text-[9.5px] font-medium ${
+              logicMap.source === 'ai'
+                ? 'bg-purple-500/20 border-purple-400/50 text-purple-200'
+                : 'bg-zinc-900 border-zinc-700 text-zinc-400'
+            }`}
+            title={
+              logicMap.source === 'ai'
+                ? `AI 语义提炼${logicMap.engine ? ` (${logicMap.engine})` : ''}`
+                : '本地关键词与结构规则生成，可点击右侧「AI 生成导图」进行深度语义重构'
+            }
+          >
+            {logicMap.source === 'ai' ? 'AI 逻辑提炼' : '本地规则'}
+          </span>
           <span className="text-zinc-300 font-medium">
             {structuredView.branches.length} 条主脉络 · {structuredView.totalSubItemCount} 支撑/延伸
           </span>
@@ -1037,6 +1109,32 @@ export const LogicConnectionGraph: React.FC<LogicConnectionGraphProps> = ({
             </div>
           )}
 
+          {onGenerateAi && (
+            <button
+              type="button"
+              onClick={onGenerateAi}
+              disabled={isGeneratingAi || !canGenerateAi}
+              className={`inline-flex items-center gap-1 px-2 py-0.5 rounded border cursor-pointer transition disabled:opacity-50 disabled:cursor-not-allowed ${
+                logicMap.source === 'ai'
+                  ? 'bg-purple-500/20 text-purple-200 border-purple-400/60 hover:bg-purple-500/30 font-medium'
+                  : 'bg-gradient-to-r from-purple-600/30 to-cyan-600/25 text-purple-100 border-purple-400/60 hover:from-purple-600/45 hover:to-cyan-600/40 font-medium'
+              }`}
+              title="调用大模型基于全文语义重新提炼逻辑连接导图"
+            >
+              {isGeneratingAi ? (
+                <>
+                  <Loader2 className="w-3 h-3 animate-spin" />
+                  <span>AI 分析中…</span>
+                </>
+              ) : (
+                <>
+                  <Sparkles className="w-3 h-3" />
+                  <span>{logicMap.source === 'ai' ? 'AI 重绘导图' : 'AI 生成导图'}</span>
+                </>
+              )}
+            </button>
+          )}
+
           <button
             type="button"
             onClick={() => setIsFullscreen((v) => !v)}
@@ -1063,6 +1161,11 @@ export const LogicConnectionGraph: React.FC<LogicConnectionGraphProps> = ({
       </div>
 
       {/* 主体区：脉络导图（默认）或 全景导图（画布） */}
+      {aiError && (
+        <div className="rounded-lg border border-amber-500/40 bg-amber-950/30 px-3 py-1.5 text-[11px] text-amber-200 flex items-center justify-between gap-2 shrink-0">
+          <span>{aiError}</span>
+        </div>
+      )}
       {viewMode === 'structured' ? (
         <div
           className={`rounded-xl border border-zinc-800/80 bg-zinc-950/75 p-3.5 space-y-3.5 ${
@@ -1129,6 +1232,53 @@ export const LogicConnectionGraph: React.FC<LogicConnectionGraphProps> = ({
             onMouseUp={handleViewportMouseUp}
             onMouseLeave={handleViewportMouseUp}
             onWheel={handleWheel}
+            onContextMenu={(e) => {
+              const items: ContextMenuItem[] = [
+                {
+                  type: 'header',
+                  id: 'hdr-mindmap-canvas',
+                  label: '全景导图画布',
+                },
+                {
+                  type: 'action',
+                  id: 'canvas-switch-structured',
+                  label: '切换为脉络导图',
+                  icon: ListTree,
+                  onSelect: () => setViewMode('structured'),
+                },
+                {
+                  type: 'action',
+                  id: 'canvas-expand-all',
+                  label: '展开全部节点',
+                  icon: Maximize2,
+                  onSelect: () => setCollapsedIds(new Set()),
+                },
+                {
+                  type: 'action',
+                  id: 'canvas-collapse-all',
+                  label: '收起全部子节点',
+                  icon: Minimize2,
+                  onSelect: () => {
+                    const allParents = layout.nodes
+                      .filter((n) => n.childIds.length > 0 && n.depth > 0)
+                      .map((n) => n.id);
+                    setCollapsedIds(new Set(allParents));
+                  },
+                },
+                { type: 'separator', id: 'sep-canvas-1' },
+                {
+                  type: 'action',
+                  id: 'canvas-reset',
+                  label: '重置缩放与居中',
+                  icon: RotateCcw,
+                  onSelect: () => {
+                    setZoom(null);
+                    setPan({ x: 0, y: 0 });
+                  },
+                },
+              ];
+              openContextMenuFromEvent(e, items);
+            }}
             style={{
               height: isFullscreen ? undefined : `${baseOffset.canvasH}px`,
               backgroundImage:
@@ -1311,6 +1461,54 @@ export const LogicConnectionGraph: React.FC<LogicConnectionGraphProps> = ({
                       if (!isTopic || node.evidenceMs > 0) {
                         handleJumpToMs(node.evidenceMs);
                       }
+                    }}
+                    onContextMenu={(e) => {
+                      const items: ContextMenuItem[] = [
+                        {
+                          type: 'header',
+                          id: `hdr-node-${item.id}`,
+                          label: `${theme.label} · ${cardHeadline}`,
+                          meta: node.evidenceMs > 0 ? formatLiveMmSs(node.evidenceMs) : undefined,
+                        },
+                        {
+                          type: 'action',
+                          id: 'node-jump',
+                          label: '跳转至录制时间点',
+                          icon: ArrowRight,
+                          tone: 'primary',
+                          disabled: isTopic && node.evidenceMs <= 0,
+                          onSelect: () => handleJumpToMs(node.evidenceMs),
+                        },
+                        {
+                          type: 'action',
+                          id: 'node-copy',
+                          label: '复制观点摘要',
+                          icon: Copy,
+                          onSelect: () => {
+                            const text = [cardHeadline, showCompactSummary ? node.summary : '']
+                              .filter(Boolean)
+                              .join('\n');
+                            void copyTextToClipboard(text);
+                          },
+                        },
+                      ];
+                      if (hasChildren) {
+                        const isCollapsed = collapsedIds.has(item.id);
+                        items.push({
+                          type: 'action',
+                          id: 'node-toggle',
+                          label: isCollapsed ? '展开子节点' : '收起子节点',
+                          icon: isCollapsed ? ChevronRight : ChevronDown,
+                          onSelect: () =>
+                            setCollapsedIds((prev) => {
+                              const next = new Set(prev);
+                              if (next.has(item.id)) next.delete(item.id);
+                              else next.add(item.id);
+                              return next;
+                            }),
+                        });
+                      }
+                      openContextMenuFromEvent(e, items);
                     }}
                     onKeyDown={(e) => {
                       if (e.key === 'Enter' || e.key === ' ') {

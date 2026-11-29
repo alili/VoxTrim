@@ -1,12 +1,27 @@
 import { describe, it, expect } from 'vitest';
-import { createEmptyProjectState } from '../data/emptyProject';
+import {
+  createEmptyProjectState,
+  parsePodcraftProjectJson,
+  serializeProjectToPodcraftJson,
+} from '../data/emptyProject';
 import {
   computeColdOpenDurationSec,
   computeEditedTimeline,
+  computeIntroBgmDurationSec,
   computeIntroBgmDuckMultiplier,
   resolveEffectiveHighlightGapSec,
 } from '../engine/timelineEngine';
-import { resolveEditedPlayheadToSource } from '../engine/audioPreviewEngine';
+import {
+  addGlobalAuxItem,
+  cloneBgmAssetForSlot,
+  isSameBgmSource,
+  toBgmTrackAsset,
+} from '../engine/globalAuxLibrary';
+import {
+  computePreviewVocalTrackGain,
+  findActiveOverlapForTrackBySourceMs,
+  resolveEditedPlayheadToSource,
+} from '../engine/audioPreviewEngine';
 import { HighlightClip, HighlightMuteInterval, DEFAULT_BGM_FADE_MS } from '../types/podcast';
 
 describe('金句起止时间段、自动间隔、固定口播与片头 BGM 人声避让测试', () => {
@@ -465,5 +480,489 @@ describe('金句起止时间段、自动间隔、固定口播与片头 BGM 人�
     expect(computeIntroBgmDuckMultiplier(6.5, multiWindows, fadeInSec, fadeOutSec, duckRatio)).toBeCloseTo(1.0, 4);
     expect(computeIntroBgmDuckMultiplier(13.6, multiWindows, fadeInSec, fadeOutSec, duckRatio)).toBeCloseTo(0.6, 4);
     expect(computeIntroBgmDuckMultiplier(15.5, multiWindows, fadeInSec, fadeOutSec, duckRatio)).toBeCloseTo(0.2, 4);
+  });
+
+  it('片头金句人声与主轨道共用响度对齐、避让衰减、同室防回声及静音/消音规则', () => {
+    const trGuest = { id: 'sp_guest', autoGainDb: 6, muted: false, solo: false };
+    const common = {
+      track: trGuest,
+      playableAutoGainDbs: [0, 6],
+      playableTrackCount: 2,
+      loudnessAligned: true,
+      anySolo: false,
+      autoSoloMode: 'natural_ducking' as const,
+      duckAttenuationDb: -24, // ~0.063
+      dominantSpeakerId: 'sp_host',
+      trackRecentlyOrSoonSpeaking: false,
+    };
+
+    // 1. 服务端烘焙增益模式：与主轨道一致返回 0.94 * duck
+    const bakedGain = computePreviewVocalTrackGain({
+      ...common,
+      hasBakedProxyGain: true,
+      recordingMode: 'multi_device_align',
+    });
+    expect(bakedGain).toBeCloseTo(0.94 * Math.pow(10, -24 / 20), 4);
+
+    // 2. 同室录制（same_room_sync）：非主讲轨压制到 <= 0.04（与主轨道一致）
+    const sameRoomGain = computePreviewVocalTrackGain({
+      ...common,
+      hasBakedProxyGain: true,
+      recordingMode: 'same_room_sync',
+    });
+    expect(sameRoomGain).toBeCloseTo(0.94 * 0.04, 4);
+
+    // 3. 极深避让（-40dB）底线统一为 0.02；hard_mute 统一为 0.06
+    const deepDuck = computePreviewVocalTrackGain({
+      ...common,
+      hasBakedProxyGain: true,
+      duckAttenuationDb: -40,
+      recordingMode: 'multi_device_align',
+    });
+    expect(deepDuck).toBeCloseTo(0.94 * 0.02, 4);
+
+    const hardMute = computePreviewVocalTrackGain({
+      ...common,
+      hasBakedProxyGain: true,
+      autoSoloMode: 'hard_mute',
+    });
+    expect(hardMute).toBeCloseTo(0.94 * 0.06, 4);
+
+    // 4. 主轨单轨静音、token 消音、金句静音及重合区静音均归零
+    expect(
+      computePreviewVocalTrackGain({ ...common, hasBakedProxyGain: true, inExplicitMuteRange: true })
+    ).toBe(0);
+    expect(
+      computePreviewVocalTrackGain({ ...common, hasBakedProxyGain: true, isBleeped: true })
+    ).toBe(0);
+    expect(
+      computePreviewVocalTrackGain({ ...common, hasBakedProxyGain: true, inHighlightTrackMute: true })
+    ).toBe(0);
+
+    // 5. 非代理模式按相对 autoGainDb 缩放
+    const unbakedPrimary = computePreviewVocalTrackGain({
+      ...common,
+      hasBakedProxyGain: false,
+      dominantSpeakerId: 'sp_guest',
+    });
+    expect(unbakedPrimary).toBeCloseTo(0.94, 4);
+  });
+
+  it('片头金句按源码毫秒匹配重合区并透传 token 消音与单轨静音状态', () => {
+    const state = createEmptyProjectState();
+    state.coldOpenEnabled = true;
+    state.tracks = [
+      {
+        id: 'sp1',
+        name: '主播',
+        role: 'host',
+        roleLabel: '主持人',
+        color: '#3b82f6',
+        filePath: '',
+        rawLufs: -18,
+        autoGainDb: 0,
+        syncOffsetMs: 0,
+        roomToneStartMs: 0,
+        roomToneEndMs: 0,
+        peaks: [],
+        solo: false,
+        muted: false,
+      },
+      {
+        id: 'sp2',
+        name: '嘉宾',
+        role: 'guest',
+        roleLabel: '嘉宾',
+        color: '#10b981',
+        filePath: '',
+        rawLufs: -24,
+        autoGainDb: 6,
+        syncOffsetMs: 0,
+        roomToneStartMs: 0,
+        roomToneEndMs: 0,
+        peaks: [],
+        solo: false,
+        muted: false,
+      },
+    ];
+    state.blocks = [
+      {
+        blockId: 'b1',
+        speakerId: 'sp1',
+        chapterTitle: '正题',
+        tokens: [
+          {
+            id: 't1',
+            type: 'word',
+            text: '敏感词',
+            sourceStartMs: 10000,
+            sourceEndMs: 12000,
+            durationSec: 2.0,
+            origDurationSec: 2.0,
+            bleeped: true,
+          },
+          {
+            id: 't2',
+            type: 'word',
+            text: '正常词',
+            sourceStartMs: 12000,
+            sourceEndMs: 15000,
+            durationSec: 3.0,
+            origDurationSec: 3.0,
+          },
+        ],
+        overlapNote: {
+          id: 'ov1',
+          speakerId: 'sp2',
+          speakerName: '嘉宾',
+          text: '对的',
+          sourceStartMs: 12500,
+          sourceEndMs: 14000,
+          muted: true,
+        },
+      },
+    ];
+    state.highlights = [
+      {
+        id: 'hl1',
+        speakerId: 'sp1',
+        speakerName: '主播',
+        text: '敏感词正常词',
+        sourceStartMs: 10000,
+        sourceEndMs: 15000,
+        durationSec: 5.0,
+        selectionSource: 'manual_pick',
+      },
+    ];
+
+    const tl = computeEditedTimeline(state);
+    // 片头前奏 2.0s + 1.0s => 源码 11000ms（命中 bleeped token）
+    const atBleep = resolveEditedPlayheadToSource(state, tl, 3.0);
+    expect(atBleep.inColdOpen).toBe(true);
+    expect(atBleep.isBleeped).toBe(true);
+
+    // 源码 13000ms 命中 sp2 的重合区（even though playheadSec=5.0 远小于正片 editedStartSec）
+    const ov = findActiveOverlapForTrackBySourceMs(tl.overlapRegions, 'sp2', 13000);
+    expect(ov).toBeDefined();
+    expect(ov?.muted).toBe(true);
+  });
+
+  it('片头与片尾可使用同一首音乐文件并各自保留独立的剪辑区间与播放长度', () => {
+    const base = createEmptyProjectState();
+    base.introBgm = {
+      fileName: 'shared_theme.mp3',
+      filePath: '/Users/demo/Music/shared_theme.mp3',
+      durationSec: 120,
+      enabled: true,
+      sourceStartSec: 2.0,
+      sourceEndSec: 12.0,
+      customDurationSec: 10.0,
+      fadeInMs: 800,
+      fadeOutMs: 800,
+      peaks: [0.2, 0.5, 0.8],
+    };
+
+    // 复用片头音乐到片尾，检查来源一致但剪辑参数独立重置
+    const clonedOutro = cloneBgmAssetForSlot(base.introBgm, 'outro');
+    expect(isSameBgmSource(base.introBgm, clonedOutro)).toBe(true);
+    expect(clonedOutro.filePath).toBe('/Users/demo/Music/shared_theme.mp3');
+    expect(clonedOutro.sourceStartSec).toBeUndefined();
+    expect(clonedOutro.sourceEndSec).toBeUndefined();
+    expect(clonedOutro.customDurationSec).toBeUndefined();
+    expect(clonedOutro.fadeInMs).toBe(1000);
+    expect(clonedOutro.fadeOutMs).toBe(2000);
+
+    // 为片尾设置不同的截取区间和播放长度，不影响片头
+    clonedOutro.sourceStartSec = 85.0;
+    clonedOutro.sourceEndSec = 105.0;
+    clonedOutro.customDurationSec = 24.0;
+    base.outroBgm = clonedOutro;
+
+    expect(base.introBgm.sourceStartSec).toBe(2.0);
+    expect(base.introBgm.sourceEndSec).toBe(12.0);
+    expect(base.introBgm.customDurationSec).toBe(10.0);
+    expect(computeIntroBgmDurationSec(base)).toBe(10.0);
+
+    // 未显式设置 customDurationSec 时，片头长度应优先取 sourceEndSec - sourceStartSec
+    const noCustomIntro = {
+      ...base,
+      introBgm: {
+        ...base.introBgm,
+        customDurationSec: undefined,
+        sourceStartSec: 5.0,
+        sourceEndSec: 19.5,
+      },
+    };
+    expect(computeIntroBgmDurationSec(noCustomIntro)).toBe(14.5);
+
+    // .podcraft 序列化与反序列化后，同曲不同剪辑区间与长度均完整保留
+    const json = serializeProjectToPodcraftJson(base);
+    const restored = parsePodcraftProjectJson(json, undefined, true);
+    expect(isSameBgmSource(restored.introBgm, restored.outroBgm)).toBe(true);
+    expect(restored.introBgm?.sourceStartSec).toBe(2.0);
+    expect(restored.introBgm?.sourceEndSec).toBe(12.0);
+    expect(restored.introBgm?.customDurationSec).toBe(10.0);
+    expect(restored.outroBgm?.sourceStartSec).toBe(85.0);
+    expect(restored.outroBgm?.sourceEndSec).toBe(105.0);
+    expect(restored.outroBgm?.customDurationSec).toBe(24.0);
+  });
+
+  it('全局 BGM 库支持同一音频分别以不同剪辑长度存为片头/片尾预设，并支持跨槽位重置剪辑区间复用', () => {
+    let lib = addGlobalAuxItem(
+      {
+        slot: 'intro',
+        name: 'shared_theme.mp3',
+        fileName: 'shared_theme.mp3',
+        filePath: '/Users/demo/Music/shared_theme.mp3',
+        durationSec: 120,
+        sourceStartSec: 0,
+        sourceEndSec: 8,
+        customDurationSec: 8,
+      },
+      []
+    );
+    lib = addGlobalAuxItem(
+      {
+        slot: 'outro',
+        name: 'shared_theme.mp3',
+        fileName: 'shared_theme.mp3',
+        filePath: '/Users/demo/Music/shared_theme.mp3',
+        durationSec: 120,
+        sourceStartSec: 90,
+        sourceEndSec: 115,
+        customDurationSec: 30,
+      },
+      lib
+    );
+
+    expect(lib).toHaveLength(2);
+    const introItem = lib.find((it) => it.slot === 'intro')!;
+    const outroItem = lib.find((it) => it.slot === 'outro')!;
+    expect(toBgmTrackAsset(introItem).customDurationSec).toBe(8);
+    expect(toBgmTrackAsset(outroItem).customDurationSec).toBe(30);
+
+    // 跨槽位应用时，resetTrim=true 清除源槽位的剪辑区间，保持独立
+    const crossAsset = toBgmTrackAsset(introItem, { resetTrim: true });
+    expect(crossAsset.filePath).toBe('/Users/demo/Music/shared_theme.mp3');
+    expect(crossAsset.sourceStartSec).toBeUndefined();
+    expect(crossAsset.sourceEndSec).toBeUndefined();
+    expect(crossAsset.customDurationSec).toBeUndefined();
+  });
+
+  it('多轨重叠与连续消音气口均保持 isBleeped=true，且全轨增益同步归零', () => {
+    const state = createEmptyProjectState();
+    state.coldOpenEnabled = false;
+    state.tracks = [
+      {
+        id: 'sp1',
+        name: '主播A',
+        role: 'host',
+        roleLabel: '主持人',
+        color: '#22c55e',
+        rawLufs: -18,
+        autoGainDb: 0,
+        syncOffsetMs: 0,
+        roomToneStartMs: 0,
+        roomToneEndMs: 500,
+        peaks: [0.5],
+        solo: false,
+        muted: false,
+      },
+      {
+        id: 'sp2',
+        name: '嘉宾B',
+        role: 'guest',
+        roleLabel: '嘉宾',
+        color: '#3b82f6',
+        rawLufs: -18,
+        autoGainDb: 0,
+        syncOffsetMs: 0,
+        roomToneStartMs: 0,
+        roomToneEndMs: 500,
+        peaks: [0.5],
+        solo: false,
+        muted: false,
+      },
+    ];
+    state.blocks = [
+      {
+        blockId: 'b1',
+        speakerId: 'sp1',
+        chapterTitle: '正题',
+        tokens: [
+          {
+            id: 't_sp1_normal',
+            text: '同时说话未消音',
+            type: 'word',
+            sourceStartMs: 1000,
+            sourceEndMs: 2000,
+            durationSec: 1.0,
+            origDurationSec: 1.0,
+            deleted: false,
+          },
+        ],
+      },
+      {
+        blockId: 'b2',
+        speakerId: 'sp2',
+        chapterTitle: '正题',
+        tokens: [
+          {
+            id: 't_sp2_bleep1',
+            text: '敏感词一',
+            type: 'word',
+            sourceStartMs: 1200,
+            sourceEndMs: 1800,
+            durationSec: 0.6,
+            origDurationSec: 0.6,
+            deleted: false,
+            bleeped: true,
+            bleepStyle: 'sine_1khz_bleep',
+          },
+          {
+            id: 't_sp2_bleep2',
+            text: '敏感词二',
+            type: 'word',
+            sourceStartMs: 1860,
+            sourceEndMs: 2300,
+            durationSec: 0.44,
+            origDurationSec: 0.44,
+            deleted: false,
+            bleeped: true,
+            bleepStyle: 'sine_1khz_bleep',
+          },
+          {
+            id: 't_sp2_after',
+            text: '正常词',
+            type: 'word',
+            sourceStartMs: 2500,
+            sourceEndMs: 3000,
+            durationSec: 0.5,
+            origDurationSec: 0.5,
+            deleted: false,
+          },
+        ],
+      },
+    ];
+
+    const tl = computeEditedTimeline(state);
+
+    // 1. 多轨重叠处（源码 1.5s => 剪辑轴 0.5s）即使 sp1 未消音词先命中，仍需全局判定为 isBleeped=true
+    const atOverlap = resolveEditedPlayheadToSource(state, tl, 0.5);
+    expect(atOverlap.isBleeped).toBe(true);
+    const sp1GainAtBleep = computePreviewVocalTrackGain({
+      track: state.tracks[0],
+      playableAutoGainDbs: [0, 0],
+      playableTrackCount: 2,
+      loudnessAligned: true,
+      hasBakedProxyGain: true,
+      anySolo: false,
+      autoSoloMode: 'natural_ducking',
+      duckAttenuationDb: -16,
+      dominantSpeakerId: 'sp1',
+      trackRecentlyOrSoonSpeaking: true,
+      isBleeped: atOverlap.isBleeped,
+    });
+    expect(sp1GainAtBleep).toBe(0);
+
+    // 2. 两个连续消音词之间的 60ms 短气口（源码 1.83s => 剪辑轴 0.83s）仍维持 isBleeped=true，避免漏出原声
+    const atShortGap = resolveEditedPlayheadToSource(state, tl, 0.83);
+    expect(atShortGap.isBleeped).toBe(true);
+
+    // 3. 消音词与后续普通词之间的间隙（源码 2.4s => 剪辑轴 1.4s）恢复 isBleeped=false
+    const afterBleepGap = resolveEditedPlayheadToSource(state, tl, 1.4);
+    expect(afterBleepGap.isBleeped).toBe(false);
+  });
+
+  it('片头金句中次要音轨存在消音词时，resolveEditedPlayheadToSource 也返回 isBleeped=true', () => {
+    const state = createEmptyProjectState();
+    state.coldOpenEnabled = true;
+    state.tracks = [
+      {
+        id: 'sp1',
+        name: '主播A',
+        role: 'host',
+        roleLabel: '主持人',
+        color: '#22c55e',
+        rawLufs: -18,
+        autoGainDb: 0,
+        syncOffsetMs: 0,
+        roomToneStartMs: 0,
+        roomToneEndMs: 500,
+        peaks: [0.5],
+        solo: false,
+        muted: false,
+      },
+      {
+        id: 'sp2',
+        name: '嘉宾B',
+        role: 'guest',
+        roleLabel: '嘉宾',
+        color: '#3b82f6',
+        rawLufs: -18,
+        autoGainDb: 0,
+        syncOffsetMs: 0,
+        roomToneStartMs: 0,
+        roomToneEndMs: 500,
+        peaks: [0.5],
+        solo: false,
+        muted: false,
+      },
+    ];
+    state.blocks = [
+      {
+        blockId: 'b1',
+        speakerId: 'sp1',
+        chapterTitle: '正题',
+        tokens: [
+          {
+            id: 't1',
+            text: '主播正常金句',
+            type: 'word',
+            sourceStartMs: 10000,
+            sourceEndMs: 15000,
+            durationSec: 5.0,
+            origDurationSec: 5.0,
+            deleted: false,
+          },
+        ],
+      },
+      {
+        blockId: 'b2',
+        speakerId: 'sp2',
+        chapterTitle: '正题',
+        tokens: [
+          {
+            id: 't2',
+            text: '插话敏感词',
+            type: 'word',
+            sourceStartMs: 11000,
+            sourceEndMs: 12000,
+            durationSec: 1.0,
+            origDurationSec: 1.0,
+            deleted: false,
+            bleeped: true,
+          },
+        ],
+      },
+    ];
+    state.highlights = [
+      {
+        id: 'hl_1',
+        speakerId: 'sp1',
+        speakerName: '主播A',
+        text: '主播正常金句',
+        sourceStartMs: 10000,
+        sourceEndMs: 15000,
+        durationSec: 5.0,
+        selectionSource: 'manual_pick',
+      },
+    ];
+
+    const tl = computeEditedTimeline(state);
+    // 片头前奏 2.0s + 1.5s => 源码 11500ms（命中次要轨 sp2 的消音词）
+    const atColdSecondaryBleep = resolveEditedPlayheadToSource(state, tl, 3.5);
+    expect(atColdSecondaryBleep.inColdOpen).toBe(true);
+    expect(atColdSecondaryBleep.isBleeped).toBe(true);
   });
 });

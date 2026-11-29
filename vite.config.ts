@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
@@ -37,17 +38,20 @@ function needsPlaybackWavTranscode(filePath: string): boolean {
     lower.endsWith('.flac') ||
     lower.endsWith('.ogg') ||
     lower.endsWith('.opus') ||
-    lower.endsWith('.wma')
+    lower.endsWith('.wma') ||
+    lower.endsWith('.mp3') ||
+    lower.endsWith('.m4a') ||
+    lower.endsWith('.aac')
   );
 }
 
 function transcodeToCachedProxyWav(inputPath: string, gainDb = 0): string {
   const stat = fs.statSync(inputPath);
-  const clampedGainDb = Number.isFinite(gainDb) ? Math.max(-12, Math.min(16, gainDb)) : 0;
+  const clampedGainDb = Number.isFinite(gainDb) ? Math.max(-12, Math.min(18, gainDb)) : 0;
   const gainTenths = Math.round(clampedGainDb * 10);
   const hash = crypto
     .createHash('sha1')
-    .update(`px_v2|${inputPath}|${stat.size}|${stat.mtimeMs}|g=${gainTenths}`)
+    .update(`px_v3|${inputPath}|${stat.size}|${stat.mtimeMs}|g=${gainTenths}`)
     .digest('hex')
     .slice(0, 16);
   const cacheDir = '/tmp/podcraft_playback_cache';
@@ -86,13 +90,15 @@ function transcodeToCachedProxyWav(inputPath: string, gainDb = 0): string {
   return inputPath;
 }
 
-function transcodeToCachedPlaybackWav(inputPath: string): string {
+function transcodeToCachedPlaybackWav(inputPath: string, gainDb = 0): string {
   const stat = fs.statSync(inputPath);
-  const hash = crypto
-    .createHash('sha1')
-    .update(`${inputPath}|${stat.size}|${stat.mtimeMs}`)
-    .digest('hex')
-    .slice(0, 16);
+  const clampedGainDb = Number.isFinite(gainDb) ? Math.max(-12, Math.min(18, gainDb)) : 0;
+  const gainTenths = Math.round(clampedGainDb * 10);
+  const hashKey =
+    gainTenths !== 0
+      ? `pb_v2|${inputPath}|${stat.size}|${stat.mtimeMs}|g=${gainTenths}`
+      : `${inputPath}|${stat.size}|${stat.mtimeMs}`;
+  const hash = crypto.createHash('sha1').update(hashKey).digest('hex').slice(0, 16);
   const cacheDir = '/tmp/podcraft_playback_cache';
   fs.mkdirSync(cacheDir, { recursive: true });
   const outWav = path.join(cacheDir, `pb_${hash}.wav`);
@@ -100,26 +106,25 @@ function transcodeToCachedPlaybackWav(inputPath: string): string {
     return outWav;
   }
   const tmpWav = path.join(cacheDir, `pb_${hash}_${process.pid}.tmp.wav`);
-  const res = spawnSync(
-    resolveFfmpegBin(),
-    [
-      '-nostdin',
-      '-loglevel',
-      'error',
-      '-y',
-      '-threads',
-      '0',
-      '-i',
-      inputPath,
-      '-vn',
-      '-ar',
-      '48000',
-      '-sample_fmt',
-      's16',
-      tmpWav,
-    ],
-    { stdio: 'ignore' }
-  );
+  const ffmpegArgs = [
+    '-nostdin',
+    '-loglevel',
+    'error',
+    '-y',
+    '-threads',
+    '0',
+    '-i',
+    inputPath,
+    '-vn',
+  ];
+  if (Math.abs(clampedGainDb) >= 0.05) {
+    ffmpegArgs.push(
+      '-af',
+      `highpass=f=70,volume=${clampedGainDb.toFixed(2)}dB,alimiter=limit=0.89:attack=7:release=100:level=disabled`
+    );
+  }
+  ffmpegArgs.push('-ar', '48000', '-sample_fmt', 's16', tmpWav);
+  const res = spawnSync(resolveFfmpegBin(), ffmpegArgs, { stdio: 'ignore' });
   if (res.status === 0 && fs.existsSync(tmpWav)) {
     fs.renameSync(tmpWav, outWav);
     return outWav;
@@ -723,7 +728,7 @@ function podcraftLocalSidecarPlugin(): Plugin {
       const useProxy = reqUrl.searchParams.get('proxy') === '1' || reqUrl.searchParams.get('proxy') === 'true';
       const chunkParam = reqUrl.searchParams.get('chunk');
       const rawGainDb = Number(reqUrl.searchParams.get('gainDb') || '0');
-      const proxyGainDb = Number.isFinite(rawGainDb) ? Math.max(-12, Math.min(16, rawGainDb)) : 0;
+      const proxyGainDb = Number.isFinite(rawGainDb) ? Math.max(-12, Math.min(18, rawGainDb)) : 0;
       if (!rawPath || !fs.existsSync(rawPath)) {
         res.statusCode = 404;
         res.setHeader('Access-Control-Allow-Origin', '*');
@@ -733,8 +738,8 @@ function podcraftLocalSidecarPlugin(): Plugin {
 
       const servePath = useProxy
         ? transcodeToCachedProxyWav(rawPath, proxyGainDb)
-        : forceTranscode || needsPlaybackWavTranscode(rawPath)
-          ? transcodeToCachedPlaybackWav(rawPath)
+        : forceTranscode || needsPlaybackWavTranscode(rawPath) || Math.abs(proxyGainDb) >= 0.05
+          ? transcodeToCachedPlaybackWav(rawPath, proxyGainDb)
           : rawPath;
 
       if (useProxy && chunkParam !== null) {
@@ -926,7 +931,7 @@ function podcraftLocalSidecarPlugin(): Plugin {
             const baseGain = mutedOrUnsoloed
               ? 0
               : spec.loudnessAligned !== false
-              ? Math.min(1.65, 0.9 * Math.pow(10, Math.max(-12, Math.min(8, tr.autoGainDb || 0)) / 20))
+              ? 0.92 * Math.pow(10, Math.max(-12, Math.min(18, tr.autoGainDb || 0)) / 20)
               : 0.9;
             return {
               id: tr.id,
@@ -1839,6 +1844,84 @@ function podcraftLocalSidecarPlugin(): Plugin {
           res.end(JSON.stringify({ found: false, error: String(err) }));
         }
       });
+    });
+
+    middlewares.use('/api/ai-usage', (req, res, next) => {
+      const envPath = (process.env.TAPWAVE_AI_USAGE_PATH || '').trim();
+      const usagePath = envPath || path.join(os.homedir(), '.tapwave', 'ai_usage.jsonl');
+      res.setHeader('Content-Type', 'application/json; charset=utf-8');
+
+      if (req.method === 'GET') {
+        try {
+          const reqUrl = new URL(req.url ?? '/api/ai-usage', 'http://localhost');
+          const rawLimit = Number(reqUrl.searchParams.get('limit') || 5000);
+          const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(20000, Math.floor(rawLimit))) : 5000;
+          if (!fs.existsSync(usagePath)) {
+            res.statusCode = 200;
+            res.end('[]');
+            return;
+          }
+          const raw = fs.readFileSync(usagePath, 'utf-8');
+          const records: unknown[] = [];
+          for (const line of raw.split(/\r?\n/)) {
+            const trimmed = line.trim();
+            if (!trimmed) continue;
+            try {
+              records.push(JSON.parse(trimmed));
+            } catch {
+              // ignore malformed line
+            }
+          }
+          const sliced = records.length > limit ? records.slice(records.length - limit) : records;
+          sliced.reverse();
+          res.statusCode = 200;
+          res.end(JSON.stringify(sliced));
+        } catch (err) {
+          res.statusCode = 500;
+          res.end(JSON.stringify({ ok: false, error: String(err) }));
+        }
+        return;
+      }
+
+      if (req.method === 'POST') {
+        const chunks: Buffer[] = [];
+        req.on('data', (c: Buffer) => chunks.push(c));
+        req.on('end', () => {
+          try {
+            const rawBody = Buffer.concat(chunks).toString('utf-8').trim();
+            if (!rawBody) {
+              res.statusCode = 400;
+              res.end(JSON.stringify({ ok: false, error: 'Empty body' }));
+              return;
+            }
+            const parsed = JSON.parse(rawBody);
+            fs.mkdirSync(path.dirname(usagePath), { recursive: true });
+            fs.appendFileSync(usagePath, JSON.stringify(parsed) + '\n', 'utf-8');
+            res.statusCode = 200;
+            res.end(JSON.stringify({ ok: true }));
+          } catch (err) {
+            res.statusCode = 400;
+            res.end(JSON.stringify({ ok: false, error: String(err) }));
+          }
+        });
+        return;
+      }
+
+      if (req.method === 'DELETE') {
+        try {
+          if (fs.existsSync(usagePath)) {
+            fs.writeFileSync(usagePath, '', 'utf-8');
+          }
+          res.statusCode = 200;
+          res.end(JSON.stringify({ ok: true }));
+        } catch (err) {
+          res.statusCode = 500;
+          res.end(JSON.stringify({ ok: false, error: String(err) }));
+        }
+        return;
+      }
+
+      next();
     });
 
     // 4. Browser-mode Mastered MP3 Export endpoint (FFmpeg multi-track mix + EDL cut + -16 LUFS 192k MP3)

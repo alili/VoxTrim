@@ -250,16 +250,38 @@ export function applySpeakerTrackProfileUpdate(
   };
 }
 
+export const DEFAULT_UNTITLED_PROJECT_PREFIX = '未命名播客工程';
+
+/**
+ * 生成带 MMDDHHmm 八位时间戳的默认工程名，例如：未命名播客工程_11281930
+ */
+export function formatDefaultUntitledProjectTitle(date = new Date()): string {
+  const pad = (n: number) => String(n).padStart(2, '0');
+  const mmddhhmm = `${pad(date.getMonth() + 1)}${pad(date.getDate())}${pad(date.getHours())}${pad(date.getMinutes())}`;
+  return `${DEFAULT_UNTITLED_PROJECT_PREFIX}_${mmddhhmm}`;
+}
+
+/**
+ * 判断工程名是否为未命名默认工程名（含历史无后缀与带 8 位时间戳格式）
+ */
+export function isDefaultUntitledProjectTitle(title?: string | null): boolean {
+  const t = (title ?? '').trim();
+  return t === DEFAULT_UNTITLED_PROJECT_PREFIX || /^未命名播客工程_\d{8}$/.test(t);
+}
+
 /**
  * Clean empty workspace state — zero hardcoded demo audio, zero fake speakers, zero preset text.
  */
 export function createEmptyProjectState(): PodcastProjectState {
   return {
-    projectTitle: '未命名播客工程',
+    projectTitle: formatDefaultUntitledProjectTitle(),
     projectFilePath: undefined,
     lastSavedAt: undefined,
     savedPlayheadSec: 0,
     playbackRate: 1.0,
+    autoCruiseEnabled: false,
+    autoCruiseDelaySec: 5,
+    autoCruiseTargetRate: 1.5,
     hideDeletedTokens: true,
     recordingMode: 'same_room_sync',
     autoSoloMode: 'natural_ducking',
@@ -271,6 +293,7 @@ export function createEmptyProjectState(): PodcastProjectState {
     stripSilenceEnabled: false,
     stripSilenceThresholdSec: 1.2,
     stripSilenceTargetSec: 0.45,
+    stripSilenceJitterSec: 0.15,
     groupingMode: 'text_editor',
     speakerFilter: 'all',
     interactionMode: 'audio_cut',
@@ -279,6 +302,7 @@ export function createEmptyProjectState(): PodcastProjectState {
     cutPrerollEnabled: true,
     cutPrerollSec: 1.0,
     pauseCutJumpEnabled: true,
+    freeCutBlankPrerollEnabled: false,
     coldOpenEnabled: false,
     minClipSec: 8,
     maxClipSec: 20,
@@ -293,7 +317,9 @@ export function createEmptyProjectState(): PodcastProjectState {
     tracks: [],
     blocks: [],
     highlights: [],
+    documentAnnotations: [],
     trackMuteRanges: [],
+    bleepRanges: [],
     glossary: [],
     emotionCurve: [],
     llmConfig: {
@@ -737,6 +763,21 @@ export function parsePodcraftProjectJson(
     workspaceLayout: normalizeWorkspaceLayout(rawProject.workspaceLayout),
     waveformSelectionMode:
       rawProject.waveformSelectionMode === 'free' ? 'free' : 'snap',
+    stripSilenceThresholdSec:
+      typeof rawProject.stripSilenceThresholdSec === 'number' &&
+      Number.isFinite(rawProject.stripSilenceThresholdSec)
+        ? rawProject.stripSilenceThresholdSec
+        : base.stripSilenceThresholdSec,
+    stripSilenceTargetSec:
+      typeof rawProject.stripSilenceTargetSec === 'number' &&
+      Number.isFinite(rawProject.stripSilenceTargetSec)
+        ? rawProject.stripSilenceTargetSec
+        : base.stripSilenceTargetSec,
+    stripSilenceJitterSec:
+      typeof rawProject.stripSilenceJitterSec === 'number' &&
+      Number.isFinite(rawProject.stripSilenceJitterSec)
+        ? Math.max(0, Math.min(1.5, rawProject.stripSilenceJitterSec))
+        : base.stripSilenceJitterSec ?? 0.15,
     cutPrerollEnabled:
       typeof rawProject.cutPrerollEnabled === 'boolean'
         ? rawProject.cutPrerollEnabled
@@ -751,6 +792,24 @@ export function parsePodcraftProjectJson(
       typeof rawProject.pauseCutJumpEnabled === 'boolean'
         ? rawProject.pauseCutJumpEnabled
         : base.pauseCutJumpEnabled ?? true,
+    freeCutBlankPrerollEnabled:
+      typeof rawProject.freeCutBlankPrerollEnabled === 'boolean'
+        ? rawProject.freeCutBlankPrerollEnabled
+        : base.freeCutBlankPrerollEnabled ?? false,
+    autoCruiseEnabled:
+      typeof rawProject.autoCruiseEnabled === 'boolean'
+        ? rawProject.autoCruiseEnabled
+        : base.autoCruiseEnabled ?? false,
+    autoCruiseDelaySec:
+      typeof rawProject.autoCruiseDelaySec === 'number' &&
+      Number.isFinite(rawProject.autoCruiseDelaySec)
+        ? Math.max(1, Math.min(30, rawProject.autoCruiseDelaySec))
+        : base.autoCruiseDelaySec ?? 5,
+    autoCruiseTargetRate:
+      typeof rawProject.autoCruiseTargetRate === 'number' &&
+      Number.isFinite(rawProject.autoCruiseTargetRate)
+        ? Math.max(1.1, Math.min(3.5, rawProject.autoCruiseTargetRate))
+        : base.autoCruiseTargetRate ?? 1.5,
     projectFilePath: loadedFilePath ?? rawProject.projectFilePath,
     linkedPlanId: rawProject.linkedPlanId ?? rawProject.planningSnapshot?.planId,
     planningSnapshot: rawProject.planningSnapshot,
@@ -772,7 +831,11 @@ export function parsePodcraftProjectJson(
     highlights: Array.isArray(rawProject.highlights)
       ? repairMisalignedHighlights(rawProject.highlights, refinedBlocks)
       : [],
+    documentAnnotations: Array.isArray(rawProject.documentAnnotations)
+      ? rawProject.documentAnnotations
+      : [],
     trackMuteRanges: Array.isArray(rawProject.trackMuteRanges) ? rawProject.trackMuteRanges : [],
+    bleepRanges: Array.isArray(rawProject.bleepRanges) ? rawProject.bleepRanges : [],
     glossary: Array.isArray(rawProject.glossary) ? rawProject.glossary : [],
     emotionCurve: Array.isArray(rawProject.emotionCurve) ? rawProject.emotionCurve : [],
     llmConfig: {

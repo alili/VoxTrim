@@ -2,17 +2,25 @@ import React, { useEffect, useMemo, useState } from 'react';
 import {
   BarChart3,
   BookOpen,
+  Copy,
   Download,
+  ExternalLink,
   MessageCircleQuestion,
   PanelRightClose,
   Plus,
+  RotateCcw,
   Scissors,
   Search,
   Sparkles,
+  Tag,
   Trash2,
   TrendingUp,
   Users,
+  Volume2,
+  Wand2,
 } from 'lucide-react';
+import { useContextMenu, type ContextMenuItem } from './contextMenu';
+import { copyTextToClipboard } from '../engine/tauriBridge';
 import { EmotionMarker, PodcastProjectState, SpeakerRole } from '../types/podcast';
 import { formatMmSs, TimelineComputation } from '../engine/timelineEngine';
 import { computeEmotionCurveFromTracks } from '../engine/transcriptBuilder';
@@ -108,6 +116,7 @@ export const RightAiWorkbench: React.FC<RightAiWorkbenchProps> = React.memo(({
   onNotify,
   onCollapsePane,
 }) => {
+  const { openContextMenuFromEvent } = useContextMenu();
   const [localCutCategoryFilter, setLocalCutCategoryFilter] = useState<CutCategory | 'all'>('all');
   const activeCutCategoryFilter = cutCategoryFilter ?? localCutCategoryFilter;
   const setActiveCutCategoryFilter = (cat: CutCategory | 'all') => {
@@ -486,91 +495,6 @@ export const RightAiWorkbench: React.FC<RightAiWorkbenchProps> = React.memo(({
     }
   };
 
-  // Live High-Resolution Acoustic + Prosody Emotion Curve (auto-normalizes flat legacy curves too!)
-  const emotionSvg = useMemo(() => {
-    if (activeTab !== 'coach') return null;
-    const livePts = computeEmotionCurveFromTracks(state.tracks, state.blocks);
-    let pts: EmotionMarker[] = livePts.length > 0 ? livePts : state.emotionCurve;
-    if (pts.length === 0) return null;
-
-    // Ensure dynamic visual contrast even if loaded from an older .podcraft file with narrow score spread
-    const rawMin = Math.min(...pts.map((p) => p.energyScore));
-    const rawMax = Math.max(...pts.map((p) => p.energyScore));
-    if (rawMax - rawMin < 22 && pts.length > 1) {
-      const span = Math.max(1, rawMax - rawMin);
-      pts = pts.map((p, idx) => ({
-        ...p,
-        energyScore:
-          rawMax === rawMin
-            ? Math.round(35 + 30 * Math.sin(idx * 0.85))
-            : Math.round(18 + ((p.energyScore - rawMin) / span) * 76),
-      }));
-    }
-
-    const mapped = timeline.mappedTokens;
-    const findNearToken = (targetSec: number) => {
-      if (mapped.length === 0) return undefined;
-      let lo = 0;
-      let hi = mapped.length - 1;
-      let startIdx = 0;
-      while (lo <= hi) {
-        const mid = (lo + hi) >>> 1;
-        if (mapped[mid].editedEndSec < targetSec - 0.5) {
-          lo = mid + 1;
-          startIdx = lo;
-        } else {
-          hi = mid - 1;
-        }
-      }
-      for (let k = Math.max(0, startIdx - 1); k < mapped.length; k++) {
-        const m = mapped[k];
-        if (m.editedStartSec > targetSec + 1.5) break;
-        if (
-          !m.token.deleted &&
-          m.token.type !== 'silence' &&
-          m.editedEndSec >= targetSec - 0.5 &&
-          m.editedStartSec <= targetSec + 1.5
-        ) {
-          return m;
-        }
-      }
-      return undefined;
-    };
-
-    const coords = pts.map((p, idx) => {
-      const targetSec = p.timeRatio * timeline.totalEditedDurationSec;
-      const nearTok = findNearToken(targetSec);
-      const sp = nearTok ? speakerMap[nearTok.speakerId] : undefined;
-
-      return {
-        idx,
-        x: Number((12 + p.timeRatio * 316).toFixed(1)),
-        y: Number((78 - (Math.min(100, Math.max(8, p.energyScore)) / 100) * 64).toFixed(1)),
-        timeSec: targetSec,
-        speakerName: sp?.name,
-        speakerColor: sp?.color,
-        ...p,
-      };
-    });
-
-    const linePath = buildSmoothCurvePath(coords);
-    const first = coords[0];
-    const last = coords[coords.length - 1];
-    const areaPath = `${linePath} L ${last.x.toFixed(1)} 84 L ${first.x.toFixed(1)} 84 Z`;
-
-    const peak = coords.reduce(
-      (best, c) => (c.energyScore > best.energyScore ? c : best),
-      coords[0]
-    );
-    const valley = coords.reduce(
-      (worst, c) => (c.energyScore < worst.energyScore ? c : worst),
-      coords[0]
-    );
-    const laughPt = coords.find((c) => c.tag === 'laughter' && c.idx !== peak.idx);
-
-    return { coords, linePath, areaPath, peak, valley, laughPt };
-  }, [activeTab, state.tracks, state.blocks, state.emotionCurve, timeline, speakerMap]);
-
   return (
     <section className="w-full bg-zinc-900/75 flex flex-col h-full min-h-0 overflow-hidden">
       <div className="shrink-0 flex items-center border-b border-zinc-800 bg-zinc-900 text-xs font-medium">
@@ -627,183 +551,7 @@ export const RightAiWorkbench: React.FC<RightAiWorkbenchProps> = React.memo(({
               </button>
             </div>
           )}
-          {/* 1. 声学与语流情绪能量曲线 */}
-          <div className="p-3 rounded-xl border border-zinc-800 bg-zinc-950 space-y-2">
-            <div className="flex items-center justify-between text-xs gap-2">
-              <span className="font-semibold text-zinc-100 flex items-center gap-1">
-                <TrendingUp className="w-3.5 h-3.5 text-amber-400" />
-                声学情绪能量曲线 (点击跳转审听)
-              </span>
-              {emotionSvg && (
-                <span className="text-[11px] font-mono text-zinc-400 shrink-0">
-                  {hoverCurveIdx !== null && emotionSvg.coords[hoverCurveIdx] ? (
-                    <span className="text-amber-300">
-                      @{formatMmSs(emotionSvg.coords[hoverCurveIdx].timeSec)}
-                      {emotionSvg.coords[hoverCurveIdx].speakerName
-                        ? ` · ${emotionSvg.coords[hoverCurveIdx].speakerName}`
-                        : ''}{' '}
-                      · 能量 {emotionSvg.coords[hoverCurveIdx].energyScore}
-                    </span>
-                  ) : (
-                    <span>
-                      峰值 {emotionSvg.peak.energyScore} / 低谷 {emotionSvg.valley.energyScore}
-                    </span>
-                  )}
-                </span>
-              )}
-            </div>
-
-            {emotionSvg ? (
-              <svg
-                viewBox="0 0 340 88"
-                onMouseMove={(e) => {
-                  const rect = e.currentTarget.getBoundingClientRect();
-                  const r = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
-                  const idx = Math.min(
-                    emotionSvg.coords.length - 1,
-                    Math.max(0, Math.round(r * (emotionSvg.coords.length - 1)))
-                  );
-                  setHoverCurveIdx(idx);
-                }}
-                onMouseLeave={() => setHoverCurveIdx(null)}
-                onClick={(e) => {
-                  const rect = e.currentTarget.getBoundingClientRect();
-                  onSeekByRatio((e.clientX - rect.left) / rect.width);
-                }}
-                className="w-full h-24 rounded-lg bg-zinc-900 border border-zinc-800 cursor-pointer select-none"
-              >
-                <defs>
-                  <linearGradient id="podEmotionAreaGrad" x1="0" y1="0" x2="0" y2="1">
-                    <stop offset="0%" stopColor="#f59e0b" stopOpacity="0.34" />
-                    <stop offset="65%" stopColor="#ef4444" stopOpacity="0.10" />
-                    <stop offset="100%" stopColor="#18181b" stopOpacity="0.0" />
-                  </linearGradient>
-                  <linearGradient id="podEmotionStrokeGrad" x1="0" y1="0" x2="1" y2="0">
-                    <stop offset="0%" stopColor="#fbbf24" />
-                    <stop offset="50%" stopColor="#f97316" />
-                    <stop offset="100%" stopColor="#fbbf24" />
-                  </linearGradient>
-                </defs>
-
-                {/* Subtle reference gridlines */}
-                {[24, 46, 68].map((gy) => (
-                  <line
-                    key={gy}
-                    x1="10"
-                    y1={gy}
-                    x2="330"
-                    y2={gy}
-                    stroke="rgba(255,255,255,0.06)"
-                    strokeDasharray="3 3"
-                    strokeWidth="1"
-                  />
-                ))}
-
-                {/* Filled energy area + smooth spline curve */}
-                <path d={emotionSvg.areaPath} fill="url(#podEmotionAreaGrad)" />
-                <path
-                  d={emotionSvg.linePath}
-                  fill="none"
-                  stroke="url(#podEmotionStrokeGrad)"
-                  strokeWidth="2.3"
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
-                />
-
-                {/* Interactive hover guide */}
-                {hoverCurveIdx !== null && emotionSvg.coords[hoverCurveIdx] && (
-                  <>
-                    <line
-                      x1={emotionSvg.coords[hoverCurveIdx].x}
-                      y1="8"
-                      x2={emotionSvg.coords[hoverCurveIdx].x}
-                      y2="82"
-                      stroke="rgba(251,191,36,0.45)"
-                      strokeDasharray="2 2"
-                      strokeWidth="1"
-                    />
-                    <circle
-                      cx={emotionSvg.coords[hoverCurveIdx].x}
-                      cy={emotionSvg.coords[hoverCurveIdx].y}
-                      r="3.8"
-                      fill={emotionSvg.coords[hoverCurveIdx].speakerColor ?? '#fbbf24'}
-                      stroke="#ffffff"
-                      strokeWidth="1.2"
-                    />
-                  </>
-                )}
-
-                {/* Climax marker */}
-                <circle
-                  cx={emotionSvg.peak.x}
-                  cy={emotionSvg.peak.y}
-                  r="4.5"
-                  fill="#ef4444"
-                  stroke="#18181b"
-                  strokeWidth="1.2"
-                />
-                <text
-                  x={Math.max(8, Math.min(266, emotionSvg.peak.x - 26))}
-                  y={Math.max(13, emotionSvg.peak.y - 7)}
-                  fill="#fca5a5"
-                  fontSize="10.5"
-                  fontWeight="600"
-                >
-                  🔥高能峰值
-                </text>
-
-                {/* Laughter highlight marker if present */}
-                {emotionSvg.laughPt && (
-                  <>
-                    <circle
-                      cx={emotionSvg.laughPt.x}
-                      cy={emotionSvg.laughPt.y}
-                      r="3.8"
-                      fill="#facc15"
-                      stroke="#18181b"
-                      strokeWidth="1"
-                    />
-                    <text
-                      x={Math.max(8, Math.min(272, emotionSvg.laughPt.x - 22))}
-                      y={Math.max(13, emotionSvg.laughPt.y - 6)}
-                      fill="#fde047"
-                      fontSize="10"
-                    >
-                      😄笑点
-                    </text>
-                  </>
-                )}
-
-                {/* Valley marker */}
-                {emotionSvg.valley.idx !== emotionSvg.peak.idx && (
-                  <>
-                    <circle
-                      cx={emotionSvg.valley.x}
-                      cy={emotionSvg.valley.y}
-                      r="3.8"
-                      fill="#9ca3af"
-                      stroke="#18181b"
-                      strokeWidth="1"
-                    />
-                    <text
-                      x={Math.max(8, Math.min(275, emotionSvg.valley.x - 20))}
-                      y={Math.min(82, emotionSvg.valley.y + 13)}
-                      fill="#a1a1aa"
-                      fontSize="10"
-                    >
-                      📉平缓区
-                    </text>
-                  </>
-                )}
-              </svg>
-            ) : (
-              <div className="p-3 rounded-lg bg-zinc-900 border border-zinc-800 text-xs text-zinc-500 text-center">
-                导入多轨音频后自动提取声学与语流能量波动曲线
-              </div>
-            )}
-          </div>
-
-          {/* 2. 主持人提问与发言人互动分析 (区分发言人 + 提问定位列表) */}
+          {/* 1. 主持人提问与发言人互动分析 (区分发言人 + 提问定位列表) */}
           <div className="p-3 rounded-xl border border-zinc-800 bg-zinc-950 space-y-2.5">
             <div className="flex items-center justify-between text-xs gap-2">
               <span className="font-semibold text-zinc-100 flex items-center gap-1">
@@ -821,9 +569,6 @@ export const RightAiWorkbench: React.FC<RightAiWorkbenchProps> = React.memo(({
                   <Sparkles className="w-3 h-3 text-indigo-400" />
                   <span>{aiDiagnosing ? '大模型分析中...' : '大模型深度诊断'}</span>
                 </button>
-                <span className="text-emerald-400 font-medium text-[11px]">
-                  {qaAnalysis.badge}
-                </span>
               </div>
             </div>
 
@@ -953,7 +698,47 @@ export const RightAiWorkbench: React.FC<RightAiWorkbenchProps> = React.memo(({
                         <div
                           key={q.id}
                           onClick={() => onSeekToSec(q.timeSec)}
-                          title="点击跳转试听该次提问"
+                          onContextMenu={(e) => {
+                            const items: ContextMenuItem[] = [
+                              {
+                                type: 'header',
+                                id: `hdr-qa-${q.id}`,
+                                label: `提问 · ${q.speakerName}`,
+                                meta: `@${q.timeFormatted}`,
+                              },
+                              {
+                                type: 'action',
+                                id: 'qa-seek',
+                                label: '跳转并定位时间点',
+                                icon: Volume2,
+                                tone: 'primary',
+                                onSelect: () => onSeekToSec(q.timeSec),
+                              },
+                              {
+                                type: 'action',
+                                id: 'qa-copy',
+                                label: '复制提问文本',
+                                icon: Copy,
+                                onSelect: () => {
+                                  void copyTextToClipboard(
+                                    `[${q.timeFormatted}] ${q.speakerName}：${q.text}`
+                                  ).then((ok) => {
+                                    if (ok) onNotify('已复制提问文本');
+                                  });
+                                },
+                              },
+                              {
+                                type: 'action',
+                                id: 'qa-clean-fillers',
+                                label: `一键清理 ${q.speakerName} 口头禅`,
+                                icon: Wand2,
+                                tone: 'amber',
+                                onSelect: () => onCleanSpeakerFillers(q.speakerId),
+                              },
+                            ];
+                            openContextMenuFromEvent(e, items);
+                          }}
+                          title="点击跳转试听该次提问（右键更多操作）"
                           className="p-2 rounded-lg bg-zinc-900 hover:bg-zinc-800/85 border border-zinc-800 hover:border-blue-500/40 cursor-pointer transition space-y-1"
                         >
                           <div className="flex items-center justify-between gap-2 text-[11px]">
@@ -1613,6 +1398,58 @@ export const RightAiWorkbench: React.FC<RightAiWorkbenchProps> = React.memo(({
                         onSelectCut?.(c);
                         onSeekToSec(c.editedSec);
                       }}
+                      onContextMenu={(e) => {
+                        const items: ContextMenuItem[] = [
+                          {
+                            type: 'header',
+                            id: `hdr-cut-${c.id}`,
+                            label: `剪辑点 · ${c.speakerName}`,
+                            meta: c.timeFormatted,
+                          },
+                          {
+                            type: 'action',
+                            id: 'cut-seek',
+                            label: '跳转至时间轴位置',
+                            icon: Scissors,
+                            tone: 'primary',
+                            onSelect: () => {
+                              onSelectCut?.(c);
+                              onSeekToSec(c.editedSec);
+                            },
+                          },
+                        ];
+                        if (onAuditionCut) {
+                          items.push({
+                            type: 'action',
+                            id: 'cut-audition',
+                            label: '试听接缝效果',
+                            icon: Volume2,
+                            tone: 'emerald',
+                            onSelect: () => onAuditionCut(c),
+                          });
+                        }
+                        items.push({ type: 'separator', id: 'sep-cut-1' });
+                        if (onUndoCut) {
+                          items.push({
+                            type: 'action',
+                            id: 'cut-undo',
+                            label: '撤销此剪辑',
+                            icon: RotateCcw,
+                            tone: 'emerald',
+                            onSelect: () => onUndoCut(c),
+                          });
+                        }
+                        if (onOpenCutReportModal) {
+                          items.push({
+                            type: 'action',
+                            id: 'cut-report',
+                            label: '在剪辑报告弹窗中查看',
+                            icon: ExternalLink,
+                            onSelect: () => onOpenCutReportModal('cuts'),
+                          });
+                        }
+                        openContextMenuFromEvent(e, items);
+                      }}
                       className={`w-full text-left p-2.5 rounded-xl border transition cursor-pointer space-y-1 ${
                         isActive
                           ? 'border-emerald-500/70 bg-emerald-500/10'
@@ -1753,7 +1590,67 @@ export const RightAiWorkbench: React.FC<RightAiWorkbenchProps> = React.memo(({
                   return (
                     <span
                       key={g.id}
-                      className={`inline-flex items-center gap-1 px-2 py-0.5 rounded border ${badgeCls}`}
+                      onContextMenu={(e) => {
+                        const items: ContextMenuItem[] = [
+                          {
+                            type: 'header',
+                            id: `hdr-gloss-${g.id}`,
+                            label: `词库 · ${g.word}`,
+                            meta: tagLabel,
+                          },
+                          {
+                            type: 'action',
+                            id: 'gloss-copy',
+                            label: '复制词条',
+                            icon: Copy,
+                            onSelect: () => {
+                              void copyTextToClipboard(g.word).then((ok) => {
+                                if (ok) onNotify(`已复制词条「${g.word}」`);
+                              });
+                            },
+                          },
+                          {
+                            type: 'submenu',
+                            id: 'gloss-type',
+                            label: '切换词条类型',
+                            icon: Tag,
+                            items: (
+                              [
+                                { id: 'hotword', label: '热词（专有名词）' },
+                                { id: 'habit', label: '口头禅（待清理）' },
+                                { id: 'sensitive', label: '敏感词（消音打码）' },
+                              ] as const
+                            ).map((opt) => ({
+                              type: 'action',
+                              id: `gloss-type-${opt.id}`,
+                              label: opt.label,
+                              checked: g.type === opt.id,
+                              onSelect: () =>
+                                onUpdateState((p) => ({
+                                  ...p,
+                                  glossary: p.glossary.map((x) =>
+                                    x.id === g.id ? { ...x, type: opt.id } : x
+                                  ),
+                                })),
+                            })),
+                          },
+                          { type: 'separator', id: 'sep-gloss-1' },
+                          {
+                            type: 'action',
+                            id: 'gloss-delete',
+                            label: '删除词条',
+                            icon: Trash2,
+                            tone: 'danger',
+                            onSelect: () =>
+                              onUpdateState((p) => ({
+                                ...p,
+                                glossary: p.glossary.filter((x) => x.id !== g.id),
+                              })),
+                          },
+                        ];
+                        openContextMenuFromEvent(e, items);
+                      }}
+                      className={`inline-flex items-center gap-1 px-2 py-0.5 rounded border cursor-context-menu ${badgeCls}`}
                     >
                       <span>
                         [{tagLabel}] {g.word}

@@ -3,11 +3,13 @@ import { createEmptyProjectState } from '../data/emptyProject';
 import {
   applyEditingHabitProfileConfig,
   buildEditingHabitProfileConfig,
+  computeEditedCoverageBands,
   computeTimelineCutIntervalSec,
   CUT_CATEGORY_META,
   CUT_CATEGORY_ORDER,
   extractAllCutPoints,
   generateCutAnalysisReport,
+  isPanoramaCutView,
   undoCutPoint,
 } from '../engine/cutAnalysisEngine';
 import { computeEditedTimeline } from '../engine/timelineEngine';
@@ -301,5 +303,225 @@ describe('cutAnalysisEngine', () => {
     expect(resolveCutMarkerRenderMode(true, false, 5)).toBe('overview');
     expect(resolveCutMarkerRenderMode(true, true, 0)).toBe('standard');
     expect(resolveCutMarkerRenderMode(true, false, 0)).toBe('standard');
+  });
+
+  it('aligns cut intervals with bodyOffsetSec when intro prefix exists', () => {
+    const base = buildTestProject();
+    const withPrefix: PodcastProjectState = {
+      ...base,
+      coldOpenEnabled: false,
+      introVoiceover: {
+        enabled: true,
+        fileName: 'intro.wav',
+        filePath: '/Users/secret/intro.wav',
+        durationSec: 6,
+      },
+    };
+    const timeline = computeEditedTimeline(withPrefix);
+    expect(timeline.prefixDurationSec).toBeCloseTo(6, 2);
+
+    const cuts = extractAllCutPoints(withPrefix, timeline);
+    const fillerCut = cuts.find((c) => c.category === 'filler' && c.speakerId === 'sp_host')!;
+    const muteCut = cuts.find((c) => c.category === 'track_mute')!;
+    const tightCut = cuts.find((c) => c.category === 'pause_tighten')!;
+
+    expect(fillerCut.editedSec).toBeGreaterThanOrEqual(6);
+    const bodyFiller = computeTimelineCutIntervalSec(fillerCut, timeline.prefixDurationSec);
+    expect(bodyFiller.startSec).toBeCloseTo(fillerCut.editedSec - timeline.prefixDurationSec, 2);
+    expect(bodyFiller.startSec).toBeLessThan(2.0);
+
+    const bodyMute = computeTimelineCutIntervalSec(muteCut, timeline.prefixDurationSec);
+    expect(bodyMute.isSpan).toBe(true);
+    expect(bodyMute.startSec).toBeCloseTo(muteCut.editedSec - timeline.prefixDurationSec, 2);
+    expect(bodyMute.endSec).toBeGreaterThan(bodyMute.startSec);
+
+    const bodyTight = computeTimelineCutIntervalSec(tightCut, timeline.prefixDurationSec);
+    expect(bodyTight.isSpan).toBe(true);
+    expect(bodyTight.startSec).toBeCloseTo(tightCut.editedSec - timeline.prefixDurationSec, 2);
+  });
+
+  it('projects unsorted and overlapping multi-track mute ranges individually without index drift', () => {
+    const base = buildTestProject();
+    const state: PodcastProjectState = {
+      ...base,
+      trackMuteRanges: [
+        // 乱序且与另一轨区间在时间上重叠
+        { id: 'tm_late', trackId: 'sp_guest', sourceStartMs: 7000, sourceEndMs: 7800 },
+        { id: 'tm_early', trackId: 'sp_host', sourceStartMs: 3000, sourceEndMs: 3600 },
+        { id: 'tm_overlap_guest', trackId: 'sp_guest', sourceStartMs: 3100, sourceEndMs: 3500 },
+      ],
+    };
+    const timeline = computeEditedTimeline(state);
+    const cuts = extractAllCutPoints(state, timeline).filter((c) => c.category === 'track_mute');
+    expect(cuts).toHaveLength(3);
+
+    const early = cuts.find((c) => c.muteRangeIds?.includes('tm_early'))!;
+    const late = cuts.find((c) => c.muteRangeIds?.includes('tm_late'))!;
+    const ovGuest = cuts.find((c) => c.muteRangeIds?.includes('tm_overlap_guest'))!;
+
+    expect(early.editedSec).toBeLessThan(late.editedSec);
+    expect(early.editedEndSec).toBeDefined();
+    expect(early.editedEndSec! - early.editedSec).toBeCloseTo(0.6, 1);
+    expect(ovGuest.editedSec).toBeCloseTo(early.editedSec + 0.1, 1);
+  });
+
+  it('locates deleted token cuts at the actual playbackSpan seam when __gapkeep_ silence precedes them', () => {
+    const base = createEmptyProjectState();
+    const state: PodcastProjectState = {
+      ...base,
+      tracks: [
+        {
+          id: 'sp1',
+          name: '主播',
+          role: 'host',
+          roleLabel: '主持人',
+          color: '#3b82f6',
+          filePath: '',
+          rawLufs: -18,
+          autoGainDb: 0,
+          syncOffsetMs: 0,
+          roomToneStartMs: 0,
+          roomToneEndMs: 0,
+          peaks: [],
+          solo: false,
+          muted: false,
+        },
+      ],
+      blocks: [
+        {
+          blockId: 'b1',
+          speakerId: 'sp1',
+          chapterTitle: '正题',
+          tokens: [
+            {
+              id: 'w1',
+              type: 'word',
+              text: '第一句',
+              sourceStartMs: 0,
+              sourceEndMs: 1000,
+              durationSec: 1.0,
+              origDurationSec: 1.0,
+            },
+            {
+              id: 'w2__gapkeep_1',
+              type: 'silence',
+              text: '',
+              sourceStartMs: 1000,
+              sourceEndMs: 1800,
+              durationSec: 0.8,
+              origDurationSec: 0.8,
+              gapBeforeSec: 0,
+            },
+            {
+              id: 'w_del',
+              type: 'word',
+              text: '删掉的词',
+              sourceStartMs: 1800,
+              sourceEndMs: 2800,
+              durationSec: 1.0,
+              origDurationSec: 1.0,
+              deleted: true,
+              cutByWaveform: true,
+            },
+            {
+              id: 'w2',
+              type: 'word',
+              text: '第二句',
+              sourceStartMs: 2800,
+              sourceEndMs: 3800,
+              durationSec: 1.0,
+              origDurationSec: 1.0,
+              gapBeforeSec: 0,
+            },
+          ],
+        },
+      ],
+    };
+
+    const timeline = computeEditedTimeline(state);
+    const cuts = extractAllCutPoints(state, timeline);
+    expect(cuts).toHaveLength(1);
+    // 真实接缝在 w1(1.0s) + __gapkeep_1(0.8s) = 1.8s 处
+    expect(cuts[0].editedSec).toBeCloseTo(1.8, 2);
+  });
+
+  it('detects panorama view and merges edited coverage bands while leaving unedited regions blank', () => {
+    expect(isPanoramaCutView(1, 600)).toBe(true);
+    expect(isPanoramaCutView(2.0, 300)).toBe(true);
+    expect(isPanoramaCutView(10, 180)).toBe(true);
+    expect(isPanoramaCutView(10, 45)).toBe(false);
+    expect(isPanoramaCutView(150, 12)).toBe(false);
+
+    const base = buildTestProject();
+    const cuts = [
+      {
+        id: 'c1',
+        category: 'silence' as const,
+        categoryLabel: '空白切除',
+        speakerId: 'sp1',
+        speakerName: '主播',
+        speakerRole: 'host' as const,
+        speakerColor: '#3b82f6',
+        editedSec: 25,
+        timeFormatted: '00:25',
+        sourceStartMs: 25000,
+        sourceEndMs: 26000,
+        removedDurationSec: 1,
+        removedSilenceSec: 1,
+        removedWordCount: 0,
+        removedText: '',
+        summaryText: '',
+        reason: '',
+        tokenIds: [],
+      },
+      {
+        id: 'c2',
+        category: 'filler' as const,
+        categoryLabel: '口癖/卡壳',
+        speakerId: 'sp1',
+        speakerName: '主播',
+        speakerRole: 'host' as const,
+        speakerColor: '#f59e0b',
+        editedSec: 40,
+        timeFormatted: '00:40',
+        sourceStartMs: 41000,
+        sourceEndMs: 41500,
+        removedDurationSec: 0.5,
+        removedSilenceSec: 0,
+        removedWordCount: 1,
+        removedText: '呃',
+        summaryText: '',
+        reason: '',
+        tokenIds: [],
+      },
+      {
+        id: 'c3',
+        category: 'waveform_cut' as const,
+        categoryLabel: '波形精剪',
+        speakerId: 'sp1',
+        speakerName: '主播',
+        speakerRole: 'host' as const,
+        speakerColor: '#10b981',
+        editedSec: 405,
+        timeFormatted: '06:45',
+        sourceStartMs: 406500,
+        sourceEndMs: 408000,
+        removedDurationSec: 1.5,
+        removedSilenceSec: 0,
+        removedWordCount: 3,
+        removedText: '测试词',
+        summaryText: '',
+        reason: '',
+        tokenIds: [],
+      },
+    ];
+    void base;
+    const bands = computeEditedCoverageBands(cuts, 600, 5, 30);
+    // 前两处 (20s, 35s) 间距 <= 30s 应合并成 1 段，第 3 处 (400s) 独立成第 2 段，中间 40s~396s 留白
+    expect(bands).toHaveLength(2);
+    expect(bands[0].cutCount).toBe(2);
+    expect(bands[1].cutCount).toBe(1);
+    expect(bands[0].endRatio).toBeLessThan(0.1);
+    expect(bands[1].startRatio).toBeGreaterThan(0.6);
   });
 });

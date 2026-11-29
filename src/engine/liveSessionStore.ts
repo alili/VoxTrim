@@ -2,12 +2,16 @@ import { useSyncExternalStore } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { PodcastProjectState } from '../types/podcast';
 import {
+  LiveAiLogicMap,
+  LiveAsrEngineMode,
   LiveAudioFormat,
+  LiveDiaryChatMessage,
   LiveEditConfig,
   LiveEditSuggestion,
   LiveEditSuggestionStatus,
   LiveGoldenQuote,
   LiveOutlineItem,
+  LivePartial,
   LiveQuestion,
   LiveSessionPhase,
   LiveSessionPrep,
@@ -37,8 +41,17 @@ import {
 import {
   buildAsrConfigFromPlatform,
   buildLlmConfigForFeature,
+  createDefaultAiPlatformConfig,
   getCachedAiPlatformConfig,
+  LlmFeatureProvider,
+  saveAiPlatformConfigLocal,
 } from './aiPlatformConfig';
+import { enrollXfyunVoiceprintWithSidecar } from './tauriBridge';
+import {
+  loadCachedXfyunVoiceprints,
+  upsertCachedXfyunVoiceprint,
+  XfyunVoiceprintProfile,
+} from './xfyunVoiceprintLibrary';
 import {
   int16ToBase64,
   LiveAudioCaptureHandle,
@@ -49,7 +62,13 @@ import type { TrackSpeakerMapping } from './audioHardwareProfiles';
 import { LiveTransportHandle, startLiveSessionTransport } from './liveSessionBridge';
 import { buildLiveSessionMarkdown } from './liveMinutesExporter';
 import { computeLiveSpeechAnalytics } from './liveSpeechAnalytics';
-import { analyzeLiveSpeakersByContent, inspectAndAlignNativeTracks, isTauriRuntime } from './tauriBridge';
+import {
+  analyzeLiveSpeakersByContent,
+  chatDiaryWithAi,
+  generateLiveLogicMapWithAi,
+  inspectAndAlignNativeTracks,
+  isTauriRuntime,
+} from './tauriBridge';
 import { serializeProjectToPodcraftJson } from '../data/emptyProject';
 import {
   buildCompletePodcastProjectStateFromLiveSession,
@@ -59,7 +78,9 @@ import {
   sanitizeLiveProjectBaseName,
 } from './liveToProjectBuilder';
 import { computeSubtitleContentHash, parseSubtitleDocument } from './subtitleAligner';
-import { recordRecentProject } from './recentProjects';
+import { recordRecentProject, resolveRecentProjectDurationSec } from './recentProjects';
+import { notifyWalletBalanceChanged } from './accountAuth';
+import { notifyAiUsageUpdated } from './aiUsageStore';
 
 export function createInitialLiveSnapshot(): LiveSessionSnapshot {
   return {
@@ -93,7 +114,8 @@ export function createInitialLiveSnapshot(): LiveSessionSnapshot {
     editSuggestions: [],
     goldenQuotes: [],
     partial: null,
-    profile: { background: [], stories: [], viewpoints: [] },
+    partials: [],
+    profile: { background: [], stories: [], viewpoints: [], quotes: [] },
     questions: [],
     turnSummaries: [],
     keyPoints: [],
@@ -102,12 +124,19 @@ export function createInitialLiveSnapshot(): LiveSessionSnapshot {
     currentTopic: '',
     topicFlow: [],
     chatDynamics: null,
+    aiLogicMap: null,
+    logicMapStatus: 'idle',
+    logicMapError: null,
+    diaryMessages: [],
+    discussionAiMessages: [],
     lastInsightAt: null,
     analyzingUpToUtteranceId: null,
     analyzedUpToUtteranceId: null,
     finalSummary: null,
     errorMessage: null,
     speakerAnalysisMode: 'hybrid',
+    pinnedSpeakerId: null,
+    maxSpeakers: null,
     contentDuplicateHints: [],
     speakerAnalysisStatus: 'idle',
     speakerAnalysisSummary: null,
@@ -124,6 +153,38 @@ function normalizeLiveQuestionText(text: string): string {
     .trim()
     .toLowerCase()
     .replace(/[\s，。？！、；：,.?!;:「」『』“”"'`（）()]+/g, '');
+}
+
+export function getLivePartialKey(
+  p: { trackChannelIndex?: number; speakerId?: string; key?: string },
+  captureMode?: 'mono' | 'multitrack'
+): string {
+  if (p.key && p.key.trim()) return p.key;
+  if (captureMode === 'multitrack' || typeof p.trackChannelIndex === 'number') {
+    if (typeof p.trackChannelIndex === 'number' && Number.isFinite(p.trackChannelIndex)) {
+      return `ch_${p.trackChannelIndex}`;
+    }
+    if (p.speakerId && p.speakerId.trim()) {
+      return `spk_${p.speakerId}`;
+    }
+  }
+  return 'mono';
+}
+
+export function getActiveLivePartials(snap: LiveSessionSnapshot): LivePartial[] {
+  if (Array.isArray(snap.partials) && snap.partials.length > 0) {
+    return snap.partials;
+  }
+  return snap.partial ? [snap.partial] : [];
+}
+
+function sortLivePartials(list: LivePartial[]): LivePartial[] {
+  return [...list].sort((a, b) => {
+    const chA = typeof a.trackChannelIndex === 'number' ? a.trackChannelIndex : 999;
+    const chB = typeof b.trackChannelIndex === 'number' ? b.trackChannelIndex : 999;
+    if (chA !== chB) return chA - chB;
+    return a.startMs - b.startMs;
+  });
 }
 
 export function applyLiveEvent(
@@ -184,16 +245,51 @@ export function applyLiveEvent(
           ev.llm === 'error' ? null : snap.analyzingUpToUtteranceId,
       };
 
-    case 'partial':
+    case 'partial': {
+      const isMultitrack =
+        snap.captureMode === 'multitrack' || typeof ev.trackChannelIndex === 'number';
+      const key = getLivePartialKey(ev, snap.captureMode);
+      const existing = getActiveLivePartials(snap).map((p) => ({
+        ...p,
+        key: getLivePartialKey(p, snap.captureMode),
+      }));
+      if (!ev.text.trim()) {
+        const nextPartials = sortLivePartials(existing.filter((p) => p.key !== key));
+        return {
+          ...snap,
+          partials: nextPartials,
+          partial: nextPartials.length > 0 ? nextPartials[nextPartials.length - 1] : null,
+        };
+      }
+      const nextItem: LivePartial = {
+        text: ev.text,
+        startMs: ev.startMs,
+        endMs: ev.endMs,
+        speakerId: ev.speakerId,
+        ...(typeof ev.trackChannelIndex === 'number'
+          ? { trackChannelIndex: ev.trackChannelIndex }
+          : {}),
+        key,
+      };
+      if (!isMultitrack) {
+        return {
+          ...snap,
+          partial: nextItem,
+          partials: [nextItem],
+        };
+      }
+      const idx = existing.findIndex((p) => p.key === key);
+      const nextList =
+        idx >= 0
+          ? existing.map((p, i) => (i === idx ? nextItem : p))
+          : [...existing, nextItem];
+      const nextPartials = sortLivePartials(nextList);
       return {
         ...snap,
-        partial: {
-          text: ev.text,
-          startMs: ev.startMs,
-          endMs: ev.endMs,
-          speakerId: ev.speakerId,
-        },
+        partials: nextPartials,
+        partial: nextItem,
       };
+    }
 
     case 'speaker_added': {
       const exists = snap.speakers.some((s) => s.id === ev.speaker.id);
@@ -224,12 +320,30 @@ export function applyLiveEvent(
         nextUtterances.sort((a, b) => a.startMs - b.startMs || a.endMs - b.endMs);
       }
 
+      const isMultitrackFinal =
+        snap.captureMode === 'multitrack' || typeof ev.utterance.trackChannelIndex === 'number';
+      const remainingPartials = isMultitrackFinal
+        ? sortLivePartials(
+            getActiveLivePartials(snap)
+              .map((p) => ({ ...p, key: getLivePartialKey(p, snap.captureMode) }))
+              .filter(
+                (p) =>
+                  p.key !== getLivePartialKey(ev.utterance, snap.captureMode)
+              )
+          )
+        : [];
+      const nextFallbackPartial =
+        remainingPartials.length > 0
+          ? remainingPartials[remainingPartials.length - 1]
+          : null;
+
       const editAssistEnabled = isLiveEditAssistSupported(snap.scenario);
       if (!editAssistEnabled) {
         return {
           ...snap,
           speakers: nextSpeakers,
-          partial: null,
+          partial: nextFallbackPartial,
+          partials: remainingPartials,
           utterances: nextUtterances,
           goldenQuotes: snap.goldenQuotes ?? [],
           editSuggestions: snap.editSuggestions ?? [],
@@ -242,9 +356,13 @@ export function applyLiveEvent(
         nextSpeakers.find((s) => s.id === ev.utterance.speakerId)?.name ?? '发言人';
       const nextGoldenQuotes = (snap.goldenQuotes ?? []).map((gq) => {
         if (!gq.pendingBind) return gq;
+        const sameTrack =
+          gq.trackChannelIndex === undefined ||
+          ev.utterance.trackChannelIndex === undefined ||
+          gq.trackChannelIndex === ev.utterance.trackChannelIndex;
         const nearByTime = Math.abs(ev.utterance.startMs - gq.markedAtMs) <= 12_000;
         const sameSpk = !gq.speakerId || gq.speakerId === ev.utterance.speakerId;
-        if (!boundPending && (nearByTime || sameSpk)) {
+        if (!boundPending && sameTrack && (nearByTime || sameSpk)) {
           boundPending = true;
           return {
             ...gq,
@@ -264,7 +382,8 @@ export function applyLiveEvent(
       const baseSnap: LiveSessionSnapshot = {
         ...snap,
         speakers: nextSpeakers,
-        partial: null,
+        partial: nextFallbackPartial,
+        partials: remainingPartials,
         utterances: nextUtterances,
         goldenQuotes: nextGoldenQuotes,
       };
@@ -282,8 +401,13 @@ export function applyLiveEvent(
           u.id === ev.utteranceId
             ? {
                 ...u,
-                speakerId: ev.speakerId,
-                speakerSource: ev.speakerSource,
+                speakerId: ev.speakerId ?? u.speakerId,
+                speakerSource: ev.speakerSource ?? u.speakerSource,
+                text: typeof ev.text === 'string' && ev.text.trim() ? ev.text : u.text,
+                rawText: ev.rawText ?? u.rawText,
+                words: ev.words ?? u.words,
+                refinedByCloud: ev.refinedByCloud ?? u.refinedByCloud,
+                refineEngine: ev.refineEngine ?? u.refineEngine,
                 voiceprintCluster: ev.voiceprintCluster ?? u.voiceprintCluster,
                 contentConfidence: ev.contentConfidence ?? u.contentConfidence,
                 speakerReason: ev.speakerReason ?? u.speakerReason,
@@ -435,6 +559,16 @@ export function applyLiveEvent(
       const seenLatestNorm = new Set<string>();
       const latestQuestions: LiveQuestion[] = [];
 
+      const basedOnUtt = ev.basedOnUtteranceId
+        ? snap.utterances.find((u) => u.id === ev.basedOnUtteranceId)
+        : undefined;
+      const lastUtt =
+        snap.utterances.length > 0 ? snap.utterances[snap.utterances.length - 1] : undefined;
+      const fallbackEvidenceMs =
+        basedOnUtt?.startMs ??
+        lastUtt?.startMs ??
+        (snap.elapsedMs > 0 ? Math.round(snap.elapsedMs) : undefined);
+
       for (const q of ev.questions) {
         const norm = normalizeLiveQuestionText(q.text);
         if (norm && seenLatestNorm.has(norm)) {
@@ -447,8 +581,14 @@ export function applyLiveEvent(
         if (prev) {
           consumedOldIds.add(prev.id);
         }
+        const incomingEvMs =
+          typeof q.evidenceMs === 'number' && Number.isFinite(q.evidenceMs) && q.evidenceMs >= 0
+            ? Math.round(q.evidenceMs)
+            : undefined;
+        const resolvedEvMs = incomingEvMs ?? prev?.evidenceMs ?? fallbackEvidenceMs;
         latestQuestions.push({
           ...q,
+          ...(resolvedEvMs !== undefined ? { evidenceMs: resolvedEvMs } : {}),
           status: prev?.status ?? 'new',
           insightSeq: ev.seq,
           createdAt: prev?.createdAt ?? nowTs,
@@ -533,6 +673,14 @@ export function applyLiveEvent(
           ev.chatDynamics && typeof ev.chatDynamics === 'object'
             ? ev.chatDynamics
             : snap.chatDynamics ?? null,
+        aiLogicMap:
+          ev.logicMap && Array.isArray(ev.logicMap.nodes) && ev.logicMap.nodes.length > 0
+            ? ev.logicMap
+            : snap.aiLogicMap ?? null,
+        logicMapError:
+          ev.logicMap && Array.isArray(ev.logicMap.nodes) && ev.logicMap.nodes.length > 0
+            ? null
+            : snap.logicMapError ?? null,
         lastInsightAt: ev.generatedAt ?? Date.now(),
         analyzedUpToUtteranceId: ev.basedOnUtteranceId ?? snap.analyzedUpToUtteranceId,
         analyzingUpToUtteranceId: null,
@@ -586,9 +734,20 @@ export function applyLiveEvent(
         srtPath: ev.srtPath ?? snap.srtPath ?? null,
         elapsedMs: ev.durationMs > 0 ? ev.durationMs : snap.elapsedMs,
         partial: null,
+        partials: [],
         stoppingMessage: null,
         audioSavedOnStop: true,
       };
+    }
+
+    case 'voiceprint_enrolled': {
+      if (ev.ok && ev.profile) {
+        upsertCachedXfyunVoiceprint(ev.profile as unknown as XfyunVoiceprintProfile);
+      }
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent('voxtrim:voiceprint-enrolled', { detail: ev }));
+      }
+      return snap;
     }
 
     case 'process_exit':
@@ -662,14 +821,140 @@ function clearStopFallbackTimer(): void {
   }
 }
 let audioSeq = 0;
-let partialSpeakerOverride: {
-  speakerId: string;
-  applyToLabel: boolean;
-  startMs: number;
-} | null = null;
+const partialSpeakerOverrides = new Map<
+  string,
+  {
+    speakerId: string;
+    applyToLabel: boolean;
+    startMs: number;
+  }
+>();
+
+export interface RecoverableLiveSession {
+  sessionId: string;
+  title: string;
+  scenario: LiveSessionSnapshot['scenario'];
+  outputDir: string;
+  sessionJsonPath: string;
+  wavPath: string | null;
+  trackFiles?: LiveSessionSnapshot['trackFiles'];
+  elapsedMs: number;
+  utteranceCount: number;
+  updatedAt: number;
+}
+
+const ACTIVE_LIVE_SESSION_KEY = 'voxtrim_active_live_session_v1';
+let lastCheckpointMeta: { sessionId: string; utteranceCount: number; writtenAt: number } | null = null;
+
+function syncActiveLiveCheckpoint(next: LiveSessionSnapshot): void {
+  const storage = getLocalStorageSafe();
+  if (!storage) return;
+
+  if (next.phase === 'stopped' || next.phase === 'idle') {
+    if (lastCheckpointMeta) {
+      lastCheckpointMeta = null;
+      try {
+        storage.removeItem(ACTIVE_LIVE_SESSION_KEY);
+      } catch {
+        // ignore
+      }
+    }
+    return;
+  }
+
+  if (
+    (next.phase === 'recording' ||
+      next.phase === 'paused' ||
+      next.phase === 'starting' ||
+      next.phase === 'stopping') &&
+    next.outputDir
+  ) {
+    const now = Date.now();
+    const uttCount = next.utterances.length;
+    const sid = next.sessionId || `live_${now}`;
+    if (
+      lastCheckpointMeta &&
+      lastCheckpointMeta.sessionId === sid &&
+      lastCheckpointMeta.utteranceCount === uttCount &&
+      now - lastCheckpointMeta.writtenAt < 2500
+    ) {
+      return;
+    }
+    const cleanDir = next.outputDir.replace(/[\\/]+$/, '');
+    const sep = cleanDir.includes('\\') && !cleanDir.includes('/') ? '\\' : '/';
+    const payload: RecoverableLiveSession = {
+      sessionId: sid,
+      title: next.title?.trim() || next.prep?.title?.trim() || '未命名录制',
+      scenario: next.scenario,
+      outputDir: next.outputDir,
+      sessionJsonPath: `${cleanDir}${sep}session.json`,
+      wavPath: next.wavPath ?? null,
+      trackFiles: next.trackFiles,
+      elapsedMs: next.elapsedMs,
+      utteranceCount: uttCount,
+      updatedAt: now,
+    };
+    try {
+      storage.setItem(ACTIVE_LIVE_SESSION_KEY, JSON.stringify(payload));
+      lastCheckpointMeta = { sessionId: sid, utteranceCount: uttCount, writtenAt: now };
+    } catch {
+      // ignore storage quota errors
+    }
+  }
+}
+
+export function getRecoverableCrashSession(): RecoverableLiveSession | null {
+  try {
+    const storage = getLocalStorageSafe();
+    if (!storage) return null;
+    const raw = storage.getItem(ACTIVE_LIVE_SESSION_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<RecoverableLiveSession> | null;
+    if (
+      !parsed ||
+      typeof parsed !== 'object' ||
+      typeof parsed.sessionJsonPath !== 'string' ||
+      !parsed.sessionJsonPath.trim()
+    ) {
+      return null;
+    }
+    return {
+      sessionId: typeof parsed.sessionId === 'string' ? parsed.sessionId : 'unknown',
+      title: typeof parsed.title === 'string' && parsed.title.trim() ? parsed.title : '未命名录制',
+      scenario: (parsed.scenario as LiveSessionSnapshot['scenario']) || 'interview',
+      outputDir: typeof parsed.outputDir === 'string' ? parsed.outputDir : '',
+      sessionJsonPath: parsed.sessionJsonPath,
+      wavPath: typeof parsed.wavPath === 'string' ? parsed.wavPath : null,
+      trackFiles: Array.isArray(parsed.trackFiles) ? parsed.trackFiles : undefined,
+      elapsedMs: typeof parsed.elapsedMs === 'number' ? parsed.elapsedMs : 0,
+      utteranceCount: typeof parsed.utteranceCount === 'number' ? parsed.utteranceCount : 0,
+      updatedAt: typeof parsed.updatedAt === 'number' ? parsed.updatedAt : Date.now(),
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function dismissRecoverableCrashSession(): void {
+  lastCheckpointMeta = null;
+  try {
+    getLocalStorageSafe()?.removeItem(ACTIVE_LIVE_SESSION_KEY);
+  } catch {
+    // ignore
+  }
+}
+
+export async function recoverCrashSession(): Promise<LiveSessionSnapshot | null> {
+  const rec = getRecoverableCrashSession();
+  if (!rec) return null;
+  const restored = await openLiveSessionFromPath(rec.sessionJsonPath);
+  dismissRecoverableCrashSession();
+  return restored;
+}
 
 function emitSnap(next: LiveSessionSnapshot): void {
   snapshot = next;
+  syncActiveLiveCheckpoint(next);
   for (const l of listeners) l();
 }
 
@@ -752,7 +1037,7 @@ function startElapsedTimer(): void {
 async function cleanupHardwareAndTransport(): Promise<void> {
   clearElapsedTimer();
   clearStopFallbackTimer();
-  partialSpeakerOverride = null;
+  partialSpeakerOverrides.clear();
   const cap = activeCapture;
   activeCapture = null;
   if (cap) {
@@ -847,6 +1132,7 @@ export function buildLiveAnalysisReportDoc(snap: LiveSessionSnapshot) {
     ...snap,
     phase: 'stopped',
     partial: null,
+    partials: [],
     analyzingUpToUtteranceId: null,
     asrStatus: 'idle',
     llmStatus: 'idle',
@@ -888,6 +1174,7 @@ export function parseAndRestoreLiveSession(
       scenario: restoredScenario,
       phase: 'stopped',
       partial: null,
+      partials: [],
       asrStatus: 'idle',
       llmStatus: 'idle',
       analyzingUpToUtteranceId: null,
@@ -896,7 +1183,9 @@ export function parseAndRestoreLiveSession(
       reportPath: sourcePath || s.reportPath || null,
       speakers: Array.isArray(s.speakers) ? s.speakers : [],
       utterances: Array.isArray(s.utterances) ? s.utterances : [],
-      profile: s.profile ?? { background: [], stories: [], viewpoints: [] },
+      profile: s.profile
+        ? { ...s.profile, quotes: Array.isArray(s.profile.quotes) ? s.profile.quotes : [] }
+        : { background: [], stories: [], viewpoints: [], quotes: [] },
       questions: Array.isArray(s.questions) ? s.questions : [],
       turnSummaries: Array.isArray(s.turnSummaries) ? s.turnSummaries : [],
       keyPoints: Array.isArray(s.keyPoints) ? s.keyPoints : [],
@@ -904,6 +1193,13 @@ export function parseAndRestoreLiveSession(
       targetFields: Array.isArray(s.targetFields) ? s.targetFields : [],
       topicFlow: Array.isArray(s.topicFlow) ? s.topicFlow : [],
       chatDynamics: s.chatDynamics ?? null,
+      aiLogicMap: s.aiLogicMap ?? null,
+      logicMapStatus: 'idle',
+      logicMapError: null,
+      diaryMessages: Array.isArray(s.diaryMessages) ? s.diaryMessages : [],
+      discussionAiMessages: Array.isArray(s.discussionAiMessages)
+        ? s.discussionAiMessages
+        : [],
       speakerAnalysisMode: s.speakerAnalysisMode ?? 'hybrid',
       contentDuplicateHints: Array.isArray(s.contentDuplicateHints)
         ? s.contentDuplicateHints
@@ -1037,8 +1333,13 @@ export function parseAndRestoreLiveSession(
     utterances: Array.isArray(parsed.utterances) ? (parsed.utterances as LiveUtterance[]) : [],
     profile:
       latestInsight?.profile && typeof latestInsight.profile === 'object'
-        ? (latestInsight.profile as LiveSessionSnapshot['profile'])
-        : { background: [], stories: [], viewpoints: [] },
+        ? {
+            ...(latestInsight.profile as LiveSessionSnapshot['profile']),
+            quotes: Array.isArray((latestInsight.profile as LiveSessionSnapshot['profile']).quotes)
+              ? (latestInsight.profile as LiveSessionSnapshot['profile']).quotes
+              : [],
+          }
+        : { background: [], stories: [], viewpoints: [], quotes: [] },
     questions: rawQuestions.map((q) => ({ ...q, status: 'new' as const })),
     turnSummaries: Array.isArray(latestInsight?.turnSummaries)
       ? (latestInsight!.turnSummaries as LiveSessionSnapshot['turnSummaries'])
@@ -1053,6 +1354,14 @@ export function parseAndRestoreLiveSession(
     topicFlow: Array.isArray(latestInsight?.topicFlow)
       ? (latestInsight!.topicFlow as LiveSessionSnapshot['topicFlow'])
       : [],
+    aiLogicMap:
+      latestInsight?.logicMap &&
+      typeof latestInsight.logicMap === 'object' &&
+      Array.isArray((latestInsight.logicMap as LiveAiLogicMap).nodes)
+        ? (latestInsight.logicMap as LiveAiLogicMap)
+        : null,
+    logicMapStatus: 'idle',
+    logicMapError: null,
     finalSummary:
       parsed.finalSummary && typeof parsed.finalSummary === 'object'
         ? (parsed.finalSummary as LiveSessionSnapshot['finalSummary'])
@@ -1136,11 +1445,10 @@ export async function saveLiveReportAndMinutes(
         filePath: projectFilePath,
         contentJson: serializeProjectToPodcraftJson(initialProject, projectFilePath),
       });
-      recordRecentProject(
-        projectFilePath,
-        initialProject.projectTitle,
-        initialProject.tracks.length
-      );
+      recordRecentProject(projectFilePath, initialProject.projectTitle, {
+        tracksCount: initialProject.tracks.length,
+        durationSec: resolveRecentProjectDurationSec(initialProject),
+      });
     } catch (err) {
       console.warn('保存实时录制 .podcraft 工程失败:', err);
     }
@@ -1192,11 +1500,10 @@ export async function saveLiveReportAndMinutes(
             filePath: projectFilePath,
             contentJson: serializeProjectToPodcraftJson(upgradedProject, projectFilePath),
           });
-          recordRecentProject(
-            projectFilePath,
-            upgradedProject.projectTitle,
-            upgradedProject.tracks.length
-          );
+          recordRecentProject(projectFilePath, upgradedProject.projectTitle, {
+            tracksCount: upgradedProject.tracks.length,
+            durationSec: resolveRecentProjectDurationSec(upgradedProject),
+          });
         }
       } catch (err) {
         console.warn('升级录制工程波形峰值失败（已保留基础工程文件）:', err);
@@ -1332,6 +1639,18 @@ export async function startLiveSession(opts: {
         customHabitWords: [],
       };
 
+  const initialPinnedSpeakerId =
+    opts.prep.scenario === 'chat' && !isMultitrack && opts.prep.pinFirstSpeaker
+      ? opts.prep.firstSpeakerId
+      : null;
+
+  const initialMaxSpeakers =
+    opts.prep.scenario === 'chat' &&
+    opts.prep.chatParticipantMode === 'fixed' &&
+    opts.prep.speakerCount > 0
+      ? Math.max(1, Math.min(20, Math.round(opts.prep.speakerCount)))
+      : null;
+
   emitSnap({
     ...createInitialLiveSnapshot(),
     sessionId,
@@ -1343,6 +1662,8 @@ export async function startLiveSession(opts: {
     outline: initialOutline,
     targetFields: initialTargetFields,
     speakerAnalysisMode: opts.prep.speakerAnalysisMode ?? 'hybrid',
+    pinnedSpeakerId: initialPinnedSpeakerId,
+    maxSpeakers: initialMaxSpeakers,
     captureMode: isMultitrack ? 'multitrack' : 'mono',
     audioFormat,
     trackMappings: isMultitrack ? enabledTrackMappings : undefined,
@@ -1367,9 +1688,13 @@ export async function startLiveSession(opts: {
     type: 'start',
     sessionId,
     asrEngine: opts.prep.asrEngine,
+    hybridRefineProvider: opts.prep.cloudRefineProvider ?? 'auto',
     audioFormat,
     enableStreamCorrection: opts.prep.enableStreamCorrection ?? true,
+    useSavedXfyunVoiceprints: asrConfig.useSavedXfyunVoiceprints ?? true,
     speakerAnalysisMode: opts.prep.speakerAnalysisMode ?? 'hybrid',
+    pinnedSpeakerId: initialPinnedSpeakerId,
+    maxSpeakers: initialMaxSpeakers,
     scenario: opts.prep.scenario,
     title: opts.prep.title.trim() || opts.prep.topic.trim() || '未命名录制',
     prep: {
@@ -1381,9 +1706,19 @@ export async function startLiveSession(opts: {
       hasHost: opts.prep.hasHost,
       captureAudience: opts.prep.captureAudience,
       chatParticipantMode: opts.prep.chatParticipantMode,
+      speakerCount: opts.prep.speakerCount,
+      pinFirstSpeaker: opts.prep.pinFirstSpeaker,
       presetSpeakerNames: opts.prep.presetSpeakerNames,
       speechAssistMode: opts.prep.speechAssistMode,
       speechSourceFileName: opts.prep.speechSourceFileName,
+      diarySummary: opts.prep.diarySummary,
+      diaryTargetMinutes: opts.prep.diaryTargetMinutes,
+      linkedPlanId: opts.prep.linkedPlanId,
+      linkedPlanTitle: opts.prep.linkedPlanTitle,
+      aiParticipantEnabled: opts.prep.aiParticipantEnabled,
+      aiParticipantRoleId: opts.prep.aiParticipantRoleId,
+      aiParticipantRoleName: opts.prep.aiParticipantRoleName,
+      aiParticipantPersona: opts.prep.aiParticipantPersona,
       speechSlides: opts.prep.speechSlides?.map((sl) => ({
         pageNumber: sl.pageNumber,
         title: sl.title,
@@ -1424,12 +1759,14 @@ export async function startLiveSession(opts: {
         return;
       }
       if ((ev as { type?: string }).type === 'billing_downgrade') {
-        const reason = String((ev as { message?: string }).message || '云端 AI 声点预算已达上限或余额不足，已无感切回本地引擎');
+        const reason = String((ev as { message?: string }).message || '云端 AI 声望预算已达上限或余额不足，已无感切回本地引擎');
         emitSnap({
           ...snapshot,
           llmStatus: 'disabled',
           llmMessage: reason,
         });
+        notifyWalletBalanceChanged();
+        notifyAiUsageUpdated();
         return;
       }
       let next = applyLiveEvent(snapshot, ev);
@@ -1439,35 +1776,47 @@ export async function startLiveSession(opts: {
         applyToLabel: boolean;
       } | null = null;
 
-      if (ev.type === 'partial' && partialSpeakerOverride) {
-        if (Math.abs(ev.startMs - partialSpeakerOverride.startMs) <= 2000 && next.partial) {
-          next = {
-            ...next,
-            partial: {
-              ...next.partial,
-              speakerId: partialSpeakerOverride.speakerId,
-            },
-          };
-        } else {
-          partialSpeakerOverride = null;
+      if (ev.type === 'partial') {
+        const pKey = getLivePartialKey(ev, next.captureMode);
+        const override = partialSpeakerOverrides.get(pKey);
+        if (override) {
+          if (Math.abs(ev.startMs - override.startMs) <= 2000) {
+            const nextPartials = (next.partials ?? []).map((p) =>
+              getLivePartialKey(p, next.captureMode) === pKey
+                ? { ...p, speakerId: override.speakerId }
+                : p
+            );
+            next = {
+              ...next,
+              partial: next.partial
+                ? { ...next.partial, speakerId: override.speakerId }
+                : null,
+              partials: nextPartials,
+            };
+          } else {
+            partialSpeakerOverrides.delete(pKey);
+          }
         }
-      } else if (ev.type === 'final' && partialSpeakerOverride) {
-        const override = partialSpeakerOverride;
-        partialSpeakerOverride = null;
-        if (Math.abs(ev.utterance.startMs - override.startMs) <= 5000) {
-          next = {
-            ...next,
-            utterances: next.utterances.map((u) =>
-              u.id === ev.utterance.id
-                ? { ...u, speakerId: override.speakerId, speakerSource: 'manual' }
-                : u
-            ),
-          };
-          deferredAssign = {
-            utteranceId: ev.utterance.id,
-            speakerId: override.speakerId,
-            applyToLabel: override.applyToLabel,
-          };
+      } else if (ev.type === 'final') {
+        const fKey = getLivePartialKey(ev.utterance, next.captureMode);
+        const override = partialSpeakerOverrides.get(fKey);
+        if (override) {
+          partialSpeakerOverrides.delete(fKey);
+          if (Math.abs(ev.utterance.startMs - override.startMs) <= 5000) {
+            next = {
+              ...next,
+              utterances: next.utterances.map((u) =>
+                u.id === ev.utterance.id
+                  ? { ...u, speakerId: override.speakerId, speakerSource: 'manual' }
+                  : u
+              ),
+            };
+            deferredAssign = {
+              utteranceId: ev.utterance.id,
+              speakerId: override.speakerId,
+              applyToLabel: override.applyToLabel,
+            };
+          }
         }
       }
 
@@ -1478,6 +1827,14 @@ export async function startLiveSession(opts: {
 
       if (ev.type === 'final' || (ev.type === 'utterance_correction' && ev.status === 'done')) {
         syncEditStateToSidecar();
+      }
+      if (
+        (ev.type === 'utterance_correction' && ev.status === 'done') ||
+        ev.type === 'insight' ||
+        ev.type === 'final_summary' ||
+        ev.type === 'speaker_analysis'
+      ) {
+        notifyAiUsageUpdated();
       }
 
       if (deferredAssign) {
@@ -1496,6 +1853,8 @@ export async function startLiveSession(opts: {
         void cleanupHardwareAndTransport();
       } else if (ev.type === 'stopped') {
         clearStopFallbackTimer();
+        notifyWalletBalanceChanged();
+        notifyAiUsageUpdated();
         void (async () => {
           await cleanupHardwareAndTransport();
           await autoSaveMinutesIfTauri(snapshot);
@@ -1739,6 +2098,7 @@ export async function forceFinishStopLiveSession(): Promise<void> {
     ...snapshot,
     phase: 'stopped',
     partial: null,
+    partials: [],
     stoppingMessage: null,
     audioSavedOnStop: true,
     trackFiles: finalizedTrackFiles,
@@ -1757,6 +2117,7 @@ export async function stopLiveSession(): Promise<void> {
     ...snapshot,
     phase: 'stopping',
     partial: null,
+    partials: [],
     stoppingMessage: '正在停止麦克风并封存录音文件…',
     audioSavedOnStop: false,
   });
@@ -1960,7 +2321,9 @@ export function assignLiveSpeaker(
   emitSnap({
     ...snapshot,
     utterances: snapshot.utterances.map((u) =>
-      u.id === utteranceId ? { ...u, speakerId, speakerSource: 'manual' } : u
+      u.id === utteranceId
+        ? { ...u, speakerId, speakerSource: 'manual', splitSuggestion: undefined }
+        : u
     ),
   });
   activeTransport?.send([
@@ -1981,7 +2344,9 @@ export function batchAssignLiveSpeaker(
   emitSnap({
     ...snapshot,
     utterances: snapshot.utterances.map((u) =>
-      idSet.has(u.id) ? { ...u, speakerId, speakerSource: 'manual' } : u
+      idSet.has(u.id)
+        ? { ...u, speakerId, speakerSource: 'manual', splitSuggestion: undefined }
+        : u
     ),
   });
   activeTransport?.send(
@@ -1995,6 +2360,232 @@ export function batchAssignLiveSpeaker(
   if (snapshot.phase === 'stopped') {
     void autoSaveMinutesIfTauri(snapshot);
   }
+}
+
+export function setLiveMaxSpeakers(maxSpeakers: number | null): void {
+  const normalized =
+    typeof maxSpeakers === 'number' && Number.isFinite(maxSpeakers) && maxSpeakers > 0
+      ? Math.max(1, Math.min(20, Math.round(maxSpeakers)))
+      : null;
+  emitSnap({
+    ...snapshot,
+    maxSpeakers: normalized,
+  });
+  activeTransport?.send([{ type: 'set_max_speakers', maxSpeakers: normalized ?? 0 }]);
+  if (snapshot.phase === 'stopped') {
+    void autoSaveMinutesIfTauri(snapshot);
+  }
+}
+
+export function addLiveSpeaker(
+  name: string,
+  role: LiveSpeakerRole = 'counterpart'
+): LiveSpeaker | null {
+  if (
+    snapshot.maxSpeakers &&
+    snapshot.maxSpeakers > 0 &&
+    snapshot.speakers.length >= snapshot.maxSpeakers
+  ) {
+    return null;
+  }
+  const cleanName = name.trim() || `发言人 ${snapshot.speakers.length + 1}`;
+  const speaker: LiveSpeaker = {
+    id: `spk_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+    name: cleanName,
+    role,
+  };
+  emitSnap({
+    ...snapshot,
+    speakers: [...snapshot.speakers, speaker],
+  });
+  activeTransport?.send([{ type: 'add_speaker', speaker }]);
+  if (snapshot.phase === 'stopped') {
+    void autoSaveMinutesIfTauri(snapshot);
+  }
+  return speaker;
+}
+
+/**
+ * 在自然语言文本中安全替换发言人名称，避免英文/数字编号前缀误匹配（如 "发言人 1" 不应匹配 "发言人 10"）。
+ */
+export function replaceSpeakerNameInText(
+  text: string,
+  oldName: string,
+  newName: string
+): string {
+  const cleanOld = oldName.trim();
+  const cleanNew = newName.trim();
+  if (!text || !cleanOld || !cleanNew || cleanOld === cleanNew) return text;
+  const escaped = cleanOld.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const pattern = new RegExp(`(?<![A-Za-z0-9_])${escaped}(?![A-Za-z0-9_])`, 'g');
+  return text.replace(pattern, cleanNew);
+}
+
+function renameSpeakerInKeyPoints(
+  keyPoints: string[],
+  oldName: string | undefined,
+  newName: string
+): string[] {
+  const cleanOld = (oldName ?? '').trim();
+  const cleanNew = newName.trim();
+  if (!cleanOld || !cleanNew || cleanOld === cleanNew || keyPoints.length === 0) {
+    return keyPoints;
+  }
+  return keyPoints.map((kp) => replaceSpeakerNameInText(kp, cleanOld, cleanNew));
+}
+
+export function updateLiveSpeaker(
+  speakerId: string,
+  patch: { name?: string; role?: LiveSpeakerRole }
+): boolean {
+  const target = snapshot.speakers.find((s) => s.id === speakerId);
+  if (!target) return false;
+  const trimmedName = patch.name !== undefined ? patch.name.trim() : target.name;
+  const nextName = trimmedName || target.name;
+  const nextRole = patch.role ?? target.role;
+  const nameChanged = nextName !== target.name;
+  const roleChanged = nextRole !== target.role;
+  if (!nameChanged && !roleChanged) return true;
+
+  emitSnap({
+    ...snapshot,
+    speakers: snapshot.speakers.map((s) =>
+      s.id === speakerId ? { ...s, name: nextName, role: nextRole } : s
+    ),
+    trackMappings: snapshot.trackMappings?.map((m) =>
+      m.speakerId === speakerId ? { ...m, speakerName: nextName, role: nextRole } : m
+    ),
+    topicFlow:
+      nameChanged && snapshot.topicFlow
+        ? snapshot.topicFlow.map((tf) => ({
+            ...tf,
+            speakers: tf.speakers?.map((n) => (n === target.name ? nextName : n)),
+          }))
+        : snapshot.topicFlow,
+    keyPoints: nameChanged
+      ? renameSpeakerInKeyPoints(snapshot.keyPoints, target.name, nextName)
+      : snapshot.keyPoints,
+  });
+
+  if (nameChanged) {
+    activeTransport?.send([{ type: 'rename_speaker', speakerId, name: nextName }]);
+  }
+  if (snapshot.phase === 'stopped') {
+    void autoSaveMinutesIfTauri(snapshot);
+  }
+  return true;
+}
+
+export function removeLiveSpeaker(
+  speakerId: string,
+  reassignToSpeakerId?: string
+): boolean {
+  if (snapshot.speakers.length <= 1) return false;
+  const target = snapshot.speakers.find((s) => s.id === speakerId);
+  if (!target) return false;
+
+  const fallback =
+    (reassignToSpeakerId &&
+      reassignToSpeakerId !== speakerId &&
+      snapshot.speakers.find((s) => s.id === reassignToSpeakerId)) ||
+    snapshot.speakers.find((s) => s.id !== speakerId);
+  if (!fallback) return false;
+
+  const affectedUtteranceIds: string[] = [];
+  const nextUtterances = snapshot.utterances.map((u) => {
+    if (u.speakerId !== speakerId) return u;
+    affectedUtteranceIds.push(u.id);
+    return { ...u, speakerId: fallback.id, speakerSource: 'manual' as const };
+  });
+
+  const nextTurnSummaries = snapshot.turnSummaries.map((ts) =>
+    ts.speakerId === speakerId ? { ...ts, speakerId: fallback.id } : ts
+  );
+
+  const nextTopicFlow = snapshot.topicFlow?.map((tf) => {
+    if (!tf.speakers || tf.speakers.length === 0) return tf;
+    const mapped = tf.speakers.map((name) =>
+      name === target.name ? fallback.name : name
+    );
+    return { ...tf, speakers: Array.from(new Set(mapped)) };
+  });
+
+  const nextPartial =
+    snapshot.partial && snapshot.partial.speakerId === speakerId
+      ? { ...snapshot.partial, speakerId: fallback.id }
+      : snapshot.partial;
+  const nextPartials = (snapshot.partials ?? []).map((p) =>
+    p.speakerId === speakerId ? { ...p, speakerId: fallback.id } : p
+  );
+
+  const nextDupHints = (snapshot.contentDuplicateHints ?? []).filter(
+    (h) => h.sourceSpeakerId !== speakerId && h.targetSpeakerId !== speakerId
+  );
+
+  const mapProfileSpk = <T extends { speakerId?: string }>(items: T[]): T[] =>
+    items.map((it) => (it.speakerId === speakerId ? { ...it, speakerId: fallback.id } : it));
+
+  const nextProfile = {
+    ...snapshot.profile,
+    background: mapProfileSpk(snapshot.profile.background),
+    stories: mapProfileSpk(snapshot.profile.stories),
+    viewpoints: mapProfileSpk(snapshot.profile.viewpoints),
+    quotes: mapProfileSpk(snapshot.profile.quotes ?? []),
+  };
+
+  const nextTrackMappings = snapshot.trackMappings?.map((m) =>
+    m.speakerId === speakerId
+      ? { ...m, speakerId: fallback.id, speakerName: fallback.name }
+      : m
+  );
+
+  const nextAiLogicMap = snapshot.aiLogicMap
+    ? {
+        ...snapshot.aiLogicMap,
+        nodes: snapshot.aiLogicMap.nodes.map((n) =>
+          n.speakerId === speakerId ? { ...n, speakerId: fallback.id } : n
+        ),
+      }
+    : snapshot.aiLogicMap;
+
+  const nextPinnedSpeakerId =
+    snapshot.pinnedSpeakerId === speakerId ? null : snapshot.pinnedSpeakerId;
+
+  emitSnap({
+    ...snapshot,
+    speakers: snapshot.speakers.filter((s) => s.id !== speakerId),
+    pinnedSpeakerId: nextPinnedSpeakerId,
+    utterances: nextUtterances,
+    turnSummaries: nextTurnSummaries,
+    topicFlow: nextTopicFlow,
+    keyPoints: renameSpeakerInKeyPoints(snapshot.keyPoints, target.name, fallback.name),
+    profile: nextProfile,
+    trackMappings: nextTrackMappings,
+    aiLogicMap: nextAiLogicMap,
+    partial: nextPartial,
+    partials: nextPartials,
+    contentDuplicateHints: nextDupHints,
+  });
+
+  if (snapshot.pinnedSpeakerId === speakerId) {
+    activeTransport?.send([{ type: 'set_pinned_speaker', speakerId: null }]);
+  }
+
+  if (affectedUtteranceIds.length > 0) {
+    activeTransport?.send(
+      affectedUtteranceIds.map((utteranceId) => ({
+        type: 'assign_speaker',
+        utteranceId,
+        speakerId: fallback.id,
+        applyToLabel: true,
+      }))
+    );
+  }
+
+  if (snapshot.phase === 'stopped') {
+    void autoSaveMinutesIfTauri(snapshot);
+  }
+  return true;
 }
 
 export function renameLiveSpeaker(speakerId: string, newName: string): void {
@@ -2016,6 +2607,7 @@ export function renameLiveSpeaker(speakerId: string, newName: string): void {
             speakers: tf.speakers?.map((n) => (n === oldName ? cleanName : n)),
           }))
         : snapshot.topicFlow,
+    keyPoints: renameSpeakerInKeyPoints(snapshot.keyPoints, oldName, cleanName),
   });
   activeTransport?.send([{ type: 'rename_speaker', speakerId, name: cleanName }]);
   if (snapshot.phase === 'stopped') {
@@ -2030,12 +2622,17 @@ export function updateLiveTrackMappings(nextMappings: TrackSpeakerMapping[]): vo
     if (!bySpk.has(m.speakerId)) bySpk.set(m.speakerId, m);
   }
   const existingIds = new Set(snapshot.speakers.map((s) => s.id));
+  const renamedPairs: Array<{ oldName: string; newName: string }> = [];
   const updatedSpeakers = snapshot.speakers.map((s) => {
     const m = bySpk.get(s.id);
     if (!m) return s;
+    const nextName = m.speakerName.trim() || s.name;
+    if (nextName !== s.name) {
+      renamedPairs.push({ oldName: s.name, newName: nextName });
+    }
     return {
       ...s,
-      name: m.speakerName.trim() || s.name,
+      name: nextName,
       role: m.role,
       trackChannelIndex: m.channelIndex,
       trackLabel: m.channelLabel,
@@ -2053,10 +2650,50 @@ export function updateLiveTrackMappings(nextMappings: TrackSpeakerMapping[]): vo
       });
     }
   }
+  let nextTopicFlow = snapshot.topicFlow;
+  let nextKeyPoints = snapshot.keyPoints;
+  for (const { oldName, newName } of renamedPairs) {
+    if (nextTopicFlow) {
+      nextTopicFlow = nextTopicFlow.map((tf) => ({
+        ...tf,
+        speakers: tf.speakers?.map((n) => (n === oldName ? newName : n)),
+      }));
+    }
+    nextKeyPoints = renameSpeakerInKeyPoints(nextKeyPoints, oldName, newName);
+  }
+  const enabledChannels = new Set(enabled.map((m) => m.channelIndex));
+  const channelSpeakerMap = new Map(enabled.map((m) => [m.channelIndex, m.speakerId]));
+  const nextPartials = (snapshot.partials ?? [])
+    .filter(
+      (p) =>
+        typeof p.trackChannelIndex !== 'number' || enabledChannels.has(p.trackChannelIndex)
+    )
+    .map((p) =>
+      typeof p.trackChannelIndex === 'number' && channelSpeakerMap.has(p.trackChannelIndex)
+        ? { ...p, speakerId: channelSpeakerMap.get(p.trackChannelIndex) }
+        : p
+    );
+  const nextPartial =
+    snapshot.partial &&
+    typeof snapshot.partial.trackChannelIndex === 'number' &&
+    !enabledChannels.has(snapshot.partial.trackChannelIndex)
+      ? nextPartials[nextPartials.length - 1] ?? null
+      : snapshot.partial &&
+          typeof snapshot.partial.trackChannelIndex === 'number' &&
+          channelSpeakerMap.has(snapshot.partial.trackChannelIndex)
+        ? {
+            ...snapshot.partial,
+            speakerId: channelSpeakerMap.get(snapshot.partial.trackChannelIndex),
+          }
+        : snapshot.partial;
   emitSnap({
     ...snapshot,
     speakers: updatedSpeakers,
     trackMappings: nextMappings,
+    topicFlow: nextTopicFlow,
+    keyPoints: nextKeyPoints,
+    partial: nextPartial,
+    partials: nextPartials,
   });
   activeTransport?.send([{ type: 'update_track_mappings', trackMappings: enabled }]);
 }
@@ -2076,6 +2713,35 @@ function averageVoiceprintVector(utterances: LiveUtterance[]): number[] | null {
   }
   if (count === 0) return null;
   return acc.map((x) => x / count);
+}
+
+const DEFAULT_SPEAKER_NAME_PATTERNS: RegExp[] = [
+  /^发言人\s*\d*$/,
+  /^嘉宾\s*\d*$/,
+  /^参与者\s*\d*$/,
+  /^主持人\s*\d*$/,
+  /^主讲人\s*\d*$/,
+  /^speaker[\s_-]*\d*$/i,
+  /^未命名.*$/,
+];
+
+const DEFAULT_SPEAKER_EXACT_NAMES = new Set([
+  '我',
+  '我方',
+  '对方',
+  '提问/私下讨论',
+]);
+
+/**
+ * 判断发言人是否已有明确自定义命名（非默认占位名称）。
+ */
+export function isLiveSpeakerNamed(
+  speaker?: Pick<LiveSpeaker, 'name'> | null
+): boolean {
+  const clean = speaker?.name?.trim() ?? '';
+  if (!clean) return false;
+  if (DEFAULT_SPEAKER_EXACT_NAMES.has(clean)) return false;
+  return !DEFAULT_SPEAKER_NAME_PATTERNS.some((re) => re.test(clean));
 }
 
 /**
@@ -2124,6 +2790,12 @@ export function findSuspectedDuplicateSpeakers(
         typeof spB.trackChannelIndex === 'number' &&
         spA.trackChannelIndex !== spB.trackChannelIndex
       ) {
+        continue;
+      }
+      const namedA = isLiveSpeakerNamed(spA);
+      const namedB = isLiveSpeakerNamed(spB);
+      // 两位都已明确命名且名称不同，不将已命名发言人合并到其他人
+      if (namedA && namedB && spA.name.trim() !== spB.name.trim()) {
         continue;
       }
       const countA = uttsBySpeaker.get(spA.id)?.length ?? 0;
@@ -2194,13 +2866,15 @@ export function findSuspectedDuplicateSpeakers(
 
       if (!reason) continue;
 
-      // 优先保留发言更多或 role==='self' 的席位作为 target
+      // 已命名发言人绝不作为 source 合并到未命名发言人；其余情况优先保留发言更多或 role==='self' 的席位作为 target
       const keepA =
-        spA.role === 'self' && spB.role !== 'self'
-          ? true
-          : spB.role === 'self' && spA.role !== 'self'
-            ? false
-            : countA >= countB;
+        namedA !== namedB
+          ? namedA
+          : spA.role === 'self' && spB.role !== 'self'
+            ? true
+            : spB.role === 'self' && spA.role !== 'self'
+              ? false
+              : countA >= countB;
       const target = keepA ? spA : spB;
       const source = keepA ? spB : spA;
       const targetCount = keepA ? countA : countB;
@@ -2261,6 +2935,9 @@ export function mergeLiveSpeakers(
     snapshot.partial && snapshot.partial.speakerId === sourceSpeakerId
       ? { ...snapshot.partial, speakerId: targetSpeakerId }
       : snapshot.partial;
+  const nextPartials = (snapshot.partials ?? []).map((p) =>
+    p.speakerId === sourceSpeakerId ? { ...p, speakerId: targetSpeakerId } : p
+  );
 
   const nextDupHints = (snapshot.contentDuplicateHints ?? []).filter(
     (h) => h.sourceSpeakerId !== sourceSpeakerId && h.targetSpeakerId !== sourceSpeakerId
@@ -2274,6 +2951,7 @@ export function mergeLiveSpeakers(
     background: mapProfileSpk(snapshot.profile.background),
     stories: mapProfileSpk(snapshot.profile.stories),
     viewpoints: mapProfileSpk(snapshot.profile.viewpoints),
+    quotes: mapProfileSpk(snapshot.profile.quotes ?? []),
   };
 
   const nextTrackMappings = snapshot.trackMappings?.map((m) =>
@@ -2282,17 +2960,43 @@ export function mergeLiveSpeakers(
       : m
   );
 
+  const nextAiLogicMap = snapshot.aiLogicMap
+    ? {
+        ...snapshot.aiLogicMap,
+        nodes: snapshot.aiLogicMap.nodes.map((n) =>
+          n.speakerId === sourceSpeakerId ? { ...n, speakerId: targetSpeakerId } : n
+        ),
+      }
+    : snapshot.aiLogicMap;
+
+  const nextPinnedSpeakerId =
+    snapshot.pinnedSpeakerId === sourceSpeakerId
+      ? targetSpeakerId
+      : snapshot.pinnedSpeakerId;
+
   emitSnap({
     ...snapshot,
     speakers: snapshot.speakers.filter((s) => s.id !== sourceSpeakerId),
+    pinnedSpeakerId: nextPinnedSpeakerId,
     utterances: nextUtterances,
     turnSummaries: nextTurnSummaries,
     topicFlow: nextTopicFlow,
+    keyPoints: renameSpeakerInKeyPoints(
+      snapshot.keyPoints,
+      sourceSpeaker.name,
+      targetSpeaker.name
+    ),
     profile: nextProfile,
     trackMappings: nextTrackMappings,
+    aiLogicMap: nextAiLogicMap,
     partial: nextPartial,
+    partials: nextPartials,
     contentDuplicateHints: nextDupHints,
   });
+
+  if (snapshot.pinnedSpeakerId === sourceSpeakerId) {
+    activeTransport?.send([{ type: 'set_pinned_speaker', speakerId: targetSpeakerId }]);
+  }
 
   if (affectedUtteranceIds.length > 0) {
     activeTransport?.send(
@@ -2328,7 +3032,7 @@ export function addAndAssignLiveSpeaker(
     speakers: [...snapshot.speakers, speaker],
     utterances: snapshot.utterances.map((u) =>
       u.id === utteranceId
-        ? { ...u, speakerId: speaker.id, speakerSource: 'manual' }
+        ? { ...u, speakerId: speaker.id, speakerSource: 'manual', splitSuggestion: undefined }
         : u
     ),
   });
@@ -2356,7 +3060,9 @@ export function batchAddAndAssignLiveSpeaker(
     ...snapshot,
     speakers: [...snapshot.speakers, speaker],
     utterances: snapshot.utterances.map((u) =>
-      idSet.has(u.id) ? { ...u, speakerId: speaker.id, speakerSource: 'manual' } : u
+      idSet.has(u.id)
+        ? { ...u, speakerId: speaker.id, speakerSource: 'manual', splitSuggestion: undefined }
+        : u
     ),
   });
   activeTransport?.send([
@@ -2369,6 +3075,56 @@ export function batchAddAndAssignLiveSpeaker(
     })),
   ]);
   return speaker;
+}
+
+export function setLivePinnedSpeaker(speakerId: string | null): void {
+  const clean = speakerId && snapshot.speakers.some((s) => s.id === speakerId) ? speakerId : null;
+  emitSnap({
+    ...snapshot,
+    pinnedSpeakerId: clean,
+  });
+  activeTransport?.send([{ type: 'set_pinned_speaker', speakerId: clean }]);
+  if (snapshot.phase === 'stopped') {
+    void autoSaveMinutesIfTauri(snapshot);
+  }
+}
+
+export function applySplitSpeakerSuggestion(
+  utteranceId: string
+): { speakerId: string; speakerName: string } | null {
+  const utt = snapshot.utterances.find((u) => u.id === utteranceId);
+  const sug = utt?.splitSuggestion;
+  if (!utt || !sug) return null;
+
+  if (!sug.isNewSpeaker && sug.suggestedSpeakerId) {
+    const existing = snapshot.speakers.find((s) => s.id === sug.suggestedSpeakerId);
+    if (existing) {
+      assignLiveSpeaker(utteranceId, existing.id, true);
+      return { speakerId: existing.id, speakerName: existing.name };
+    }
+  }
+
+  const created = addAndAssignLiveSpeaker(
+    utteranceId,
+    sug.suggestedSpeakerName,
+    'counterpart',
+    true
+  );
+  return { speakerId: created.id, speakerName: created.name };
+}
+
+export function dismissSplitSpeakerSuggestion(utteranceId: string): void {
+  emitSnap({
+    ...snapshot,
+    utterances: snapshot.utterances.map((u) =>
+      u.id === utteranceId
+        ? { ...u, speakerSource: 'manual', splitSuggestion: undefined }
+        : u
+    ),
+  });
+  if (snapshot.phase === 'stopped') {
+    void autoSaveMinutesIfTauri(snapshot);
+  }
 }
 
 function findRecentUtteranceForPartial(startMs?: number): LiveUtterance | undefined {
@@ -2389,17 +3145,32 @@ function findRecentUtteranceForPartial(startMs?: number): LiveUtterance | undefi
 export function assignLivePartialSpeaker(
   speakerId: string,
   applyToLabel = true,
-  fallbackStartMs?: number
+  fallbackStartMs?: number,
+  partialKey?: string
 ): string | null {
-  if (snapshot.partial) {
-    partialSpeakerOverride = {
+  const activeList = getActiveLivePartials(snapshot);
+  const targetPartial =
+    (partialKey
+      ? activeList.find((p) => getLivePartialKey(p, snapshot.captureMode) === partialKey)
+      : undefined) ?? snapshot.partial;
+  if (targetPartial) {
+    const key = getLivePartialKey(targetPartial, snapshot.captureMode);
+    partialSpeakerOverrides.set(key, {
       speakerId,
       applyToLabel,
-      startMs: snapshot.partial.startMs,
-    };
+      startMs: targetPartial.startMs,
+    });
+    const nextPartials = activeList.map((p) =>
+      getLivePartialKey(p, snapshot.captureMode) === key ? { ...p, speakerId } : p
+    );
+    const nextPrimary =
+      snapshot.partial && getLivePartialKey(snapshot.partial, snapshot.captureMode) === key
+        ? { ...snapshot.partial, speakerId }
+        : snapshot.partial;
     emitSnap({
       ...snapshot,
-      partial: { ...snapshot.partial, speakerId },
+      partial: nextPrimary,
+      partials: nextPartials,
     });
     return null;
   }
@@ -2419,7 +3190,8 @@ export function addAndAssignLivePartialSpeaker(
   name: string,
   role: LiveSpeakerRole = 'counterpart',
   applyToLabel = true,
-  fallbackStartMs?: number
+  fallbackStartMs?: number,
+  partialKey?: string
 ): { speaker: LiveSpeaker; assignedUtteranceId: string | null } {
   const cleanName = name.trim() || `发言人 ${snapshot.speakers.length + 1}`;
   const speaker: LiveSpeaker = {
@@ -2428,16 +3200,33 @@ export function addAndAssignLivePartialSpeaker(
     role,
   };
 
-  if (snapshot.partial) {
-    partialSpeakerOverride = {
+  const activeList = getActiveLivePartials(snapshot);
+  const targetPartial =
+    (partialKey
+      ? activeList.find((p) => getLivePartialKey(p, snapshot.captureMode) === partialKey)
+      : undefined) ?? snapshot.partial;
+
+  if (targetPartial) {
+    const key = getLivePartialKey(targetPartial, snapshot.captureMode);
+    partialSpeakerOverrides.set(key, {
       speakerId: speaker.id,
       applyToLabel,
-      startMs: snapshot.partial.startMs,
-    };
+      startMs: targetPartial.startMs,
+    });
+    const nextPartials = activeList.map((p) =>
+      getLivePartialKey(p, snapshot.captureMode) === key
+        ? { ...p, speakerId: speaker.id }
+        : p
+    );
+    const nextPrimary =
+      snapshot.partial && getLivePartialKey(snapshot.partial, snapshot.captureMode) === key
+        ? { ...snapshot.partial, speakerId: speaker.id }
+        : snapshot.partial;
     emitSnap({
       ...snapshot,
       speakers: [...snapshot.speakers, speaker],
-      partial: { ...snapshot.partial, speakerId: speaker.id },
+      partial: nextPrimary,
+      partials: nextPartials,
     });
     activeTransport?.send([{ type: 'add_speaker', speaker }]);
     return { speaker, assignedUtteranceId: null };
@@ -2474,8 +3263,12 @@ export function addAndAssignLivePartialSpeaker(
   return { speaker, assignedUtteranceId: null };
 }
 
-export function requestLiveInsight(): void {
-  activeTransport?.send([{ type: 'request_insight' }]);
+export function requestLiveInsight(): boolean {
+  if (!activeTransport) {
+    return false;
+  }
+  activeTransport.send([{ type: 'request_insight' }]);
+  return true;
 }
 
 export function setLiveQuestionStatus(
@@ -2527,6 +3320,121 @@ export function revertLiveUtteranceCorrection(utteranceId: string): void {
 export function setLiveSpeakerAnalysisMode(mode: LiveSpeakerAnalysisMode): void {
   emitSnap({ ...snapshot, speakerAnalysisMode: mode });
   activeTransport?.send([{ type: 'set_speaker_analysis_mode', mode }]);
+}
+
+/**
+ * 录制中热切换后端 AI 服务（大语言模型实时分析、内容辨人与流式纠错）。
+ * 传入 provider 时同时持久化到本地 AI 平台路由；不传则按当前全局缓存配置重新下发。
+ */
+export function updateLiveLlmService(provider?: LlmFeatureProvider): {
+  ok: boolean;
+  isLocalOnly: boolean;
+  provider: LlmFeatureProvider;
+  model: string;
+} {
+  const baseCfg = getCachedAiPlatformConfig() ?? createDefaultAiPlatformConfig();
+  const nextCfg = provider
+    ? {
+        ...baseCfg,
+        routing: {
+          ...baseCfg.routing,
+          analysisProvider: provider,
+          liveCorrectionProvider: provider,
+          shownotesProvider: provider,
+        },
+      }
+    : baseCfg;
+
+  if (provider) {
+    void saveAiPlatformConfigLocal(nextCfg);
+  }
+
+  const llmConfig = buildLlmConfigForFeature(nextCfg, 'transcript_analysis');
+  const correctionLlmConfig = buildLlmConfigForFeature(nextCfg, 'live_correction');
+  const isLocalOnly = Boolean(llmConfig.forceLocalOnly);
+
+  if (
+    activeTransport &&
+    (snapshot.phase === 'starting' ||
+      snapshot.phase === 'recording' ||
+      snapshot.phase === 'paused')
+  ) {
+    activeTransport.send([
+      {
+        type: 'update_llm_config',
+        llmConfig,
+        correctionLlmConfig,
+        authToken: llmConfig.authToken || correctionLlmConfig.authToken || '',
+        allowByok: Boolean(llmConfig.allowByok || correctionLlmConfig.allowByok),
+        enableStreamCorrection: snapshot.prep?.enableStreamCorrection ?? true,
+      },
+    ]);
+    emitSnap({
+      ...snapshot,
+      llmStatus: isLocalOnly ? 'disabled' : 'idle',
+      llmMessage: isLocalOnly ? '已切换为纯本地模式，仅执行实时转写' : null,
+    });
+  }
+
+  return {
+    ok: true,
+    isLocalOnly,
+    provider: nextCfg.routing.analysisProvider,
+    model: llmConfig.model,
+  };
+}
+
+/**
+ * 录制中热切换实时语音识别引擎（默认本地快显，可切换是否加云端精修及云端精修通道）。
+ */
+export function switchLiveAsrEngine(
+  asrEngine: LiveAsrEngineMode,
+  cloudRefineProvider?: 'auto' | 'xfyun' | 'volcengine_doubao'
+): {
+  ok: boolean;
+  asrEngine: LiveAsrEngineMode;
+  cloudRefineProvider?: 'auto' | 'xfyun' | 'volcengine_doubao';
+} {
+  const cfg = getCachedAiPlatformConfig() ?? createDefaultAiPlatformConfig();
+  const asrConfig = buildAsrConfigFromPlatform(cfg);
+  const resolvedRefineProvider =
+    cloudRefineProvider ?? snapshot.prep?.cloudRefineProvider ?? 'auto';
+
+  const nextPrep = snapshot.prep
+    ? {
+        ...snapshot.prep,
+        asrEngine,
+        cloudRefineProvider: resolvedRefineProvider,
+      }
+    : snapshot.prep;
+
+  if (
+    activeTransport &&
+    (snapshot.phase === 'starting' ||
+      snapshot.phase === 'recording' ||
+      snapshot.phase === 'paused')
+  ) {
+    activeTransport.send([
+      {
+        type: 'switch_asr_engine',
+        asrEngine,
+        hybridRefineProvider: resolvedRefineProvider,
+        asrConfig,
+      },
+    ]);
+    emitSnap({
+      ...snapshot,
+      prep: nextPrep,
+      asrStatus: 'connecting',
+    });
+  } else if (nextPrep) {
+    emitSnap({
+      ...snapshot,
+      prep: nextPrep,
+    });
+  }
+
+  return { ok: true, asrEngine, cloudRefineProvider: resolvedRefineProvider };
 }
 
 export function applyInferredSpeakerName(speakerId: string): void {
@@ -2621,6 +3529,178 @@ export async function requestLiveSpeakerContentAnalysis(
       mode: 'review',
       error: err instanceof Error ? err.message : String(err),
     };
+  }
+}
+
+export async function requestLiveAiLogicMap(
+  projectState: PodcastProjectState
+): Promise<{ ok: boolean; error?: string }> {
+  if (snapshot.utterances.length === 0) {
+    return { ok: false, error: '暂无发言内容可生成逻辑连接导图' };
+  }
+  const targetSessionId = snapshot.sessionId;
+  emitSnap({ ...snapshot, logicMapStatus: 'generating', logicMapError: null });
+
+  try {
+    const res = await generateLiveLogicMapWithAi({
+      scenario: snapshot.scenario,
+      title: snapshot.title || snapshot.prep?.topic || '实时对话主题',
+      prep: snapshot.prep,
+      speakers: snapshot.speakers,
+      utterances: snapshot.utterances,
+      profile: snapshot.profile,
+      outline: snapshot.outline,
+      keyPoints: snapshot.keyPoints,
+      prevLogicMap: snapshot.aiLogicMap ?? null,
+      projectState,
+    });
+    if (snapshot.sessionId !== targetSessionId) {
+      return { ok: false, error: '会话已切换' };
+    }
+    if (!res || !res.ok || !res.logicMap || res.logicMap.nodes.length === 0) {
+      const errMsg = res?.error || 'AI 生成逻辑连接导图失败';
+      emitSnap({ ...snapshot, logicMapStatus: 'error', logicMapError: errMsg });
+      return { ok: false, error: errMsg };
+    }
+    const nextSnap: LiveSessionSnapshot = {
+      ...snapshot,
+      aiLogicMap: res.logicMap,
+      logicMapStatus: 'idle',
+      logicMapError: null,
+    };
+    emitSnap(nextSnap);
+    if (nextSnap.phase === 'stopped') {
+      void autoSaveMinutesIfTauri(nextSnap);
+    }
+    return { ok: true };
+  } catch (err) {
+    const errMsg = err instanceof Error ? err.message : String(err);
+    if (snapshot.sessionId === targetSessionId) {
+      emitSnap({ ...snapshot, logicMapStatus: 'error', logicMapError: errMsg });
+    }
+    return { ok: false, error: errMsg };
+  }
+}
+
+export async function sendDiaryChatMessage(
+  userText: string,
+  projectState: PodcastProjectState
+): Promise<{ ok: boolean; error?: string }> {
+  const clean = userText.trim();
+  if (!clean) {
+    return { ok: false, error: '请输入对话内容' };
+  }
+  const targetSessionId = snapshot.sessionId;
+  const userMsg: LiveDiaryChatMessage = {
+    id: `diary_u_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+    role: 'user',
+    text: clean,
+    createdAt: Date.now(),
+  };
+  const nextHistory = [...(snapshot.diaryMessages ?? []), userMsg];
+  emitSnap({
+    ...snapshot,
+    diaryMessages: nextHistory,
+  });
+
+  try {
+    const res = await chatDiaryWithAi({
+      title: snapshot.title || snapshot.prep?.topic || '声音日记',
+      prep: snapshot.prep,
+      utterances: snapshot.utterances,
+      outline: snapshot.outline,
+      chatHistory: nextHistory.map((m) => ({ role: m.role, text: m.text })),
+      userMessage: clean,
+      elapsedMs: snapshot.elapsedMs,
+      projectState,
+    });
+    if (snapshot.sessionId !== targetSessionId) {
+      return { ok: false, error: '会话已切换' };
+    }
+    if (!res.ok || !res.reply) {
+      return { ok: false, error: res.error || 'AI 搭档回复失败' };
+    }
+    const aiMsg: LiveDiaryChatMessage = {
+      id: `diary_a_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      role: 'assistant',
+      text: res.reply,
+      createdAt: Date.now(),
+      storyAdvice: Array.isArray(res.storyAdvice) ? res.storyAdvice : undefined,
+    };
+    const updatedSnap: LiveSessionSnapshot = {
+      ...snapshot,
+      diaryMessages: [...(snapshot.diaryMessages ?? nextHistory), aiMsg],
+    };
+    emitSnap(updatedSnap);
+    if (updatedSnap.phase === 'stopped') {
+      void autoSaveMinutesIfTauri(updatedSnap);
+    }
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : String(err) };
+  }
+}
+
+/**
+ * 讨论模式：请 AI 角色围绕当前主题与讨论内容发言（支持离线启发与云端大模型）。
+ */
+export async function sendDiscussionAiMessage(
+  promptText: string,
+  projectState: PodcastProjectState
+): Promise<{ ok: boolean; error?: string }> {
+  const roleName = snapshot.prep?.aiParticipantRoleName?.trim() || '头脑风暴伙伴';
+  const clean =
+    promptText.trim() || `请以「${roleName}」的身份结合刚才的讨论给出补充观点或新点子`;
+  const targetSessionId = snapshot.sessionId;
+  const userMsg: LiveDiaryChatMessage = {
+    id: `disc_u_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+    role: 'user',
+    text: clean,
+    createdAt: Date.now(),
+    roleName: '主持人/参与者',
+  };
+  const nextHistory = [...(snapshot.discussionAiMessages ?? []), userMsg];
+  emitSnap({
+    ...snapshot,
+    discussionAiMessages: nextHistory,
+  });
+
+  try {
+    const res = await chatDiaryWithAi({
+      title: snapshot.title || snapshot.prep?.topic || '主题讨论',
+      prep: snapshot.prep,
+      utterances: snapshot.utterances,
+      outline: snapshot.outline,
+      chatHistory: nextHistory.map((m) => ({ role: m.role, text: m.text })),
+      userMessage: clean,
+      elapsedMs: snapshot.elapsedMs,
+      projectState,
+    });
+    if (snapshot.sessionId !== targetSessionId) {
+      return { ok: false, error: '会话已切换' };
+    }
+    if (!res.ok || !res.reply) {
+      return { ok: false, error: res.error || 'AI 角色发言失败' };
+    }
+    const aiMsg: LiveDiaryChatMessage = {
+      id: `disc_a_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      role: 'assistant',
+      text: res.reply,
+      createdAt: Date.now(),
+      roleName,
+      storyAdvice: Array.isArray(res.storyAdvice) ? res.storyAdvice : undefined,
+    };
+    const updatedSnap: LiveSessionSnapshot = {
+      ...snapshot,
+      discussionAiMessages: [...(snapshot.discussionAiMessages ?? nextHistory), aiMsg],
+    };
+    emitSnap(updatedSnap);
+    if (updatedSnap.phase === 'stopped') {
+      void autoSaveMinutesIfTauri(updatedSnap);
+    }
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : String(err) };
   }
 }
 
@@ -2798,6 +3878,7 @@ export function markLiveGoldenQuote(opts?: {
       utteranceIds: [],
       speakerId: spkId,
       speakerName: spkName,
+      trackChannelIndex: snapshot.partial.trackChannelIndex,
       text: snapshot.partial.text.trim(),
       startMs: snapshot.partial.startMs,
       endMs: Math.max(snapshot.partial.startMs + 500, snapshot.partial.endMs),
@@ -2939,4 +4020,78 @@ export function removeLiveGoldenQuote(quoteId: string): void {
   if (!isLiveEditAssistSupported(snapshot.scenario)) return;
   const nextQuotes = (snapshot.goldenQuotes ?? []).filter((q) => q.id !== quoteId);
   persistEditStateChange({ ...snapshot, goldenQuotes: nextQuotes });
+}
+
+export async function enrollLiveSpeakerVoiceprint(speakerId: string): Promise<{
+  ok: boolean;
+  queued?: boolean;
+  profile?: XfyunVoiceprintProfile;
+  error?: string;
+}> {
+  const speaker = snapshot.speakers.find((s) => s.id === speakerId);
+  if (!speaker) {
+    return { ok: false, error: '未找到目标发言人' };
+  }
+  const speakerName = speaker.name.trim();
+  if (!speakerName) {
+    return { ok: false, error: '请先为发言人命名后再保存声纹' };
+  }
+  const confirmedUtts = snapshot.utterances.filter(
+    (u) =>
+      u.speakerId === speakerId &&
+      (u.speakerSource === 'manual' || u.speakerSource === 'track')
+  );
+  const targetUtts =
+    confirmedUtts.length > 0
+      ? confirmedUtts
+      : snapshot.utterances.filter((u) => u.speakerId === speakerId);
+  if (targetUtts.length === 0) {
+    return { ok: false, error: `「${speakerName}」暂无足够发言片段，无法提取声纹` };
+  }
+
+  const segmentsMs: Array<[number, number]> = targetUtts
+    .map((u) => [Math.max(0, Math.round(u.startMs)), Math.max(0, Math.round(u.endMs))] as [number, number])
+    .filter(([s, e]) => e > s);
+
+  const cached = loadCachedXfyunVoiceprints();
+  const existing = cached.find((p) => p.speakerName.trim() === speakerName);
+  const role = speaker.role === 'self' ? 'host' : 'guest';
+
+  if (
+    activeTransport &&
+    (snapshot.phase === 'recording' || snapshot.phase === 'paused')
+  ) {
+    activeTransport.send([
+      {
+        type: 'enroll_speaker_voiceprint',
+        speakerId: speaker.id,
+        speakerName,
+        role,
+        segmentsMs,
+        profileId: existing?.id || '',
+        featureId: existing?.featureId || '',
+      },
+    ]);
+    return { ok: true, queued: true };
+  }
+
+  if (!snapshot.wavPath) {
+    return { ok: false, error: '当前会话尚未生成音频文件，无法提取声纹' };
+  }
+
+  const res = await enrollXfyunVoiceprintWithSidecar({
+    filePath: snapshot.wavPath,
+    speakerName,
+    role,
+    segmentsMs,
+    sourceLabel: snapshot.title || '实时录制',
+    profileId: existing?.id,
+    featureId: existing?.featureId,
+    projectName: snapshot.title || '实时录制',
+  });
+  return {
+    ok: Boolean(res.ok),
+    profile: res.profile,
+    error: res.error,
+  };
 }

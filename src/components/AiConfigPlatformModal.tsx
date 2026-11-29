@@ -3,12 +3,16 @@ import {
   CheckCircle2,
   Cloud,
   Cpu,
+  Eye,
+  EyeOff,
   Plus,
   RefreshCw,
   RotateCcw,
   Save,
+  Server,
   ShieldCheck,
   Sliders,
+  Trash2,
   X,
 } from 'lucide-react';
 import {
@@ -17,10 +21,20 @@ import {
   AiFeatureId,
   AiPlatformConfig,
   AiProviderId,
+  AiProviderSelectionId,
   BackendAiProviderStatus,
+  CUSTOM_GATEWAY_TYPE_CATALOG,
+  CustomAiGateway,
+  CustomGatewayType,
   GEMINI_RECOMMENDED_MODELS,
+  createCustomGateway,
   fetchBackendAiProvidersStatus,
+  getCustomGatewayById,
+  getCustomGatewayTypeMeta,
+  hasCustomGatewayCredentials,
+  isCustomGatewayId,
   isFeatureUsingProvider,
+  removeCustomGateway,
   toggleFeatureForProvider,
 } from '../engine/aiPlatformConfig';
 import { getCloudBaseUrl } from '../engine/cloudSyncClient';
@@ -50,13 +64,38 @@ export const AiConfigPlatformModal: React.FC<AiConfigPlatformModalProps> = ({
   onOpenDepGuide,
 }) => {
   const [draft, setDraft] = useState<AiPlatformConfig>(config);
-  const [selectedProvider, setSelectedProvider] = useState<AiProviderId>('deepseek');
+  const [selectedProvider, setSelectedProvider] = useState<AiProviderSelectionId>('deepseek');
   const [backendStatuses, setBackendStatuses] = useState<BackendAiProviderStatus[] | null>(null);
   const [loadingStatus, setLoadingStatus] = useState(false);
   const [saving, setSaving] = useState(false);
   const [openAiAdded, setOpenAiAdded] = useState(false);
+  const [creatingGateway, setCreatingGateway] = useState(false);
+  const [showSecretKey, setShowSecretKey] = useState(false);
+  const [newGwType, setNewGwType] = useState<CustomGatewayType>('openai_compatible');
+  const [newGwName, setNewGwName] = useState('');
+  const [newGwBaseUrl, setNewGwBaseUrl] = useState('https://api.openai.com/v1');
+  const [newGwApiKey, setNewGwApiKey] = useState('');
+  const [newGwModel, setNewGwModel] = useState('gpt-4o-mini');
+  const [newGwVolcAppId, setNewGwVolcAppId] = useState('');
+  const [newGwVolcToken, setNewGwVolcToken] = useState('');
+  const [newGwVolcSsd, setNewGwVolcSsd] = useState<'200' | '300'>('200');
+  const [newGwError, setNewGwError] = useState<string | null>(null);
 
   const cloudBaseUrl = getCloudBaseUrl();
+
+  const resetCreateGatewayForm = (type: CustomGatewayType = 'openai_compatible') => {
+    const meta = getCustomGatewayTypeMeta(type);
+    setNewGwType(type);
+    setNewGwName('');
+    setNewGwBaseUrl(meta.defaultBaseUrl);
+    setNewGwApiKey('');
+    setNewGwModel(meta.defaultModel);
+    setNewGwVolcAppId('');
+    setNewGwVolcToken('');
+    setNewGwVolcSsd('200');
+    setNewGwError(null);
+    setShowSecretKey(false);
+  };
 
   const refreshBackendStatuses = async () => {
     setLoadingStatus(true);
@@ -71,6 +110,9 @@ export const AiConfigPlatformModal: React.FC<AiConfigPlatformModalProps> = ({
   useEffect(() => {
     if (!open) return;
     setDraft(config);
+    setCreatingGateway(false);
+    setShowSecretKey(false);
+    setNewGwError(null);
     const hasOpenAiConfigured =
       entitlements.allowByok &&
       (Boolean(config.providers.openai.apiKey.trim()) ||
@@ -78,11 +120,17 @@ export const AiConfigPlatformModal: React.FC<AiConfigPlatformModalProps> = ({
         config.routing.shownotesProvider === 'openai' ||
         config.routing.liveCorrectionProvider === 'openai');
     setOpenAiAdded(hasOpenAiConfigured);
-    const initial =
-      config.routing.analysisProvider !== 'local_only' &&
-      (config.routing.analysisProvider !== 'openai' || hasOpenAiConfigured)
-        ? config.routing.analysisProvider
-        : 'deepseek';
+    const analysisChoice = config.routing.analysisProvider;
+    const initial: AiProviderSelectionId =
+      entitlements.allowByok &&
+      isCustomGatewayId(analysisChoice) &&
+      getCustomGatewayById(config, analysisChoice)
+        ? analysisChoice
+        : analysisChoice !== 'local_only' &&
+            !isCustomGatewayId(analysisChoice) &&
+            (analysisChoice !== 'openai' || hasOpenAiConfigured)
+          ? analysisChoice
+          : 'deepseek';
     setSelectedProvider(initial);
     void refreshBackendStatuses();
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -106,15 +154,27 @@ export const AiConfigPlatformModal: React.FC<AiConfigPlatformModalProps> = ({
     (p) => p.id !== 'openai' || (entitlements.allowByok && openAiAdded)
   );
 
-  const activeProviderMeta =
-    visibleProviders.find((p) => p.id === selectedProvider) ?? visibleProviders[0] ?? AI_PROVIDERS_CATALOG[0];
+  const customGateways = entitlements.allowByok ? draft.customGateways ?? [] : [];
+  const activeCustomGateway: CustomAiGateway | null = isCustomGatewayId(selectedProvider)
+    ? customGateways.find((gw) => gw.id === selectedProvider) ?? null
+    : null;
+  const activeCustomGatewayMeta = activeCustomGateway
+    ? getCustomGatewayTypeMeta(activeCustomGateway.type)
+    : null;
 
-  const getBackendStatus = (providerId: AiProviderId): BackendAiProviderStatus | null => {
-    if (providerId === 'local_sensevoice' || !backendStatuses) return null;
+  const activeProviderMeta =
+    visibleProviders.find((p) => p.id === selectedProvider) ??
+    visibleProviders[0] ??
+    AI_PROVIDERS_CATALOG[0];
+
+  const getBackendStatus = (providerId: AiProviderSelectionId): BackendAiProviderStatus | null => {
+    if (providerId === 'local_sensevoice' || isCustomGatewayId(providerId) || !backendStatuses) {
+      return null;
+    }
     return backendStatuses.find((item) => item.provider === providerId) ?? null;
   };
 
-  const handleToggleFeature = (featureId: AiFeatureId, providerId: AiProviderId) => {
+  const handleToggleFeature = (featureId: AiFeatureId, providerId: AiProviderSelectionId) => {
     setDraft((prev) => toggleFeatureForProvider(prev, featureId, providerId));
   };
 
@@ -128,7 +188,10 @@ export const AiConfigPlatformModal: React.FC<AiConfigPlatformModalProps> = ({
     }
   };
 
-  const renderFeatureToggleBadge = (providerId: AiProviderId, featureId: AiFeatureId) => {
+  const renderFeatureToggleBadge = (
+    providerId: AiProviderSelectionId,
+    featureId: AiFeatureId
+  ) => {
     const featureMeta = AI_FEATURES_CATALOG.find((f) => f.id === featureId);
     if (!featureMeta) return null;
     const active = isFeatureUsingProvider(draft, featureId, providerId);
@@ -196,7 +259,7 @@ export const AiConfigPlatformModal: React.FC<AiConfigPlatformModalProps> = ({
                 </span>
               </h2>
               <p className="text-[11px] text-zinc-400 truncate">
-                按功能切换使用的 AI 后端与模型；默认使用云端托管网关（按 1,000 声点 = ¥1 计量），Studio 会员可开启 BYOK 自带密钥
+                按功能切换使用的 AI 后端与模型；默认使用云端托管网关（按 100 声望 = ¥1 计量），Ultra 会员可开启 BYOK 自带密钥
               </p>
             </div>
           </div>
@@ -243,7 +306,7 @@ export const AiConfigPlatformModal: React.FC<AiConfigPlatformModalProps> = ({
             </div>
 
             {visibleProviders.map((p) => {
-              const isSelected = activeProviderMeta.id === p.id;
+              const isSelected = !creatingGateway && !activeCustomGateway && activeProviderMeta.id === p.id;
               const st = getBackendStatus(p.id);
               const activeCount = p.supportedFeatures.filter((fid) =>
                 isFeatureUsingProvider(draft, fid, p.id)
@@ -268,7 +331,11 @@ export const AiConfigPlatformModal: React.FC<AiConfigPlatformModalProps> = ({
                 >
                   <button
                     type="button"
-                    onClick={() => setSelectedProvider(p.id)}
+                    onClick={() => {
+                      setCreatingGateway(false);
+                      setShowSecretKey(false);
+                      setSelectedProvider(p.id);
+                    }}
                     className="w-full text-left p-2.5 cursor-pointer"
                   >
                     <div className="flex items-center justify-between gap-2">
@@ -290,56 +357,667 @@ export const AiConfigPlatformModal: React.FC<AiConfigPlatformModalProps> = ({
               );
             })}
 
-            {!openAiAdded && (
-              <div className="pt-2 border-t border-zinc-800/80">
-                <button
-                  type="button"
-                  onClick={() => {
-                    if (!entitlements.allowByok) {
-                      onRequestUpgrade?.(
-                        '新增 OpenAI / 自定义兼容网关仅对 Studio 版开放，请升级 Studio 版后使用。',
-                        'plans'
-                      );
-                      return;
-                    }
-                    setOpenAiAdded(true);
-                    setSelectedProvider('openai');
-                  }}
-                  className="w-full p-2.5 rounded-xl border border-dashed border-zinc-700/80 hover:border-cyan-500/60 hover:bg-zinc-900/70 transition text-left flex items-center justify-between gap-2 cursor-pointer"
-                >
-                  <span className="flex items-center gap-1.5 text-xs font-medium text-zinc-300">
-                    <Plus className="w-3.5 h-3.5 text-cyan-400 shrink-0" />
-                    <span>新增兼容网关</span>
+            {customGateways.length > 0 && (
+              <div className="pt-2 border-t border-zinc-800/80 space-y-1">
+                <div className="px-1.5 py-0.5 flex items-center justify-between gap-2">
+                  <span className="text-[10px] font-bold uppercase tracking-wider text-amber-400/90">
+                    自定义网关 ({customGateways.length})
                   </span>
-                  <span className="px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-300 border border-amber-500/30 text-[10px] font-semibold">
-                    Studio
-                  </span>
-                </button>
+                </div>
+                {customGateways.map((gw) => {
+                  const meta = getCustomGatewayTypeMeta(gw.type);
+                  const isSelected = !creatingGateway && activeCustomGateway?.id === gw.id;
+                  const activeCount = meta.supportedFeatures.filter((fid) =>
+                    isFeatureUsingProvider(draft, fid, gw.id)
+                  ).length;
+                  const configured = hasCustomGatewayCredentials(gw);
+                  return (
+                    <div
+                      key={gw.id}
+                      className={`rounded-xl border transition ${
+                        isSelected
+                          ? 'border-amber-500/70 bg-amber-500/10'
+                          : 'border-transparent hover:border-zinc-800 hover:bg-zinc-900/70'
+                      }`}
+                    >
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setCreatingGateway(false);
+                          setShowSecretKey(false);
+                          setSelectedProvider(gw.id);
+                        }}
+                        className="w-full text-left p-2.5 cursor-pointer"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-xs font-semibold text-zinc-100 truncate">
+                            {gw.name}
+                          </span>
+                          <span
+                            className={`w-2 h-2 rounded-full shrink-0 ${
+                              configured ? 'bg-emerald-400' : 'bg-amber-400'
+                            }`}
+                          />
+                        </div>
+                        <div className="flex items-center justify-between gap-1.5 mt-1">
+                          <span className="text-[10px] text-amber-300/85 truncate">
+                            {meta.shortLabel} · 自有 Key
+                          </span>
+                          {activeCount > 0 && (
+                            <span className="px-1.5 py-0.2 rounded bg-amber-500/20 text-amber-200 text-[10px] font-medium shrink-0">
+                              {activeCount} 项启用
+                            </span>
+                          )}
+                        </div>
+                      </button>
+                    </div>
+                  );
+                })}
               </div>
             )}
+
+            <div className="pt-2 border-t border-zinc-800/80">
+              <button
+                type="button"
+                onClick={() => {
+                  if (!entitlements.allowByok) {
+                    onRequestUpgrade?.(
+                      '新增自定义网关并填入自有 Key 仅对 Ultra 专业版开放，请升级 Ultra 版后使用。',
+                      'plans'
+                    );
+                    return;
+                  }
+                  resetCreateGatewayForm('openai_compatible');
+                  setCreatingGateway(true);
+                }}
+                className={`w-full p-2.5 rounded-xl border border-dashed transition text-left flex items-center justify-between gap-2 cursor-pointer ${
+                  creatingGateway
+                    ? 'border-amber-400 bg-amber-500/10'
+                    : 'border-zinc-700/80 hover:border-amber-500/60 hover:bg-zinc-900/70'
+                }`}
+              >
+                <span className="flex items-center gap-1.5 text-xs font-medium text-zinc-200">
+                  <Plus className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                  <span>新增自定义网关</span>
+                </span>
+                <span className="px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-300 border border-amber-500/30 text-[10px] font-semibold">
+                  Ultra
+                </span>
+              </button>
+            </div>
           </div>
 
-          {/* 右侧详情：后端托管说明 + 模型参数 + 支持功能项 */}
+          {/* 右侧详情：新增网关 / 自定义网关编辑 / 内置后端详情 */}
           <div className="flex-1 min-w-0 p-5 overflow-y-auto space-y-5">
-            <div>
-              <div className="flex items-center gap-2">
-                <h3 className="text-base font-bold text-zinc-100">{activeProviderMeta.name}</h3>
-                <span className="px-2 py-0.5 rounded-full text-[10px] font-medium bg-zinc-800 text-zinc-300 border border-zinc-700">
-                  {activeProviderMeta.vendor}
-                </span>
-              </div>
-              <p className="text-xs text-zinc-400 mt-1">{activeProviderMeta.description}</p>
-            </div>
+            {creatingGateway ? (
+              <div className="space-y-4">
+                <div className="flex items-start justify-between gap-3">
+                  <div>
+                    <div className="flex items-center gap-2">
+                      <h3 className="text-base font-bold text-zinc-100">新增自定义网关</h3>
+                      <span className="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-amber-500/15 text-amber-300 border border-amber-500/30">
+                        Ultra 专属 · 直连免扣声望
+                      </span>
+                    </div>
+                    <p className="text-xs text-zinc-400 mt-1">
+                      先选择网关协议类型，再填入您的接口地址、模型名称与自有 API Key，即可在功能路由中启用。
+                    </p>
+                  </div>
+                </div>
 
-            {selectedProvider !== 'local_sensevoice' ? (
+                {/* Step 1: 选择网关类型 */}
+                <div className="space-y-2">
+                  <div className="text-xs font-semibold text-zinc-200">1. 选择网关类型</div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                    {CUSTOM_GATEWAY_TYPE_CATALOG.map((typeItem) => {
+                      const active = newGwType === typeItem.type;
+                      return (
+                        <button
+                          key={typeItem.type}
+                          type="button"
+                          onClick={() => {
+                            const prevMeta = getCustomGatewayTypeMeta(newGwType);
+                            setNewGwType(typeItem.type);
+                            if (!newGwBaseUrl.trim() || newGwBaseUrl.trim() === prevMeta.defaultBaseUrl) {
+                              setNewGwBaseUrl(typeItem.defaultBaseUrl);
+                            }
+                            if (!newGwModel.trim() || newGwModel.trim() === prevMeta.defaultModel) {
+                              setNewGwModel(typeItem.defaultModel);
+                            }
+                            setNewGwError(null);
+                          }}
+                          className={`p-3 rounded-xl border text-left transition cursor-pointer ${
+                            active
+                              ? 'border-amber-400 bg-amber-500/10'
+                              : 'border-zinc-800 bg-zinc-950/70 hover:border-zinc-700'
+                          }`}
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-xs font-bold text-zinc-100">{typeItem.label}</span>
+                            <span
+                              className={`px-1.5 py-0.5 rounded text-[9px] font-medium ${
+                                active
+                                  ? 'bg-amber-500/20 text-amber-300'
+                                  : 'bg-zinc-800 text-zinc-400'
+                              }`}
+                            >
+                              {typeItem.supportedFeatures.includes('asr_transcribe')
+                                ? typeItem.supportedFeatures.includes('transcript_analysis')
+                                  ? 'ASR + LLM'
+                                  : 'ASR + 分轨'
+                                : 'LLM 分析/排版'}
+                            </span>
+                          </div>
+                          <p className="text-[10.5px] text-zinc-400 mt-1 leading-snug">
+                            {typeItem.description}
+                          </p>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {/* Step 2: 填入网关配置与自有 Key */}
+                {(() => {
+                  const selectedMeta = getCustomGatewayTypeMeta(newGwType);
+                  return (
+                    <div className="p-4 rounded-xl border border-zinc-800 bg-zinc-950/70 space-y-3 text-xs">
+                      <div className="text-xs font-semibold text-zinc-200">
+                        2. 填入网关配置与自有 Key
+                      </div>
+                      <div>
+                        <label className="block text-[11px] text-zinc-400 mb-1">
+                          网关显示名称
+                        </label>
+                        <input
+                          type="text"
+                          value={newGwName}
+                          onChange={(e) => setNewGwName(e.target.value)}
+                          placeholder={selectedMeta.defaultName}
+                          className="w-full px-2.5 py-1.5 rounded-lg border border-zinc-700 bg-zinc-950 text-zinc-100 text-xs"
+                        />
+                      </div>
+
+                      {newGwType === 'volcengine_doubao' ? (
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                          <div>
+                            <label className="block text-[11px] text-zinc-400 mb-1">
+                              火山引擎 App ID <span className="text-rose-400">*</span>
+                            </label>
+                            <input
+                              type="text"
+                              value={newGwVolcAppId}
+                              onChange={(e) => {
+                                setNewGwVolcAppId(e.target.value);
+                                setNewGwError(null);
+                              }}
+                              placeholder="填写 App ID"
+                              className="w-full px-2.5 py-1.5 rounded-lg border border-amber-500/40 bg-zinc-950 text-zinc-100 font-mono text-[11px]"
+                            />
+                          </div>
+                          <div>
+                            <label className="block text-[11px] text-zinc-400 mb-1">
+                              Access Token <span className="text-rose-400">*</span>
+                            </label>
+                            <div className="relative">
+                              <input
+                                type={showSecretKey ? 'text' : 'password'}
+                                value={newGwVolcToken}
+                                onChange={(e) => {
+                                  setNewGwVolcToken(e.target.value);
+                                  setNewGwError(null);
+                                }}
+                                placeholder="填写 Access Token"
+                                className="w-full pl-2.5 pr-8 py-1.5 rounded-lg border border-amber-500/40 bg-zinc-950 text-zinc-100 font-mono text-[11px]"
+                              />
+                              <button
+                                type="button"
+                                onClick={() => setShowSecretKey((v) => !v)}
+                                className="absolute right-2 top-1/2 -translate-y-1/2 text-zinc-400 hover:text-zinc-200 cursor-pointer"
+                                aria-label="切换显示密钥"
+                              >
+                                {showSecretKey ? (
+                                  <EyeOff className="w-3.5 h-3.5" />
+                                ) : (
+                                  <Eye className="w-3.5 h-3.5" />
+                                )}
+                              </button>
+                            </div>
+                          </div>
+                          <div className="sm:col-span-2">
+                            <label className="block text-[11px] text-zinc-400 mb-1">
+                              说话人分离模型版本 (SSD)
+                            </label>
+                            <select
+                              value={newGwVolcSsd}
+                              onChange={(e) =>
+                                setNewGwVolcSsd(e.target.value === '300' ? '300' : '200')
+                              }
+                              className="px-2.5 py-1.5 rounded-lg border border-zinc-700 bg-zinc-950 text-zinc-100 text-[11px]"
+                            >
+                              <option value="200">豆包大模型 2.0</option>
+                              <option value="300">豆包大模型 3.0</option>
+                            </select>
+                          </div>
+                        </div>
+                      ) : (
+                        <div className="space-y-2.5">
+                          <div>
+                            <label className="block text-[11px] text-zinc-400 mb-1">
+                              API Base URL
+                            </label>
+                            <input
+                              type="text"
+                              value={newGwBaseUrl}
+                              onChange={(e) => setNewGwBaseUrl(e.target.value)}
+                              placeholder={selectedMeta.baseUrlPlaceholder}
+                              className="w-full px-2.5 py-1.5 rounded-lg border border-zinc-700 bg-zinc-950 text-zinc-100 font-mono text-[11px]"
+                            />
+                          </div>
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                            <div>
+                              <label className="block text-[11px] text-zinc-400 mb-1">
+                                API Key <span className="text-rose-400">*</span>
+                              </label>
+                              <div className="relative">
+                                <input
+                                  type={showSecretKey ? 'text' : 'password'}
+                                  value={newGwApiKey}
+                                  onChange={(e) => {
+                                    setNewGwApiKey(e.target.value);
+                                    setNewGwError(null);
+                                  }}
+                                  placeholder={selectedMeta.keyPlaceholder}
+                                  className="w-full pl-2.5 pr-8 py-1.5 rounded-lg border border-amber-500/40 bg-zinc-950 text-zinc-100 font-mono text-[11px]"
+                                />
+                                <button
+                                  type="button"
+                                  onClick={() => setShowSecretKey((v) => !v)}
+                                  className="absolute right-2 top-1/2 -translate-y-1/2 text-zinc-400 hover:text-zinc-200 cursor-pointer"
+                                  aria-label="切换显示密钥"
+                                >
+                                  {showSecretKey ? (
+                                    <EyeOff className="w-3.5 h-3.5" />
+                                  ) : (
+                                    <Eye className="w-3.5 h-3.5" />
+                                  )}
+                                </button>
+                              </div>
+                            </div>
+                            <div>
+                              <label className="block text-[11px] text-zinc-400 mb-1">
+                                默认模型 (Model)
+                              </label>
+                              <input
+                                type="text"
+                                value={newGwModel}
+                                onChange={(e) => setNewGwModel(e.target.value)}
+                                placeholder={selectedMeta.modelPlaceholder}
+                                className="w-full px-2.5 py-1.5 rounded-lg border border-zinc-700 bg-zinc-950 text-zinc-100 font-mono text-[11px]"
+                              />
+                            </div>
+                          </div>
+                          {newGwType === 'gemini' && (
+                            <div className="flex flex-wrap gap-1.5 pt-1">
+                              {GEMINI_RECOMMENDED_MODELS.slice(0, 6).map((preset) => (
+                                <button
+                                  key={preset.id}
+                                  type="button"
+                                  onClick={() => setNewGwModel(preset.id)}
+                                  className={`px-2 py-0.5 rounded border text-[10px] font-mono cursor-pointer ${
+                                    newGwModel.trim() === preset.id
+                                      ? 'border-amber-400 bg-amber-500/15 text-amber-200'
+                                      : 'border-zinc-700 bg-zinc-900 text-zinc-300 hover:bg-zinc-800'
+                                  }`}
+                                >
+                                  {preset.id}
+                                </button>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                      )}
+
+                      {newGwError && (
+                        <div className="p-2 rounded-lg bg-rose-500/10 border border-rose-500/30 text-[11px] text-rose-300">
+                          {newGwError}
+                        </div>
+                      )}
+
+                      <div className="pt-1 flex items-center justify-between gap-2">
+                        <span className="text-[10px] text-amber-300/80">
+                          密钥仅保存在本地隔离配置文件，不上传声裁服务器。
+                        </span>
+                        <div className="flex items-center gap-2 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => setCreatingGateway(false)}
+                            className="px-3 py-1.5 rounded-lg border border-zinc-700 hover:bg-zinc-800 text-zinc-300 text-xs cursor-pointer"
+                          >
+                            取消
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              if (newGwType === 'volcengine_doubao') {
+                                if (!newGwVolcAppId.trim() || !newGwVolcToken.trim()) {
+                                  setNewGwError('请填写火山引擎 App ID 与 Access Token');
+                                  return;
+                                }
+                              } else if (!newGwApiKey.trim()) {
+                                setNewGwError('请先填写您的 API Key');
+                                return;
+                              }
+                              const created = createCustomGateway({
+                                type: newGwType,
+                                name: newGwName,
+                                baseUrl: newGwBaseUrl,
+                                apiKey: newGwApiKey,
+                                model: newGwModel,
+                                volcAppId: newGwVolcAppId,
+                                volcAccessToken: newGwVolcToken,
+                                volcSsdVersion: newGwVolcSsd,
+                              });
+                              setDraft((prev) => ({
+                                ...prev,
+                                customGateways: [...(prev.customGateways ?? []), created],
+                              }));
+                              setCreatingGateway(false);
+                              setSelectedProvider(created.id);
+                            }}
+                            className="px-3.5 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-zinc-950 font-bold text-xs cursor-pointer"
+                          >
+                            添加自定义网关
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })()}
+              </div>
+            ) : activeCustomGateway && activeCustomGatewayMeta ? (
+              <div className="space-y-5">
+                <div className="flex items-start justify-between gap-3">
+                  <div className="min-w-0">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <Server className="w-4 h-4 text-amber-400 shrink-0" />
+                      <h3 className="text-base font-bold text-zinc-100 truncate">
+                        {activeCustomGateway.name}
+                      </h3>
+                      <span className="px-2 py-0.5 rounded-full text-[10px] font-medium bg-amber-500/15 text-amber-300 border border-amber-500/30">
+                        {activeCustomGatewayMeta.label}
+                      </span>
+                    </div>
+                    <p className="text-xs text-zinc-400 mt-1">
+                      {activeCustomGatewayMeta.description}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const gwId = activeCustomGateway.id;
+                      setDraft((prev) => removeCustomGateway(prev, gwId));
+                      setSelectedProvider('deepseek');
+                    }}
+                    className="px-2.5 py-1 rounded-lg border border-rose-500/35 bg-rose-500/10 hover:bg-rose-500/20 text-rose-300 text-[11px] font-medium inline-flex items-center gap-1 cursor-pointer shrink-0"
+                  >
+                    <Trash2 className="w-3 h-3" />
+                    <span>删除网关</span>
+                  </button>
+                </div>
+
+                <div className="p-3.5 rounded-xl border border-amber-500/30 bg-zinc-950/70 space-y-3 text-xs">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-semibold text-amber-300 flex items-center gap-1.5">
+                      <ShieldCheck className="w-3.5 h-3.5" />
+                      <span>Ultra 自定义网关（直连自有接口，不扣声望）</span>
+                    </span>
+                    <span
+                      className={`px-2 py-0.5 rounded-full text-[10px] font-medium border ${
+                        hasCustomGatewayCredentials(activeCustomGateway)
+                          ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
+                          : 'bg-amber-500/15 text-amber-300 border-amber-500/30'
+                      }`}
+                    >
+                      {hasCustomGatewayCredentials(activeCustomGateway) ? '已配置 Key' : '待填写 Key'}
+                    </span>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                    <div>
+                      <label className="block text-[11px] text-zinc-400 mb-1">网关名称</label>
+                      <input
+                        type="text"
+                        value={activeCustomGateway.name}
+                        onChange={(e) =>
+                          setDraft((prev) => ({
+                            ...prev,
+                            customGateways: (prev.customGateways ?? []).map((item) =>
+                              item.id === activeCustomGateway.id
+                                ? { ...item, name: e.target.value }
+                                : item
+                            ),
+                          }))
+                        }
+                        className="w-full px-2.5 py-1.5 rounded-lg border border-zinc-700 bg-zinc-950 text-zinc-100 text-xs"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] text-zinc-400 mb-1">网关类型</label>
+                      <select
+                        value={activeCustomGateway.type}
+                        onChange={(e) => {
+                          const nextType = e.target.value as CustomGatewayType;
+                          const prevMeta = getCustomGatewayTypeMeta(activeCustomGateway.type);
+                          const nextMeta = getCustomGatewayTypeMeta(nextType);
+                          setDraft((prev) => ({
+                            ...prev,
+                            customGateways: (prev.customGateways ?? []).map((item) =>
+                              item.id === activeCustomGateway.id
+                                ? {
+                                    ...item,
+                                    type: nextType,
+                                    baseUrl:
+                                      !item.baseUrl.trim() || item.baseUrl === prevMeta.defaultBaseUrl
+                                        ? nextMeta.defaultBaseUrl
+                                        : item.baseUrl,
+                                    model:
+                                      !item.model.trim() || item.model === prevMeta.defaultModel
+                                        ? nextMeta.defaultModel
+                                        : item.model,
+                                  }
+                                : item
+                            ),
+                          }));
+                        }}
+                        className="w-full px-2.5 py-1.5 rounded-lg border border-zinc-700 bg-zinc-950 text-zinc-100 text-xs"
+                      >
+                        {CUSTOM_GATEWAY_TYPE_CATALOG.map((item) => (
+                          <option key={item.type} value={item.type}>
+                            {item.label}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  </div>
+
+                  {activeCustomGateway.type === 'volcengine_doubao' ? (
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                      <div>
+                        <label className="block text-[11px] text-zinc-400 mb-1">App ID</label>
+                        <input
+                          type="text"
+                          value={activeCustomGateway.volcAppId ?? ''}
+                          onChange={(e) =>
+                            setDraft((prev) => ({
+                              ...prev,
+                              customGateways: (prev.customGateways ?? []).map((item) =>
+                                item.id === activeCustomGateway.id
+                                  ? { ...item, volcAppId: e.target.value }
+                                  : item
+                              ),
+                            }))
+                          }
+                          placeholder="火山引擎 App ID"
+                          className="w-full px-2.5 py-1.5 rounded-lg border border-amber-500/40 bg-zinc-950 text-zinc-100 font-mono text-[11px]"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[11px] text-zinc-400 mb-1">Access Token</label>
+                        <div className="relative">
+                          <input
+                            type={showSecretKey ? 'text' : 'password'}
+                            value={activeCustomGateway.volcAccessToken ?? ''}
+                            onChange={(e) =>
+                              setDraft((prev) => ({
+                                ...prev,
+                                customGateways: (prev.customGateways ?? []).map((item) =>
+                                  item.id === activeCustomGateway.id
+                                    ? { ...item, volcAccessToken: e.target.value }
+                                    : item
+                                ),
+                              }))
+                            }
+                            placeholder="火山引擎 Access Token"
+                            className="w-full pl-2.5 pr-8 py-1.5 rounded-lg border border-amber-500/40 bg-zinc-950 text-zinc-100 font-mono text-[11px]"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => setShowSecretKey((v) => !v)}
+                            className="absolute right-2 top-1/2 -translate-y-1/2 text-zinc-400 hover:text-zinc-200 cursor-pointer"
+                          >
+                            {showSecretKey ? (
+                              <EyeOff className="w-3.5 h-3.5" />
+                            ) : (
+                              <Eye className="w-3.5 h-3.5" />
+                            )}
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="space-y-2.5">
+                      <div>
+                        <label className="block text-[11px] text-zinc-400 mb-1">
+                          API Base URL
+                        </label>
+                        <input
+                          type="text"
+                          value={activeCustomGateway.baseUrl}
+                          onChange={(e) =>
+                            setDraft((prev) => ({
+                              ...prev,
+                              customGateways: (prev.customGateways ?? []).map((item) =>
+                                item.id === activeCustomGateway.id
+                                  ? { ...item, baseUrl: e.target.value }
+                                  : item
+                              ),
+                            }))
+                          }
+                          placeholder={activeCustomGatewayMeta.baseUrlPlaceholder}
+                          className="w-full px-2.5 py-1.5 rounded-lg border border-zinc-700 bg-zinc-950 text-zinc-100 font-mono text-[11px]"
+                        />
+                      </div>
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                        <div>
+                          <label className="block text-[11px] text-zinc-400 mb-1">API Key</label>
+                          <div className="relative">
+                            <input
+                              type={showSecretKey ? 'text' : 'password'}
+                              value={activeCustomGateway.apiKey}
+                              onChange={(e) =>
+                                setDraft((prev) => ({
+                                  ...prev,
+                                  customGateways: (prev.customGateways ?? []).map((item) =>
+                                    item.id === activeCustomGateway.id
+                                      ? { ...item, apiKey: e.target.value }
+                                      : item
+                                  ),
+                                }))
+                              }
+                              placeholder={activeCustomGatewayMeta.keyPlaceholder}
+                              className="w-full pl-2.5 pr-8 py-1.5 rounded-lg border border-amber-500/40 bg-zinc-950 text-zinc-100 font-mono text-[11px]"
+                            />
+                            <button
+                              type="button"
+                              onClick={() => setShowSecretKey((v) => !v)}
+                              className="absolute right-2 top-1/2 -translate-y-1/2 text-zinc-400 hover:text-zinc-200 cursor-pointer"
+                            >
+                              {showSecretKey ? (
+                                <EyeOff className="w-3.5 h-3.5" />
+                              ) : (
+                                <Eye className="w-3.5 h-3.5" />
+                              )}
+                            </button>
+                          </div>
+                        </div>
+                        <div>
+                          <label className="block text-[11px] text-zinc-400 mb-1">
+                            默认模型 (Model)
+                          </label>
+                          <input
+                            type="text"
+                            value={activeCustomGateway.model}
+                            onChange={(e) =>
+                              setDraft((prev) => ({
+                                ...prev,
+                                customGateways: (prev.customGateways ?? []).map((item) =>
+                                  item.id === activeCustomGateway.id
+                                    ? { ...item, model: e.target.value }
+                                    : item
+                                ),
+                              }))
+                            }
+                            placeholder={activeCustomGatewayMeta.modelPlaceholder}
+                            className="w-full px-2.5 py-1.5 rounded-lg border border-zinc-700 bg-zinc-950 text-zinc-100 font-mono text-[11px]"
+                          />
+                        </div>
+                      </div>
+                    </div>
+                  )}
+
+                  <div className="text-[10px] text-amber-300/80">
+                    密钥仅本地隔离保存于 ~/.tapwave/ai_config.json (0600 权限)，不上传声裁服务器。
+                  </div>
+                </div>
+
+                <div className="space-y-2.5">
+                  <div className="flex items-center justify-between">
+                    <span className="text-xs font-bold text-zinc-200">
+                      该自定义网关支持的功能项（可独立切换）
+                    </span>
+                    <span className="text-[11px] text-zinc-500">
+                      共 {activeCustomGatewayMeta.supportedFeatures.length} 项能力
+                    </span>
+                  </div>
+                  <div className="space-y-2">
+                    {activeCustomGatewayMeta.supportedFeatures.map((fid) =>
+                      renderFeatureToggleBadge(activeCustomGateway.id, fid)
+                    )}
+                  </div>
+                </div>
+              </div>
+            ) : (
+              <>
+                <div>
+                  <div className="flex items-center gap-2">
+                    <h3 className="text-base font-bold text-zinc-100">{activeProviderMeta.name}</h3>
+                    <span className="px-2 py-0.5 rounded-full text-[10px] font-medium bg-zinc-800 text-zinc-300 border border-zinc-700">
+                      {activeProviderMeta.vendor}
+                    </span>
+                  </div>
+                  <p className="text-xs text-zinc-400 mt-1">{activeProviderMeta.description}</p>
+                </div>
+
+                {selectedProvider !== 'local_sensevoice' ? (
               <div className="p-3.5 rounded-xl border border-zinc-800 bg-zinc-950/70 space-y-2.5">
                 <div className="flex items-center justify-between gap-2 text-xs">
                   <span className="font-semibold text-zinc-200 flex items-center gap-1.5">
                     <ShieldCheck className="w-3.5 h-3.5 text-emerald-400" />
                     <span>
                       {entitlements.allowByok && draft.byokEnabled
-                        ? '已开启 Studio BYOK（使用本地自有密钥直连，不扣声点）'
-                        : '后端接口统一托管鉴权（按声点流量计费）'}
+                        ? '已开启 Ultra BYOK（使用本地自有密钥直连，不扣声望）'
+                        : '后端接口统一托管鉴权（按声望流量计费）'}
                     </span>
                   </span>
                   {activeBackendStatus && (
@@ -540,7 +1218,7 @@ export const AiConfigPlatformModal: React.FC<AiConfigPlatformModalProps> = ({
                     <>
                       <label className="flex items-center justify-between gap-2 text-xs cursor-pointer">
                         <span className="font-semibold text-amber-300">
-                          Studio 专属：启用自带 API Key (BYOK，直连上游免扣声点)
+                          Ultra 专属：启用自带 API Key (BYOK，直连上游免扣声望)
                         </span>
                         <input
                           type="checkbox"
@@ -669,18 +1347,18 @@ export const AiConfigPlatformModal: React.FC<AiConfigPlatformModalProps> = ({
                   ) : (
                     <div className="flex items-center justify-between gap-2 text-[11px]">
                       <span className="text-zinc-400">
-                        🔒 仅 <span className="text-amber-300 font-semibold">Studio 工作室版</span> 开放自带 API Key (BYOK，直连官方免扣声点)
+                        🔒 仅 <span className="text-amber-300 font-semibold">Ultra 专业版</span> 开放自带 API Key (BYOK，直连官方免扣声望)
                       </span>
                       {onRequestUpgrade && (
                         <button
                           type="button"
                           onClick={() => {
                             onClose();
-                            onRequestUpgrade('升级 Studio 工作室版即可开启自带 API Key (BYOK) 功能', 'plans');
+                            onRequestUpgrade('升级 Ultra 专业版即可开启自带 API Key (BYOK) 功能', 'plans');
                           }}
                           className="px-2.5 py-1 rounded-md bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/40 text-amber-200 font-semibold shrink-0 cursor-pointer"
                         >
-                          升级 Studio
+                          升级 Ultra
                         </button>
                       )}
                     </div>
@@ -751,10 +1429,12 @@ export const AiConfigPlatformModal: React.FC<AiConfigPlatformModalProps> = ({
               </div>
               <div className="space-y-2">
                 {activeProviderMeta.supportedFeatures.map((fid) =>
-                  renderFeatureToggleBadge(selectedProvider, fid)
+                  renderFeatureToggleBadge(activeProviderMeta.id, fid)
                 )}
               </div>
             </div>
+              </>
+            )}
           </div>
         </div>
 

@@ -42,6 +42,11 @@ import {
 } from './transcriptBuilder';
 import { refineProjectBlocksWithWaveform } from './waveformAligner';
 import {
+  clampTrackAutoGainDb,
+  computeAutoGainDbFromLufs,
+  trackNeedsLoudnessMeasurement,
+} from './trackLoudness';
+import {
   computeRelativePathFromDir,
   getBaseNameWithoutExt,
   getParentDirPath,
@@ -374,37 +379,46 @@ export function hydrateSeparatedTracks(
   origTrack?: SpeakerTrack
 ): SpeakerTrack[] {
   const tauri = isTauriRuntime();
-  return separated.map((item, idx) => ({
-    id: item.id || `sp_${idx + 1}`,
-    name: item.name || (idx === 0 ? `主持人 (角色1)` : `嘉宾 ${idx} (角色${idx + 1})`),
-    role: item.role || (idx === 0 ? 'host' : 'guest'),
-    roleLabel:
-      item.roleLabel ||
-      (item.role === 'host'
-        ? '主持人 Host'
-        : item.role === 'co_host'
-        ? '常驻主播 Co-Host'
-        : '飞行嘉宾 Guest'),
-    color: item.color || '#3b82f6',
-    sourceFileName: origTrack?.sourceFileName,
-    sourceFilePath: origTrack?.sourceFilePath,
-    filePath: item.filePath,
-    audioUrl: buildPodAudioUrl(item.filePath, tauri),
-    durationMs: item.durationMs || origTrack?.durationMs,
-    rawLufs: typeof item.rawLufs === 'number' ? item.rawLufs : origTrack?.rawLufs ?? -18,
-    autoGainDb: typeof item.autoGainDb === 'number' ? item.autoGainDb : 0,
-    syncOffsetMs: typeof item.syncOffsetMs === 'number' ? item.syncOffsetMs : 0,
-    roomToneStartMs: typeof item.roomToneStartMs === 'number' ? item.roomToneStartMs : 0,
-    roomToneEndMs: typeof item.roomToneEndMs === 'number' ? item.roomToneEndMs : 500,
-    peaks: Array.isArray(item.peaks) ? item.peaks : origTrack?.peaks ?? [],
-    detectedSegments: item.detectedSegments ?? [],
-    solo: false,
-    muted: false,
-    isRef: false,
-    voiceprintProfileId: item.voiceprintProfileId,
-    voiceprintFeatureId: item.voiceprintFeatureId,
-    voiceprintMatchScore: item.voiceprintMatchScore,
-  }));
+  return separated.map((item, idx) => {
+    const rawLufs = typeof item.rawLufs === 'number' ? item.rawLufs : origTrack?.rawLufs ?? -18;
+    const hasExplicitGain =
+      typeof item.autoGainDb === 'number' &&
+      (Math.abs(item.autoGainDb) >= 0.05 || Math.abs(-16 - rawLufs) <= 0.5);
+    const autoGainDb = hasExplicitGain
+      ? clampTrackAutoGainDb(item.autoGainDb)
+      : computeAutoGainDbFromLufs(rawLufs, false);
+    return {
+      id: item.id || `sp_${idx + 1}`,
+      name: item.name || (idx === 0 ? `主持人 (角色1)` : `嘉宾 ${idx} (角色${idx + 1})`),
+      role: item.role || (idx === 0 ? 'host' : 'guest'),
+      roleLabel:
+        item.roleLabel ||
+        (item.role === 'host'
+          ? '主持人 Host'
+          : item.role === 'co_host'
+          ? '常驻主播 Co-Host'
+          : '飞行嘉宾 Guest'),
+      color: item.color || '#3b82f6',
+      sourceFileName: origTrack?.sourceFileName,
+      sourceFilePath: origTrack?.sourceFilePath,
+      filePath: item.filePath,
+      audioUrl: buildPodAudioUrl(item.filePath, tauri),
+      durationMs: item.durationMs || origTrack?.durationMs,
+      rawLufs,
+      autoGainDb,
+      syncOffsetMs: typeof item.syncOffsetMs === 'number' ? item.syncOffsetMs : 0,
+      roomToneStartMs: typeof item.roomToneStartMs === 'number' ? item.roomToneStartMs : 0,
+      roomToneEndMs: typeof item.roomToneEndMs === 'number' ? item.roomToneEndMs : 500,
+      peaks: Array.isArray(item.peaks) ? item.peaks : origTrack?.peaks ?? [],
+      detectedSegments: item.detectedSegments ?? [],
+      solo: false,
+      muted: false,
+      isRef: false,
+      voiceprintProfileId: item.voiceprintProfileId,
+      voiceprintFeatureId: item.voiceprintFeatureId,
+      voiceprintMatchScore: item.voiceprintMatchScore,
+    };
+  });
 }
 
 export interface SidecarTranscribeResponseDto {
@@ -457,19 +471,22 @@ export async function runPythonSidecarTranscribe(
   glossary: GlossaryItem[],
   recordingMode: PodcastProjectState['recordingMode'] = 'same_room_sync',
   onProgress?: (pct: number, msg: string) => void,
-  asrConfig?: AsrConfig
+  asrConfig?: AsrConfig,
+  projectName?: string
 ): Promise<SidecarTranscribeResponseDto | null> {
   const tracksWithPaths = tracks.filter((t) => Boolean(t.filePath));
   if (tracksWithPaths.length === 0) return null;
 
   activeSidecarAbortController = new AbortController();
   const currentSignal = activeSidecarAbortController.signal;
+  const resolvedProjectName =
+    (projectName || '').trim() || tracksWithPaths[0]?.name || '多轨转写工程';
 
   const payload = {
     command: 'transcribe_stems',
     recordingMode,
     glossary,
-    projectName: tracksWithPaths[0]?.name || '多轨转写工程',
+    projectName: resolvedProjectName,
     asrConfig: asrConfig
       ? {
           provider: asrConfig.provider,
@@ -584,7 +601,7 @@ export async function runPythonSidecarTranscribe(
   }
   notifyAiUsageUpdated();
   reportAiTelemetry({
-    projectName: tracksWithPaths[0]?.name || '播客转写',
+    projectName: resolvedProjectName,
     feature: 'asr_transcribe',
     provider: asrProvider,
     model: asrModel,
@@ -595,7 +612,7 @@ export async function runPythonSidecarTranscribe(
   return parsed;
   } catch (err) {
     reportAiTelemetry({
-      projectName: tracksWithPaths[0]?.name || '播客转写',
+      projectName: resolvedProjectName,
       feature: 'asr_transcribe',
       provider: asrProvider,
       model: asrModel,
@@ -757,15 +774,43 @@ export interface SidecarShownotesResponse {
   fallbackReason?: string;
 }
 
+export interface SidecarShownotesGuestInput {
+  name: string;
+  roleLabel?: string;
+  bio?: string;
+}
+
 export async function runPythonSidecarShownotes(
   state: PodcastProjectState,
-  srtTranscript: string
+  srtTranscript: string,
+  guests?: SidecarShownotesGuestInput[]
 ): Promise<SidecarShownotesResponse | null> {
   const effectiveLlm = resolveSidecarLlmConfig('shownotes_generate', state.llmConfig);
+  const effectiveGuests: SidecarShownotesGuestInput[] =
+    guests && guests.length > 0
+      ? guests.map((g) => ({
+          name: g.name,
+          roleLabel: g.roleLabel,
+          bio: g.bio,
+        }))
+      : [
+          ...(state.shownotes?.guests ?? []).map((g) => ({
+            name: g.name,
+            roleLabel: g.roleLabel,
+            bio: g.bio,
+          })),
+          ...state.tracks
+            .filter((t) => !t.isRef && t.name.trim())
+            .map((t) => ({
+              name: t.name,
+              roleLabel: t.role === 'host' ? '主播' : '嘉宾',
+            })),
+        ];
   const payload = {
     command: 'generate_shownotes',
     projectTitle: state.projectTitle,
     srtTranscript,
+    guests: effectiveGuests,
     llmConfig: effectiveLlm,
   };
   const payloadJson = JSON.stringify(payload);
@@ -1038,6 +1083,99 @@ export async function generateLiveLogicMapWithAi(params: {
   } catch (err) {
     reportAiTelemetry({
       projectName: params.projectState.projectTitle || params.title || '逻辑连接导图',
+      feature: 'live_insight',
+      provider,
+      model,
+      inputTokens,
+      outputTokens: 0,
+      latencyMs: Date.now() - startedAt,
+      status: 'error',
+      errorMessage: err instanceof Error ? err.message : String(err),
+    });
+    throw err;
+  }
+}
+
+export interface SidecarDiaryChatResponseDto {
+  ok: boolean;
+  reply?: string;
+  storyAdvice?: string[];
+  engine?: string;
+  error?: string;
+}
+
+export async function chatDiaryWithAi(params: {
+  title: string;
+  prep: LiveSessionPrep | null;
+  utterances: LiveUtterance[];
+  outline: LiveOutlineItem[];
+  chatHistory: Array<{ role: 'user' | 'assistant'; text: string }>;
+  userMessage: string;
+  elapsedMs: number;
+  projectState: PodcastProjectState;
+}): Promise<SidecarDiaryChatResponseDto> {
+  const effectiveLlm = resolveSidecarLlmConfig('transcript_analysis', params.projectState.llmConfig);
+  const payload = {
+    command: 'diary_chat',
+    title: params.title,
+    prep: params.prep ?? {},
+    diarySummary: params.prep?.diarySummary ?? '',
+    utterances: params.utterances.map((u) => ({
+      id: u.id,
+      text: u.text,
+      startMs: u.startMs,
+      endMs: u.endMs,
+    })),
+    outline: params.outline,
+    chatHistory: params.chatHistory.slice(-10),
+    userMessage: params.userMessage,
+    elapsedMs: params.elapsedMs,
+    llmConfig: effectiveLlm,
+  };
+  const payloadJson = JSON.stringify(payload);
+  const startedAt = Date.now();
+  const provider =
+    'forceLocalOnly' in effectiveLlm && effectiveLlm.forceLocalOnly
+      ? 'local_sensevoice'
+      : effectiveLlm.provider || 'deepseek';
+  const model = effectiveLlm.model || provider;
+  const inputTokens = estimateTokensFromText(payloadJson);
+
+  try {
+    let result: SidecarDiaryChatResponseDto;
+    if (isTauriRuntime()) {
+      const rawJson = await invoke<string>('run_ai_sidecar', { payloadJson });
+      result = JSON.parse(rawJson) as SidecarDiaryChatResponseDto;
+    } else {
+      const pending = params.outline.filter((o) => o.status !== 'covered');
+      const hint = pending[0]?.text ? `接下来可以展开讲讲「${pending[0].text}」。` : '今天的事情概要已基本覆盖！';
+      result = {
+        ok: true,
+        reply: `我在这儿听着呢！你已经录了 ${params.utterances.length} 段。${hint}试着说说当时最打动你的一个小细节或内心想法吧。`,
+        storyAdvice: ['加入当时的环境细节与人物反应，故事会更有画面感。'],
+        engine: 'browser_diary_coach',
+      };
+    }
+
+    if (provider !== 'local_sensevoice' && result.ok !== false) {
+      notifyWalletBalanceChanged();
+      notifyAiUsageUpdated();
+    }
+    reportAiTelemetry({
+      projectName: params.projectState.projectTitle || params.title || '声音日记对话',
+      feature: 'live_insight',
+      provider,
+      model,
+      inputTokens,
+      outputTokens: estimateTokensFromText(JSON.stringify(result)),
+      latencyMs: Date.now() - startedAt,
+      status: result.ok === false ? 'error' : 'success',
+      errorMessage: result.error,
+    });
+    return result;
+  } catch (err) {
+    reportAiTelemetry({
+      projectName: params.projectState.projectTitle || params.title || '声音日记对话',
       feature: 'live_insight',
       provider,
       model,
@@ -1355,15 +1493,14 @@ async function hydrateOpenedPodcraftProjectNative(
     }
   }
 
-  // 2. 若音轨缺少波形峰值 peaks（例如由 Sidecar 兜底写入），在打开时自动完成 DSP 水合
-  const tracksNeedingPeaks = working.tracks.filter(
-    (tr) => !tr.isRef && Boolean(tr.filePath) && (!tr.peaks || tr.peaks.length === 0)
-  );
-  if (tracksNeedingPeaks.length > 0) {
+  // 2. 若音轨缺少波形峰值 peaks 或响度尚未校准（例如 Sidecar 兜底写入或旧版工程），在打开时自动完成 DSP 水合与响度补测
+  const tracksNeedingInspect = working.tracks.filter((tr) => trackNeedsLoudnessMeasurement(tr));
+  const hadMissingPeaks = tracksNeedingInspect.some((tr) => !tr.peaks || tr.peaks.length === 0);
+  if (tracksNeedingInspect.length > 0) {
     try {
       const inspected = await inspectAndAlignNativeTracks(
         working.recordingMode,
-        tracksNeedingPeaks.map((tr) => ({
+        tracksNeedingInspect.map((tr) => ({
           id: tr.id,
           name: tr.name,
           role: tr.role,
@@ -1377,31 +1514,34 @@ async function hydrateOpenedPodcraftProjectNative(
         const hydratedTracks = working.tracks.map((tr) => {
           const hit = inspectedById.get(tr.id);
           if (!hit) return tr;
+          const keepExistingPeaks = Boolean(tr.peaks && tr.peaks.length > 0);
           return {
             ...tr,
             durationMs: hit.durationMs || tr.durationMs,
             rawLufs: hit.rawLufs,
             autoGainDb: hit.autoGainDb,
-            roomToneStartMs: hit.roomToneStartMs,
-            roomToneEndMs: hit.roomToneEndMs,
-            peaks: hit.peaks,
-            detectedSegments: hit.detectedSegments,
+            roomToneStartMs: keepExistingPeaks ? tr.roomToneStartMs : hit.roomToneStartMs,
+            roomToneEndMs: keepExistingPeaks ? tr.roomToneEndMs : hit.roomToneEndMs,
+            peaks: keepExistingPeaks ? tr.peaks : hit.peaks,
+            detectedSegments: keepExistingPeaks ? tr.detectedSegments : hit.detectedSegments,
             audioUrl: hit.audioUrl || tr.audioUrl,
           };
         });
         const refinedBlocks =
-          working.blocks.length > 0
+          hadMissingPeaks && working.blocks.length > 0
             ? refineProjectBlocksWithWaveform(working.blocks, hydratedTracks, working.recordingMode)
             : working.blocks;
         working = {
           ...working,
           tracks: hydratedTracks,
           blocks: refinedBlocks,
-          emotionCurve: computeEmotionCurveFromTracks(hydratedTracks, refinedBlocks),
+          emotionCurve: hadMissingPeaks
+            ? computeEmotionCurveFromTracks(hydratedTracks, refinedBlocks)
+            : working.emotionCurve,
         };
       }
     } catch (err) {
-      console.warn('打开工程时波形水合失败（继续打开工程）:', err);
+      console.warn('打开工程时波形/响度水合失败（继续打开工程）:', err);
     }
   }
 
@@ -1723,13 +1863,52 @@ export async function exportMasteredPodcastAudio(
           });
         }
         if (tok.bleeped) {
-          redactions.push({
-            startMs: tok.sourceStartMs,
-            endMs: tok.sourceEndMs,
-            style: tok.bleepStyle || 'sine_1khz_bleep',
-          });
+          const effEndMs = tok.subwordTrimmed
+            ? Math.min(tok.sourceEndMs, tok.sourceStartMs + Math.round(tok.durationSec * 1000))
+            : tok.sourceEndMs;
+          if (effEndMs > tok.sourceStartMs) {
+            const style = tok.bleepStyle || 'sine_1khz_bleep';
+            const prevRed = redactions[redactions.length - 1];
+            if (
+              prevRed &&
+              prevRed.style === style &&
+              tok.sourceStartMs <= prevRed.endMs + 120
+            ) {
+              prevRed.endMs = Math.max(prevRed.endMs, effEndMs);
+            } else {
+              redactions.push({
+                startMs: tok.sourceStartMs,
+                endMs: effEndMs,
+                style,
+              });
+            }
+          }
         }
       }
+    }
+
+    for (const br of state.bleepRanges ?? []) {
+      if (br.sourceEndMs > br.sourceStartMs) {
+        redactions.push({
+          startMs: br.sourceStartMs,
+          endMs: br.sourceEndMs,
+          style: br.style || 'sine_1khz_bleep',
+        });
+      }
+    }
+    if (redactions.length > 1) {
+      redactions.sort((a, b) => a.startMs - b.startMs);
+      const mergedRedactions: Array<{ startMs: number; endMs: number; style: string }> = [];
+      for (const r of redactions) {
+        const prev = mergedRedactions[mergedRedactions.length - 1];
+        if (!prev || prev.style !== r.style || r.startMs > prev.endMs + 15) {
+          mergedRedactions.push({ ...r });
+        } else {
+          prev.endMs = Math.max(prev.endMs, r.endMs);
+        }
+      }
+      redactions.length = 0;
+      redactions.push(...mergedRedactions);
     }
 
     const res = await invoke<{ outputPath: string; durationMs: number }>('render_podcast_export', {
@@ -2316,4 +2495,130 @@ export async function identifyTracksWithXfyunVoiceprint(params: {
     },
     '讯飞声纹库匹配失败'
   );
+}
+
+export async function revealPathInFileManager(
+  filePath: string
+): Promise<{ ok: boolean; error?: string }> {
+  const trimmed = filePath.trim();
+  if (!trimmed) {
+    return { ok: false, error: '文件路径为空' };
+  }
+  if (!isTauriRuntime()) {
+    return { ok: false, error: '当前非桌面端环境，已支持复制路径' };
+  }
+  try {
+    await invoke('reveal_path_in_finder', { path: trimmed });
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, error: String(err) };
+  }
+}
+
+export type ProjectWindowAction =
+  | 'new_empty'
+  | 'open_project'
+  | 'plan'
+  | 'record'
+  | 'publish'
+  | 'import_audio';
+
+export interface ProjectWindowLaunchParams {
+  action?: ProjectWindowAction;
+  projectPath?: string;
+  projectTitle?: string;
+  recordingMode?: string;
+  planTab?: string;
+  showId?: string;
+  openCreateShow?: boolean;
+}
+
+export function buildProjectWindowQuery(params: ProjectWindowLaunchParams): string {
+  const qs = new URLSearchParams();
+  if (params.action) qs.set('windowAction', params.action);
+  if (params.projectPath) qs.set('projectPath', params.projectPath);
+  if (params.projectTitle) qs.set('projectTitle', params.projectTitle);
+  if (params.recordingMode) qs.set('recordingMode', params.recordingMode);
+  if (params.planTab) qs.set('planTab', params.planTab);
+  if (params.showId) qs.set('showId', params.showId);
+  if (params.openCreateShow) qs.set('openCreateShow', '1');
+  return qs.toString();
+}
+
+export function parseProjectWindowQuery(search: string): ProjectWindowLaunchParams | null {
+  if (!search) return null;
+  const qs = new URLSearchParams(search.startsWith('?') ? search.slice(1) : search);
+  const action = qs.get('windowAction') as ProjectWindowAction | null;
+  const projectPath = qs.get('projectPath') || undefined;
+  const projectTitle = qs.get('projectTitle') || undefined;
+  const recordingMode = qs.get('recordingMode') || undefined;
+  const planTab = qs.get('planTab') || undefined;
+  const showId = qs.get('showId') || undefined;
+  const openCreateShow = qs.get('openCreateShow') === '1' ? true : undefined;
+  if (!action && !projectPath) return null;
+  return {
+    action: action || (projectPath ? 'open_project' : undefined),
+    projectPath,
+    projectTitle,
+    recordingMode,
+    planTab,
+    showId,
+    openCreateShow,
+  };
+}
+
+export async function openProjectWindowNative(
+  params: ProjectWindowLaunchParams
+): Promise<string | null> {
+  if (!isTauriRuntime()) return null;
+  try {
+    const windowQuery = buildProjectWindowQuery(params);
+    const label = await invoke<string>('open_project_window', {
+      windowQuery,
+      title: params.projectTitle ?? null,
+    });
+    return label || null;
+  } catch (err) {
+    console.error('[tauriBridge] open_project_window failed:', err);
+    return null;
+  }
+}
+
+export async function setCurrentWindowTitleNative(title: string): Promise<void> {
+  if (!isTauriRuntime()) return;
+  try {
+    await invoke('set_window_title', { title });
+  } catch {
+    // ignore in non-tauri or older builds
+  }
+}
+
+export async function copyTextToClipboard(text: string): Promise<boolean> {
+  if (!text) return false;
+  try {
+    if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {
+    // fallback to execCommand
+  }
+  try {
+    if (typeof document !== 'undefined') {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.setAttribute('readonly', 'true');
+      ta.style.position = 'fixed';
+      ta.style.left = '-9999px';
+      ta.style.top = '-9999px';
+      document.body.appendChild(ta);
+      ta.select();
+      const ok = document.execCommand('copy');
+      document.body.removeChild(ta);
+      return ok;
+    }
+  } catch {
+    // ignore
+  }
+  return false;
 }

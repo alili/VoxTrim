@@ -251,7 +251,7 @@ export async function loadTrackHiResEnvelope(
           const buf = await resp.arrayBuffer();
           const parsed = parseWaveformEnvelopeBinary(buf);
           if (parsed) {
-            if (track.durationMs && track.durationMs > 0) {
+            if (parsed.durationMs <= 0 && track.durationMs && track.durationMs > 0) {
               parsed.durationMs = track.durationMs;
             }
             envelopeCache.set(cacheKey, parsed);
@@ -280,7 +280,7 @@ export async function loadTrackHiResEnvelope(
 
 export function computeTrackLinearGain(autoGainDb: number, loudnessAligned: boolean): number {
   if (!loudnessAligned) return 1.0;
-  return Math.pow(10, Math.max(-12, Math.min(16, autoGainDb || 0)) / 20);
+  return Math.pow(10, Math.max(-12, Math.min(18, autoGainDb || 0)) / 20);
 }
 
 export function computeSharedReferenceCeiling(

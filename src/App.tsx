@@ -15,6 +15,11 @@ import {
   RecentProjectItem,
 } from './engine/recentProjects';
 import {
+  computeAutoGainDbFromLufs,
+  measureGatedIntegratedLufs,
+  normalizeTrackLoudnessMetadata,
+} from './engine/trackLoudness';
+import {
   applyPreferenceSmartCut,
   isProtectedAffirmation,
   PreferenceSmartCutOutcome,
@@ -44,6 +49,8 @@ import {
   buildPlanningSnapshotFromStudio,
   buildPodAudioUrl,
   createEmptyProjectState,
+  formatDefaultUntitledProjectTitle,
+  isDefaultUntitledProjectTitle,
   mergePlanningSnapshotIntoStudio,
   SPEAKER_ROLE_LABELS,
 } from './data/emptyProject';
@@ -52,6 +59,8 @@ import {
   savePlanningStudioState,
 } from './engine/planningStore';
 import {
+  applyBleepSelectionToProject,
+  applyStripSilenceToBlocks,
   applyTrackMuteSelectionToProject,
   applyWaveformSelectionToBlocks,
   computeBgmClipDurationSec,
@@ -63,6 +72,7 @@ import {
   resolveEffectiveBgmClips,
   resolveHighlightEditedRangeSec,
   shouldPausePlaybackOnLayoutChange,
+  shouldSkipCutPreroll,
   TimelineComputation,
   insertSilenceAtPlayhead,
 } from './engine/timelineEngine';
@@ -78,6 +88,14 @@ import {
   getParentDirPath,
 } from './engine/liveToProjectBuilder';
 import { isLiveEditAssistSupported } from './engine/liveEditAssistant';
+import {
+  clampAutoCruiseDelaySec,
+  clampAutoCruiseTargetRate,
+  DEFAULT_AUTO_CRUISE_DELAY_SEC,
+  DEFAULT_AUTO_CRUISE_TARGET_RATE,
+  resolveEffectivePlaybackRateOnPlayStart,
+  shouldTriggerAutoCruiseBoost,
+} from './engine/autoCruise';
 import type { LiveSessionSnapshot } from './types/liveSession';
 import { scanAndCleanMouthClicks } from './engine/mouthClickCleaner';
 import {
@@ -121,6 +139,8 @@ import {
   inspectAndAlignNativeTracks,
   isTauriRuntime,
   openPodcraftProjectNative,
+  parseProjectWindowQuery,
+  setCurrentWindowTitleNative,
   loadPodcraftProjectFromPath,
   getPendingOpenFileNative,
   registerFileAssociationNative,
@@ -162,7 +182,16 @@ import {
   isEditedRangeEffectivelySilent,
 } from './engine/cutSilenceDetector';
 import { AiUsagePage } from './components/AiUsagePage';
+import { ProjectTabsBar } from './components/ProjectTabsBar';
 import {
+  createProjectTabId,
+  findExistingTabByFilePath,
+  ProjectTabSnapshot,
+  resolveNextTabAfterClose,
+  WELCOME_TAB_ID,
+} from './engine/projectTabs';
+import {
+  ACCOUNT_SESSION_STORAGE_KEY,
   AccountAuthSession,
   PointTransaction,
   UserSubscriptionInfo,
@@ -183,18 +212,23 @@ import {
   setCachedAllowByok,
 } from './engine/aiPlatformConfig';
 import {
+  CACHED_ENTITLEMENTS_KEY,
   DEFAULT_FREE_ENTITLEMENTS,
   ModuleGateKey,
   UserEntitlements,
   canUseModuleFeature,
   fetchUserEntitlements,
   getEntitlementsForTier,
+  getRequiredTierForGate,
+  loadCachedUserEntitlements,
+  saveCachedUserEntitlements,
 } from './engine/billingClient';
 import { RetranscribeConfirmModal } from './components/RetranscribeConfirmModal';
 import {
   AsrConfig,
   AuxAudioSlot,
   BgmTrackAsset,
+  DocumentProofreadAnnotation,
   HighlightClip,
   LoadingProgressState,
   PodcastProjectState,
@@ -205,11 +239,18 @@ import {
   WaveformSelectionMode,
   WorkspaceLayoutMode,
 } from './types/podcast';
+import {
+  confirmHighlightAnnotationToProject,
+  dismissProofreadAnnotation,
+  markDeleteAnnotationsConfirmedForTokens,
+  resolveAnnotationMatchedTokenIds,
+} from './engine/documentEditorHelpers';
 import { PLAYBACK_RATES, TopStudioBar } from './components/TopStudioBar';
 import { LeftTrackAndChapterPane } from './components/LeftTrackAndChapterPane';
 import { TranscriptWorkspace } from './components/TranscriptWorkspace';
 import { RightAiWorkbench } from './components/RightAiWorkbench';
 import { WaveformEditorBar } from './components/WaveformEditorBar';
+import { useContextMenu } from './components/contextMenu';
 import {
   LoadingProgressModal,
   resolveAsrEngineDisplayLabel,
@@ -289,6 +330,7 @@ function createProjectWithGlobalDefaults(): PodcastProjectState {
 }
 
 export const App: React.FC = () => {
+  const { closeContextMenu } = useContextMenu();
   const [state, setState] = useState<PodcastProjectState>(() =>
     createProjectWithGlobalDefaults()
   );
@@ -314,7 +356,33 @@ export const App: React.FC = () => {
   const isDirtyRef = useRef(isDirty);
   isDirtyRef.current = isDirty;
   const isSavingRef = useRef(false);
+  const launchParams = useMemo(
+    () =>
+      parseProjectWindowQuery(
+        typeof window !== 'undefined' ? window.location.search : ''
+      ),
+    []
+  );
+  const [projectTabs, setProjectTabs] = useState<ProjectTabSnapshot[]>([]);
+  const [activeTabId, setActiveTabId] = useState<string>(() =>
+    launchParams?.action === 'new_empty' || launchParams?.action === 'import_audio'
+      ? createProjectTabId(0)
+      : WELCOME_TAB_ID
+  );
+  const projectTabsRef = useRef<ProjectTabSnapshot[]>(projectTabs);
+  projectTabsRef.current = projectTabs;
+  const activeTabIdRef = useRef<string>(activeTabId);
+  activeTabIdRef.current = activeTabId;
+  const tabSeqRef = useRef(1);
+  const [projectWindowActive, setProjectWindowActive] = useState<boolean>(
+    () =>
+      launchParams?.action === 'new_empty' ||
+      launchParams?.action === 'import_audio'
+  );
+  const launchHandledRef = useRef(false);
+  const isHomeScreenRef = useRef(true);
   const newEmptyProjectRef = useRef<() => void>(() => {});
+  const closeProjectToWelcomeRef = useRef<() => void>(() => {});
   const [shownotesModal, setShownotesModal] = useState<{
     open: boolean;
     initialTab?: 'summary' | 'guests' | 'timeline' | 'activity' | 'benefits';
@@ -377,6 +445,10 @@ export const App: React.FC = () => {
   const [pendingImportFiles, setPendingImportFiles] = useState<
     { kind: 'native'; paths: string[] } | { kind: 'browser'; files: File[] } | null
   >(null);
+  const [cloudAsrFallbackPrompt, setCloudAsrFallbackPrompt] = useState<{
+    provider: AsrConfig['provider'];
+    errorMessage: string;
+  } | null>(null);
   const isRetranscribeAbortedRef = useRef(false);
   const [depGuideModalOpen, setDepGuideModalOpen] = useState(false);
   const [appVersion, setAppVersion] = useState(FALLBACK_CLIENT_VERSION);
@@ -396,9 +468,14 @@ export const App: React.FC = () => {
   const [voiceprintLoading, setVoiceprintLoading] = useState(false);
   const [enrollingTrackId, setEnrollingTrackId] = useState<string | null>(null);
   const [identifyingVoiceprints, setIdentifyingVoiceprints] = useState(false);
+  const [recalibratingLoudness, setRecalibratingLoudness] = useState(false);
   const [walletBalancePoints, setWalletBalancePoints] = useState<number | null>(null);
   const [walletTransactions, setWalletTransactions] = useState<PointTransaction[]>([]);
-  const [entitlements, setEntitlements] = useState<UserEntitlements>(DEFAULT_FREE_ENTITLEMENTS);
+  const [entitlements, setEntitlements] = useState<UserEntitlements>(() =>
+    accountSession && accountSession.provider !== 'demo' && accountSession.token
+      ? loadCachedUserEntitlements(accountSession.user.id)
+      : DEFAULT_FREE_ENTITLEMENTS
+  );
   const [subscriptionInfo, setSubscriptionInfo] = useState<UserSubscriptionInfo | null>(null);
   const [accountModalTab, setAccountModalTab] = useState<'wallet' | 'plans'>('plans');
   const [accountBannerMsg, setAccountBannerMsg] = useState<string | null>(null);
@@ -755,9 +832,41 @@ function attachLatestLifecycleSnapshots(baseState: PodcastProjectState): Podcast
   const isPlayingRef = useRef(isPlaying);
   isPlayingRef.current = isPlaying;
 
+  const autoCruiseElapsedRealSecRef = useRef<number>(0);
+  const autoCruiseBoostedRef = useRef<boolean>(false);
+
+  const resetAutoCruiseTimerAndRestoreBaseRate = useCallback(
+    (options?: { liveAudio?: boolean }) => {
+      autoCruiseElapsedRealSecRef.current = 0;
+      autoCruiseBoostedRef.current = false;
+      const curState = stateRef.current;
+      if (curState.autoCruiseEnabled && Math.abs((curState.playbackRate || 1.0) - 1.0) > 0.01) {
+        stateRef.current = { ...curState, playbackRate: 1.0 };
+        if (options?.liveAudio && isPlayingRef.current) {
+          audioPreview.setLivePlaybackRate(1.0);
+        }
+        React.startTransition(() => {
+          setState((prev) =>
+            prev.autoCruiseEnabled && Math.abs((prev.playbackRate || 1.0) - 1.0) > 0.01
+              ? { ...prev, playbackRate: 1.0 }
+              : prev
+          );
+        });
+      }
+    },
+    []
+  );
+
   const seekToSec = useCallback((sec: number) => {
     const maxDur = Math.max(0, timelineRef.current.totalEditedDurationSec);
     const clamped = Math.max(0, Math.min(maxDur, Number(sec.toFixed(3))));
+    if (hoverScrubActiveRef.current) {
+      hoverScrubActiveRef.current = false;
+      wasPlayingBeforeHoverScrubRef.current = false;
+      lastFallbackSeekSecRef.current = -1;
+      audioPreview.stopSkim(true);
+    }
+    resetAutoCruiseTimerAndRestoreBaseRate({ liveAudio: true });
     playheadRef.current = clamped;
     audioPreview.requestSeek();
     if (isPlayingRef.current) {
@@ -783,7 +892,7 @@ function attachLatestLifecycleSnapshots(baseState: PodcastProjectState): Podcast
     const uiTokenId = resolved.inColdOpen ? null : resolved.activeTokenId;
     setActivePlaybackTarget(uiBlockId, uiTokenId);
     setGlobalPlayheadSec(clamped);
-  }, []);
+  }, [resetAutoCruiseTimerAndRestoreBaseRate]);
 
   const hoverScrubActiveRef = useRef<boolean>(false);
   const wasPlayingBeforeHoverScrubRef = useRef<boolean>(false);
@@ -939,26 +1048,39 @@ function attachLatestLifecycleSnapshots(baseState: PodcastProjectState): Podcast
       if (Math.abs(clamped - 1.0) > 0.01) {
         lastCustomPlaybackRateRef.current = clamped;
       }
+      const wasAutoCruise = Boolean(stateRef.current.autoCruiseEnabled);
+      autoCruiseElapsedRealSecRef.current = 0;
+      autoCruiseBoostedRef.current = false;
       if (isPlayingRef.current) {
         audioPreview.setLivePlaybackRate(clamped);
       }
       React.startTransition(() => {
-        setState((prev) => ({ ...prev, playbackRate: clamped }));
+        setState((prev) => ({
+          ...prev,
+          playbackRate: clamped,
+          autoCruiseEnabled: false,
+        }));
       });
-      notify(`⏩ 播放倍速已切换为 ${clamped}x（保持原声声调不变）`);
+      notify(
+        wasAutoCruise
+          ? `⏩ 已切换为固定 ${clamped}x 倍速（已关闭自动挡）`
+          : `⏩ 播放倍速已切换为 ${clamped}x（保持原声声调不变）`
+      );
     },
     [notify]
   );
 
   const handleTogglePlaybackRate = useCallback(() => {
     const currentRate = stateRef.current.playbackRate ?? 1.0;
+    autoCruiseElapsedRealSecRef.current = 0;
+    autoCruiseBoostedRef.current = false;
     if (Math.abs(currentRate - 1.0) > 0.01) {
       lastCustomPlaybackRateRef.current = currentRate;
       if (isPlayingRef.current) {
         audioPreview.setLivePlaybackRate(1.0);
       }
       React.startTransition(() => {
-        setState((prev) => ({ ...prev, playbackRate: 1.0 }));
+        setState((prev) => ({ ...prev, playbackRate: 1.0, autoCruiseEnabled: false }));
       });
       notify(`⏪ 播放倍速已切换为 1.0x 原速（按 \\ 可切回 ${currentRate}x）`);
     } else {
@@ -971,22 +1093,85 @@ function attachLatestLifecycleSnapshots(baseState: PodcastProjectState): Podcast
         audioPreview.setLivePlaybackRate(targetRate);
       }
       React.startTransition(() => {
-        setState((prev) => ({ ...prev, playbackRate: targetRate }));
+        setState((prev) => ({ ...prev, playbackRate: targetRate, autoCruiseEnabled: false }));
       });
       notify(`⏩ 播放倍速已切换为 ${targetRate}x（按 \\ 可切回 1.0x）`);
     }
   }, [notify]);
 
+  const handleToggleAutoCruise = useCallback(() => {
+    const cur = stateRef.current;
+    const nextEnabled = !cur.autoCruiseEnabled;
+    const delaySec = clampAutoCruiseDelaySec(
+      cur.autoCruiseDelaySec ?? DEFAULT_AUTO_CRUISE_DELAY_SEC
+    );
+    const targetRate = clampAutoCruiseTargetRate(
+      cur.autoCruiseTargetRate ?? DEFAULT_AUTO_CRUISE_TARGET_RATE
+    );
+    autoCruiseElapsedRealSecRef.current = 0;
+    autoCruiseBoostedRef.current = false;
+    stateRef.current = {
+      ...cur,
+      autoCruiseEnabled: nextEnabled,
+      playbackRate: 1.0,
+    };
+    if (isPlayingRef.current) {
+      audioPreview.setLivePlaybackRate(1.0);
+    }
+    React.startTransition(() => {
+      setState((prev) => ({
+        ...prev,
+        autoCruiseEnabled: nextEnabled,
+        autoCruiseDelaySec: prev.autoCruiseDelaySec ?? DEFAULT_AUTO_CRUISE_DELAY_SEC,
+        autoCruiseTargetRate: prev.autoCruiseTargetRate ?? DEFAULT_AUTO_CRUISE_TARGET_RATE,
+        playbackRate: 1.0,
+      }));
+    });
+    notify(
+      nextEnabled
+        ? `🚗 已开启自动挡扫听（原速起步与回听，连续播放 ${delaySec}s 后自动加速至 ${targetRate}x）`
+        : '⏹️ 已关闭自动挡扫听（已恢复 1.0x 原速）'
+    );
+  }, [notify]);
+
+  const handleChangeAutoCruiseDelaySec = useCallback(
+    (sec: number) => {
+      const clamped = clampAutoCruiseDelaySec(sec);
+      setState((prev) => ({ ...prev, autoCruiseDelaySec: clamped }));
+      notify(`⏱️ 自动挡触发时长已设为连续播放 ${clamped}s`);
+    },
+    [notify]
+  );
+
+  const handleChangeAutoCruiseTargetRate = useCallback(
+    (rate: number) => {
+      const clamped = clampAutoCruiseTargetRate(rate);
+      if (stateRef.current.autoCruiseEnabled && autoCruiseBoostedRef.current && isPlayingRef.current) {
+        stateRef.current = { ...stateRef.current, autoCruiseTargetRate: clamped, playbackRate: clamped };
+        audioPreview.setLivePlaybackRate(clamped);
+        setState((prev) => ({
+          ...prev,
+          autoCruiseTargetRate: clamped,
+          playbackRate: clamped,
+        }));
+      } else {
+        setState((prev) => ({ ...prev, autoCruiseTargetRate: clamped }));
+      }
+      notify(`⚡ 自动挡加速倍速已设为 ${clamped}x`);
+    },
+    [notify]
+  );
+
   const handleToggleCutPrerollEnabled = useCallback(() => {
     setState((prev) => {
-      const currentEnabled = (prev.cutPrerollEnabled ?? true) && (prev.pauseCutJumpEnabled ?? true);
+      const currentEnabled = prev.cutPrerollEnabled ?? true;
       const nextVal = !currentEnabled;
       notify(
         nextVal
           ? `⏪ 已开启剪辑自动回听 (${prev.cutPrerollSec ?? 1}s)`
           : '⏹️ 已关闭剪辑自动回听'
       );
-      return { ...prev, cutPrerollEnabled: nextVal, pauseCutJumpEnabled: nextVal };
+      return { ...prev, cutPrerollEnabled: nextVal };
     });
   }, [notify]);
 
@@ -995,10 +1180,22 @@ function attachLatestLifecycleSnapshots(baseState: PodcastProjectState): Podcast
       const nextVal = !(prev.pauseCutJumpEnabled ?? true);
       notify(
         nextVal
-          ? '📍 已开启暂停剪辑定位接缝（删除后往前跳转并播放）'
-          : '📍 已关闭暂停剪辑定位接缝（删除后没有任何多余行为）'
+          ? '📍 已开启暂停时剪辑回跳（删除后往前跳转并播放）'
+          : '📍 已关闭暂停时剪辑回跳（暂停状态下删除保持游标原位）'
       );
       return { ...prev, pauseCutJumpEnabled: nextVal };
+    });
+  }, [notify]);
+
+  const handleToggleFreeCutBlankPrerollEnabled = useCallback(() => {
+    setState((prev) => {
+      const nextVal = !(prev.freeCutBlankPrerollEnabled ?? false);
+      notify(
+        nextVal
+          ? '🧲 已开启自由剪辑空白回跳（自由模式下删除空白也会回跳审听）'
+          : '🧲 已关闭自由剪辑空白回跳（自由模式删除空白跳过回跳；吸附剪辑默认均回跳）'
+      );
+      return { ...prev, freeCutBlankPrerollEnabled: nextVal };
     });
   }, [notify]);
 
@@ -1007,6 +1204,29 @@ function attachLatestLifecycleSnapshots(baseState: PodcastProjectState): Podcast
     setState((prev) => ({ ...prev, cutPrerollSec: clamped }));
     notify(`⏱️ 剪辑自动回听时长已设为 ${clamped}s`);
   }, [notify]);
+
+  const handleChangeStripSilenceParams = useCallback(
+    (avgTargetSec: number, jitterSec: number) => {
+      const safeAvg = Math.max(0.05, Math.min(3.0, Number(avgTargetSec.toFixed(2))));
+      const safeJitter = Math.max(0, Math.min(1.5, Number(jitterSec.toFixed(2))));
+      mutateProject((p) => ({
+        ...p,
+        stripSilenceTargetSec: safeAvg,
+        stripSilenceJitterSec: safeJitter,
+        blocks: p.stripSilenceEnabled
+          ? applyStripSilenceToBlocks(
+              p.blocks,
+              p.tracks,
+              p.recordingMode,
+              true,
+              safeAvg,
+              safeJitter
+            )
+          : p.blocks,
+      }));
+    },
+    [mutateProject]
+  );
 
   const playFromCutSeamPreroll = useCallback(
     (
@@ -1071,7 +1291,22 @@ function attachLatestLifecycleSnapshots(baseState: PodcastProjectState): Podcast
           return;
         }
         isPlayingRef.current = true;
-        audioPreview.startFromUserGesture(nextState, nextTimeline, prerollSec, notify);
+        autoCruiseElapsedRealSecRef.current = 0;
+        autoCruiseBoostedRef.current = false;
+        const reviewRate = resolveEffectivePlaybackRateOnPlayStart(nextState);
+        const reviewState =
+          Math.abs((nextState.playbackRate || 1.0) - reviewRate) > 0.01
+            ? { ...nextState, playbackRate: reviewRate }
+            : nextState;
+        stateRef.current = reviewState;
+        if (reviewState !== nextState) {
+          React.startTransition(() => {
+            setState((prev) =>
+              prev.autoCruiseEnabled ? { ...prev, playbackRate: reviewRate } : prev
+            );
+          });
+        }
+        audioPreview.startFromUserGesture(reviewState, nextTimeline, prerollSec, notify);
         setIsPlaying(true);
         return;
       }
@@ -1119,7 +1354,22 @@ function attachLatestLifecycleSnapshots(baseState: PodcastProjectState): Podcast
         setIsPlaying(false);
         return;
       }
-      audioPreview.startFromUserGesture(nextState, nextTimeline, prerollSec, notify);
+      autoCruiseElapsedRealSecRef.current = 0;
+      autoCruiseBoostedRef.current = false;
+      const reviewRate = resolveEffectivePlaybackRateOnPlayStart(nextState);
+      const reviewState =
+        Math.abs((nextState.playbackRate || 1.0) - reviewRate) > 0.01
+          ? { ...nextState, playbackRate: reviewRate }
+          : nextState;
+      stateRef.current = reviewState;
+      if (reviewState !== nextState) {
+        React.startTransition(() => {
+          setState((prev) =>
+            prev.autoCruiseEnabled ? { ...prev, playbackRate: reviewRate } : prev
+          );
+        });
+      }
+      audioPreview.startFromUserGesture(reviewState, nextTimeline, prerollSec, notify);
       setIsPlaying(true);
     },
     [notify]
@@ -1263,7 +1513,13 @@ function attachLatestLifecycleSnapshots(baseState: PodcastProjectState): Podcast
     if (!isTauriRuntime()) return;
     void ensureNativeAudioServerPort();
     let unlistenFn: (() => void) | null = null;
+    let unlistenCloseProjectFn: (() => void) | null = null;
     void import('@tauri-apps/api/event').then(({ listen }) => {
+      void listen('close-project', () => {
+        closeProjectToWelcomeRef.current?.();
+      }).then((fn) => {
+        unlistenCloseProjectFn = fn;
+      });
       void listen<{ percent: number; stage: string; message: string }>(
         'load-progress',
         (event) => {
@@ -1296,6 +1552,7 @@ function attachLatestLifecycleSnapshots(baseState: PodcastProjectState): Podcast
 
     return () => {
       if (unlistenFn) unlistenFn();
+      if (unlistenCloseProjectFn) unlistenCloseProjectFn();
     };
   }, []);
 
@@ -1303,6 +1560,7 @@ function attachLatestLifecycleSnapshots(baseState: PodcastProjectState): Podcast
   useEffect(() => {
     if (!isPlaying) {
       audioPreview.pauseMultiTrackPlayback();
+      resetAutoCruiseTimerAndRestoreBaseRate({ liveAudio: false });
       return;
     }
     if (timelineRef.current.totalEditedDurationSec <= 0.05) {
@@ -1325,7 +1583,6 @@ function attachLatestLifecycleSnapshots(baseState: PodcastProjectState): Podcast
     let cancelled = false;
     let lastFrameMs = performance.now();
     let lastUiCommitTok: string | null = null;
-    let prevWasBleeped = false;
 
     const tick = (nowMs: number) => {
       if (cancelled || !isPlayingRef.current) {
@@ -1334,7 +1591,31 @@ function attachLatestLifecycleSnapshots(baseState: PodcastProjectState): Podcast
       const dtRealSec = Math.min(0.12, Math.max(0, (nowMs - lastFrameMs) / 1000));
       lastFrameMs = nowMs;
 
-      const curState = stateRef.current;
+      let curState = stateRef.current;
+      if (curState.autoCruiseEnabled && !hoverScrubActiveRef.current) {
+        autoCruiseElapsedRealSecRef.current += dtRealSec;
+        if (
+          shouldTriggerAutoCruiseBoost({
+            enabled: true,
+            alreadyBoosted: autoCruiseBoostedRef.current,
+            elapsedRealSec: autoCruiseElapsedRealSecRef.current,
+            delaySec: curState.autoCruiseDelaySec,
+          })
+        ) {
+          autoCruiseBoostedRef.current = true;
+          const targetRate = clampAutoCruiseTargetRate(
+            curState.autoCruiseTargetRate ?? DEFAULT_AUTO_CRUISE_TARGET_RATE
+          );
+          curState = { ...curState, playbackRate: targetRate };
+          stateRef.current = curState;
+          audioPreview.setLivePlaybackRate(targetRate);
+          React.startTransition(() => {
+            setState((prev) =>
+              prev.autoCruiseEnabled ? { ...prev, playbackRate: targetRate } : prev
+            );
+          });
+        }
+      }
       const curTimeline = timelineRef.current;
       const { nextPlayheadSec: nextSec, resolved } = audioPreview.advanceAndSyncPlayback(
         curState,
@@ -1365,11 +1646,6 @@ function attachLatestLifecycleSnapshots(baseState: PodcastProjectState): Podcast
       } else {
         playheadRef.current = nextSec;
       }
-
-      if (resolved?.isBleeped && !prevWasBleeped) {
-        audioPreview.playBleepTone(0.32);
-      }
-      prevWasBleeped = Boolean(resolved?.isBleeped);
 
       // Update global playheadStore at full 60fps without triggering App-wide React re-renders
       setGlobalPlayheadSec(playheadRef.current);
@@ -1414,6 +1690,7 @@ function attachLatestLifecycleSnapshots(baseState: PodcastProjectState): Podcast
     state.tracks,
     state.blocks,
     state.trackMuteRanges,
+    state.bleepRanges,
     state.introVoiceover,
     state.introBgm,
     state.outroBgm,
@@ -1429,6 +1706,11 @@ function attachLatestLifecycleSnapshots(baseState: PodcastProjectState): Podcast
       !isSliderOrCheckbox &&
       (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA' || target?.isContentEditable);
 
+    if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'w') {
+      e.preventDefault();
+      closeProjectToWelcomeRef.current?.();
+      return;
+    }
     if ((e.metaKey || e.ctrlKey) && !e.shiftKey && e.key.toLowerCase() === 'n') {
       e.preventDefault();
       newEmptyProjectRef.current?.();
@@ -1464,6 +1746,7 @@ function attachLatestLifecycleSnapshots(baseState: PodcastProjectState): Podcast
       importModalOpen ||
       retranscribeModalOpen ||
       pendingImportFiles !== null ||
+      cloudAsrFallbackPrompt !== null ||
       depGuideModalOpen ||
       updateModalOpen ||
       aiPlatformModalOpen ||
@@ -1678,6 +1961,7 @@ function attachLatestLifecycleSnapshots(baseState: PodcastProjectState): Podcast
       setEntitlements(DEFAULT_FREE_ENTITLEMENTS);
       setSubscriptionInfo(null);
       setCachedAllowByok(false);
+      saveCachedUserEntitlements(null);
       return;
     }
 
@@ -1687,7 +1971,11 @@ function attachLatestLifecycleSnapshots(baseState: PodcastProjectState): Podcast
         : prev
     );
 
-    const refreshWallet = () => {
+    let retryTimer: ReturnType<typeof setTimeout> | null = null;
+    let lastRefreshAt = 0;
+
+    const refreshWallet = (allowRetry = false) => {
+      lastRefreshAt = Date.now();
       void Promise.allSettled([
         fetchUserWallet(getCloudBaseUrl(), accountSession.token),
         fetchUserEntitlements(getCloudBaseUrl(), accountSession.token),
@@ -1701,18 +1989,27 @@ function attachLatestLifecycleSnapshots(baseState: PodcastProjectState): Podcast
           setEntitlements(entRes.value.entitlements);
           setSubscriptionInfo(entRes.value.subscription);
           setCachedAllowByok(entRes.value.entitlements.allowByok);
+          saveCachedUserEntitlements(entRes.value.entitlements, accountSession.user.id);
           if (walletRes.status === 'rejected' && entRes.value.wallet) {
             setWalletBalancePoints(entRes.value.wallet.balancePoints);
           }
         } else if (walletRes.status === 'fulfilled' && walletRes.value.subscription) {
           const sub = walletRes.value.subscription;
+          const derivedEnt = getEntitlementsForTier(sub.tier, sub.currentPeriodEnd);
           setSubscriptionInfo(sub);
-          setEntitlements(getEntitlementsForTier(sub.tier, sub.currentPeriodEnd));
+          setEntitlements(derivedEnt);
+          saveCachedUserEntitlements(derivedEnt, accountSession.user.id);
+        } else if (allowRetry) {
+          retryTimer = setTimeout(() => {
+            if (!cancelled) {
+              refreshWallet(false);
+            }
+          }, 2500);
         }
       });
     };
 
-    refreshWallet();
+    refreshWallet(true);
 
     void fetchXfyunVoiceprintLibrary({
       cloudBaseUrl: getCloudBaseUrl(),
@@ -1737,18 +2034,85 @@ function attachLatestLifecycleSnapshots(baseState: PodcastProjectState): Podcast
       if (debounceTimer) clearTimeout(debounceTimer);
       debounceTimer = setTimeout(() => {
         if (!cancelled) {
-          refreshWallet();
+          refreshWallet(false);
         }
       }, 800);
     };
 
+    const handleWindowFocusSync = () => {
+      if (cancelled) return;
+      const latestSession = loadAccountSession();
+      if (
+        (latestSession?.token || '') !== accountSession.token ||
+        (latestSession?.user?.id || '') !== accountSession.user.id
+      ) {
+        setAccountSession(latestSession);
+        return;
+      }
+      const cachedEnt = loadCachedUserEntitlements(accountSession.user.id);
+      if (cachedEnt.tier !== 'free') {
+        setEntitlements((prev) =>
+          prev.tier === cachedEnt.tier && prev.periodEnd === cachedEnt.periodEnd ? prev : cachedEnt
+        );
+      }
+      if (Date.now() - lastRefreshAt >= 15000) {
+        refreshWallet(false);
+      }
+    };
+
     window.addEventListener(WALLET_BALANCE_CHANGED_EVENT, handleWalletChanged);
+    window.addEventListener('focus', handleWindowFocusSync);
     return () => {
       cancelled = true;
       if (debounceTimer) clearTimeout(debounceTimer);
+      if (retryTimer) clearTimeout(retryTimer);
       window.removeEventListener(WALLET_BALANCE_CHANGED_EVENT, handleWalletChanged);
+      window.removeEventListener('focus', handleWindowFocusSync);
     };
   }, [accountSession]);
+
+  // 跨窗口同步登录会话与会员权益（例如在主窗口登录或升级套餐后，已打开的工程窗口立即同步）
+  useEffect(() => {
+    const syncFromLocalStorage = () => {
+      const latestSession = loadAccountSession();
+      setAccountSession((prev) => {
+        if (
+          (prev?.token || '') === (latestSession?.token || '') &&
+          (prev?.user?.id || '') === (latestSession?.user?.id || '')
+        ) {
+          return prev;
+        }
+        return latestSession;
+      });
+      if (latestSession && latestSession.provider !== 'demo' && latestSession.token) {
+        const cachedEnt = loadCachedUserEntitlements(latestSession.user.id);
+        setEntitlements((prev) =>
+          prev.tier === cachedEnt.tier && prev.periodEnd === cachedEnt.periodEnd ? prev : cachedEnt
+        );
+        setCachedAllowByok(cachedEnt.allowByok);
+      } else {
+        setEntitlements(DEFAULT_FREE_ENTITLEMENTS);
+        setCachedAllowByok(false);
+      }
+    };
+
+    const handleStorage = (e: StorageEvent) => {
+      if (
+        e.key === ACCOUNT_SESSION_STORAGE_KEY ||
+        e.key === CACHED_ENTITLEMENTS_KEY ||
+        e.key === null
+      ) {
+        syncFromLocalStorage();
+      }
+    };
+
+    window.addEventListener('storage', handleStorage);
+    window.addEventListener('focus', syncFromLocalStorage);
+    return () => {
+      window.removeEventListener('storage', handleStorage);
+      window.removeEventListener('focus', syncFromLocalStorage);
+    };
+  }, []);
 
   const applyMatchedVoiceprintsToTracks = useCallback(
     (
@@ -1822,6 +2186,20 @@ function attachLatestLifecycleSnapshots(baseState: PodcastProjectState): Podcast
       const existing =
         voiceprintProfiles.find((p) => p.id === (existingProfileId || tr.voiceprintProfileId)) ||
         voiceprintProfiles.find((p) => p.speakerName.trim() === cleanName);
+      if (!existing) {
+        if (entitlements.maxVoiceprints <= 0) {
+          const msg = '「讯飞持久声纹库」为 Pro 创作版及以上专属功能，升级后可跨期保存发言人声纹';
+          notify(`🔒 ${msg}`);
+          openBillingUpgradeModal(msg, 'plans');
+          return;
+        }
+        if (voiceprintProfiles.length >= entitlements.maxVoiceprints) {
+          const msg = `当前套餐最多保存 ${entitlements.maxVoiceprints} 条持久声纹，升级 Ultra 专业版可解锁无限声纹库`;
+          notify(`🔒 ${msg}`);
+          openBillingUpgradeModal(msg, 'plans');
+          return;
+        }
+      }
       const segmentsMs = collectSpeakerSegmentsMsFromBlocks(stateRef.current.blocks, tr.id);
 
       setEnrollingTrackId(trackId);
@@ -1997,7 +2375,9 @@ function attachLatestLifecycleSnapshots(baseState: PodcastProjectState): Podcast
       if (canUseModuleFeature(entitlements, gateKey)) {
         return true;
       }
-      const msg = `「${featureLabel}」为 Pro 创作版及以上专属功能，请先升级套餐或登录已开通账号`;
+      const requiredTier = getRequiredTierForGate(gateKey);
+      const tierLabel = requiredTier === 'studio' ? 'Ultra 专业版' : 'Pro 创作版及以上';
+      const msg = `「${featureLabel}」为${tierLabel}专属功能，请先升级套餐或登录已开通账号`;
       notify(`🔒 ${msg}`);
       openBillingUpgradeModal(msg, 'plans');
       return false;
@@ -2038,6 +2418,7 @@ function attachLatestLifecycleSnapshots(baseState: PodcastProjectState): Podcast
     setEntitlements(DEFAULT_FREE_ENTITLEMENTS);
     setSubscriptionInfo(null);
     setCachedAllowByok(false);
+    saveCachedUserEntitlements(null);
     setAccountLoginModalOpen(false);
     setState((prev) => ({
       ...prev,
@@ -2119,30 +2500,188 @@ function attachLatestLifecycleSnapshots(baseState: PodcastProjectState): Podcast
     [clearUndoHistory, notify]
   );
 
-  const handleNewEmptyProject = () => {
-    if (
-      isDirty &&
-      (state.tracks.length > 0 || Boolean(state.planningSnapshot?.planId || state.linkedPlanId))
-    ) {
-      const ok = window.confirm('当前工程有未保存的修改，确定新建空白工程吗？');
-      if (!ok) return;
-    }
-    audioPreview.stopAll();
-    setIsPlaying(false);
+  const snapshotCurrentTabToList = useCallback(
+    (tabs: ProjectTabSnapshot[]): ProjectTabSnapshot[] => {
+      const curId = activeTabIdRef.current;
+      if (curId === WELCOME_TAB_ID) return tabs;
+      const snap: ProjectTabSnapshot = {
+        id: curId,
+        state: stateRef.current,
+        isDirty: isDirtyRef.current,
+        playheadSec: playheadRef.current ?? 0,
+        lastAutoSavedAt,
+        undoStack: [...undoStackRef.current],
+        createdAtMs: Date.now(),
+      };
+      const exists = tabs.some((t) => t.id === curId);
+      return exists
+        ? tabs.map((t) => (t.id === curId ? { ...t, ...snap, createdAtMs: t.createdAtMs } : t))
+        : [...tabs, snap];
+    },
+    [lastAutoSavedAt]
+  );
+
+  const resetActiveWorkspaceForWelcome = useCallback(() => {
+    setActiveTabId(WELCOME_TAB_ID);
+    setProjectWindowActive(false);
+    setState(createEmptyProjectState());
+    setIsDirty(false);
     playheadRef.current = 0;
     setPlayheadSec(0);
+    setLastAutoSavedAt(null);
     setSelectedIds(new Set());
     clearUndoHistory();
-    setState(createProjectWithGlobalDefaults());
-    setIsDirty(false);
+  }, [clearUndoHistory]);
+
+  const handleSelectProjectTab = useCallback(
+    (targetTabId: string) => {
+      if (targetTabId === activeTabIdRef.current) return;
+      audioPreview.stopAll();
+      setIsPlaying(false);
+      setActiveAdminPage('none');
+      setIntroEditorOpen(false);
+      const updatedTabs = snapshotCurrentTabToList(projectTabsRef.current);
+      setProjectTabs(updatedTabs);
+
+      if (targetTabId === WELCOME_TAB_ID) {
+        resetActiveWorkspaceForWelcome();
+        return;
+      }
+
+      const target = updatedTabs.find((t) => t.id === targetTabId);
+      if (!target) return;
+      setActiveTabId(target.id);
+      setProjectWindowActive(true);
+      setState(target.state);
+      setIsDirty(target.isDirty);
+      playheadRef.current = target.playheadSec;
+      setPlayheadSec(target.playheadSec);
+      setLastAutoSavedAt(target.lastAutoSavedAt);
+      setSelectedIds(new Set());
+      undoStackRef.current = [...target.undoStack];
+      setUndoDepth(target.undoStack.length);
+      audioPreview.requestSeek();
+    },
+    [resetActiveWorkspaceForWelcome, snapshotCurrentTabToList]
+  );
+
+  const openOrActivateProjectTab = useCallback(
+    (
+      nextState: PodcastProjectState,
+      options?: { isDirty?: boolean; playheadSec?: number; openImport?: boolean }
+    ) => {
+      const existing = findExistingTabByFilePath(
+        projectTabsRef.current,
+        nextState.projectFilePath
+      );
+      if (existing) {
+        handleSelectProjectTab(existing.id);
+        notify(`📂 已切换到已打开的工程标签「${existing.state.projectTitle}」`);
+        return;
+      }
+      audioPreview.stopAll();
+      setIsPlaying(false);
+      setActiveAdminPage('none');
+      setIntroEditorOpen(false);
+      const updatedTabs = snapshotCurrentTabToList(projectTabsRef.current);
+      const newId = createProjectTabId(tabSeqRef.current++);
+      const startPlayhead = options?.playheadSec ?? 0;
+      const newSnap: ProjectTabSnapshot = {
+        id: newId,
+        state: nextState,
+        isDirty: Boolean(options?.isDirty),
+        playheadSec: startPlayhead,
+        lastAutoSavedAt: null,
+        undoStack: [],
+        createdAtMs: Date.now(),
+      };
+      setProjectTabs([...updatedTabs, newSnap]);
+      setActiveTabId(newId);
+      setProjectWindowActive(true);
+      setState(nextState);
+      setIsDirty(Boolean(options?.isDirty));
+      playheadRef.current = startPlayhead;
+      setPlayheadSec(startPlayhead);
+      setLastAutoSavedAt(null);
+      setSelectedIds(new Set());
+      clearUndoHistory();
+      if (options?.openImport) {
+        setImportModalOpen(true);
+      }
+    },
+    [clearUndoHistory, handleSelectProjectTab, notify, snapshotCurrentTabToList]
+  );
+
+  const handleCloseProjectTab = useCallback(
+    (closingTabId: string) => {
+      if (closingTabId === WELCOME_TAB_ID) return;
+      const updatedTabs = snapshotCurrentTabToList(projectTabsRef.current);
+      const target = updatedTabs.find((t) => t.id === closingTabId);
+      if (!target) return;
+      const hasContent =
+        target.state.tracks.length > 0 ||
+        Boolean(target.state.planningSnapshot?.planId || target.state.linkedPlanId);
+      if (target.isDirty && hasContent) {
+        const ok = window.confirm(
+          `工程「${target.state.projectTitle || '未命名播客工程'}」有未保存的修改，确定关闭此标签页吗？`
+        );
+        if (!ok) return;
+      }
+
+      const { nextTabs, nextActiveTabId } = resolveNextTabAfterClose(
+        updatedTabs,
+        closingTabId,
+        activeTabIdRef.current
+      );
+      setProjectTabs(nextTabs);
+
+      if (closingTabId !== activeTabIdRef.current) {
+        return;
+      }
+
+      audioPreview.stopAll();
+      setIsPlaying(false);
+      setActiveAdminPage('none');
+      setIntroEditorOpen(false);
+
+      if (nextActiveTabId === WELCOME_TAB_ID) {
+        resetActiveWorkspaceForWelcome();
+      } else {
+        const nextTab = nextTabs.find((t) => t.id === nextActiveTabId);
+        if (nextTab) {
+          setActiveTabId(nextTab.id);
+          setProjectWindowActive(true);
+          setState(nextTab.state);
+          setIsDirty(nextTab.isDirty);
+          playheadRef.current = nextTab.playheadSec;
+          setPlayheadSec(nextTab.playheadSec);
+          setLastAutoSavedAt(nextTab.lastAutoSavedAt);
+          setSelectedIds(new Set());
+          undoStackRef.current = [...nextTab.undoStack];
+          setUndoDepth(nextTab.undoStack.length);
+        }
+      }
+    },
+    [clearUndoHistory, resetActiveWorkspaceForWelcome, snapshotCurrentTabToList]
+  );
+
+  const handleNewEmptyProject = () => {
+    const nextState = createProjectWithGlobalDefaults();
+    openOrActivateProjectTab(nextState);
     const hasDefaults = globalAuxItems.some((it) => it.isDefault);
     notify(
       hasDefaults
-        ? '📄 已创建全新播客工程，并自动载入全局默认口播 / BGM'
-        : '📄 已创建全新空白播客工程'
+        ? '📄 已新建工程标签，并自动载入全局默认口播 / BGM'
+        : '📄 已新建空白工程标签'
     );
   };
   newEmptyProjectRef.current = handleNewEmptyProject;
+
+  const handleCloseProjectToWelcome = () => {
+    if (activeTabIdRef.current === WELCOME_TAB_ID) return;
+    handleCloseProjectTab(activeTabIdRef.current);
+  };
+  closeProjectToWelcomeRef.current = handleCloseProjectToWelcome;
 
   const handleSaveProjectFile = async (saveAs = false) => {
     try {
@@ -2200,6 +2739,12 @@ function attachLatestLifecycleSnapshots(baseState: PodcastProjectState): Podcast
   const handleOpenProjectFilePath = useCallback(
     async (filePath: string) => {
       if (!isTauriRuntime()) return;
+      const existing = findExistingTabByFilePath(projectTabsRef.current, filePath);
+      if (existing) {
+        handleSelectProjectTab(existing.id);
+        notify(`📂 已切换到已打开的工程标签「${existing.state.projectTitle}」`);
+        return;
+      }
       try {
         setLoadingProgress({
           active: true,
@@ -2218,6 +2763,7 @@ function attachLatestLifecycleSnapshots(baseState: PodcastProjectState): Podcast
           message: '工程状态恢复完成！',
         }));
         await new Promise((r) => window.setTimeout(r, 140));
+        openOrActivateProjectTab(loaded, { playheadSec: loaded.savedPlayheadSec ?? 0 });
         applyLoadedProject(loaded);
         recordRecentProject(filePath, loaded.projectTitle, {
           tracksCount: loaded.tracks?.length,
@@ -2230,7 +2776,7 @@ function attachLatestLifecycleSnapshots(baseState: PodcastProjectState): Podcast
         setLoadingProgress((p) => ({ ...p, active: false }));
       }
     },
-    [applyLoadedProject, notify]
+    [applyLoadedProject, handleSelectProjectTab, notify, openOrActivateProjectTab]
   );
 
   const handleRegisterFileAssociation = useCallback(async () => {
@@ -2252,6 +2798,7 @@ function attachLatestLifecycleSnapshots(baseState: PodcastProjectState): Podcast
 
   useEffect(() => {
     if (!isTauriRuntime()) return;
+    if (launchParams) return;
     let unlisten: (() => void) | undefined;
     getPendingOpenFileNative()
       .then((pending) => {
@@ -2276,7 +2823,7 @@ function attachLatestLifecycleSnapshots(baseState: PodcastProjectState): Podcast
     return () => {
       unlisten?.();
     };
-  }, [handleOpenProjectFilePath]);
+  }, [handleOpenProjectFilePath, launchParams]);
 
   const handleOpenProjectFile = async () => {
     if (isTauriRuntime()) {
@@ -2294,6 +2841,16 @@ function attachLatestLifecycleSnapshots(baseState: PodcastProjectState): Podcast
           setLoadingProgress((p) => ({ ...p, active: false }));
           return;
         }
+        const existing = findExistingTabByFilePath(
+          projectTabsRef.current,
+          loaded.projectFilePath
+        );
+        if (existing) {
+          setLoadingProgress((p) => ({ ...p, active: false }));
+          handleSelectProjectTab(existing.id);
+          notify(`📂 已切换到已打开的工程标签「${existing.state.projectTitle}」`);
+          return;
+        }
         setLoadingProgress((prev) => ({
           ...prev,
           active: true,
@@ -2302,6 +2859,7 @@ function attachLatestLifecycleSnapshots(baseState: PodcastProjectState): Podcast
           message: '工程状态恢复完成！',
         }));
         await new Promise((r) => window.setTimeout(r, 140));
+        openOrActivateProjectTab(loaded, { playheadSec: loaded.savedPlayheadSec ?? 0 });
         applyLoadedProject(loaded);
         if (loaded.projectFilePath) {
           recordRecentProject(loaded.projectFilePath, loaded.projectTitle, {
@@ -2521,18 +3079,18 @@ function attachLatestLifecycleSnapshots(baseState: PodcastProjectState): Podcast
       });
 
       const colors = ['#3b82f6', '#10b981', '#a855f7', '#f59e0b', '#ec4899', '#06b6d4'];
+      const designatedMixIdx =
+        paths.length >= 2 &&
+        typeof selectedAsrConfig.designatedMixTrackIndex === 'number' &&
+        selectedAsrConfig.designatedMixTrackIndex >= 0 &&
+        selectedAsrConfig.designatedMixTrackIndex < paths.length
+          ? selectedAsrConfig.designatedMixTrackIndex
+          : null;
       let nonRefIdx = 0;
-      let hasAssignedRef = false;
       const inputs = paths.map((p, idx) => {
         const base = p.split(/[/\\]/).pop() ?? `Track_${idx + 1}`;
-        const lower = base.toLowerCase();
-        const looksLikeRef =
-          lower.includes('ref') || lower.includes('mix') || lower.includes('参考');
-        // Never mark a single imported file as reference track, and assign at most 1 reference track
-        const isRef = paths.length >= 2 && looksLikeRef && !hasAssignedRef;
-        if (isRef) {
-          hasAssignedRef = true;
-        }
+        // 多文件默认每个音轨为独立发言人，仅当用户显式指定某一轨为合并轨时标记 isRef
+        const isRef = designatedMixIdx !== null && idx === designatedMixIdx;
         const role = isRef ? 'ref' : nonRefIdx++ === 0 ? 'host' : 'guest';
         return {
           id: isRef ? `ref_${idx + 1}` : `sp_${idx + 1}`,
@@ -2585,7 +3143,8 @@ function attachLatestLifecycleSnapshots(baseState: PodcastProjectState): Podcast
               message: msg,
             }));
           },
-          selectedAsrConfig
+          { ...selectedAsrConfig, fallbackToLocal: false },
+          state.projectTitle && state.projectTitle !== '未命名播客' ? state.projectTitle : undefined
         );
       } catch (asrErr) {
         asrErrText = String(asrErr);
@@ -2596,10 +3155,13 @@ function attachLatestLifecycleSnapshots(baseState: PodcastProjectState): Podcast
         sidecarRes?.separatedTracks && sidecarRes.separatedTracks.length >= 2
           ? hydrateSeparatedTracks(sidecarRes.separatedTracks, alignedTracks[0])
           : alignedTracks;
-      const finalTracks = applyMatchedVoiceprintsToTracks(
+      const matchedFinalTracks = applyMatchedVoiceprintsToTracks(
         hydratedTracks,
         sidecarRes?.matchedTracks
       );
+      const nonRefFinalTracks = matchedFinalTracks.filter((t) => !t.isRef);
+      // 指定的合并轨仅用于文字识别与时钟对齐，不出现在剪辑泳道中
+      const finalTracks = nonRefFinalTracks.length > 0 ? nonRefFinalTracks : matchedFinalTracks;
 
       setLoadingProgress((prev) => ({
         ...prev,
@@ -2618,7 +3180,7 @@ function attachLatestLifecycleSnapshots(baseState: PodcastProjectState): Podcast
 
       const firstStemName = alignedTracks[0]?.name ?? '多轨播客';
       const nextTitle =
-        state.projectTitle === '未命名播客工程'
+        isDefaultUntitledProjectTitle(state.projectTitle)
           ? `${firstStemName} (${finalTracks.length}轨工程)`
           : state.projectTitle;
 
@@ -2637,10 +3199,12 @@ function attachLatestLifecycleSnapshots(baseState: PodcastProjectState): Podcast
       setState((prev) => ({
         ...prev,
         projectTitle: nextTitle,
-        tracks: finalTracks,
+        tracks: finalTracks.map(normalizeTrackLoudnessMetadata),
         blocks,
         highlights: [],
+        bleepRanges: [],
         emotionCurve,
+        loudnessAligned: true,
         coldOpenEnabled: false,
         aiEpisodeSummary: undefined,
       }));
@@ -2665,7 +3229,14 @@ function attachLatestLifecycleSnapshots(baseState: PodcastProjectState): Podcast
           `✓ 已导入 ${finalTracks.length} 条音轨，经 ${engineLabel} 识别 ${recognizedCount} 个逐字/词切片与空白胶囊${sepNote}${fallbackNote}`
         );
       } else if (asrErrText) {
-        notify(`⚠️ 音轨已导入，但语音识别异常: ${asrErrText}`);
+        if (selectedAsrConfig.provider !== 'local_sensevoice') {
+          setCloudAsrFallbackPrompt({
+            provider: selectedAsrConfig.provider,
+            errorMessage: asrErrText,
+          });
+        } else {
+          notify(`⚠️ 音轨已导入，但语音识别异常: ${asrErrText}`);
+        }
       } else {
         notify(
           `✓ 已导入 ${finalTracks.length} 条音轨（未检测到清晰人声，已生成声学空白区间）`
@@ -2693,6 +3264,18 @@ function attachLatestLifecycleSnapshots(baseState: PodcastProjectState): Podcast
       });
       if (!selected || (Array.isArray(selected) && selected.length === 0)) return;
       const paths = Array.isArray(selected) ? selected : [selected];
+      const existingEditTracks = stateRef.current.tracks.filter(
+        (t) => !t.isRef && Boolean(t.filePath || t.audioUrl)
+      ).length;
+      if (
+        entitlements.maxEditTracks > 0 &&
+        existingEditTracks + paths.length > entitlements.maxEditTracks
+      ) {
+        const msg = `Free 免费版最多支持 ${entitlements.maxEditTracks} 轨导入剪辑，当前将达到 ${existingEditTracks + paths.length} 轨，升级 Pro 创作版可解锁无限多轨剪辑`;
+        notify(`🔒 ${msg}`);
+        openBillingUpgradeModal(msg, 'plans');
+        return;
+      }
       setPendingImportFiles({ kind: 'native', paths });
     } catch (err) {
       notify(`选择音频文件失败: ${String(err)}`);
@@ -2702,6 +3285,18 @@ function attachLatestLifecycleSnapshots(baseState: PodcastProjectState): Podcast
   const handlePickBrowserAudioFiles = (fileList: FileList) => {
     const files = Array.from(fileList);
     if (files.length === 0) return;
+    const existingEditTracks = stateRef.current.tracks.filter(
+      (t) => !t.isRef && Boolean(t.filePath || t.audioUrl)
+    ).length;
+    if (
+      entitlements.maxEditTracks > 0 &&
+      existingEditTracks + files.length > entitlements.maxEditTracks
+    ) {
+      const msg = `Free 免费版最多支持 ${entitlements.maxEditTracks} 轨导入剪辑，当前将达到 ${existingEditTracks + files.length} 轨，升级 Pro 创作版可解锁无限多轨剪辑`;
+      notify(`🔒 ${msg}`);
+      openBillingUpgradeModal(msg, 'plans');
+      return;
+    }
     setPendingImportFiles({ kind: 'browser', files });
   };
 
@@ -2751,10 +3346,23 @@ function attachLatestLifecycleSnapshots(baseState: PodcastProjectState): Podcast
             message: msg,
           }));
         });
+        const designatedMixIdx =
+          files.length >= 2 &&
+          typeof selectedAsrConfig.designatedMixTrackIndex === 'number' &&
+          selectedAsrConfig.designatedMixTrackIndex >= 0 &&
+          selectedAsrConfig.designatedMixTrackIndex < files.length
+            ? selectedAsrConfig.designatedMixTrackIndex
+            : null;
         if (uploadedPaths && uploadedPaths.length === inspectedTracks.length) {
           tracksForProject = inspectedTracks.map((tr, idx) => ({
             ...tr,
             filePath: uploadedPaths[idx],
+            isRef: designatedMixIdx !== null && idx === designatedMixIdx,
+          }));
+        } else if (designatedMixIdx !== null) {
+          tracksForProject = inspectedTracks.map((tr, idx) => ({
+            ...tr,
+            isRef: idx === designatedMixIdx,
           }));
         }
 
@@ -2792,21 +3400,25 @@ function attachLatestLifecycleSnapshots(baseState: PodcastProjectState): Podcast
               message: msg,
             }));
           },
-          selectedAsrConfig
+          { ...selectedAsrConfig, fallbackToLocal: false },
+          state.projectTitle && state.projectTitle !== '未命名播客' ? state.projectTitle : undefined
         );
       } catch (asrErr) {
         asrErrText = String(asrErr);
         sidecarRes = null;
       }
 
-      const hydratedTracks =
+      const hydratedTracksBrowser =
         sidecarRes?.separatedTracks && sidecarRes.separatedTracks.length >= 2
           ? hydrateSeparatedTracks(sidecarRes.separatedTracks, tracksForProject[0])
           : tracksForProject;
-      const finalTracks = applyMatchedVoiceprintsToTracks(
-        hydratedTracks,
+      const matchedFinalBrowser = applyMatchedVoiceprintsToTracks(
+        hydratedTracksBrowser,
         sidecarRes?.matchedTracks
       );
+      const nonRefFinalBrowser = matchedFinalBrowser.filter((t) => !t.isRef);
+      const finalTracks =
+        nonRefFinalBrowser.length > 0 ? nonRefFinalBrowser : matchedFinalBrowser;
 
       setLoadingProgress((prev) => ({
         ...prev,
@@ -2825,7 +3437,7 @@ function attachLatestLifecycleSnapshots(baseState: PodcastProjectState): Podcast
 
       const firstStemName = tracksForProject[0]?.name ?? '多轨播客';
       const nextTitle =
-        state.projectTitle === '未命名播客工程'
+        isDefaultUntitledProjectTitle(state.projectTitle)
           ? `${firstStemName} (${finalTracks.length}轨工程)`
           : state.projectTitle;
 
@@ -2844,10 +3456,12 @@ function attachLatestLifecycleSnapshots(baseState: PodcastProjectState): Podcast
       setState((prev) => ({
         ...prev,
         projectTitle: nextTitle,
-        tracks: finalTracks,
+        tracks: finalTracks.map(normalizeTrackLoudnessMetadata),
         blocks,
         highlights: [],
+        bleepRanges: [],
         emotionCurve,
+        loudnessAligned: true,
         coldOpenEnabled: false,
         aiEpisodeSummary: undefined,
       }));
@@ -2872,7 +3486,14 @@ function attachLatestLifecycleSnapshots(baseState: PodcastProjectState): Podcast
           `✓ 已导入 ${finalTracks.length} 条音轨，经 ${engineLabel} 识别 ${recognizedCount} 个逐字/词切片与空白胶囊${sepNote}${fallbackNote}`
         );
       } else if (asrErrText) {
-        notify(`⚠️ 音轨已导入，但语音识别服务异常: ${asrErrText}`);
+        if (selectedAsrConfig.provider !== 'local_sensevoice') {
+          setCloudAsrFallbackPrompt({
+            provider: selectedAsrConfig.provider,
+            errorMessage: asrErrText,
+          });
+        } else {
+          notify(`⚠️ 音轨已导入，但语音识别服务异常: ${asrErrText}`);
+        }
       } else {
         notify(`✓ 已导入 ${finalTracks.length} 条音频轨道并提取空白区间`);
       }
@@ -2953,7 +3574,8 @@ function attachLatestLifecycleSnapshots(baseState: PodcastProjectState): Podcast
             message: msg,
           }));
         },
-        activeConfig
+        activeConfig ? { ...activeConfig, fallbackToLocal: false } : undefined,
+        state.projectTitle
       );
 
       if (isRetranscribeAbortedRef.current) {
@@ -3033,6 +3655,11 @@ function attachLatestLifecycleSnapshots(baseState: PodcastProjectState): Podcast
     } catch (err: unknown) {
       if (isRetranscribeAbortedRef.current || (err instanceof Error && err.name === 'AbortError')) {
         notify('已停止语音识别');
+      } else if (activeConfig?.provider && activeConfig.provider !== 'local_sensevoice') {
+        setCloudAsrFallbackPrompt({
+          provider: activeConfig.provider,
+          errorMessage: String(err),
+        });
       } else {
         notify(`语音识别失败: ${String(err)}`);
       }
@@ -3103,14 +3730,23 @@ function attachLatestLifecycleSnapshots(baseState: PodcastProjectState): Podcast
         earliestStartSec = Math.min(earliestStartSec, m.editedStartSec);
       }
     }
+    const operatorName = accountSession?.user?.nickname?.trim() || '剪辑台';
     const nextState: PodcastProjectState = {
       ...state,
       blocks: state.blocks.map((b) => ({
         ...b,
         tokens: b.tokens.map((t) =>
-          selectedIds.has(t.id) ? { ...t, deleted: true, cutByWaveform: false } : t
+          selectedIds.has(t.id)
+            ? { ...t, deleted: true, cutByWaveform: false, deletedBy: t.deletedBy || operatorName }
+            : t
         ),
       })),
+      documentAnnotations: markDeleteAnnotationsConfirmedForTokens(
+        state.documentAnnotations,
+        selectedIds,
+        state.blocks,
+        operatorName
+      ),
     };
     const nextTimeline = getCachedEditedTimeline(nextState);
     const seamSec = Number.isFinite(earliestStartSec)
@@ -3122,14 +3758,19 @@ function attachLatestLifecycleSnapshots(baseState: PodcastProjectState): Podcast
       timelineRef.current,
       selectedIds
     );
+    const skipPreroll = shouldSkipCutPreroll(
+      nextState,
+      isSilentCut,
+      nextState.waveformSelectionMode ?? 'snap'
+    );
     const wasPlaying = isPlayingRef.current;
     mutateProject(() => nextState, true);
     setSelectedIds(new Set());
     playFromCutSeamPreroll(nextState, nextTimeline, seamSec, undefined, {
-      skipPreroll: isSilentCut,
+      skipPreroll,
     });
     const shouldPrerollPlay =
-      !isSilentCut &&
+      !skipPreroll &&
       (wasPlaying
         ? (nextState.cutPrerollEnabled ?? true)
         : (nextState.pauseCutJumpEnabled ?? true));
@@ -3278,6 +3919,8 @@ function attachLatestLifecycleSnapshots(baseState: PodcastProjectState): Podcast
       const sp = state.tracks.find((tr) => tr.id === spId);
       const realDurSec = Math.max(0.1, Number(((endMs - startMs) / 1000).toFixed(2)));
 
+      const operatorName = accountSession?.user?.nickname?.trim() || '剪辑台';
+      const nowIso = new Date().toISOString();
       mutateProject((prev) => ({
         ...prev,
         coldOpenEnabled: true,
@@ -3292,6 +3935,9 @@ function attachLatestLifecycleSnapshots(baseState: PodcastProjectState): Podcast
             sourceEndMs: endMs,
             durationSec: realDurSec,
             selectionSource: 'manual_pick',
+            proposedBy: operatorName,
+            confirmedBy: operatorName,
+            confirmedAt: nowIso,
           },
         ],
       }));
@@ -3335,6 +3981,8 @@ function attachLatestLifecycleSnapshots(baseState: PodcastProjectState): Podcast
     const sp = state.tracks.find((tr) => tr.id === chosen[0].speakerId);
     const quoteText = joinHighlightTokenTexts(chosen.map((c) => c.text)) || '精选片段';
 
+    const operatorName = accountSession?.user?.nickname?.trim() || '剪辑台';
+    const nowIso = new Date().toISOString();
     mutateProject((prev) => ({
       ...prev,
       coldOpenEnabled: true,
@@ -3349,6 +3997,9 @@ function attachLatestLifecycleSnapshots(baseState: PodcastProjectState): Podcast
           sourceEndMs: maxEndMs,
           durationSec: realDurSec,
           selectionSource: 'manual_pick',
+          proposedBy: operatorName,
+          confirmedBy: operatorName,
+          confirmedAt: nowIso,
         },
       ],
     }));
@@ -3904,6 +4555,8 @@ function attachLatestLifecycleSnapshots(baseState: PodcastProjectState): Podcast
 
       const realDurSec = Math.max(0.1, Number(((sourceEndMs - sourceStartMs) / 1000).toFixed(2)));
 
+      const operatorName = accountSession?.user?.nickname?.trim() || '剪辑台';
+      const nowIso = new Date().toISOString();
       mutateProject((prev) => ({
         ...prev,
         coldOpenEnabled: true,
@@ -3920,6 +4573,9 @@ function attachLatestLifecycleSnapshots(baseState: PodcastProjectState): Podcast
             sourceEndMs,
             durationSec: realDurSec,
             selectionSource: 'waveform_pick',
+            proposedBy: operatorName,
+            confirmedBy: operatorName,
+            confirmedAt: nowIso,
           },
         ],
       }));
@@ -3957,6 +4613,11 @@ function attachLatestLifecycleSnapshots(baseState: PodcastProjectState): Podcast
         blocks: muteOutcome.nextState.blocks,
         trackMuteRanges: muteOutcome.nextState.trackMuteRanges,
       };
+      const skipPreroll = shouldSkipCutPreroll(
+        nextMuteState,
+        isSilentMute,
+        nextMuteState.waveformSelectionMode ?? 'snap'
+      );
       const nextMuteTimeline = getCachedEditedTimeline(nextMuteState);
       const wasPlaying = isPlayingRef.current;
       mutateProject(
@@ -3964,10 +4625,10 @@ function attachLatestLifecycleSnapshots(baseState: PodcastProjectState): Podcast
         true
       );
       playFromCutSeamPreroll(nextMuteState, nextMuteTimeline, Math.min(startSec, endSec), undefined, {
-        skipPreroll: isSilentMute,
+        skipPreroll,
       });
       const shouldPrerollPlay =
-        !isSilentMute &&
+        !skipPreroll &&
         (wasPlaying
           ? (nextMuteState.cutPrerollEnabled ?? true)
           : (nextMuteState.pauseCutJumpEnabled ?? true));
@@ -3984,6 +4645,20 @@ function attachLatestLifecycleSnapshots(baseState: PodcastProjectState): Podcast
       return;
     }
 
+    if (action === 'bleep_range') {
+      const bleepOutcome = applyBleepSelectionToProject(state, startSec, endSec);
+      if (bleepOutcome.addedRanges.length === 0) {
+        notify('当前选区过短或未落在有效音轨时长内，未执行消音');
+        return;
+      }
+      audioPreview.playBleepTone();
+      mutateProject(() => bleepOutcome.nextState, true);
+      notify(
+        `🚨 已按精确选区替换为 1kHz「哔——」消音 (${bleepOutcome.bleepDurationSec.toFixed(2)}s · 不吸附文字，按 ⌘Z 可撤销)`
+      );
+      return;
+    }
+
     const selectionMode = state.waveformSelectionMode ?? 'snap';
     const outcome = applyWaveformSelectionToBlocks(
       state,
@@ -3993,27 +4668,49 @@ function attachLatestLifecycleSnapshots(baseState: PodcastProjectState): Podcast
       targetSpeakerId,
       { mode: selectionMode }
     );
-    if (action === 'bleep_range') {
-      audioPreview.playBleepTone();
-      mutateProject((prev) => ({ ...prev, blocks: outcome.nextBlocks }), true);
-      notify('🚨 已将波形选区替换为 1kHz「哔——」消音脱敏');
-      return;
-    }
 
     const prevTotalSec = timeline.totalEditedDurationSec;
-    const nextState: PodcastProjectState = { ...state, blocks: outcome.nextBlocks };
+    const operatorName = accountSession?.user?.nickname?.trim() || '剪辑台';
+    const prevDeletedIds = new Set<string>();
+    for (const b of state.blocks) {
+      for (const t of b.tokens) {
+        if (t.deleted) prevDeletedIds.add(t.id);
+      }
+    }
+    const newlyDeletedIds = new Set<string>();
+    const taggedBlocks = outcome.nextBlocks.map((b) => ({
+      ...b,
+      tokens: b.tokens.map((t) => {
+        if (t.deleted && !prevDeletedIds.has(t.id)) {
+          newlyDeletedIds.add(t.id);
+          return { ...t, deletedBy: t.deletedBy || operatorName };
+        }
+        return t;
+      }),
+    }));
+    const nextState: PodcastProjectState = {
+      ...state,
+      blocks: taggedBlocks,
+      documentAnnotations: markDeleteAnnotationsConfirmedForTokens(
+        state.documentAnnotations,
+        newlyDeletedIds,
+        taggedBlocks,
+        operatorName
+      ),
+    };
     const nextTimeline = getCachedEditedTimeline(nextState);
     const nextTotalSec = nextTimeline.totalEditedDurationSec;
     const removedSec = Math.max(0, Number((prevTotalSec - nextTotalSec).toFixed(3)));
 
     const isSilentCut = isEditedRangeEffectivelySilent(state, timeline, startSec, endSec);
+    const skipPreroll = shouldSkipCutPreroll(nextState, isSilentCut, selectionMode);
     const wasPlaying = isPlayingRef.current;
     mutateProject(() => nextState, true);
     playFromCutSeamPreroll(nextState, nextTimeline, Math.min(startSec, endSec), undefined, {
-      skipPreroll: isSilentCut,
+      skipPreroll,
     });
     const shouldPrerollPlay =
-      !isSilentCut &&
+      !skipPreroll &&
       (wasPlaying
         ? (nextState.cutPrerollEnabled ?? true)
         : (nextState.pauseCutJumpEnabled ?? true));
@@ -4047,6 +4744,8 @@ function attachLatestLifecycleSnapshots(baseState: PodcastProjectState): Podcast
           }>
         | undefined;
       if (recommended && recommended.length > 0) {
+        const operatorName = accountSession?.user?.nickname?.trim() || '剪辑台';
+        const nowIso = new Date().toISOString();
         mutateProject((prev) => {
           const next = [...prev.highlights];
           let sum = next.reduce((a, c) => a + c.durationSec, 0);
@@ -4059,6 +4758,9 @@ function attachLatestLifecycleSnapshots(baseState: PodcastProjectState): Podcast
                 ...c,
                 id: `hl_ai_${Math.random().toString(36).slice(2, 7)}`,
                 selectionSource: 'ai_auto',
+                proposedBy: 'AI 提炼',
+                confirmedBy: operatorName,
+                confirmedAt: nowIso,
               });
               sum += c.durationSec;
             }
@@ -4110,6 +4812,8 @@ function attachLatestLifecycleSnapshots(baseState: PodcastProjectState): Podcast
       return;
     }
 
+    const operatorName = accountSession?.user?.nickname?.trim() || '剪辑台';
+    const nowIso = new Date().toISOString();
     mutateProject((prev) => {
       const next = [...prev.highlights];
       let sum = next.reduce((a, c) => a + c.durationSec, 0);
@@ -4122,6 +4826,9 @@ function attachLatestLifecycleSnapshots(baseState: PodcastProjectState): Podcast
             ...c,
             id: `hl_ai_${Math.random().toString(36).slice(2, 7)}`,
             selectionSource: 'ai_auto',
+            proposedBy: 'AI 提炼',
+            confirmedBy: operatorName,
+            confirmedAt: nowIso,
           });
           sum += c.durationSec;
         }
@@ -4535,8 +5242,6 @@ function attachLatestLifecycleSnapshots(baseState: PodcastProjectState): Podcast
       if (!isPlayingRef.current) {
         audioPreview.startFromUserGesture(stateRef.current, timelineRef.current, targetSec, notify);
         setIsPlaying(true);
-      } else {
-        audioPreview.syncMultiTrackPlayback(stateRef.current, timelineRef.current, targetSec, true);
       }
     },
     [seekToSec, notify]
@@ -4572,6 +5277,7 @@ function attachLatestLifecycleSnapshots(baseState: PodcastProjectState): Podcast
     mutateProject(
       (prev) => ({
         ...prev,
+        bleepRanges: [],
         blocks: prev.blocks.map((b) => ({
           ...b,
           tokens: b.tokens.map((t) => ({
@@ -4615,13 +5321,19 @@ function attachLatestLifecycleSnapshots(baseState: PodcastProjectState): Podcast
     setAutoSaveIntervalSec(sec);
     notify(`⏱️ 自动保存间隔已设置为 ${sec} 秒`);
   });
-  const stableToggleRecordingMode = useLatestCallback(() =>
+  const stableToggleRecordingMode = useLatestCallback(() => {
+    if (
+      stateRef.current.recordingMode === 'same_room_sync' &&
+      !requireEntitlement('multi_device_align', '多设备独立录音自动对齐')
+    ) {
+      return;
+    }
     mutateProject((p) => ({
       ...p,
       recordingMode:
         p.recordingMode === 'same_room_sync' ? 'multi_device_align' : 'same_room_sync',
-    }))
-  );
+    }));
+  });
   const stableCycleAutoSolo = useLatestCallback(() =>
     mutateProject((p) => ({
       ...p,
@@ -4636,41 +5348,135 @@ function attachLatestLifecycleSnapshots(baseState: PodcastProjectState): Podcast
   const stableToggleLoudness = useLatestCallback(() =>
     mutateProject((p) => ({ ...p, loudnessAligned: !p.loudnessAligned }))
   );
+
+  const handleRecalibrateTrackLoudness = useLatestCallback(async () => {
+    if (recalibratingLoudness) return;
+    const current = stateRef.current;
+    const nonRefTracks = current.tracks.filter((tr) => !tr.isRef);
+    if (nonRefTracks.length === 0) {
+      notify('当前工程暂无可校准的发言人音轨');
+      return;
+    }
+
+    setRecalibratingLoudness(true);
+    try {
+      const updatedById = new Map<string, Partial<SpeakerTrack>>();
+
+      if (isTauriRuntime()) {
+        const inspectable = nonRefTracks.filter((tr) => Boolean(tr.filePath));
+        if (inspectable.length > 0) {
+          const inspected = await inspectAndAlignNativeTracks(
+            current.recordingMode,
+            inspectable.map((tr) => ({
+              id: tr.id,
+              name: tr.name,
+              role: tr.role,
+              color: tr.color,
+              filePath: tr.filePath!,
+              isRef: false,
+            }))
+          );
+          if (inspected) {
+            for (const hit of inspected) {
+              const orig = current.tracks.find((t) => t.id === hit.id);
+              const keepPeaks = Boolean(orig?.peaks && orig.peaks.length > 0);
+              updatedById.set(hit.id, {
+                rawLufs: hit.rawLufs,
+                autoGainDb: hit.autoGainDb,
+                durationMs: hit.durationMs || orig?.durationMs,
+                peaks: keepPeaks ? orig!.peaks : hit.peaks,
+                detectedSegments: keepPeaks ? orig!.detectedSegments : hit.detectedSegments,
+                roomToneStartMs: keepPeaks ? orig!.roomToneStartMs : hit.roomToneStartMs,
+                roomToneEndMs: keepPeaks ? orig!.roomToneEndMs : hit.roomToneEndMs,
+              });
+            }
+          }
+        }
+      } else if (typeof window !== 'undefined') {
+        const AudioCtx =
+          window.AudioContext ||
+          (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+        if (AudioCtx) {
+          const ctx = new AudioCtx();
+          try {
+            for (const tr of nonRefTracks) {
+              const srcUrl = tr.audioUrl || (tr.filePath ? buildPodAudioUrl(tr.filePath, false) : '');
+              if (!srcUrl) continue;
+              const resp = await fetch(srcUrl);
+              if (!resp.ok) continue;
+              const arrBuf = await resp.arrayBuffer();
+              const audioBuf = await ctx.decodeAudioData(arrBuf);
+              const measuredLufs = measureGatedIntegratedLufs(
+                audioBuf.getChannelData(0),
+                audioBuf.sampleRate
+              );
+              if (measuredLufs > -68.0) {
+                updatedById.set(tr.id, {
+                  rawLufs: measuredLufs,
+                  autoGainDb: computeAutoGainDbFromLufs(measuredLufs, false),
+                });
+              }
+            }
+          } finally {
+            await ctx.close().catch(() => undefined);
+          }
+        }
+      }
+
+      if (updatedById.size === 0) {
+        notify('未能重新测得各轨响度（请确认音频文件可访问）');
+        return;
+      }
+
+      const nextTracks = current.tracks.map((tr) => {
+        const patch = updatedById.get(tr.id);
+        return patch ? { ...tr, ...patch } : tr;
+      });
+      mutateProject((p) => ({
+        ...p,
+        loudnessAligned: true,
+        tracks: p.tracks.map((tr) => {
+          const patch = updatedById.get(tr.id);
+          return patch ? { ...tr, ...patch } : tr;
+        }),
+      }));
+      audioPreview.requestSeek();
+
+      const summary = nextTracks
+        .filter((tr) => !tr.isRef)
+        .map((tr) => `${tr.name} ${tr.autoGainDb >= 0 ? '+' : ''}${tr.autoGainDb.toFixed(1)}dB`)
+        .join(' · ');
+      notify(`✅ 已完成 ${updatedById.size} 条音轨音量标准化（目标 -16.0 LUFS）：${summary}`);
+    } catch (err) {
+      notify(`重新校准音轨响度失败: ${String(err)}`);
+    } finally {
+      setRecalibratingLoudness(false);
+    }
+  });
   const stableCycleDeClick = useLatestCallback(handleCycleDeClick);
   const stableToggleStripSilence = useLatestCallback(() => {
     audioPreview.requestSeek();
     mutateProject((p) => {
       const nextFlag = !p.stripSilenceEnabled;
-      const profiles = buildAcousticProfileMap(p.tracks);
       return {
         ...p,
         stripSilenceEnabled: nextFlag,
-        blocks: p.blocks.map((b) => ({
-          ...b,
-          tokens: b.tokens.map((t) =>
-            t.type === 'silence'
-              ? {
-                  ...t,
-                  durationSec:
-                    nextFlag &&
-                    !hasAudibleVoiceInInterval(
-                      p.tracks,
-                      profiles,
-                      t.sourceStartMs,
-                      t.sourceEndMs,
-                      p.recordingMode
-                    )
-                      ? Math.min(p.stripSilenceTargetSec, t.origDurationSec)
-                      : t.origDurationSec,
-                }
-              : t
-          ),
-        })),
+        blocks: applyStripSilenceToBlocks(
+          p.blocks,
+          p.tracks,
+          p.recordingMode,
+          nextFlag,
+          p.stripSilenceTargetSec,
+          p.stripSilenceJitterSec ?? 0.15
+        ),
       };
     });
   });
   const stableTogglePlay = useLatestCallback(handleTogglePlay);
   const stableChangePlaybackRate = useLatestCallback(handleChangePlaybackRate);
+  const stableToggleAutoCruise = useLatestCallback(handleToggleAutoCruise);
+  const stableChangeAutoCruiseDelaySec = useLatestCallback(handleChangeAutoCruiseDelaySec);
+  const stableChangeAutoCruiseTargetRate = useLatestCallback(handleChangeAutoCruiseTargetRate);
   const stableOpenImportModal = useLatestCallback(() => setImportModalOpen(true));
   const stableQuickExportMp3 = useLatestCallback(() => void handleExportMasterAudio('mp3'));
 
@@ -4913,7 +5719,11 @@ function attachLatestLifecycleSnapshots(baseState: PodcastProjectState): Podcast
   const stableUndo = useLatestCallback(handleUndoLastEdit);
   const stableToggleCutPrerollEnabled = useLatestCallback(handleToggleCutPrerollEnabled);
   const stableTogglePauseCutJumpEnabled = useLatestCallback(handleTogglePauseCutJumpEnabled);
+  const stableToggleFreeCutBlankPrerollEnabled = useLatestCallback(
+    handleToggleFreeCutBlankPrerollEnabled
+  );
   const stableChangeCutPrerollSec = useLatestCallback(handleChangeCutPrerollSec);
+  const stableChangeStripSilenceParams = useLatestCallback(handleChangeStripSilenceParams);
   const stableResetAllEdits = useLatestCallback(handleRestoreAllEdits);
   const handleConfirmRetranscribe = (selectedAsrConfig: AsrConfig) => {
     const pending = pendingImportFiles;
@@ -4984,27 +5794,50 @@ function attachLatestLifecycleSnapshots(baseState: PodcastProjectState): Podcast
     }
     mutateProject((p) => ({ ...p, workspaceLayout: mode }));
   });
-  const handleOpenRecordingMode = useLatestCallback((scenario: RecordingScenarioMode) => {
-    if (
-      (scenario === 'chat' || scenario === 'listen') &&
-      !canUseModuleFeature(entitlements, 'multi_scenario_record')
-    ) {
-      const msg = `「${scenario === 'listen' ? '演讲模式 (PPT 提词与导图)' : '聊天模式 (有用信息收集箱)'}」为 Ultra 专业版专属功能`;
-      notify(`🔒 ${msg}`);
-      openBillingUpgradeModal(msg, 'plans');
-      return;
+  const handleOpenRecordingMode = useLatestCallback(
+    (
+      scenario: RecordingScenarioMode,
+      options?: { inCurrentWindow?: boolean; skipInitialGateCheck?: boolean }
+    ) => {
+      if (
+        !options?.skipInitialGateCheck &&
+        (scenario === 'chat' || scenario === 'listen') &&
+        !canUseModuleFeature(entitlements, 'multi_scenario_record')
+      ) {
+        const msg = `「${scenario === 'listen' ? '演讲模式 (PPT 提词与导图)' : '讨论模式 (信息收集与 AI 参会)'}」为 Ultra 专业版专属功能`;
+        notify(`🔒 ${msg}`);
+        openBillingUpgradeModal(msg, 'plans');
+        return;
+      }
+      if (!options?.inCurrentWindow && activeTabIdRef.current === WELCOME_TAB_ID) {
+        const nextState = {
+          ...createProjectWithGlobalDefaults(),
+          workspaceLayout: 'record' as const,
+        };
+        openOrActivateProjectTab(nextState);
+      } else {
+        mutateProject((p) => ({ ...p, workspaceLayout: 'record' }));
+      }
+      setActiveAdminPage('none');
+      setPlanTabRequest(null);
+      welcomeNavSeqRef.current += 1;
+      setRecordScenarioRequest({ scenario, seq: welcomeNavSeqRef.current });
     }
-    setActiveAdminPage('none');
-    setPlanTabRequest(null);
-    welcomeNavSeqRef.current += 1;
-    setRecordScenarioRequest({ scenario, seq: welcomeNavSeqRef.current });
-    mutateProject((p) => ({ ...p, workspaceLayout: 'record' }));
-  });
+  );
   const handleOpenPlanningTab = useLatestCallback(
     (
       tab: PlanningNavTab = 'plan',
-      options?: { showId?: string; openCreateShow?: boolean }
+      options?: { showId?: string; openCreateShow?: boolean; inCurrentWindow?: boolean }
     ) => {
+      if (!options?.inCurrentWindow && activeTabIdRef.current === WELCOME_TAB_ID) {
+        const nextState = {
+          ...createProjectWithGlobalDefaults(),
+          workspaceLayout: 'plan' as const,
+        };
+        openOrActivateProjectTab(nextState);
+      } else {
+        mutateProject((p) => ({ ...p, workspaceLayout: 'plan' }));
+      }
       setActiveAdminPage('none');
       setRecordScenarioRequest(null);
       welcomeNavSeqRef.current += 1;
@@ -5014,7 +5847,6 @@ function attachLatestLifecycleSnapshots(baseState: PodcastProjectState): Podcast
         showId: options?.showId,
         openCreateShow: options?.openCreateShow,
       });
-      mutateProject((p) => ({ ...p, workspaceLayout: 'plan' }));
     }
   );
   const stableSwitchToIntroView = useLatestCallback(() => {
@@ -5046,14 +5878,23 @@ function attachLatestLifecycleSnapshots(baseState: PodcastProjectState): Podcast
         earliestStartSec = Math.min(earliestStartSec, m.editedStartSec);
       }
     }
+    const operatorName = accountSession?.user?.nickname?.trim() || '剪辑台';
     const nextState: PodcastProjectState = {
       ...state,
       blocks: state.blocks.map((b) => ({
         ...b,
         tokens: b.tokens.map((t) =>
-          idSet.has(t.id) ? { ...t, deleted: true, cutByWaveform: false } : t
+          idSet.has(t.id)
+            ? { ...t, deleted: true, cutByWaveform: false, deletedBy: t.deletedBy || operatorName }
+            : t
         ),
       })),
+      documentAnnotations: markDeleteAnnotationsConfirmedForTokens(
+        state.documentAnnotations,
+        idSet,
+        state.blocks,
+        operatorName
+      ),
     };
     const nextTimeline = getCachedEditedTimeline(nextState);
     const seamSec = Number.isFinite(earliestStartSec)
@@ -5072,12 +5913,17 @@ function attachLatestLifecycleSnapshots(baseState: PodcastProjectState): Podcast
       timelineRef.current,
       idSet
     );
+    const skipPreroll = shouldSkipCutPreroll(
+      nextState,
+      isSilentCut,
+      nextState.waveformSelectionMode ?? 'snap'
+    );
     const wasPlaying = isPlayingRef.current;
     playFromCutSeamPreroll(nextState, nextTimeline, seamSec, undefined, {
-      skipPreroll: isSilentCut,
+      skipPreroll,
     });
     const shouldPrerollPlay =
-      !isSilentCut &&
+      !skipPreroll &&
       (wasPlaying
         ? (nextState.cutPrerollEnabled ?? true)
         : (nextState.pauseCutJumpEnabled ?? true));
@@ -5088,6 +5934,80 @@ function attachLatestLifecycleSnapshots(baseState: PodcastProjectState): Podcast
         : '✂️ 已切除该发言段并同步缝合全轨音频（按 ⌘Z 可撤销）'
     );
   });
+
+  const stableConfirmProofreadDelete = useLatestCallback((ann: DocumentProofreadAnnotation) => {
+    const matchedIds = resolveAnnotationMatchedTokenIds(ann, state.blocks);
+    if (matchedIds.length === 0) {
+      notify('未找到对应的语音片段，请直接在波形拖拽选区剪除');
+      return;
+    }
+    const idSet = new Set(matchedIds);
+    const operatorName = accountSession?.user?.nickname?.trim() || '剪辑台';
+    const nowIso = new Date().toISOString();
+    let earliestStartSec = Number.POSITIVE_INFINITY;
+    for (const m of timelineRef.current.mappedTokens) {
+      if (!m.token.deleted && idSet.has(m.tokenId)) {
+        earliestStartSec = Math.min(earliestStartSec, m.editedStartSec);
+      }
+    }
+    const nextBlocks = state.blocks.map((b) => ({
+      ...b,
+      tokens: b.tokens.map((t) =>
+        idSet.has(t.id)
+          ? { ...t, deleted: true, cutByWaveform: false, deletedBy: ann.authorName || operatorName }
+          : t
+      ),
+    }));
+    const confirmedList = markDeleteAnnotationsConfirmedForTokens(
+      state.documentAnnotations,
+      idSet,
+      nextBlocks,
+      operatorName
+    ).map((item) =>
+      item.id === ann.id
+        ? { ...item, status: 'confirmed' as const, resolvedBy: operatorName, resolvedAt: nowIso }
+        : item
+    );
+    const nextState: PodcastProjectState = {
+      ...state,
+      blocks: nextBlocks,
+      documentAnnotations: confirmedList,
+    };
+    const nextTimeline = getCachedEditedTimeline(nextState);
+    const seamSec = Number.isFinite(earliestStartSec)
+      ? earliestStartSec
+      : remapPlayheadAfterTimelineEdit(timelineRef.current, nextTimeline, playheadRef.current);
+    const isSilentCut = areSelectedTokensEffectivelySilent(state, timelineRef.current, idSet);
+    const skipPreroll = shouldSkipCutPreroll(
+      nextState,
+      isSilentCut,
+      nextState.waveformSelectionMode ?? 'snap'
+    );
+    mutateProject(() => nextState, true);
+    playFromCutSeamPreroll(nextState, nextTimeline, seamSec, undefined, { skipPreroll });
+    notify(`✓ 已确认剪除「${ann.authorName}」的删除建议（文稿同步标为已确认）`);
+  });
+
+  const stableConfirmProofreadHighlight = useLatestCallback((ann: DocumentProofreadAnnotation) => {
+    const operatorName = accountSession?.user?.nickname?.trim() || '剪辑台';
+    mutateProject((prev) => confirmHighlightAnnotationToProject(prev, ann.id, operatorName).nextState, true);
+    notify(`✓ 已确认采纳「${ann.authorName}」的金句建议，并同步更新文稿状态`);
+  });
+
+  const stableDismissProofreadAnnotation = useLatestCallback((annotationId: string) => {
+    const operatorName = accountSession?.user?.nickname?.trim() || '剪辑台';
+    mutateProject((prev) => dismissProofreadAnnotation(prev, annotationId, operatorName), true);
+    notify('已忽略该条校对建议');
+  });
+
+  const stableJumpToMultitrackSpan = useLatestCallback(
+    (startSec: number, endSec: number, speakerId?: string) => {
+      setActiveAdminPage('none');
+      mutateProject((p) => ({ ...p, workspaceLayout: 'multitrack' }));
+      stableSeekToSec(startSec);
+      stableFocusWaveformBlock(startSec, Math.max(startSec + 0.5, endSec), speakerId || '', startSec, false);
+    }
+  );
   const stableMuteTokenIds = useLatestCallback((tokenIds: string[]) => {
     if (tokenIds.length === 0) return;
     const idSet = new Set(tokenIds);
@@ -5134,12 +6054,103 @@ function attachLatestLifecycleSnapshots(baseState: PodcastProjectState): Podcast
       }
     }
   }, [currentWorkspaceLayout, introEditorOpen, activeAdminPage]);
+
+  useEffect(() => {
+    closeContextMenu();
+  }, [currentWorkspaceLayout, activeAdminPage, closeContextMenu]);
   const isHomeScreen =
+    activeTabId === WELCOME_TAB_ID &&
     activeAdminPage !== 'ai_usage' &&
+    !projectWindowActive &&
     currentWorkspaceLayout !== 'plan' &&
     currentWorkspaceLayout !== 'publish' &&
     currentWorkspaceLayout !== 'record' &&
     !hasWorkspaceContent;
+  isHomeScreenRef.current = isHomeScreen;
+  const isNewProjectLanding =
+    activeTabId !== WELCOME_TAB_ID &&
+    !hasWorkspaceContent &&
+    currentWorkspaceLayout === 'multitrack' &&
+    activeAdminPage !== 'ai_usage';
+
+  // 若从欢迎页通过拖放音频/工程或直接导入进入了工作区，自动分配并激活一个工程 Tab
+  useEffect(() => {
+    if (
+      activeTabId === WELCOME_TAB_ID &&
+      (hasWorkspaceContent ||
+        currentWorkspaceLayout === 'plan' ||
+        currentWorkspaceLayout === 'publish' ||
+        currentWorkspaceLayout === 'record' ||
+        projectWindowActive)
+    ) {
+      const newId = createProjectTabId(tabSeqRef.current++);
+      const newSnap: ProjectTabSnapshot = {
+        id: newId,
+        state,
+        isDirty,
+        playheadSec: playheadRef.current ?? 0,
+        lastAutoSavedAt,
+        undoStack: [...undoStackRef.current],
+        createdAtMs: Date.now(),
+      };
+      setProjectTabs((prev) => [...prev, newSnap]);
+      setActiveTabId(newId);
+    }
+  }, [
+    activeTabId,
+    hasWorkspaceContent,
+    currentWorkspaceLayout,
+    projectWindowActive,
+    state,
+    isDirty,
+    lastAutoSavedAt,
+  ]);
+
+  useEffect(() => {
+    const devSuffix = import.meta.env.DEV ? '声裁（开发版）' : '声裁';
+    const cleanTitle = state.projectTitle?.trim();
+    if (!isHomeScreen && cleanTitle) {
+      document.title = `${cleanTitle} - ${devSuffix}`;
+      void setCurrentWindowTitleNative(cleanTitle);
+    } else {
+      document.title = devSuffix;
+      void setCurrentWindowTitleNative('');
+    }
+  }, [isHomeScreen, state.projectTitle]);
+
+  useEffect(() => {
+    if (!launchParams || launchHandledRef.current) return;
+    launchHandledRef.current = true;
+    if (launchParams.action === 'new_empty') {
+      openOrActivateProjectTab(createProjectWithGlobalDefaults());
+    } else if (launchParams.action === 'open_project' && launchParams.projectPath) {
+      void handleOpenProjectFilePath(launchParams.projectPath);
+    } else if (launchParams.action === 'plan') {
+      handleOpenPlanningTab((launchParams.planTab as PlanningNavTab) || 'plan', {
+        showId: launchParams.showId,
+        openCreateShow: launchParams.openCreateShow,
+      });
+    } else if (launchParams.action === 'record') {
+      handleOpenRecordingMode(
+        (launchParams.recordingMode as RecordingScenarioMode) || 'dialogue',
+        { skipInitialGateCheck: true }
+      );
+    } else if (launchParams.action === 'publish') {
+      openOrActivateProjectTab({
+        ...createProjectWithGlobalDefaults(),
+        workspaceLayout: 'publish',
+      });
+    } else if (launchParams.action === 'import_audio') {
+      openOrActivateProjectTab(createProjectWithGlobalDefaults(), { openImport: true });
+    }
+  }, [
+    launchParams,
+    createProjectWithGlobalDefaults,
+    handleOpenProjectFilePath,
+    handleOpenPlanningTab,
+    handleOpenRecordingMode,
+    openOrActivateProjectTab,
+  ]);
 
   const handleCheckAppUpdate = useCallback(async (silent = false) => {
     if (!silent) {
@@ -5242,6 +6253,8 @@ function attachLatestLifecycleSnapshots(baseState: PodcastProjectState): Podcast
         state={state}
         mode={pendingImportFiles ? 'import' : 'retranscribe'}
         walletBalancePoints={walletBalancePoints}
+        entitlements={entitlements}
+        onRequestUpgrade={openBillingUpgradeModal}
         pendingTrackNames={
           pendingImportFiles
             ? pendingImportFiles.kind === 'native'
@@ -5261,6 +6274,77 @@ function attachLatestLifecycleSnapshots(baseState: PodcastProjectState): Podcast
         }}
         onConfirm={handleConfirmRetranscribe}
       />
+
+      {cloudAsrFallbackPrompt && (
+        <div
+          onClick={() => setCloudAsrFallbackPrompt(null)}
+          className="fixed inset-0 z-50 bg-black/75 backdrop-blur-xs flex items-center justify-center p-4"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-md rounded-2xl border border-amber-500/40 bg-zinc-900 shadow-2xl overflow-hidden text-xs"
+          >
+            <div className="px-5 py-3.5 border-b border-zinc-800 bg-amber-950/20 flex items-center gap-2.5">
+              <div className="w-8 h-8 rounded-lg bg-amber-500/15 border border-amber-500/35 flex items-center justify-center text-amber-400 font-bold text-sm">
+                !
+              </div>
+              <div>
+                <h3 className="text-sm font-bold text-zinc-100">云端语音识别异常</h3>
+                <p className="text-[11px] text-amber-300/90">
+                  {cloudAsrFallbackPrompt.provider === 'xfyun'
+                    ? '科大讯飞'
+                    : cloudAsrFallbackPrompt.provider === 'volcengine_doubao'
+                      ? '火山引擎豆包'
+                      : 'DeepSeek ASR'}{' '}
+                  转写未成功，请确认是否改用本地模型
+                </p>
+              </div>
+            </div>
+
+            <div className="p-5 space-y-3">
+              <div className="p-3 rounded-xl border border-rose-500/30 bg-rose-950/20 text-rose-200 leading-relaxed break-all max-h-36 overflow-y-auto">
+                {cloudAsrFallbackPrompt.errorMessage}
+              </div>
+              <p className="text-zinc-300 leading-relaxed">
+                您的音频轨道已完整保留。是否改用{' '}
+                <strong className="text-emerald-300">本地 SenseVoice 离线模型</strong>{' '}
+                继续进行语音识别？（本地识别永久 0 声望，无需网络或云端额度）
+              </p>
+            </div>
+
+            <div className="px-5 py-3 border-t border-zinc-800 bg-zinc-950/60 flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setCloudAsrFallbackPrompt(null)}
+                className="px-3.5 py-1.5 rounded-lg border border-zinc-700 bg-zinc-800 text-zinc-300 hover:text-white hover:bg-zinc-700 transition cursor-pointer"
+              >
+                暂不识别
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const nextCfg: AsrConfig = {
+                    ...(state.asrConfig ?? {
+                      provider: 'local_sensevoice',
+                      apiKey: '',
+                      baseUrl: 'https://api.deepseek.com',
+                      model: '',
+                      fallbackToLocal: true,
+                    }),
+                    provider: 'local_sensevoice',
+                  };
+                  setCloudAsrFallbackPrompt(null);
+                  mutateProject((p) => ({ ...p, asrConfig: nextCfg }));
+                  void handleRetranscribeCurrentTracks(nextCfg);
+                }}
+                className="px-4 py-1.5 rounded-lg font-semibold bg-emerald-600 hover:bg-emerald-500 text-white shadow-lg transition cursor-pointer"
+              >
+                确认使用本地模型识别
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
       <ShortcutsModal
         open={shortcutsModalOpen}
         onClose={() => setShortcutsModalOpen(false)}
@@ -5281,9 +6365,19 @@ function attachLatestLifecycleSnapshots(baseState: PodcastProjectState): Podcast
         onRemoveItem={handleRemoveGlobalAuxItem}
       />
 
+      <ProjectTabsBar
+        tabs={projectTabs}
+        activeTabId={activeTabId}
+        currentState={state}
+        currentIsDirty={isDirty}
+        onSelectTab={handleSelectProjectTab}
+        onCloseTab={handleCloseProjectTab}
+      />
+
       <TopStudioBar
         state={state}
         isHomeScreen={isHomeScreen}
+        isNewProjectLanding={isNewProjectLanding}
         isDirty={isDirty}
         savedDurationSec={timeline.savedDurationSec}
         isPlaying={isPlaying}
@@ -5306,8 +6400,10 @@ function attachLatestLifecycleSnapshots(baseState: PodcastProjectState): Podcast
         onToggleLoudness={stableToggleLoudness}
         onCycleDeClick={stableCycleDeClick}
         onToggleStripSilence={stableToggleStripSilence}
+        onChangeStripSilenceParams={stableChangeStripSilenceParams}
         onToggleCutPrerollEnabled={stableToggleCutPrerollEnabled}
         onTogglePauseCutJumpEnabled={stableTogglePauseCutJumpEnabled}
+        onToggleFreeCutBlankPrerollEnabled={stableToggleFreeCutBlankPrerollEnabled}
         onChangeCutPrerollSec={stableChangeCutPrerollSec}
         onTogglePlay={stableTogglePlay}
         onOpenImportModal={stableOpenImportModal}
@@ -5424,12 +6520,16 @@ function attachLatestLifecycleSnapshots(baseState: PodcastProjectState): Podcast
                   savedVoiceprintCount={voiceprintProfiles.length}
                   enrollingTrackId={enrollingTrackId}
                   identifyingVoiceprints={identifyingVoiceprints}
+                  recalibratingLoudness={recalibratingLoudness}
+                  onRecalibrateTrackLoudness={() => void handleRecalibrateTrackLoudness()}
                   onOpenVoiceprintLibrary={() => {
                     setVoiceprintModalOpen(true);
                     void handleRefreshVoiceprintLibrary();
                   }}
                   onEnrollTrackVoiceprint={(trackId) => void handleEnrollTrackVoiceprint(trackId)}
                   onIdentifyTracksByVoiceprint={() => void handleIdentifyTracksByVoiceprint()}
+                  onConfirmProofreadHighlight={stableConfirmProofreadHighlight}
+                  onDismissProofreadAnnotation={stableDismissProofreadAnnotation}
                 />
               </div>
               <div
@@ -5541,15 +6641,138 @@ function attachLatestLifecycleSnapshots(baseState: PodcastProjectState): Podcast
               onImportLiveSessionToEditor={handleImportLiveSessionToEditor}
               onOpenProjectFilePath={handleOpenProjectFilePath}
               onRecentProjectsChanged={() => setRecentProjects(loadRecentProjects())}
+              onReturnToWelcome={() => stableSetWorkspaceLayout('multitrack')}
             />
           </Suspense>
+        ) : !hasWorkspaceContent && activeTabId !== WELCOME_TAB_ID ? (
+          <div className="flex-1 flex flex-col items-center justify-center p-6 sm:p-10 bg-zinc-950 text-zinc-200 overflow-y-auto">
+            <div className="max-w-2xl w-full rounded-3xl border border-zinc-800/90 bg-zinc-900/75 p-6 sm:p-8 space-y-6 shadow-2xl">
+              <div className="space-y-3">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-blue-500/15 border border-blue-500/30 text-[11px] font-medium text-blue-300">
+                    新建工程
+                  </span>
+                  <span className="text-[11px] text-zinc-500">
+                    全局标签与 AI 消耗将实时同步该工程名
+                  </span>
+                </div>
+                <div className="space-y-1.5">
+                  <label
+                    htmlFor="new-project-title-input"
+                    className="block text-xs font-medium text-zinc-400"
+                  >
+                    工程名称
+                  </label>
+                  <input
+                    id="new-project-title-input"
+                    type="text"
+                    value={state.projectTitle}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setState((prev) => ({ ...prev, projectTitle: val }));
+                    }}
+                    onBlur={() => {
+                      if (!state.projectTitle.trim()) {
+                        setState((prev) => ({
+                          ...prev,
+                          projectTitle: formatDefaultUntitledProjectTitle(),
+                        }));
+                      }
+                    }}
+                    placeholder="请输入播客工程名称..."
+                    className="w-full px-3.5 py-2.5 rounded-xl border border-zinc-700 bg-zinc-950/90 text-sm font-semibold text-zinc-100 placeholder:text-zinc-600 focus:outline-none focus:border-blue-500 transition"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <button
+                  type="button"
+                  onClick={() =>
+                    handleOpenPlanningTab('plan', { inCurrentWindow: true })
+                  }
+                  className="p-4 rounded-2xl border border-indigo-500/35 bg-indigo-950/25 hover:bg-indigo-950/45 hover:border-indigo-400/60 text-left transition cursor-pointer space-y-1.5"
+                >
+                  <div className="flex items-center gap-2 text-sm font-semibold text-indigo-200">
+                    <span>📋</span>
+                    <span>从节目创建</span>
+                  </div>
+                  <p className="text-xs text-zinc-400 leading-relaxed">
+                    选择已有节目或新建节目，AI 策划选题并生成访谈大纲
+                  </p>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() =>
+                    handleOpenRecordingMode('dialogue', { inCurrentWindow: true })
+                  }
+                  className="p-4 rounded-2xl border border-rose-500/35 bg-rose-950/25 hover:bg-rose-950/45 hover:border-rose-400/60 text-left transition cursor-pointer space-y-1.5"
+                >
+                  <div className="flex items-center gap-2 text-sm font-semibold text-rose-200">
+                    <span>🎙️</span>
+                    <span>从录制创建</span>
+                  </div>
+                  <p className="text-xs text-zinc-400 leading-relaxed">
+                    进入录制工作台，支持播客 / 讨论 / 演讲 / 声音日记实时转写
+                  </p>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (isTauriRuntime()) {
+                      void handlePickNativeAudioFiles();
+                    } else {
+                      browserAudioInputRef.current?.click();
+                    }
+                  }}
+                  className="p-4 rounded-2xl border border-blue-500/35 bg-blue-950/25 hover:bg-blue-950/45 hover:border-blue-400/60 text-left transition cursor-pointer space-y-1.5"
+                >
+                  <div className="flex items-center gap-2 text-sm font-semibold text-blue-200">
+                    <span>🎛️</span>
+                    <span>从多轨文件创建</span>
+                  </div>
+                  <p className="text-xs text-zinc-400 leading-relaxed">
+                    导入 WAV / MP3 / M4A / FLAC 多轨音频，自动对齐并生成文稿
+                  </p>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => void handleOpenProjectFile()}
+                  className="p-4 rounded-2xl border border-amber-500/30 bg-zinc-800/50 hover:bg-zinc-800 hover:border-amber-400/50 text-left transition cursor-pointer space-y-1.5"
+                >
+                  <div className="flex items-center gap-2 text-sm font-semibold text-amber-200">
+                    <span>📂</span>
+                    <span>打开已有工程</span>
+                  </div>
+                  <p className="text-xs text-zinc-400 leading-relaxed">
+                    选择本地 .podcraft 工程文件，完整恢复音轨、文稿与剪辑进度
+                  </p>
+                </button>
+              </div>
+            </div>
+          </div>
         ) : !hasWorkspaceContent ? (
           <WelcomeScreen
             recentProjects={recentProjects}
             onOpenPlanning={handleOpenPlanningTab}
             onOpenRecordingMode={handleOpenRecordingMode}
-            onOpenRecordingHome={() => stableSetWorkspaceLayout('record')}
+            onOpenRecordingHome={() => {
+              if (activeTabIdRef.current === WELCOME_TAB_ID) {
+                openOrActivateProjectTab({
+                  ...createProjectWithGlobalDefaults(),
+                  workspaceLayout: 'record',
+                });
+                return;
+              }
+              stableSetWorkspaceLayout('record');
+            }}
             onImportAudioFiles={() => {
+              if (activeTabIdRef.current === WELCOME_TAB_ID) {
+                openOrActivateProjectTab(createProjectWithGlobalDefaults());
+              }
               if (isTauriRuntime()) {
                 void handlePickNativeAudioFiles();
               } else {
@@ -5558,9 +6781,22 @@ function attachLatestLifecycleSnapshots(baseState: PodcastProjectState): Podcast
             }}
             onOpenProjectFile={() => void handleOpenProjectFile()}
             onOpenProjectFilePath={(filePath) => void handleOpenProjectFilePath(filePath)}
+            onRemoveRecentProject={(filePath) => {
+              setRecentProjects(removeRecentProject(filePath));
+              notify('已从最近编辑记录中移除');
+            }}
             onClearRecentProjects={handleClearRecentProjects}
-            onOpenImportModal={() => setImportModalOpen(true)}
-            onOpenPublish={() => stableSetWorkspaceLayout('publish')}
+            onNotify={notify}
+            onOpenPublish={() => {
+              if (activeTabIdRef.current === WELCOME_TAB_ID) {
+                openOrActivateProjectTab({
+                  ...createProjectWithGlobalDefaults(),
+                  workspaceLayout: 'publish',
+                });
+                return;
+              }
+              stableSetWorkspaceLayout('publish');
+            }}
             onDropFiles={(dropped) => {
               if (dropped[0].name.endsWith('.podcraft') || dropped[0].name.endsWith('.json')) {
                 void readPodcraftProjectBrowserFile(dropped[0], (pct, msg) =>
@@ -5601,6 +6837,7 @@ function attachLatestLifecycleSnapshots(baseState: PodcastProjectState): Podcast
             onMuteTrackSelected={stableMuteTrackSelected}
             onBleepSelected={stableBleepSelected}
             onAddSelectedToHighlight={stableAddSelectedToHighlight}
+            onDeleteTokenIds={stableDeleteTokenIds}
             onRestoreTokens={stableRestoreTokens}
             onShortenSilence={stableShortenSilence}
             onAcceptAllAiCorrections={stableAcceptAllAiCorrections}
@@ -5632,6 +6869,9 @@ function attachLatestLifecycleSnapshots(baseState: PodcastProjectState): Podcast
             onTogglePlay={stableTogglePlay}
             onSeekAndPlay={stableSeekAndPlay}
             onChangePlaybackRate={stableChangePlaybackRate}
+            onToggleAutoCruise={stableToggleAutoCruise}
+            accountSession={accountSession}
+            onJumpToMultitrackSpan={stableJumpToMultitrackSpan}
           />
         ) : (
           <WaveformEditorBar
@@ -5650,6 +6890,9 @@ function attachLatestLifecycleSnapshots(baseState: PodcastProjectState): Podcast
             onTogglePlay={stableTogglePlay}
             onStepPlayhead={stableStepPlayhead}
             onChangePlaybackRate={stableChangePlaybackRate}
+            onToggleAutoCruise={stableToggleAutoCruise}
+            onChangeAutoCruiseDelaySec={stableChangeAutoCruiseDelaySec}
+            onChangeAutoCruiseTargetRate={stableChangeAutoCruiseTargetRate}
             onSeekToSec={stableSeekToSec}
             onHoverScrub={stableHoverScrub}
             onHoverScrubStop={stableHoverScrubStop}
@@ -5697,6 +6940,9 @@ function attachLatestLifecycleSnapshots(baseState: PodcastProjectState): Podcast
             inspectedCutId={inspectedCutState?.cut.id ?? null}
             onInspectCutPoint={handleInspectCutPoint}
             onOpenCutReportModal={handleOpenCutReportModal}
+            onConfirmProofreadDelete={stableConfirmProofreadDelete}
+            onConfirmProofreadHighlight={stableConfirmProofreadHighlight}
+            onDismissProofreadAnnotation={stableDismissProofreadAnnotation}
           />
         )}
 
@@ -5798,6 +7044,9 @@ function attachLatestLifecycleSnapshots(baseState: PodcastProjectState): Podcast
           onTogglePlay={stableTogglePlay}
           onStepPlayhead={stableStepPlayhead}
           onChangePlaybackRate={stableChangePlaybackRate}
+          onToggleAutoCruise={stableToggleAutoCruise}
+          onChangeAutoCruiseDelaySec={stableChangeAutoCruiseDelaySec}
+          onChangeAutoCruiseTargetRate={stableChangeAutoCruiseTargetRate}
           onSeekToSec={stableSeekToSec}
           onHoverScrub={stableHoverScrub}
           onHoverScrubStop={stableHoverScrubStop}
@@ -5816,6 +7065,9 @@ function attachLatestLifecycleSnapshots(baseState: PodcastProjectState): Podcast
           cutPoints={allCutPoints}
           onInspectCutPoint={handleInspectCutPoint}
           onOpenCutReportModal={handleOpenCutReportModal}
+          onConfirmProofreadDelete={stableConfirmProofreadDelete}
+          onConfirmProofreadHighlight={stableConfirmProofreadHighlight}
+          onDismissProofreadAnnotation={stableDismissProofreadAnnotation}
         />
       )}
 
@@ -5824,6 +7076,8 @@ function attachLatestLifecycleSnapshots(baseState: PodcastProjectState): Podcast
           <LazyImportTracksModal
             open={importModalOpen}
             state={state}
+            entitlements={entitlements}
+            onRequestUpgrade={openBillingUpgradeModal}
             onClose={() => setImportModalOpen(false)}
             onUpdateState={mutateProject}
             onPickNativeAudioFiles={() => void handlePickNativeAudioFiles()}
@@ -5935,6 +7189,7 @@ function attachLatestLifecycleSnapshots(baseState: PodcastProjectState): Podcast
         onEntitlementsUpdated={(nextEnt, nextSub) => {
           setEntitlements(nextEnt);
           setCachedAllowByok(nextEnt.allowByok);
+          saveCachedUserEntitlements(nextEnt, accountSession?.user?.id);
           if (nextSub) {
             setSubscriptionInfo(nextSub);
           }
@@ -5949,6 +7204,9 @@ function attachLatestLifecycleSnapshots(baseState: PodcastProjectState): Podcast
         loading={voiceprintLoading}
         enrollingTrackId={enrollingTrackId}
         identifying={identifyingVoiceprints}
+        maxVoiceprints={entitlements.maxVoiceprints}
+        tier={entitlements.tier}
+        onRequestUpgrade={openBillingUpgradeModal}
         onClose={() => setVoiceprintModalOpen(false)}
         onRefresh={() => void handleRefreshVoiceprintLibrary()}
         onRequestLogin={() => setAccountLoginModalOpen(true)}

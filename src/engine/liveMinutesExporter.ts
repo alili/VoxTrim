@@ -13,6 +13,7 @@ function scenarioMinutesTitle(scenario: LiveScenario): string {
   if (scenario === 'sales') return '销售拜访纪要';
   if (scenario === 'dialogue') return '对谈纪要';
   if (scenario === 'listen') return '讲座/分享笔记';
+  if (scenario === 'diary') return '声音日记';
   return '采访纪要';
 }
 
@@ -129,6 +130,22 @@ export function buildLiveSessionMarkdown(snap: LiveSessionSnapshot): string {
   }
   lines.push('');
 
+  const profileQuotes = snap.profile.quotes ?? [];
+  if (profileQuotes.length > 0 || snap.scenario === 'chat') {
+    lines.push('### 精彩金句');
+    if (profileQuotes.length > 0) {
+      for (const item of profileQuotes) {
+        const ctx = item.context ? `（${item.context}）` : '';
+        lines.push(
+          `- [${formatLiveMmSs(item.evidenceMs)}] ${formatProfileSpeakerTag(item.speakerId)}「${item.text}」${ctx}`
+        );
+      }
+    } else {
+      lines.push('- 暂无');
+    }
+    lines.push('');
+  }
+
   if (snap.scenario === 'sales' && snap.profile.sales) {
     const s = snap.profile.sales;
     lines.push('### 销售洞察');
@@ -233,7 +250,11 @@ export function buildLiveSessionMarkdown(snap: LiveSessionSnapshot): string {
   lines.push(isListen ? '## 已记录/采纳的提问' : '## 已采纳的提问');
   if (adopted.length > 0) {
     for (const q of adopted) {
-      lines.push(`- ${q.text}${q.why ? `（${q.why}）` : ''}`);
+      const tsPrefix =
+        typeof q.evidenceMs === 'number' && q.evidenceMs >= 0
+          ? `[${formatLiveMmSs(q.evidenceMs)}] `
+          : '';
+      lines.push(`- ${tsPrefix}${q.text}${q.why ? `（${q.why}）` : ''}`);
     }
   } else {
     lines.push('- 无');

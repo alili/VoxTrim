@@ -337,4 +337,85 @@ describe('logicMindMapLayout', () => {
     expect(uttView.branches.length).toBeGreaterThanOrEqual(1);
     expect(uttView.totalNodeCount).toBeGreaterThanOrEqual(2);
   });
+
+  it('respects explicit AI parentNodeId hierarchy and keeps zero overlap', () => {
+    const base = createInitialLiveSnapshot();
+    const aiSnap: LiveSessionSnapshot = {
+      ...base,
+      title: 'AI 逻辑树布局测试',
+      speakers: [{ id: 's1', name: '嘉宾', role: 'counterpart' }],
+      utterances: [
+        {
+          id: 'u1',
+          text: '主观点陈述',
+          startMs: 1_000,
+          endMs: 5_000,
+          speakerId: 's1',
+          speakerSource: 'manual',
+        },
+      ],
+      aiLogicMap: {
+        rootTopic: 'AI 逻辑树布局测试',
+        nodes: [
+          {
+            id: 'b1',
+            parentId: 'root',
+            kind: 'viewpoint',
+            relation: 'viewpoint',
+            headline: '一级分支 A',
+            summary: '一级分支摘要',
+            support: '核心数据支撑',
+            evidenceMs: 1_000,
+            speakerId: 's1',
+            questionHint: '这里还可以如何延伸？',
+            questionReason: '深度追问',
+          },
+          {
+            id: 'b1_sub',
+            parentId: 'b1',
+            kind: 'utterance',
+            relation: 'causal',
+            headline: '二级因果子节点',
+            summary: '紧贴一级分支 A',
+            evidenceMs: 2_000,
+            speakerId: 's1',
+          },
+          {
+            id: 'b2',
+            parentId: 'root',
+            kind: 'story',
+            relation: 'story',
+            headline: '一级案例分支 B',
+            summary: '独立案例分支',
+            evidenceMs: 4_000,
+            speakerId: 's1',
+          },
+        ],
+        edges: [
+          {
+            source: 'b1',
+            target: 'b2',
+            relation: 'example',
+            label: '案例佐证',
+          },
+        ],
+      },
+    };
+
+    const { logicMap } = computeLiveSpeechAnalytics(aiSnap);
+    const view = buildStructuredLogicGroups(logicMap);
+    expect(view.branches).toHaveLength(2);
+    expect(view.branches[0].subItems).toHaveLength(1);
+    expect(view.branches[0].subItems[0].headline).toBe('二级因果子节点');
+    expect(view.branches[0].inlineSupport?.text).toBe('核心数据支撑');
+    expect(view.branches[0].dockedQuestions[0]?.source).toBe('ai');
+    expect(view.branches[0].transitionToNext?.label).toBe('案例佐证');
+
+    const radial = computeMindMapLayout(logicMap, {
+      mode: 'radial',
+      containerWidth: 900,
+      showDockedQuestions: true,
+    });
+    assertNoOverlap(radial.nodes);
+  });
 });

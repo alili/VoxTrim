@@ -1,3 +1,6 @@
+import type { PodcastProjectState } from '../types/podcast';
+import { getCachedEditedTimeline } from './timelineEngine';
+
 export interface RecentProjectItem {
   filePath: string;
   title: string;
@@ -47,7 +50,10 @@ export function loadRecentProjects(): RecentProjectItem[] {
         title: typeof item.title === 'string' && item.title.trim() ? item.title.trim() : item.filePath.split(/[/\\]/).pop() || '未命名工程',
         lastOpenedAt: typeof item.lastOpenedAt === 'number' ? item.lastOpenedAt : Date.now(),
         tracksCount: typeof item.tracksCount === 'number' ? item.tracksCount : undefined,
-        durationSec: typeof item.durationSec === 'number' ? item.durationSec : undefined,
+        durationSec:
+          typeof item.durationSec === 'number' && Number.isFinite(item.durationSec) && item.durationSec > 0
+            ? item.durationSec
+            : undefined,
       }))
       .slice(0, MAX_RECENT_COUNT);
   } catch (e) {
@@ -92,7 +98,10 @@ export function recordRecentProject(
     title: cleanTitle,
     lastOpenedAt: Date.now(),
     tracksCount: typeof tracksCount === 'number' ? tracksCount : existing?.tracksCount,
-    durationSec: typeof durationSec === 'number' ? durationSec : existing?.durationSec,
+    durationSec:
+      typeof durationSec === 'number' && Number.isFinite(durationSec) && durationSec > 0
+        ? durationSec
+        : existing?.durationSec,
   };
 
   const filtered = current.filter((item) => item.filePath !== cleanPath);
@@ -153,4 +162,45 @@ export function formatRecentTime(timestampMs: number): string {
   const m = String(d.getMonth() + 1).padStart(2, '0');
   const day = String(d.getDate()).padStart(2, '0');
   return `${m}/${day}`;
+}
+
+/**
+ * Formats a project duration in seconds into MM:SS or H:MM:SS.
+ * Returns empty string when duration is missing or non-positive.
+ */
+export function formatRecentDuration(durationSec?: number): string {
+  if (typeof durationSec !== 'number' || !Number.isFinite(durationSec) || durationSec <= 0) {
+    return '';
+  }
+  const totalSec = Math.max(1, Math.round(durationSec));
+  const hours = Math.floor(totalSec / 3600);
+  const minutes = Math.floor((totalSec % 3600) / 60);
+  const seconds = totalSec % 60;
+  if (hours > 0) {
+    return `${hours}:${String(minutes).padStart(2, '0')}:${String(seconds).padStart(2, '0')}`;
+  }
+  return `${String(minutes).padStart(2, '0')}:${String(seconds).padStart(2, '0')}`;
+}
+
+/**
+ * Computes the project's edited duration in seconds for recent-projects metadata,
+ * falling back to the longest track duration when the edited timeline is empty.
+ */
+export function resolveRecentProjectDurationSec(state: PodcastProjectState): number | undefined {
+  try {
+    const editedDur = getCachedEditedTimeline(state).totalEditedDurationSec;
+    if (typeof editedDur === 'number' && Number.isFinite(editedDur) && editedDur > 0) {
+      return Number(editedDur.toFixed(2));
+    }
+  } catch {
+    // ignore timeline computation errors and fallback to tracks
+  }
+  const trackMaxSec = (state.tracks || []).reduce(
+    (max, tr) =>
+      typeof tr.durationMs === 'number' && Number.isFinite(tr.durationMs)
+        ? Math.max(max, tr.durationMs / 1000)
+        : max,
+    0
+  );
+  return trackMaxSec > 0 ? Number(trackMaxSec.toFixed(2)) : undefined;
 }

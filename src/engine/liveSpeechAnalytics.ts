@@ -1,4 +1,6 @@
 import {
+  LiveAiLogicMap,
+  LiveAiLogicNode,
   LiveOutlineItem,
   LiveProfile,
   LiveQuestion,
@@ -71,7 +73,7 @@ export interface InfoDensityStats {
 }
 
 export interface HabitDimension {
-  key: 'fluency' | 'paceStability' | 'conciseness' | 'infoDensity' | 'logicStructure';
+  key: 'fluency' | 'paceStability' | 'conciseness' | 'logicStructure';
   label: string;
   score: number; // 0..100
 }
@@ -210,6 +212,9 @@ export interface LogicGraphEdge {
 
 export interface LogicConnectionMap {
   rootTopic: string;
+  source?: 'ai' | 'local';
+  generatedAt?: number;
+  engine?: string;
   totalConnectors: number;
   connectorCounts: {
     causal: number;
@@ -1424,6 +1429,14 @@ function buildLogicConnectionMap(
           bestTarget.questionStatus = q.status;
         }
 
+        const qEvMs =
+          typeof q.evidenceMs === 'number' && q.evidenceMs > 0
+            ? q.evidenceMs
+            : bestTarget.evidenceMs > 0
+              ? bestTarget.evidenceMs
+              : typeof q.evidenceMs === 'number' && q.evidenceMs >= 0
+                ? q.evidenceMs
+                : 0;
         nodes.push({
           id: qNodeId,
           kind: 'question',
@@ -1433,7 +1446,7 @@ function buildLogicConnectionMap(
           detail: q.why ? `${q.text}（${q.why}）` : q.text,
           speakerId: bestTarget.speakerId,
           speakerName: bestTarget.speakerName,
-          evidenceMs: bestTarget.evidenceMs,
+          evidenceMs: qEvMs,
           tier: 3,
           lane: bestTarget.lane ?? 'timeline',
           expandableForQuestion: false,
@@ -1457,7 +1470,8 @@ function buildLogicConnectionMap(
           relationLabel: qLabel,
           title: clipText(q.text, 44),
           detail: q.why ? `${q.text}（${q.why}）` : q.text,
-          evidenceMs: 0,
+          evidenceMs:
+            typeof q.evidenceMs === 'number' && q.evidenceMs >= 0 ? q.evidenceMs : 0,
           tier: 2,
           lane: 'global',
           expandableForQuestion: false,
@@ -1529,6 +1543,7 @@ function buildLogicConnectionMap(
 
   return {
     rootTopic: clipText(rootTopic || '实时对话主题', 36),
+    source: 'local',
     totalConnectors,
     connectorCounts,
     branches: branches.slice(0, 10),
@@ -1538,8 +1553,517 @@ function buildLogicConnectionMap(
   };
 }
 
+function findNearestUtteranceQuote(
+  evidenceMs: number,
+  utterances: LiveUtterance[]
+): string | undefined {
+  if (utterances.length === 0 || evidenceMs <= 0) return undefined;
+  let best: LiveUtterance | null = null;
+  let bestDist = 4001;
+  for (const u of utterances) {
+    if (evidenceMs >= u.startMs && evidenceMs <= u.endMs) {
+      return u.text;
+    }
+    const dist =
+      evidenceMs < u.startMs
+        ? u.startMs - evidenceMs
+        : evidenceMs > u.endMs
+          ? evidenceMs - u.endMs
+          : 0;
+    if (dist < bestDist) {
+      bestDist = dist;
+      best = u;
+    }
+  }
+  return best?.text;
+}
+
+function normalizeQuestionTextKey(text: string): string {
+  return text
+    .trim()
+    .toLowerCase()
+    .replace(/[\s，。？！、；：,.?!;:「」『』“”"'`（）()]+/g, '');
+}
+
+function buildLogicConnectionMapFromAi(
+  aiMap: LiveAiLogicMap,
+  utterances: LiveUtterance[],
+  rootTopicFallback: string,
+  questions: LiveQuestion[] = [],
+  speakerLookup: Map<string, LiveSpeaker> = new Map(),
+  allUtterances: LiveUtterance[] = utterances,
+  filterSpeakerId?: string | null
+): LogicConnectionMap | null {
+  if (!aiMap || !Array.isArray(aiMap.nodes) || aiMap.nodes.length === 0) {
+    return null;
+  }
+
+  const filteredRawNodes: LiveAiLogicNode[] = filterSpeakerId
+    ? aiMap.nodes.filter(
+        (n) =>
+          resolveEvidenceSpeakerId(n.speakerId, n.evidenceMs, allUtterances) ===
+          filterSpeakerId
+      )
+    : aiMap.nodes;
+
+  if (filteredRawNodes.length === 0) {
+    return null;
+  }
+
+  const presentRawIds = new Set(filteredRawNodes.map((n) => n.id));
+  const rawNodeById = new Map<string, LiveAiLogicNode>();
+  for (const n of filteredRawNodes) {
+    rawNodeById.set(n.id, n);
+  }
+
+  const computeDepth = (rawId: string): number => {
+    let d = 1;
+    let cur = rawNodeById.get(rawId)?.parentId;
+    const seen = new Set<string>([rawId]);
+    while (cur && cur !== 'root' && cur !== 'node-topic' && presentRawIds.has(cur)) {
+      if (seen.has(cur)) break;
+      seen.add(cur);
+      d += 1;
+      cur = rawNodeById.get(cur)?.parentId;
+      if (d >= 3) break;
+    }
+    return d;
+  };
+
+  const nodes: LogicGraphNode[] = [];
+  const edges: LogicGraphEdge[] = [];
+  const edgeKeys = new Set<string>();
+  const nodeTokens = new Map<string, Set<string>>();
+
+  const addEdge = (
+    source: string,
+    target: string,
+    relation: LogicGraphEdgeRelation,
+    label: string,
+    dashed = false
+  ) => {
+    if (source === target) return;
+    const key = `${source}->${target}:${relation}`;
+    if (edgeKeys.has(key)) return;
+    edgeKeys.add(key);
+    edges.push({
+      id: `e-${edges.length + 1}`,
+      source,
+      target,
+      relation,
+      label,
+      dashed,
+    });
+  };
+
+  const rootTitle = clipText(aiMap.rootTopic || rootTopicFallback || '实时对话主题', 36);
+  nodes.push({
+    id: 'node-topic',
+    kind: 'topic',
+    relation: 'outline',
+    relationLabel: '核心主题',
+    title: rootTitle,
+    headline: rootTitle,
+    evidenceMs: 0,
+    tier: 0,
+    lane: 'global',
+    expandableForQuestion: false,
+  });
+  nodeTokens.set('node-topic', extractSemanticTokens(rootTitle));
+
+  const connectorCounts = {
+    causal: 0,
+    contrast: 0,
+    progression: 0,
+    example: 0,
+    conclusion: 0,
+  };
+
+  const countConnector = (rel: string) => {
+    if (rel === 'causal') connectorCounts.causal += 1;
+    else if (rel === 'contrast') connectorCounts.contrast += 1;
+    else if (rel === 'progression') connectorCounts.progression += 1;
+    else if (rel === 'example') connectorCounts.example += 1;
+    else if (rel === 'conclusion') connectorCounts.conclusion += 1;
+  };
+
+  const contentNodes: LogicGraphNode[] = [];
+  const aiAttachedNodeIds = new Set<string>();
+  const attachedQuestionKeys = new Set<string>();
+
+  for (const raw of filteredRawNodes) {
+    const nodeId = `ai_${raw.id}`;
+    const hasValidParent =
+      Boolean(raw.parentId) &&
+      raw.parentId !== 'root' &&
+      raw.parentId !== 'node-topic' &&
+      raw.parentId !== raw.id &&
+      presentRawIds.has(raw.parentId!);
+    const parentNodeId = hasValidParent ? `ai_${raw.parentId}` : 'node-topic';
+    const tier = hasValidParent ? Math.min(3, computeDepth(raw.id)) : 1;
+
+    const spkId = resolveEvidenceSpeakerId(raw.speakerId, raw.evidenceMs, allUtterances);
+    const spkName = spkId ? speakerLookup.get(spkId)?.name : undefined;
+    const rawQuote = findNearestUtteranceQuote(raw.evidenceMs, allUtterances);
+
+    const graphNode: LogicGraphNode = {
+      id: nodeId,
+      kind: raw.kind === 'support' ? 'utterance' : raw.kind,
+      relation: raw.relation,
+      relationLabel: raw.relationLabel || '逻辑节点',
+      title: raw.headline || raw.summary,
+      headline: raw.headline || clipText(raw.summary, 24),
+      summary: raw.summary || raw.headline,
+      rawQuote,
+      detail: raw.support || undefined,
+      speakerId: spkId,
+      speakerName: spkName,
+      evidenceMs: raw.evidenceMs ?? 0,
+      tier,
+      lane: tier === 1 && (raw.isRecurring || raw.relation === 'conclusion') ? 'global' : 'timeline',
+      isRecurring: Boolean(raw.isRecurring),
+      parentNodeId,
+      expandableForQuestion: Boolean(raw.questionHint),
+      expandReason: raw.questionHint ? raw.questionReason || 'AI 建议追问' : undefined,
+      questionHint: raw.questionHint,
+    };
+
+    nodes.push(graphNode);
+    contentNodes.push(graphNode);
+    nodeTokens.set(
+      nodeId,
+      extractSemanticTokens(`${raw.headline} ${raw.summary} ${raw.support ?? ''}`)
+    );
+    countConnector(raw.relation);
+
+    if (parentNodeId === 'node-topic') {
+      addEdge('node-topic', nodeId, 'topic_link', raw.relationLabel || '核心脉络');
+    } else {
+      const trunkRel: LogicGraphEdgeRelation =
+        raw.relation === 'causal' ||
+        raw.relation === 'contrast' ||
+        raw.relation === 'progression' ||
+        raw.relation === 'example' ||
+        raw.relation === 'conclusion'
+          ? raw.relation
+          : 'progression';
+      addEdge(
+        parentNodeId,
+        nodeId,
+        trunkRel,
+        raw.relationLabel || '逻辑延伸',
+        trunkRel === 'contrast'
+      );
+    }
+
+    if (raw.support && raw.kind === 'viewpoint') {
+      const supId = `ai_sup_${raw.id}`;
+      nodes.push({
+        id: supId,
+        kind: 'support',
+        relation: 'example',
+        relationLabel: '论据支撑',
+        title: raw.support,
+        headline: clipText(raw.support, 24),
+        summary: raw.support,
+        evidenceMs: raw.evidenceMs ?? 0,
+        tier: 3,
+        expandableForQuestion: false,
+      });
+      addEdge(nodeId, supId, 'support_of', '论据支撑');
+    }
+
+    if (raw.questionHint) {
+      const qNodeId = `qnode_ai_lm_${raw.id}`;
+      nodes.push({
+        id: qNodeId,
+        kind: 'question',
+        relation: raw.relation,
+        relationLabel: raw.questionReason || 'AI 建议追问',
+        title: clipText(raw.questionHint, 44),
+        detail: raw.questionHint,
+        speakerId: spkId,
+        speakerName: spkName,
+        evidenceMs: raw.evidenceMs ?? 0,
+        tier: 3,
+        lane: graphNode.lane ?? 'timeline',
+        expandableForQuestion: false,
+        expandReason: raw.questionReason || 'AI 建议追问',
+        questionHint: raw.questionHint,
+        parentNodeId: nodeId,
+      });
+      addEdge(nodeId, qNodeId, 'question_suggest', '建议提问', true);
+      aiAttachedNodeIds.add(nodeId);
+      attachedQuestionKeys.add(normalizeQuestionTextKey(raw.questionHint));
+    }
+  }
+
+  for (const e of aiMap.edges ?? []) {
+    if (!presentRawIds.has(e.source) || !presentRawIds.has(e.target)) continue;
+    const srcId = `ai_${e.source}`;
+    const dstId = `ai_${e.target}`;
+    addEdge(srcId, dstId, e.relation, e.label, Boolean(e.dashed));
+    countConnector(e.relation);
+  }
+
+  // Fallback keyword scan only if AI nodes+edges didn't yield any connector counts
+  const aiConnectorSum =
+    connectorCounts.causal +
+    connectorCounts.contrast +
+    connectorCounts.progression +
+    connectorCounts.example +
+    connectorCounts.conclusion;
+  if (aiConnectorSum === 0 && utterances.length > 0) {
+    for (const u of utterances) {
+      for (const group of LOGIC_CONNECTOR_GROUPS) {
+        for (const kw of group.keywords) {
+          if (u.text.includes(kw)) {
+            connectorCounts[group.relation] += 1;
+          }
+        }
+      }
+    }
+  }
+
+  const totalConnectors =
+    connectorCounts.causal +
+    connectorCounts.contrast +
+    connectorCounts.progression +
+    connectorCounts.example +
+    connectorCounts.conclusion;
+
+  // Attach active LiveQuestions from snap.questions (deduped against inline AI hints)
+  const activeQuestions = questions
+    .filter((q) => q.status !== 'dismissed')
+    .sort((a, b) => (a.isLatest === false ? 1 : 0) - (b.isLatest === false ? 1 : 0));
+
+  for (const q of activeQuestions.slice(0, 6)) {
+    const qKey = normalizeQuestionTextKey(q.text);
+    if (qKey && attachedQuestionKeys.has(qKey)) continue;
+    if (qKey) attachedQuestionKeys.add(qKey);
+
+    const qTok = extractSemanticTokens(`${q.relatedTo} ${q.text}`);
+    let bestTarget: LogicGraphNode | null = null;
+    let bestScore = 0;
+
+    for (const candidate of contentNodes) {
+      const cTok = nodeTokens.get(candidate.id) ?? new Set();
+      const score = tokenOverlapScore(cTok, qTok);
+      if (score > bestScore) {
+        bestScore = score;
+        bestTarget = candidate;
+      }
+    }
+
+    const qLabel = questionTypeLabel(q.type);
+    const qNodeId = `qnode_ai_${q.id}`;
+    const hostId = bestTarget && bestScore >= 1 ? bestTarget.id : 'node-topic';
+
+    if (bestTarget && bestScore >= 1) {
+      bestTarget.expandableForQuestion = true;
+      if (!bestTarget.matchedQuestionId) {
+        bestTarget.matchedQuestionId = q.id;
+        bestTarget.expandReason = 'AI 建议追问';
+        bestTarget.questionHint = q.text;
+        bestTarget.questionType = q.type;
+        bestTarget.questionWhy = q.why;
+        bestTarget.questionStatus = q.status;
+      }
+    }
+
+    const qEvMs =
+      typeof q.evidenceMs === 'number' && q.evidenceMs > 0
+        ? q.evidenceMs
+        : bestTarget && bestTarget.evidenceMs > 0
+          ? bestTarget.evidenceMs
+          : typeof q.evidenceMs === 'number' && q.evidenceMs >= 0
+            ? q.evidenceMs
+            : 0;
+
+    nodes.push({
+      id: qNodeId,
+      kind: 'question',
+      relation: bestTarget ? bestTarget.relation : 'progression',
+      relationLabel: qLabel,
+      title: clipText(q.text, 44),
+      detail: q.why ? `${q.text}（${q.why}）` : q.text,
+      speakerId: bestTarget?.speakerId,
+      speakerName: bestTarget?.speakerName,
+      evidenceMs: qEvMs,
+      tier: bestTarget ? 3 : 2,
+      lane: bestTarget?.lane ?? 'global',
+      expandableForQuestion: false,
+      expandReason: qLabel,
+      questionHint: q.text,
+      questionType: q.type,
+      questionWhy: q.why,
+      questionStatus: q.status,
+      matchedQuestionId: q.id,
+      parentNodeId: hostId,
+    });
+    addEdge(hostId, qNodeId, 'question_suggest', '建议提问', true);
+  }
+
+  const branches: LogicMapBranch[] = contentNodes
+    .filter((n) => n.parentNodeId === 'node-topic')
+    .slice(0, 10)
+    .map((n) => {
+      const childItems: LogicMapChildNode[] = contentNodes
+        .filter((c) => c.parentNodeId === n.id)
+        .map((c) => ({
+          id: c.id,
+          relation: c.relation,
+          relationLabel: c.relationLabel,
+          text: c.summary || c.title,
+          evidenceMs: c.evidenceMs,
+        }));
+      return {
+        id: n.id,
+        kind: n.kind === 'story' ? 'story' : n.kind === 'outline' ? 'outline' : n.kind === 'viewpoint' ? 'viewpoint' : 'utterance',
+        relation: n.relation,
+        relationLabel: n.relationLabel,
+        title: n.headline || n.title,
+        summary: n.summary,
+        detail: n.detail,
+        speakerId: n.speakerId,
+        evidenceMs: n.evidenceMs,
+        children: childItems,
+      };
+    });
+
+  const expandableNodeIds = nodes
+    .filter((n) => n.expandableForQuestion)
+    .map((n) => n.id);
+
+  return {
+    rootTopic: rootTitle,
+    source: 'ai',
+    generatedAt: aiMap.generatedAt,
+    engine: aiMap.engine,
+    totalConnectors,
+    connectorCounts,
+    branches,
+    nodes,
+    edges,
+    expandableNodeIds,
+  };
+}
+
+export interface ExpressionStyleInput {
+  utteranceCount: number;
+  totalChars: number;
+  overallCpm: number;
+  paceStatus: SpeechPaceStats['paceStatus'];
+  paceStdCpm: number;
+  avgUtteranceChars: number;
+  avgTurnDurationSec: number;
+  turnSwitchCount: number;
+  fillerPerMin: number;
+  fillerCharRatioPct: number;
+  hedgingCount: number;
+  factMarkerCount: number;
+  questionRatio: number;
+  connectorCounts: LogicConnectionMap['connectorCounts'];
+  viewpointCount: number;
+  storyCount: number;
+}
+
 /**
- * 基于实时录制快照计算发言习惯、语速、口语词、信息密度与逻辑连接导图。
+ * 基于语速、口癖、逻辑连接、事实密度、问句比例与轮次节奏，生成多样化的表达风格结论。
+ */
+export function classifyExpressionStyle(input: ExpressionStyleInput): string {
+  if (input.utteranceCount === 0) return '等待发言';
+
+  const {
+    utteranceCount,
+    totalChars,
+    overallCpm,
+    paceStatus,
+    avgUtteranceChars,
+    avgTurnDurationSec,
+    turnSwitchCount,
+    fillerPerMin,
+    fillerCharRatioPct,
+    hedgingCount,
+    factMarkerCount,
+    questionRatio,
+    connectorCounts,
+    viewpointCount,
+    storyCount,
+  } = input;
+
+  const scores: Array<{ label: string; score: number }> = [];
+  const factPer100 = totalChars > 0 ? (factMarkerCount / totalChars) * 100 : 0;
+  const totalLogic =
+    connectorCounts.causal +
+    connectorCounts.contrast +
+    connectorCounts.progression +
+    connectorCounts.example +
+    connectorCounts.conclusion;
+
+  if (utteranceCount >= 2 && questionRatio >= 0.34) {
+    scores.push({ label: '提问引导互动型', score: 78 + questionRatio * 30 });
+  }
+  if (
+    turnSwitchCount >= Math.max(2, Math.floor(utteranceCount * 0.45)) &&
+    avgTurnDurationSec > 0 &&
+    avgTurnDurationSec <= 8 &&
+    avgUtteranceChars <= 26
+  ) {
+    scores.push({ label: '高频接话快节奏', score: 82 });
+  }
+  if (connectorCounts.contrast >= 2 || (connectorCounts.contrast >= 1 && connectorCounts.contrast >= connectorCounts.causal && totalLogic <= 4)) {
+    scores.push({ label: '思辨转折剖析型', score: 72 + connectorCounts.contrast * 6 });
+  }
+  if (connectorCounts.causal + connectorCounts.progression >= 2) {
+    scores.push({
+      label: '因果推演逻辑派',
+      score: 70 + (connectorCounts.causal + connectorCounts.progression) * 5,
+    });
+  }
+  if (connectorCounts.example >= 2 || (storyCount >= 1 && avgUtteranceChars >= 22)) {
+    scores.push({ label: '案例故事驱动型', score: 68 + connectorCounts.example * 6 + storyCount * 8 });
+  }
+  if (factMarkerCount >= 3 || (factMarkerCount >= 2 && factPer100 >= 2.2)) {
+    scores.push({ label: '数据实证务实派', score: 70 + Math.min(20, factMarkerCount * 4) });
+  }
+  if (connectorCounts.conclusion >= 2 || (viewpointCount >= 2 && avgUtteranceChars <= 34)) {
+    scores.push({ label: '观点鲜明结论派', score: 68 + connectorCounts.conclusion * 6 + viewpointCount * 5 });
+  }
+  if (overallCpm >= 280 || paceStatus === 'fast') {
+    scores.push({
+      label: fillerPerMin < 3.5 ? '犀利快语干练派' : '高能紧凑输出型',
+      score: 66 + Math.min(18, Math.max(0, overallCpm - 260) * 0.25),
+    });
+  }
+  if (overallCpm > 0 && (overallCpm <= 160 || paceStatus === 'slow')) {
+    scores.push({
+      label: fillerPerMin < 3 ? '从容沉稳讲解派' : '舒缓娓娓道来型',
+      score: 65 + Math.min(16, Math.max(0, 175 - overallCpm) * 0.25),
+    });
+  }
+  if (hedgingCount >= 2 && hedgingCount >= Math.max(2, Math.floor(utteranceCount * 0.4))) {
+    scores.push({ label: '温和商榷探讨型', score: 66 + hedgingCount * 4 });
+  }
+  if (fillerPerMin >= 4.5 || fillerCharRatioPct >= 8) {
+    scores.push({ label: '随性口语聊天派', score: 67 + Math.min(16, fillerPerMin * 1.5) });
+  }
+  if (avgTurnDurationSec >= 18) {
+    scores.push({ label: '长段落深度阐述', score: 64 + Math.min(18, (avgTurnDurationSec - 16) * 1.2) });
+  }
+  if (utteranceCount >= 2 && fillerPerMin <= 1.5 && avgUtteranceChars <= 28 && overallCpm >= 165) {
+    scores.push({ label: '精炼干练直给派', score: 63 });
+  }
+
+  if (scores.length === 0) {
+    return '平稳叙事节奏';
+  }
+  scores.sort((a, b) => b.score - a.score);
+  return scores[0].label;
+}
+
+/**
+ * 基于实时录制快照计算发言习惯、语速、口语词与逻辑连接导图。
  */
 export function computeLiveSpeechAnalytics(
   snap: Pick<
@@ -1552,7 +2076,11 @@ export function computeLiveSpeechAnalytics(
     | 'elapsedMs'
     | 'title'
     | 'prep'
-  > & { questions?: LiveQuestion[]; turnSummaries?: LiveTurnSummary[] },
+  > & {
+    questions?: LiveQuestion[];
+    turnSummaries?: LiveTurnSummary[];
+    aiLogicMap?: LiveAiLogicMap | null;
+  },
   filterSpeakerId?: string | null
 ): LiveSpeechAnalyticsResult {
   const allUtterances = snap.utterances;
@@ -1758,17 +2286,32 @@ export function computeLiveSpeechAnalytics(
   const pointsPerMin =
     activeMin > 0 ? Number(((substantivePointsCount + factMarkerCount) / activeMin).toFixed(1)) : 0;
 
-  const logicMap = buildLogicConnectionMap(
-    utterances,
-    effectiveProfile,
-    snap.keyPoints,
-    snap.outline,
-    snap.title || snap.prep?.topic || '当前录制主题',
-    snap.questions ?? [],
-    speakerLookup,
-    turnSummaries,
-    allUtterances
-  );
+  const rootTopicTitle = snap.title || snap.prep?.topic || '当前录制主题';
+  const aiBuiltMap = snap.aiLogicMap?.nodes?.length
+    ? buildLogicConnectionMapFromAi(
+        snap.aiLogicMap,
+        utterances,
+        rootTopicTitle,
+        snap.questions ?? [],
+        speakerLookup,
+        allUtterances,
+        filterSpeakerId
+      )
+    : null;
+
+  const logicMap =
+    aiBuiltMap ??
+    buildLogicConnectionMap(
+      utterances,
+      effectiveProfile,
+      snap.keyPoints,
+      snap.outline,
+      rootTopicTitle,
+      snap.questions ?? [],
+      speakerLookup,
+      turnSummaries,
+      allUtterances
+    );
 
   const densityScore =
     utterances.length === 0
@@ -1795,30 +2338,47 @@ export function computeLiveSpeechAnalytics(
           ? '信息密度适中'
           : '口语冗余偏高';
 
-  // Turn structure & habits
+  // Turn structure & habits (按全量发言流的发言人切换或 >6s 停顿切分真实轮次，再按筛选发言人汇总)
   let turnSwitchCount = 0;
-  const mergedTurnsMs: number[] = [];
+  const allTurnSegments: Array<{ speakerId: string; durationMs: number }> = [];
   let curSpeaker: string | null = null;
   let curTurnStart = 0;
   let curTurnEnd = 0;
-  for (const u of utterances) {
+  let prevUttEnd = 0;
+  for (const u of allUtterances) {
+    const gap = curSpeaker !== null ? Math.max(0, u.startMs - prevUttEnd) : 0;
     if (curSpeaker === null) {
       curSpeaker = u.speakerId;
       curTurnStart = u.startMs;
       curTurnEnd = u.endMs;
-    } else if (u.speakerId === curSpeaker) {
+    } else if (u.speakerId === curSpeaker && gap <= 6000) {
       curTurnEnd = Math.max(curTurnEnd, u.endMs);
     } else {
-      mergedTurnsMs.push(Math.max(400, curTurnEnd - curTurnStart));
-      turnSwitchCount += 1;
+      allTurnSegments.push({
+        speakerId: curSpeaker,
+        durationMs: Math.max(400, curTurnEnd - curTurnStart),
+      });
+      if (u.speakerId !== curSpeaker) {
+        turnSwitchCount += 1;
+      }
       curSpeaker = u.speakerId;
       curTurnStart = u.startMs;
       curTurnEnd = u.endMs;
     }
+    prevUttEnd = u.endMs;
   }
   if (curSpeaker !== null) {
-    mergedTurnsMs.push(Math.max(400, curTurnEnd - curTurnStart));
+    allTurnSegments.push({
+      speakerId: curSpeaker,
+      durationMs: Math.max(400, curTurnEnd - curTurnStart),
+    });
   }
+
+  const mergedTurnsMs = (
+    filterSpeakerId
+      ? allTurnSegments.filter((seg) => seg.speakerId === filterSpeakerId)
+      : allTurnSegments
+  ).map((seg) => seg.durationMs);
 
   const avgUtteranceChars =
     utterances.length > 0 ? Math.round(totalChars / utterances.length) : 0;
@@ -1833,14 +2393,29 @@ export function computeLiveSpeechAnalytics(
       ? Number((Math.max(...mergedTurnsMs) / 1000).toFixed(1))
       : 0;
 
-  const dominantPattern =
-    utterances.length === 0
-      ? '等待发言'
-      : avgTurnDurationSec >= 18
-        ? '长段落深度输出'
-        : turnSwitchCount >= Math.max(2, Math.floor(utterances.length * 0.45))
-          ? '高频交互对话'
-          : '平稳叙事节奏';
+  const questionUttCount = utterances.filter((u) =>
+    /[?？]$|(?:吗|呢|怎么看|觉得|为什么|如何|是不是|对不对)[?？]?$/.test(u.text.trim())
+  ).length;
+  const questionRatio = utterances.length > 0 ? questionUttCount / utterances.length : 0;
+
+  const dominantPattern = classifyExpressionStyle({
+    utteranceCount: utterances.length,
+    totalChars,
+    overallCpm,
+    paceStatus,
+    paceStdCpm,
+    avgUtteranceChars,
+    avgTurnDurationSec,
+    turnSwitchCount: filterSpeakerId ? mergedTurnsMs.length : turnSwitchCount,
+    fillerPerMin,
+    fillerCharRatioPct: charRatioPct,
+    hedgingCount: byCategory.hedging_tail,
+    factMarkerCount,
+    questionRatio,
+    connectorCounts: logicMap.connectorCounts,
+    viewpointCount: effectiveProfile.viewpoints.length,
+    storyCount: effectiveProfile.stories.length,
+  });
 
   const fluencyScore = utterances.length === 0 ? 0 : clampScore(95 - fillerPerMin * 5.5);
   const paceStabilityScore =
@@ -1860,7 +2435,6 @@ export function computeLiveSpeechAnalytics(
     { key: 'fluency', label: '流畅度', score: fluencyScore },
     { key: 'paceStability', label: '语速稳健', score: paceStabilityScore },
     { key: 'conciseness', label: '语言精炼', score: concisenessScore },
-    { key: 'infoDensity', label: '信息密度', score: densityScore },
     { key: 'logicStructure', label: '逻辑结构', score: logicStructureScore },
   ];
 
@@ -2039,8 +2613,16 @@ export function computeCurrentSpeakerTiming(
       currentSpeakerId = mapped.speakerId;
     }
   }
-  if (!currentSpeakerId && snap.partial?.speakerId) {
-    currentSpeakerId = snap.partial.speakerId;
+  const activePartials =
+    Array.isArray(snap.partials) && snap.partials.length > 0
+      ? snap.partials
+      : snap.partial
+        ? [snap.partial]
+        : [];
+  const primaryPartial = activePartials[activePartials.length - 1] ?? snap.partial;
+
+  if (!currentSpeakerId && primaryPartial?.speakerId) {
+    currentSpeakerId = primaryPartial.speakerId;
   }
   if (!currentSpeakerId && utterances.length > 0) {
     currentSpeakerId = utterances[utterances.length - 1].speakerId;
@@ -2054,6 +2636,7 @@ export function computeCurrentSpeakerTiming(
   const liveNowMs = Math.max(snap.elapsedMs || 0, options?.nowElapsedMs ?? 0);
   if (currentSpeakerId) {
     const lastUtt = utterances[utterances.length - 1];
+    const matchingPartial = activePartials.find((p) => p.speakerId === currentSpeakerId);
     if (lastUtt && lastUtt.speakerId === currentSpeakerId) {
       let blockStart = lastUtt.startMs;
       let blockEnd = lastUtt.endMs;
@@ -2069,9 +2652,9 @@ export function computeCurrentSpeakerTiming(
           ? liveNowMs - blockEnd
           : 0;
       continuousMs = Math.max(0, blockEnd - blockStart + ongoingExtra);
-    } else if (snap.partial && snap.partial.speakerId === currentSpeakerId) {
-      const pStart = snap.partial.startMs || liveNowMs;
-      const pEnd = Math.max(snap.partial.endMs || pStart, liveNowMs);
+    } else if (matchingPartial) {
+      const pStart = matchingPartial.startMs || liveNowMs;
+      const pEnd = Math.max(matchingPartial.endMs || pStart, liveNowMs);
       continuousMs = Math.max(0, pEnd - pStart);
     }
   }
@@ -2208,20 +2791,7 @@ export function computeSpeechCoachReport(
     });
   }
 
-  // 4. 信息密度与单句精炼度
-  if (analytics.density.score >= 70) {
-    strengths.push(`信息密度高（${analytics.density.score}/100，观点与数据扎实）`);
-  } else if (analytics.utteranceCount >= 4 && analytics.density.score < 50) {
-    advice.push({
-      id: 'info_density',
-      area: '信息密度',
-      priority: 'medium',
-      observation: `当前信息密度 ${analytics.density.score}/100，抽象表述较多、事实支点偏少。`,
-      action: '为每个主要观点补充 1 个具体数字、对比结果或真实案例细节。',
-      drill: '采用“观点一句话 + 一个真实数据/场景”的黄金二元组。',
-    });
-  }
-
+  // 4. 单句精炼度
   if (analytics.habits.avgUtteranceChars >= 55) {
     advice.push({
       id: 'sentence_length',
@@ -2295,6 +2865,46 @@ export interface ChatDynamicsResult {
   timeline: ChatDynamicsTimelinePoint[];
   summary: string;
   source: 'heuristic' | 'ai_blended';
+}
+
+export const CHAT_DYNAMICS_MIN_X_AXIS_MS = 5 * 60_000; // 最短 5 分钟
+
+export interface ChatDynamicsXAxisScale {
+  axisMaxMs: number;
+  ticksMs: number[];
+}
+
+export function computeChatDynamicsXAxis(
+  timeline: ChatDynamicsTimelinePoint[],
+  elapsedMs = 0
+): ChatDynamicsXAxisScale {
+  const maxPointMs = timeline.reduce((m, p) => Math.max(m, p.timeMs || 0), 0);
+  const rawMaxMs = Math.max(0, elapsedMs || 0, maxPointMs);
+
+  let tickStepMs = 60_000;
+  let axisMaxMs = CHAT_DYNAMICS_MIN_X_AXIS_MS;
+
+  if (rawMaxMs > CHAT_DYNAMICS_MIN_X_AXIS_MS) {
+    if (rawMaxMs <= 10 * 60_000) {
+      tickStepMs = 2 * 60_000;
+    } else if (rawMaxMs <= 25 * 60_000) {
+      tickStepMs = 5 * 60_000;
+    } else if (rawMaxMs <= 50 * 60_000) {
+      tickStepMs = 10 * 60_000;
+    } else if (rawMaxMs <= 100 * 60_000) {
+      tickStepMs = 20 * 60_000;
+    } else {
+      tickStepMs = 30 * 60_000;
+    }
+    axisMaxMs = Math.ceil(rawMaxMs / tickStepMs) * tickStepMs;
+  }
+
+  const ticksMs: number[] = [];
+  for (let t = 0; t <= axisMaxMs; t += tickStepMs) {
+    ticksMs.push(t);
+  }
+
+  return { axisMaxMs, ticksMs };
 }
 
 const TRUST_POSITIVE_WORDS = [
@@ -2612,4 +3222,152 @@ export function computeChatDynamics(
     summary,
     source: hasAi ? 'ai_blended' : 'heuristic',
   };
+}
+
+// ---------------- 全场景：当前议题动态识别 ----------------
+
+export interface DynamicTopicResult {
+  topic: string;
+  source: 'ai' | 'live_content' | 'prep';
+  isDynamic: boolean;
+}
+
+const TOPIC_SHIFT_CUE_RE =
+  /(?:换个话题|下一个问题|接下来(?:我们|咱们)?(?:聊聊|讨论|谈谈|看看|讲讲)|下面(?:我们|咱们)?(?:聊聊|讨论|谈谈|看看|讲讲)|回到|另外说说|顺便聊聊|聊一下|讨论一下|谈一下|讲一下)/;
+const EXPLICIT_TOPIC_PHRASE_RE =
+  /(?:接下来|下面|现在|咱们|我们|再)?(?:聊聊|讨论一下|谈谈|讲讲|说说|看看|关注一下|聊一下|讨论|关于|说到)\s*([^，。！？,.!?：:；;\n]{3,22})/;
+
+function computeBigramOverlap(a: string, b: string): number {
+  const cleanA = a.replace(/[\s，。！？、,.!?:：;；"'“”‘’]/g, '');
+  const cleanB = b.replace(/[\s，。！？、,.!?:：;；"'“”‘’]/g, '');
+  if (cleanA.length < 2 || cleanB.length < 2) return 0;
+  const gramsA = new Set<string>();
+  for (let i = 0; i < cleanA.length - 1; i += 1) {
+    gramsA.add(cleanA.slice(i, i + 2));
+  }
+  let hits = 0;
+  for (let i = 0; i < cleanB.length - 1; i += 1) {
+    if (gramsA.has(cleanB.slice(i, i + 2))) hits += 1;
+  }
+  return hits / Math.max(1, Math.min(gramsA.size, cleanB.length - 1));
+}
+
+/**
+ * 根据实时发言内容动态推断当前议题：
+ * - 优先使用与当前最新发言同步的 AI 议题；
+ * - 当出现未分析新发言、显式切换话题词或尚未触发 AI 洞察时，实时从发言内容提取议题。
+ */
+export function inferDynamicCurrentTopic(
+  snap: Pick<
+    LiveSessionSnapshot,
+    | 'utterances'
+    | 'currentTopic'
+    | 'topicFlow'
+    | 'analyzedUpToUtteranceId'
+    | 'llmStatus'
+    | 'outline'
+    | 'prep'
+    | 'title'
+  >
+): DynamicTopicResult {
+  const utterances = snap.utterances ?? [];
+  const prepFallback =
+    snap.prep?.topic?.trim() || snap.title?.trim() || '未设定';
+
+  if (utterances.length === 0) {
+    return { topic: prepFallback, source: 'prep', isDynamic: false };
+  }
+
+  const flow = snap.topicFlow ?? [];
+  const activeFlow = flow.find((f) => f.status === 'active') ?? flow[flow.length - 1];
+  const aiTopic = (activeFlow?.topic || snap.currentTopic || '').trim();
+
+  const analyzedId = snap.analyzedUpToUtteranceId;
+  const analyzedIdx = analyzedId
+    ? utterances.findIndex((u) => u.id === analyzedId)
+    : -1;
+  const pendingUtts =
+    analyzedIdx >= 0 ? utterances.slice(analyzedIdx + 1) : utterances;
+  const pendingChars = pendingUtts.reduce((s, u) => s + u.text.trim().length, 0);
+  const pendingText = pendingUtts.map((u) => u.text.trim()).join(' ');
+  const recentUtts = (pendingUtts.length > 0 ? pendingUtts : utterances).slice(-4);
+  const recentText = recentUtts.map((u) => u.text.trim()).join(' ');
+  const hasExplicitShift = pendingUtts.length > 0 && TOPIC_SHIFT_CUE_RE.test(pendingText);
+
+  if (
+    aiTopic &&
+    snap.llmStatus !== 'disabled' &&
+    !hasExplicitShift &&
+    (pendingUtts.length < 2 || pendingChars < 50)
+  ) {
+    return { topic: aiTopic, source: 'ai', isDynamic: true };
+  }
+
+  // 1. 尝试匹配预设大纲或演讲 PPT 标题
+  const candidateTitles: string[] = [];
+  for (const ol of snap.outline ?? []) {
+    if (ol.text?.trim()) candidateTitles.push(ol.text.trim());
+  }
+  for (const sl of snap.prep?.speechSlides ?? []) {
+    if (sl.title?.trim()) candidateTitles.push(sl.title.trim());
+  }
+  if (candidateTitles.length > 0 && recentText.length >= 6) {
+    let bestTitle = '';
+    let bestScore = 0;
+    for (const title of candidateTitles) {
+      const sc = computeBigramOverlap(recentText, title);
+      if (sc > bestScore) {
+        bestScore = sc;
+        bestTitle = title;
+      }
+    }
+    if (bestTitle && bestScore >= 0.35) {
+      return {
+        topic: bestTitle.slice(0, 24),
+        source: 'live_content',
+        isDynamic: true,
+      };
+    }
+  }
+
+  // 2. 尝试提取显式话题引导短语
+  for (let i = recentUtts.length - 1; i >= 0; i -= 1) {
+    const txt = recentUtts[i].text.trim();
+    const m = EXPLICIT_TOPIC_PHRASE_RE.exec(txt);
+    if (m && m[1]) {
+      const cleaned = m[1]
+        .replace(/^(?:这个|那个|就是|其实|一下|一个|关于)+/, '')
+        .replace(/(?:的事|的问题|方面|吧|呢|啊|呀)+$/, '')
+        .trim();
+      if (cleaned.length >= 3) {
+        return {
+          topic: cleaned.slice(0, 22),
+          source: 'live_content',
+          isDynamic: true,
+        };
+      }
+    }
+  }
+
+  // 3. 从最近信息量最高的发言中提炼短标题
+  const informativeUtt = [...recentUtts]
+    .sort((a, b) => countSpokenUnits(b.text) - countSpokenUnits(a.text))[0];
+  if (informativeUtt && countSpokenUnits(informativeUtt.text) >= 6) {
+    const card = summarizeLogicCardText(informativeUtt.text, { maxHeadlineLen: 20 });
+    const extracted = card.headline.trim();
+    if (extracted.length >= 4 && !/^(?:嗯+|啊+|哦+|对+|好的)$/.test(extracted)) {
+      if (!aiTopic || snap.llmStatus === 'disabled' || pendingChars >= 50 || hasExplicitShift) {
+        return {
+          topic: extracted,
+          source: 'live_content',
+          isDynamic: true,
+        };
+      }
+    }
+  }
+
+  if (aiTopic) {
+    return { topic: aiTopic, source: 'ai', isDynamic: true };
+  }
+  return { topic: prepFallback, source: 'prep', isDynamic: false };
 }

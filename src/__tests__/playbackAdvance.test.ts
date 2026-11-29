@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { audioPreview } from '../engine/audioPreviewEngine';
 import { createEmptyProjectState, parsePodcraftProjectJson, serializeProjectToPodcraftJson } from '../data/emptyProject';
 import { computeEditedTimeline } from '../engine/timelineEngine';
+import { parseWaveformEnvelopeBinary } from '../engine/waveformEnvelopeLoader';
 
 describe('Multi-Track Playback Continuity & Splice Resilience', () => {
   it('advances smoothly across tight cuts even with laggy seeking or stalled/ended hardware clock', () => {
@@ -444,5 +445,281 @@ describe('Multi-Track Playback Continuity & Splice Resilience', () => {
     holder.audio.currentTime = 0.72;
     const caughtUp = audioPreview.advanceAndSyncPlayback(state, timeline, 0.52, 0.016);
     expect(caughtUp.nextPlayheadSec).toBeCloseTo(0.72, 2);
+  });
+
+  it('forces splice seek on ducked primary sync track so secondary speaking track is never dragged back', () => {
+    // @ts-expect-error test mock
+    globalThis.window = globalThis;
+
+    class MultiTrackSpliceAudio {
+      _currentTime = 0;
+      duration = 30;
+      paused = true;
+      readyState = 4;
+      ended = false;
+      seeking = false;
+      volume = 1;
+      src = '';
+      playbackRate = 1;
+      preservesPitch = true;
+
+      get currentTime() {
+        return this._currentTime;
+      }
+      set currentTime(val: number) {
+        this._currentTime = val;
+        this.ended = false;
+      }
+      play() {
+        this.paused = false;
+        return Promise.resolve();
+      }
+      pause() {
+        this.paused = true;
+      }
+      load() {}
+      addEventListener() {}
+      removeEventListener() {}
+      removeAttribute() {}
+    }
+    // @ts-expect-error test mock
+    globalThis.Audio = MultiTrackSpliceAudio;
+
+    const base = createEmptyProjectState();
+    const state = {
+      ...base,
+      autoSoloMode: 'hard_mute' as const,
+      tracks: [
+        {
+          id: 't_primary',
+          name: 'Host',
+          role: 'host' as const,
+          roleLabel: '主持人 Host',
+          color: '#3b82f6',
+          filePath: '/path/host.wav',
+          durationMs: 30000,
+          rawLufs: -16,
+          autoGainDb: 0,
+          syncOffsetMs: 0,
+          roomToneStartMs: 0,
+          roomToneEndMs: 500,
+          peaks: [0.3, 0.3],
+          solo: false,
+          muted: false,
+        },
+        {
+          id: 't_guest',
+          name: 'Guest',
+          role: 'guest' as const,
+          roleLabel: '嘉宾 Guest',
+          color: '#10b981',
+          filePath: '/path/guest.wav',
+          durationMs: 30000,
+          rawLufs: -16,
+          autoGainDb: 0,
+          syncOffsetMs: 0,
+          roomToneStartMs: 0,
+          roomToneEndMs: 500,
+          peaks: [0.3, 0.3],
+          solo: false,
+          muted: false,
+        },
+      ],
+      blocks: [
+        {
+          blockId: 'b1',
+          speakerId: 't_primary',
+          chapterTitle: '段1',
+          tokens: [
+            {
+              id: 'p1',
+              type: 'word' as const,
+              text: '开场',
+              sourceStartMs: 0,
+              sourceEndMs: 800,
+              durationSec: 0.8,
+              origDurationSec: 0.8,
+            },
+            {
+              id: 'p_del',
+              type: 'word' as const,
+              text: '删掉',
+              deleted: true,
+              sourceStartMs: 800,
+              sourceEndMs: 2800,
+              durationSec: 2.0,
+              origDurationSec: 2.0,
+            },
+          ],
+        },
+        {
+          blockId: 'b2',
+          speakerId: 't_guest',
+          chapterTitle: '段2',
+          tokens: [
+            {
+              id: 'g1',
+              type: 'word' as const,
+              text: '嘉宾接话',
+              sourceStartMs: 2800,
+              sourceEndMs: 5000,
+              durationSec: 2.2,
+              origDurationSec: 2.2,
+            },
+          ],
+        },
+      ],
+    };
+
+    const timeline = computeEditedTimeline(state);
+    audioPreview.stopAll();
+    audioPreview.startFromUserGesture(state, timeline, 0.75);
+    audioPreview.syncMultiTrackPlayback(state, timeline, 0.78, true);
+
+    // 跨过 0.8s 切点到达 0.82s（源码 2.82s）：此时主同步轨 t_primary 被 Auto-Solo 压低（<=0.06）
+    audioPreview.syncMultiTrackPlayback(state, timeline, 0.82, true);
+
+    const elements = (
+      audioPreview as unknown as { trackElements: Map<string, { audio: MultiTrackSpliceAudio }> }
+    ).trackElements;
+    expect(elements.get('t_primary')!.audio.currentTime).toBeCloseTo(2.82, 2);
+    expect(elements.get('t_guest')!.audio.currentTime).toBeCloseTo(2.82, 2);
+
+    // 下一帧不能因为主轨没对齐把副轨拉回旧位置
+    audioPreview.syncMultiTrackPlayback(state, timeline, 0.85, true);
+    expect(elements.get('t_guest')!.audio.currentTime).toBeGreaterThanOrEqual(2.82);
+  });
+
+  it('keeps tracks with positive syncOffsetMs silent before their start time and starts on cue', () => {
+    // @ts-expect-error test mock
+    globalThis.window = globalThis;
+
+    class OffsetAudio {
+      _currentTime = 0;
+      duration = 30;
+      paused = true;
+      readyState = 4;
+      ended = false;
+      seeking = false;
+      volume = 1;
+      src = '';
+      playbackRate = 1;
+      preservesPitch = true;
+
+      get currentTime() {
+        return this._currentTime;
+      }
+      set currentTime(val: number) {
+        this._currentTime = val;
+        this.ended = false;
+      }
+      play() {
+        this.paused = false;
+        return Promise.resolve();
+      }
+      pause() {
+        this.paused = true;
+      }
+      load() {}
+      addEventListener() {}
+      removeEventListener() {}
+      removeAttribute() {}
+    }
+    // @ts-expect-error test mock
+    globalThis.Audio = OffsetAudio;
+
+    const base = createEmptyProjectState();
+    const state = {
+      ...base,
+      recordingMode: 'multi_device_align' as const,
+      tracks: [
+        {
+          id: 't_ref',
+          name: 'Host',
+          role: 'host' as const,
+          roleLabel: '主持人 Host',
+          color: '#3b82f6',
+          filePath: '/path/host.wav',
+          durationMs: 10000,
+          rawLufs: -16,
+          autoGainDb: 0,
+          syncOffsetMs: 0,
+          roomToneStartMs: 0,
+          roomToneEndMs: 500,
+          peaks: [0.3, 0.3],
+          solo: false,
+          muted: false,
+        },
+        {
+          id: 't_late',
+          name: 'LateGuest',
+          role: 'guest' as const,
+          roleLabel: '嘉宾 Guest',
+          color: '#10b981',
+          filePath: '/path/late_guest.wav',
+          durationMs: 10000,
+          rawLufs: -16,
+          autoGainDb: 0,
+          syncOffsetMs: 2000,
+          roomToneStartMs: 0,
+          roomToneEndMs: 500,
+          peaks: [0.3, 0.3],
+          solo: false,
+          muted: false,
+        },
+      ],
+      blocks: [
+        {
+          blockId: 'b1',
+          speakerId: 't_ref',
+          chapterTitle: '段1',
+          tokens: [
+            {
+              id: 'w1',
+              type: 'word' as const,
+              text: '前面两秒嘉宾还没开始录',
+              sourceStartMs: 0,
+              sourceEndMs: 5000,
+              durationSec: 5.0,
+              origDurationSec: 5.0,
+            },
+          ],
+        },
+      ],
+    };
+
+    const timeline = computeEditedTimeline(state);
+    audioPreview.stopAll();
+    audioPreview.startFromUserGesture(state, timeline, 0.5);
+    audioPreview.syncMultiTrackPlayback(state, timeline, 0.5, true);
+
+    const lateEl = (
+      audioPreview as unknown as { trackElements: Map<string, { audio: OffsetAudio }> }
+    ).trackElements.get('t_late')!.audio;
+    expect(lateEl.paused).toBe(true);
+    expect(lateEl.volume).toBe(0);
+
+    // 到达 2.5s 后，LateGuest 应从自身 0.5s 处起播
+    audioPreview.syncMultiTrackPlayback(state, timeline, 2.5, true);
+    expect(lateEl.paused).toBe(false);
+    expect(lateEl.currentTime).toBeCloseTo(0.5, 2);
+  });
+
+  it('keeps WENV binary envelope authentic durationMs (numBins * binMs)', () => {
+    const numBins = 200;
+    const binMs = 5;
+    const buf = new ArrayBuffer(16 + numBins * 6);
+    const view = new DataView(buf);
+    view.setUint8(0, 'W'.charCodeAt(0));
+    view.setUint8(1, 'E'.charCodeAt(0));
+    view.setUint8(2, 'N'.charCodeAt(0));
+    view.setUint8(3, 'V'.charCodeAt(0));
+    view.setUint32(4, 1, true);
+    view.setUint32(8, binMs, true);
+    view.setUint32(12, numBins, true);
+
+    const parsed = parseWaveformEnvelopeBinary(buf);
+    expect(parsed).not.toBeNull();
+    expect(parsed!.durationMs).toBe(1000);
   });
 });

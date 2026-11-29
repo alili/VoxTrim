@@ -4,6 +4,7 @@ import {
   AlertCircle,
   BookOpen,
   Brain,
+  Briefcase,
   CheckCircle2,
   ChevronLeft,
   ChevronRight,
@@ -11,13 +12,14 @@ import {
   Compass,
   Copy,
   FileText,
-  Flame,
   GitBranch,
-  HeartHandshake,
   Lightbulb,
+  MessageSquare,
   Mic,
   Presentation,
-  ShieldAlert,
+  Quote,
+  RefreshCw,
+  Send,
   Sparkles,
   Target,
   Users,
@@ -29,12 +31,12 @@ import {
   LiveSpeechAssistMode,
 } from '../types/liveSession';
 import {
-  computeChatDynamics,
   computeCurrentSpeakerTiming,
   computeOutlineProgress,
   computeSpeechCoachReport,
   LiveSpeechAnalyticsResult,
   LogicRelationType,
+  resolveEvidenceSpeakerId,
 } from '../engine/liveSpeechAnalytics';
 import { formatLiveMmSs } from '../engine/liveMinutesExporter';
 import {
@@ -427,6 +429,12 @@ export const PodcastLivePanel: React.FC<PodcastLivePanelProps> = React.memo(
               )}
             </div>
 
+            {snap.llmStatus === 'error' && (
+              <div className="rounded-lg border border-rose-500/35 bg-rose-950/25 px-2.5 py-2 text-[11px] text-rose-200">
+                {snap.llmMessage || 'AI 洞察生成失败，请检查模型配置或网络后重试'}
+              </div>
+            )}
+
             {pendingQuestions.length > 0 ? (
               <div className="space-y-2">
                 {pendingQuestions.map((q) => {
@@ -437,9 +445,21 @@ export const PodcastLivePanel: React.FC<PodcastLivePanelProps> = React.memo(
                       className="rounded-lg border border-zinc-800 bg-zinc-950/75 p-2.5 space-y-1.5"
                     >
                       <div className="flex items-center justify-between gap-2">
-                        <span className={`px-1.5 py-0.5 rounded border text-[10px] ${meta.cls}`}>
-                          {meta.label}
-                        </span>
+                        <div className="flex items-center gap-1.5 min-w-0">
+                          <span className={`px-1.5 py-0.5 rounded border text-[10px] shrink-0 ${meta.cls}`}>
+                            {meta.label}
+                          </span>
+                          {typeof q.evidenceMs === 'number' && q.evidenceMs >= 0 && (
+                            <button
+                              type="button"
+                              onClick={() => onJumpToMs(q.evidenceMs!)}
+                              title={`来自录音 ${formatLiveMmSs(q.evidenceMs)}，点击定位对应发言`}
+                              className="px-1.5 py-0.5 rounded border border-blue-500/35 bg-blue-500/15 hover:bg-blue-500/25 text-[10px] font-mono text-blue-300 shrink-0 cursor-pointer transition"
+                            >
+                              来自 {formatLiveMmSs(q.evidenceMs)}
+                            </button>
+                          )}
+                        </div>
                         <div className="flex items-center gap-1">
                           <button
                             type="button"
@@ -589,6 +609,7 @@ interface SpeechMindMapCoachPanelProps {
   onJumpToMs: (ms: number) => void;
   onQuestionAction?: (questionId: string, action: 'adopted' | 'dismissed') => void;
   onOverrideOutline?: (id: string, status: LiveOutlineItem['status']) => void;
+  onGenerateAiLogicMap?: () => void;
   onNotify?: (msg: string) => void;
 }
 
@@ -598,6 +619,7 @@ export const SpeechMindMapCoachPanel: React.FC<SpeechMindMapCoachPanelProps> = (
   onJumpToMs,
   onQuestionAction,
   onOverrideOutline,
+  onGenerateAiLogicMap,
   onNotify,
 }) => {
   const slides = useMemo(() => {
@@ -1020,14 +1042,33 @@ export const SpeechMindMapCoachPanel: React.FC<SpeechMindMapCoachPanelProps> = (
         </div>
 
         {analytics.logicMap.nodes.length === 0 ? (
-          <div className="rounded-lg border border-dashed border-zinc-800 bg-zinc-950/50 py-6 text-center text-xs text-zinc-500">
-            演讲开始后，将自动梳理主题分支、核心论点与案例论据生成结构化思维导图…
+          <div className="rounded-lg border border-dashed border-zinc-800 bg-zinc-950/50 py-6 px-4 text-center text-xs text-zinc-500 space-y-2.5">
+            <p>演讲开始后，将自动梳理主题分支、核心论点与案例论据生成结构化思维导图…</p>
+            {snap.utterances.length > 0 && onGenerateAiLogicMap && (
+              <button
+                type="button"
+                onClick={onGenerateAiLogicMap}
+                disabled={snap.logicMapStatus === 'generating'}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-purple-500/45 bg-purple-500/20 hover:bg-purple-500/30 text-purple-100 text-[11px] font-medium cursor-pointer transition disabled:opacity-50"
+              >
+                <Sparkles className="w-3.5 h-3.5" />
+                <span>
+                  {snap.logicMapStatus === 'generating'
+                    ? 'AI 正在提炼思维导图…'
+                    : '使用 AI 立即生成思维导图'}
+                </span>
+              </button>
+            )}
           </div>
         ) : (
           <LogicConnectionGraph
             logicMap={analytics.logicMap}
             onJumpToMs={onJumpToMs}
             onQuestionAction={onQuestionAction}
+            onGenerateAi={onGenerateAiLogicMap}
+            isGeneratingAi={snap.logicMapStatus === 'generating'}
+            aiError={snap.logicMapError}
+            canGenerateAi={snap.utterances.length > 0}
           />
         )}
       </section>
@@ -1110,76 +1151,115 @@ export const SpeechMindMapCoachPanel: React.FC<SpeechMindMapCoachPanelProps> = (
 };
 
 // ============================================================================
-// 3. 聊天模式主视图（信任度/相关度/主导权/压力值 + 聊天有用信息收集箱）
+// 3. 聊天模式主视图（AI 驱动 · 聊天有用信息收集箱：故事 / 观点 / 金句）
 // ============================================================================
 
 interface ChatDynamicsAndInfoPanelProps {
   snap: LiveSessionSnapshot;
-  analytics: LiveSpeechAnalyticsResult;
+  analytics?: LiveSpeechAnalyticsResult;
+  totalUtteranceCount?: number;
+  onRequestInsight?: () => void;
+  onSendDiscussionAi?: (text: string) => Promise<{ ok: boolean; error?: string }>;
   onJumpToMs: (ms: number) => void;
   onNotify?: (msg: string) => void;
 }
 
+const CHAT_SPEAKER_BADGE_COLORS = [
+  'bg-blue-500/15 text-blue-300 border-blue-500/35',
+  'bg-emerald-500/15 text-emerald-300 border-emerald-500/35',
+  'bg-amber-500/15 text-amber-300 border-amber-500/35',
+  'bg-purple-500/15 text-purple-300 border-purple-500/35',
+  'bg-cyan-500/15 text-cyan-300 border-cyan-500/35',
+];
+
 export const ChatDynamicsAndInfoPanel: React.FC<ChatDynamicsAndInfoPanelProps> = ({
   snap,
-  analytics,
+  totalUtteranceCount,
+  onRequestInsight,
+  onSendDiscussionAi,
   onJumpToMs,
   onNotify,
 }) => {
-  const dynamics = useMemo(
-    () => computeChatDynamics(snap, analytics),
-    [snap, analytics]
-  );
+  const [activeTab, setActiveTab] = useState<'all' | 'stories' | 'viewpoints' | 'quotes'>('all');
+  const [aiPromptInput, setAiPromptInput] = useState('');
+  const [askingAiRole, setAskingAiRole] = useState(false);
 
-  // 构建四维趋势 SVG
-  const chartW = 460;
-  const chartH = 96;
-  const padX = 10;
-  const padY = 10;
-  const toPolyline = (getter: (pt: typeof dynamics.timeline[number]) => number) => {
-    const pts = dynamics.timeline;
-    if (pts.length === 0) return '';
-    return pts
-      .map((p, idx) => {
-        const x =
-          pts.length === 1
-            ? chartW / 2
-            : padX + (idx / (pts.length - 1)) * (chartW - padX * 2);
-        const val = Math.max(0, Math.min(100, getter(p)));
-        const y = chartH - padY - (val / 100) * (chartH - padY * 2);
-        return `${x.toFixed(1)},${y.toFixed(1)}`;
-      })
-      .join(' ');
+  const stories = snap.profile.stories ?? [];
+  const viewpoints = snap.profile.viewpoints ?? [];
+  const quotes = snap.profile.quotes ?? [];
+  const coreCount = stories.length + viewpoints.length + quotes.length;
+  const capturedFields = (snap.targetFields ?? []).filter((tf) => tf.value);
+  const hasSupplementary =
+    snap.keyPoints.length > 0 ||
+    snap.profile.background.length > 0 ||
+    capturedFields.length > 0;
+
+  const speakerBadgeLookup = useMemo(() => {
+    const map = new Map<string, { name: string; cls: string }>();
+    snap.speakers.forEach((sp, idx) => {
+      map.set(sp.id, {
+        name: sp.name,
+        cls: CHAT_SPEAKER_BADGE_COLORS[idx % CHAT_SPEAKER_BADGE_COLORS.length],
+      });
+    });
+    return map;
+  }, [snap.speakers]);
+
+  const getSpeakerBadge = (speakerId: string | undefined, evidenceMs: number) => {
+    if (snap.speakers.length <= 1) return undefined;
+    const resolvedId = resolveEvidenceSpeakerId(speakerId, evidenceMs, snap.utterances);
+    return resolvedId ? speakerBadgeLookup.get(resolvedId) : undefined;
+  };
+
+  const copySingleItem = (text: string, label: string) => {
+    void navigator.clipboard.writeText(text);
+    onNotify?.(`已复制${label}`);
   };
 
   const handleCopyUsefulInfo = () => {
     const lines: string[] = [];
+    if (stories.length > 0) {
+      lines.push('【故事与案例】');
+      stories.forEach((s) => {
+        const spk = getSpeakerBadge(s.speakerId, s.evidenceMs);
+        const spkTag = spk ? `（${spk.name}）` : '';
+        lines.push(`- [${formatLiveMmSs(s.evidenceMs)}] ${s.title}${spkTag}：${s.gist}`);
+      });
+    }
+    if (viewpoints.length > 0) {
+      lines.push(`${lines.length > 0 ? '\n' : ''}【核心观点】`);
+      viewpoints.forEach((v) => {
+        const spk = getSpeakerBadge(v.speakerId, v.evidenceMs);
+        const spkTag = spk ? `（${spk.name}）` : '';
+        const sup = v.support ? `（论据：${v.support}）` : '';
+        lines.push(
+          `- [${formatLiveMmSs(v.evidenceMs)}] ${v.title ? `${v.title}：` : ''}${v.claim}${spkTag}${sup}`
+        );
+      });
+    }
+    if (quotes.length > 0) {
+      lines.push(`${lines.length > 0 ? '\n' : ''}【精彩金句】`);
+      quotes.forEach((q) => {
+        const spk = getSpeakerBadge(q.speakerId, q.evidenceMs);
+        const spkTag = spk ? `（${spk.name}）` : '';
+        const ctx = q.context ? `（${q.context}）` : '';
+        lines.push(`- [${formatLiveMmSs(q.evidenceMs)}] 「${q.text}」${spkTag}${ctx}`);
+      });
+    }
     if (snap.keyPoints.length > 0) {
-      lines.push('【关键结论与要点】');
+      lines.push(`${lines.length > 0 ? '\n' : ''}【关键结论与要点】`);
       snap.keyPoints.forEach((kp) => lines.push(`- ${kp}`));
     }
-    if (snap.profile.viewpoints.length > 0) {
-      lines.push('\n【核心观点】');
-      snap.profile.viewpoints.forEach((v) =>
-        lines.push(`- [${formatLiveMmSs(v.evidenceMs)}] ${v.title ? `${v.title}：` : ''}${v.claim}`)
-      );
-    }
     if (snap.profile.background.length > 0) {
-      lines.push('\n【背景与事实线索】');
+      lines.push(`${lines.length > 0 ? '\n' : ''}【背景与事实线索】`);
       snap.profile.background.forEach((b) =>
         lines.push(`- [${formatLiveMmSs(b.evidenceMs)}] ${b.text}`)
       );
     }
-    if (snap.profile.stories.length > 0) {
-      lines.push('\n【案例与细节】');
-      snap.profile.stories.forEach((s) =>
-        lines.push(`- [${formatLiveMmSs(s.evidenceMs)}] ${s.title}：${s.gist}`)
-      );
-    }
-    if ((snap.targetFields ?? []).some((tf) => tf.value)) {
-      lines.push('\n【待确认信息收集】');
-      (snap.targetFields ?? []).forEach((tf) => {
-        if (tf.value) lines.push(`- ${tf.label}：${tf.value}`);
+    if (capturedFields.length > 0) {
+      lines.push(`${lines.length > 0 ? '\n' : ''}【待确认信息收集】`);
+      capturedFields.forEach((tf) => {
+        lines.push(`- ${tf.label}：${tf.value}`);
       });
     }
     if (lines.length === 0) {
@@ -1190,260 +1270,440 @@ export const ChatDynamicsAndInfoPanel: React.FC<ChatDynamicsAndInfoPanelProps> =
     onNotify?.('已复制聊天有用信息到剪贴板');
   };
 
-  const usefulCount =
-    snap.keyPoints.length +
-    snap.profile.viewpoints.length +
-    snap.profile.background.length +
-    snap.profile.stories.length;
+  const utteranceTotal = totalUtteranceCount ?? snap.utterances.length;
+  const isAiDisabled = snap.llmStatus === 'disabled';
+  const isAiThinking = snap.llmStatus === 'thinking';
+  const canTriggerExtract =
+    Boolean(onRequestInsight) && !isAiDisabled && !isAiThinking && utteranceTotal > 0;
+
+  const showStories = activeTab === 'all' || activeTab === 'stories';
+  const showViewpoints = activeTab === 'all' || activeTab === 'viewpoints';
+  const showQuotes = activeTab === 'all' || activeTab === 'quotes';
+  const aiRoleEnabled = Boolean(snap.prep?.aiParticipantEnabled);
+  const aiRoleName = snap.prep?.aiParticipantRoleName?.trim() || '头脑风暴伙伴';
+  const aiRoleMsgs = snap.discussionAiMessages ?? [];
+
+  const handleAskAiRole = async (customText?: string) => {
+    if (!onSendDiscussionAi || askingAiRole) return;
+    const msg =
+      (customText ?? aiPromptInput).trim() ||
+      `请以「${aiRoleName}」的角度结合当前主题与讨论内容发表一条看法`;
+    if (!customText) setAiPromptInput('');
+    setAskingAiRole(true);
+    try {
+      const res = await onSendDiscussionAi(msg);
+      if (!res.ok && res.error) {
+        onNotify?.(res.error);
+      }
+    } finally {
+      setAskingAiRole(false);
+    }
+  };
 
   return (
     <div className="space-y-4">
-      {/* 3.1 四维聊天动态仪表盘：信任度 / 相关度 / 主导权 / 压力值 */}
-      <section className="rounded-xl border border-cyan-500/30 bg-gradient-to-br from-cyan-950/20 via-zinc-900/75 to-zinc-900/80 p-3.5 space-y-3">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex items-center gap-2">
-            <Activity className="w-4 h-4 text-cyan-400" />
-            <h3 className="text-xs font-bold text-zinc-100">聊天四维动态分析</h3>
-            <span className="px-1.5 py-0.5 rounded bg-zinc-800 border border-zinc-700 text-[10px] text-zinc-300">
-              {dynamics.source === 'ai_blended' ? 'AI + 声学融合' : '实时规则评估'}
-            </span>
-          </div>
-          {snap.prep?.topic && (
-            <span className="text-[11px] text-cyan-300/90 truncate max-w-[260px]">
-              基准主题：{snap.prep.topic}
-            </span>
-          )}
-        </div>
-
-        <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-2.5">
-          {/* 信任度 */}
-          <div className="rounded-lg border border-zinc-800 bg-zinc-950/75 p-2.5 space-y-1.5">
-            <div className="flex items-center justify-between gap-1">
-              <span className="text-[11px] text-zinc-300 font-medium inline-flex items-center gap-1">
-                <HeartHandshake className="w-3.5 h-3.5 text-emerald-400" />
-                <span>信任度</span>
-              </span>
-              <span className="text-[10px] px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
-                {dynamics.trust.label}
-              </span>
-            </div>
-            <div className="flex items-baseline gap-1">
-              <span className="text-xl font-bold font-mono tabular-nums text-emerald-300">
-                {dynamics.trust.score}
-              </span>
-              <span className="text-[10px] text-zinc-500">/100</span>
-            </div>
-            <div className="h-1.5 rounded-full bg-zinc-800 overflow-hidden">
-              <div
-                className="h-full rounded-full bg-emerald-400 transition-all duration-300"
-                style={{ width: `${dynamics.trust.score}%` }}
-              />
-            </div>
-            <p className="text-[10.5px] text-zinc-400 leading-snug">{dynamics.trust.reason}</p>
-          </div>
-
-          {/* 相关度 */}
-          <div className="rounded-lg border border-zinc-800 bg-zinc-950/75 p-2.5 space-y-1.5">
-            <div className="flex items-center justify-between gap-1">
-              <span className="text-[11px] text-zinc-300 font-medium inline-flex items-center gap-1">
-                <Compass className="w-3.5 h-3.5 text-cyan-400" />
-                <span>相关度</span>
-              </span>
-              <span className="text-[10px] px-1.5 py-0.5 rounded bg-cyan-500/15 text-cyan-300 border border-cyan-500/30">
-                {dynamics.relevance.label}
-              </span>
-            </div>
-            <div className="flex items-baseline gap-1">
-              <span className="text-xl font-bold font-mono tabular-nums text-cyan-300">
-                {dynamics.relevance.score}
-              </span>
-              <span className="text-[10px] text-zinc-500">/100</span>
-            </div>
-            <div className="h-1.5 rounded-full bg-zinc-800 overflow-hidden">
-              <div
-                className="h-full rounded-full bg-cyan-400 transition-all duration-300"
-                style={{ width: `${dynamics.relevance.score}%` }}
-              />
-            </div>
-            <p className="text-[10.5px] text-zinc-400 leading-snug">{dynamics.relevance.reason}</p>
-          </div>
-
-          {/* 主导权 */}
-          <div className="rounded-lg border border-zinc-800 bg-zinc-950/75 p-2.5 space-y-1.5">
-            <div className="flex items-center justify-between gap-1">
-              <span className="text-[11px] text-zinc-300 font-medium inline-flex items-center gap-1">
-                <Users className="w-3.5 h-3.5 text-indigo-400" />
-                <span>主导权</span>
-              </span>
-              <span className="text-[10px] px-1.5 py-0.5 rounded bg-indigo-500/15 text-indigo-300 border border-indigo-500/30">
-                {dynamics.dominance.balanceLabel}
-              </span>
-            </div>
-            <div className="flex items-baseline justify-between gap-1">
-              <div className="flex items-baseline gap-1">
-                <span className="text-xl font-bold font-mono tabular-nums text-indigo-300">
-                  {dynamics.dominance.score}
+      {(aiRoleEnabled || aiRoleMsgs.length > 0) && (
+        <section className="rounded-xl border border-indigo-500/35 bg-gradient-to-br from-indigo-950/25 via-zinc-900/75 to-zinc-900/85 p-3.5 space-y-2.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <Sparkles className="w-4 h-4 text-indigo-300" />
+              <h3 className="text-xs font-bold text-zinc-100">
+                AI 参会角色：{aiRoleName}
+              </h3>
+              {snap.prep?.aiParticipantPersona && (
+                <span className="text-[10px] text-zinc-400 truncate max-w-[260px]">
+                  ({snap.prep.aiParticipantPersona})
                 </span>
-                <span className="text-[10px] text-zinc-500">/100</span>
-              </div>
-              <span className="text-[10.5px] text-indigo-200 truncate max-w-[90px]">
-                {dynamics.dominance.dominantSpeakerName}
-              </span>
+              )}
             </div>
-            <div className="h-1.5 rounded-full bg-zinc-800 overflow-hidden">
-              <div
-                className="h-full rounded-full bg-indigo-400 transition-all duration-300"
-                style={{ width: `${dynamics.dominance.score}%` }}
-              />
-            </div>
-            <p className="text-[10.5px] text-zinc-400 leading-snug">{dynamics.dominance.reason}</p>
-          </div>
-
-          {/* 压力值 */}
-          <div className="rounded-lg border border-zinc-800 bg-zinc-950/75 p-2.5 space-y-1.5">
-            <div className="flex items-center justify-between gap-1">
-              <span className="text-[11px] text-zinc-300 font-medium inline-flex items-center gap-1">
-                {dynamics.stress.level === 'high' ? (
-                  <Flame className="w-3.5 h-3.5 text-rose-400" />
-                ) : (
-                  <ShieldAlert className="w-3.5 h-3.5 text-amber-400" />
-                )}
-                <span>压力值</span>
-              </span>
-              <span
-                className={`text-[10px] px-1.5 py-0.5 rounded border ${
-                  dynamics.stress.level === 'high'
-                    ? 'bg-rose-500/15 text-rose-300 border-rose-500/30'
-                    : dynamics.stress.level === 'medium'
-                      ? 'bg-amber-500/15 text-amber-300 border-amber-500/30'
-                      : 'bg-zinc-800 text-zinc-300 border-zinc-700'
-                }`}
+            {onSendDiscussionAi && (
+              <button
+                type="button"
+                disabled={askingAiRole}
+                onClick={() => void handleAskAiRole(`请结合刚才大家的讨论，从「${aiRoleName}」视角补充一个新点子或反问`)}
+                className="px-2.5 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-[11px] font-medium text-white cursor-pointer transition"
               >
-                {dynamics.stress.label}
-              </span>
-            </div>
-            <div className="flex items-baseline gap-1">
-              <span
-                className={`text-xl font-bold font-mono tabular-nums ${
-                  dynamics.stress.level === 'high'
-                    ? 'text-rose-300'
-                    : dynamics.stress.level === 'medium'
-                      ? 'text-amber-300'
-                      : 'text-zinc-200'
-                }`}
-              >
-                {dynamics.stress.score}
-              </span>
-              <span className="text-[10px] text-zinc-500">/100</span>
-            </div>
-            <div className="h-1.5 rounded-full bg-zinc-800 overflow-hidden">
-              <div
-                className={`h-full rounded-full transition-all duration-300 ${
-                  dynamics.stress.level === 'high'
-                    ? 'bg-rose-400'
-                    : dynamics.stress.level === 'medium'
-                      ? 'bg-amber-400'
-                      : 'bg-zinc-400'
-                }`}
-                style={{ width: `${dynamics.stress.score}%` }}
-              />
-            </div>
-            <p className="text-[10.5px] text-zinc-400 leading-snug">{dynamics.stress.reason}</p>
-          </div>
-        </div>
-
-        {/* 四维演变趋势线 + 一句话氛围总结 */}
-        <div className="rounded-lg border border-zinc-800/80 bg-zinc-950/60 p-2.5 space-y-2">
-          <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
-            <span className="text-zinc-200 leading-snug">{dynamics.summary}</span>
-            <div className="flex items-center gap-2.5 text-[10px] shrink-0">
-              <span className="inline-flex items-center gap-1 text-emerald-300">
-                <span className="w-2 h-0.5 bg-emerald-400 inline-block" /> 信任
-              </span>
-              <span className="inline-flex items-center gap-1 text-cyan-300">
-                <span className="w-2 h-0.5 bg-cyan-400 inline-block" /> 相关
-              </span>
-              <span className="inline-flex items-center gap-1 text-indigo-300">
-                <span className="w-2 h-0.5 bg-indigo-400 inline-block" /> 主导
-              </span>
-              <span className="inline-flex items-center gap-1 text-rose-300">
-                <span className="w-2 h-0.5 bg-rose-400 inline-block" /> 压力
-              </span>
-            </div>
+                {askingAiRole ? '思考发言中…' : '请 AI 发言'}
+              </button>
+            )}
           </div>
 
-          {dynamics.timeline.length >= 2 && (
-            <svg viewBox={`0 0 ${chartW} ${chartH}`} className="w-full h-24 overflow-visible">
-              <line
-                x1={padX}
-                y1={chartH / 2}
-                x2={chartW - padX}
-                y2={chartH / 2}
-                stroke="rgba(255,255,255,0.06)"
-                strokeDasharray="3 3"
-              />
-              <polyline
-                fill="none"
-                stroke="#34d399"
-                strokeWidth="2"
-                points={toPolyline((p) => p.trust)}
-              />
-              <polyline
-                fill="none"
-                stroke="#22d3ee"
-                strokeWidth="2"
-                points={toPolyline((p) => p.relevance)}
-              />
-              <polyline
-                fill="none"
-                stroke="#818cf8"
-                strokeWidth="2"
-                points={toPolyline((p) => p.dominance)}
-              />
-              <polyline
-                fill="none"
-                stroke="#fb7185"
-                strokeWidth="2"
-                points={toPolyline((p) => p.stress)}
-              />
-            </svg>
+          {aiRoleMsgs.length > 0 && (
+            <div className="space-y-1.5 max-h-48 overflow-y-auto pr-1">
+              {aiRoleMsgs.map((m) => (
+                <div
+                  key={m.id}
+                  className={`rounded-lg px-2.5 py-2 text-xs border ${
+                    m.role === 'assistant'
+                      ? 'bg-indigo-500/10 border-indigo-500/30 text-zinc-100'
+                      : 'bg-zinc-900/80 border-zinc-800 text-zinc-300'
+                  }`}
+                >
+                  <div className="text-[10px] font-semibold text-indigo-300 mb-0.5">
+                    {m.role === 'assistant' ? m.roleName || aiRoleName : '现场提问'}
+                  </div>
+                  <p className="leading-relaxed">{m.text}</p>
+                </div>
+              ))}
+            </div>
           )}
-        </div>
-      </section>
 
-      {/* 3.2 聊天有用信息收集箱 */}
-      <section className="rounded-xl border border-zinc-800 bg-zinc-900/60 p-3.5 space-y-3">
+          {onSendDiscussionAi && (
+            <div className="flex items-center gap-2">
+              <input
+                type="text"
+                value={aiPromptInput}
+                onChange={(e) => setAiPromptInput(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault();
+                    void handleAskAiRole();
+                  }
+                }}
+                placeholder={`向「${aiRoleName}」提问或指定讨论方向…`}
+                className="flex-1 h-7 px-2.5 rounded-lg bg-zinc-950 border border-zinc-700 text-xs text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-indigo-500"
+              />
+              <button
+                type="button"
+                disabled={askingAiRole}
+                onClick={() => void handleAskAiRole()}
+                className="h-7 px-3 rounded-lg bg-zinc-800 hover:bg-zinc-700 border border-zinc-700 text-[11px] font-medium text-zinc-200 cursor-pointer shrink-0"
+              >
+                发送
+              </button>
+            </div>
+          )}
+        </section>
+      )}
+
+      <section className="rounded-xl border border-cyan-500/30 bg-gradient-to-br from-cyan-950/20 via-zinc-900/75 to-zinc-900/80 p-3.5 space-y-3">
+        {/* 顶栏：主标题 + AI 驱动标识 + 操作按钮 */}
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <FileText className="w-4 h-4 text-amber-400" />
-            <h3 className="text-xs font-bold text-zinc-100">聊天有用信息收集箱</h3>
+            <h3 className="text-xs font-bold text-zinc-100">讨论有用信息收集箱</h3>
+            <span className="px-1.5 py-0.5 rounded bg-cyan-500/15 border border-cyan-500/35 text-[10px] text-cyan-200 inline-flex items-center gap-1">
+              <Sparkles className="w-3 h-3" />
+              <span>AI 分析驱动</span>
+            </span>
             <span className="px-1.5 py-0.5 rounded bg-zinc-800 text-[10px] font-mono text-zinc-300">
-              {usefulCount} 条
+              {coreCount} 条核心沉淀
             </span>
           </div>
-          <button
-            type="button"
-            onClick={handleCopyUsefulInfo}
-            className="px-2.5 py-1 rounded-lg bg-zinc-800 hover:bg-zinc-700 border border-zinc-700 text-[11px] text-zinc-200 inline-flex items-center gap-1 cursor-pointer"
-          >
-            <Copy className="w-3 h-3" />
-            <span>复制全部有用信息</span>
-          </button>
+
+          <div className="flex flex-wrap items-center gap-2">
+            {onRequestInsight && (
+              <button
+                type="button"
+                onClick={onRequestInsight}
+                disabled={!canTriggerExtract}
+                title={
+                  isAiDisabled
+                    ? '未配置或未启用 AI 大模型，无法执行智能提炼'
+                    : utteranceTotal === 0
+                      ? '等待发言内容后即可触发 AI 提炼'
+                      : '立即调用 AI 分析对话并提炼故事、观点与金句'
+                }
+                className="px-2.5 py-1 rounded-lg bg-cyan-600/25 hover:bg-cyan-600/35 disabled:opacity-45 disabled:cursor-not-allowed border border-cyan-500/40 text-[11px] text-cyan-100 inline-flex items-center gap-1.5 cursor-pointer transition"
+              >
+                <RefreshCw className={`w-3 h-3 ${isAiThinking ? 'animate-spin' : ''}`} />
+                <span>{isAiThinking ? 'AI 提炼中…' : '立即 AI 提炼'}</span>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={handleCopyUsefulInfo}
+              className="px-2.5 py-1 rounded-lg bg-zinc-800 hover:bg-zinc-700 border border-zinc-700 text-[11px] text-zinc-200 inline-flex items-center gap-1 cursor-pointer transition"
+            >
+              <Copy className="w-3 h-3" />
+              <span>复制全部</span>
+            </button>
+          </div>
         </div>
 
-        {usefulCount === 0 && !(snap.targetFields ?? []).some((tf) => tf.value) ? (
-          <div className="rounded-lg border border-dashed border-zinc-800 bg-zinc-950/40 py-5 text-center text-xs text-zinc-500">
-            闲聊展开后，将自动沉淀对话中的关键结论、背景线索、观点分歧与待确认事实…
+        {/* AI 依赖状态提示条 */}
+        {isAiDisabled && (
+          <div className="rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-200 flex items-start gap-2">
+            <AlertCircle className="w-3.5 h-3.5 text-amber-400 shrink-0 mt-0.5" />
+            <span>
+              「聊天有用信息收集箱（故事 / 观点 / 金句）」依赖 AI 大模型实时语义分析。当前未启用或未配置 AI 模型（{snap.llmMessage || '请在 AI 平台配置中开启'}），仅执行语音转写。
+            </span>
+          </div>
+        )}
+
+        {snap.llmStatus === 'error' && (
+          <div className="rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-[11px] text-rose-200 flex items-center justify-between gap-2">
+            <div className="flex items-start gap-2">
+              <AlertCircle className="w-3.5 h-3.5 text-rose-400 shrink-0 mt-0.5" />
+              <span>AI 分析异常：{snap.llmMessage || '请检查模型配置或网络状态后重试'}</span>
+            </div>
+            {onRequestInsight && utteranceTotal > 0 && (
+              <button
+                type="button"
+                onClick={onRequestInsight}
+                className="px-2 py-0.5 rounded border border-rose-400/40 bg-rose-500/20 hover:bg-rose-500/30 text-[10.5px] text-rose-100 shrink-0 cursor-pointer"
+              >
+                重试提炼
+              </button>
+            )}
+          </div>
+        )}
+
+        {isAiThinking && (
+          <div className="rounded-lg border border-cyan-500/30 bg-cyan-500/10 px-3 py-1.5 text-[11px] text-cyan-200 flex items-center gap-2">
+            <Sparkles className="w-3.5 h-3.5 text-cyan-400 animate-pulse shrink-0" />
+            <span>AI 正在分析最新聊天内容，提炼故事、观点与金句…</span>
+          </div>
+        )}
+
+        {/* 分类筛选标签 */}
+        <div className="flex flex-wrap items-center gap-1.5">
+          {(
+            [
+              { id: 'all', label: `全部 (${coreCount})` },
+              { id: 'stories', label: `故事 (${stories.length})` },
+              { id: 'viewpoints', label: `观点 (${viewpoints.length})` },
+              { id: 'quotes', label: `金句 (${quotes.length})` },
+            ] as const
+          ).map((tab) => (
+            <button
+              key={tab.id}
+              type="button"
+              onClick={() => setActiveTab(tab.id)}
+              className={`px-2.5 py-1 rounded-lg text-[11px] border cursor-pointer transition ${
+                activeTab === tab.id
+                  ? 'bg-cyan-500/20 text-cyan-200 border-cyan-500/45 font-semibold'
+                  : 'bg-zinc-950/60 text-zinc-400 border-zinc-800 hover:text-zinc-200'
+              }`}
+            >
+              {tab.label}
+            </button>
+          ))}
+        </div>
+
+        {/* 三大核心分区：故事 / 观点 / 金句 */}
+        {coreCount === 0 && !hasSupplementary ? (
+          <div className="rounded-lg border border-dashed border-zinc-800 bg-zinc-950/40 py-6 px-4 text-center text-xs text-zinc-400 space-y-1.5">
+            <p className="text-zinc-300 font-medium">
+              {isAiDisabled
+                ? 'AI 分析未开启，暂无法自动提取故事、观点与金句'
+                : '聊天展开后，AI 将自动沉淀对话中的故事、观点与金句…'}
+            </p>
+            <p className="text-[11px] text-zinc-500">
+              {isAiDisabled
+                ? '配置并启用 AI 模型后，可随时点击上方「立即 AI 提炼」生成收集箱内容。'
+                : '支持点击时间戳回溯原声片段，或一键复制单条与全部收集结果。'}
+            </p>
           </div>
         ) : (
-          <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
+          <div
+            className={`grid gap-3 ${
+              activeTab === 'all' ? 'grid-cols-1 lg:grid-cols-3' : 'grid-cols-1'
+            }`}
+          >
+            {/* 1. 故事 */}
+            {showStories && (
+              <div className="rounded-lg border border-zinc-800 bg-zinc-950/65 p-3 space-y-2 flex flex-col">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="text-[11.5px] font-semibold text-purple-300 flex items-center gap-1.5">
+                    <Briefcase className="w-3.5 h-3.5" />
+                    <span>故事</span>
+                  </div>
+                  <span className="text-[10px] font-mono text-zinc-500">{stories.length} 项</span>
+                </div>
+                {stories.length === 0 ? (
+                  <div className="flex-1 rounded-md border border-dashed border-zinc-800/80 bg-zinc-900/40 py-4 px-2 text-center text-[11px] text-zinc-500">
+                    暂未提取到故事或案例…
+                  </div>
+                ) : (
+                  <div className="space-y-2 max-h-72 overflow-y-auto pr-1">
+                    {stories.map((st, i) => {
+                      const spk = getSpeakerBadge(st.speakerId, st.evidenceMs);
+                      return (
+                        <div
+                          key={i}
+                          className="rounded-lg border border-zinc-800/90 bg-zinc-900/60 p-2.5 space-y-1.5"
+                        >
+                          <div className="flex items-start justify-between gap-1.5">
+                            <span className="text-xs font-semibold text-zinc-100 leading-snug">
+                              {st.title}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => copySingleItem(`${st.title}：${st.gist}`, '故事')}
+                              title="复制该条故事"
+                              className="text-zinc-500 hover:text-zinc-200 p-0.5 cursor-pointer shrink-0"
+                            >
+                              <Copy className="w-3 h-3" />
+                            </button>
+                          </div>
+                          <p className="text-[11px] text-zinc-300 leading-relaxed">{st.gist}</p>
+                          <div className="flex items-center justify-between gap-2 pt-0.5">
+                            <button
+                              type="button"
+                              onClick={() => onJumpToMs(st.evidenceMs)}
+                              className="text-[10px] font-mono text-blue-400 hover:underline cursor-pointer"
+                            >
+                              [{formatLiveMmSs(st.evidenceMs)}]
+                            </button>
+                            {spk && (
+                              <span className={`px-1.5 py-0.2 rounded border text-[9.5px] ${spk.cls}`}>
+                                {spk.name}
+                              </span>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* 2. 观点 */}
+            {showViewpoints && (
+              <div className="rounded-lg border border-zinc-800 bg-zinc-950/65 p-3 space-y-2 flex flex-col">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="text-[11.5px] font-semibold text-blue-300 flex items-center gap-1.5">
+                    <Compass className="w-3.5 h-3.5" />
+                    <span>观点</span>
+                  </div>
+                  <span className="text-[10px] font-mono text-zinc-500">{viewpoints.length} 项</span>
+                </div>
+                {viewpoints.length === 0 ? (
+                  <div className="flex-1 rounded-md border border-dashed border-zinc-800/80 bg-zinc-900/40 py-4 px-2 text-center text-[11px] text-zinc-500">
+                    暂未提取到核心观点…
+                  </div>
+                ) : (
+                  <div className="space-y-2 max-h-72 overflow-y-auto pr-1">
+                    {viewpoints.map((vp, i) => {
+                      const spk = getSpeakerBadge(vp.speakerId, vp.evidenceMs);
+                      return (
+                        <div
+                          key={i}
+                          className="rounded-lg border border-zinc-800/90 bg-zinc-900/60 p-2.5 space-y-1.5"
+                        >
+                          <div className="flex items-start justify-between gap-1.5">
+                            <span className="text-xs font-medium text-zinc-100 leading-snug">
+                              {vp.title ? `${vp.title}：${vp.claim}` : vp.claim}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                copySingleItem(
+                                  `${vp.title ? `${vp.title}：` : ''}${vp.claim}${vp.support ? `（论据：${vp.support}）` : ''}`,
+                                  '观点'
+                                )
+                              }
+                              title="复制该条观点"
+                              className="text-zinc-500 hover:text-zinc-200 p-0.5 cursor-pointer shrink-0"
+                            >
+                              <Copy className="w-3 h-3" />
+                            </button>
+                          </div>
+                          {vp.support && (
+                            <p className="text-[11px] text-zinc-400 leading-relaxed">{vp.support}</p>
+                          )}
+                          <div className="flex items-center justify-between gap-2 pt-0.5">
+                            <button
+                              type="button"
+                              onClick={() => onJumpToMs(vp.evidenceMs)}
+                              className="text-[10px] font-mono text-blue-400 hover:underline cursor-pointer"
+                            >
+                              [{formatLiveMmSs(vp.evidenceMs)}]
+                            </button>
+                            {spk && (
+                              <span className={`px-1.5 py-0.2 rounded border text-[9.5px] ${spk.cls}`}>
+                                {spk.name}
+                              </span>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* 3. 金句 */}
+            {showQuotes && (
+              <div className="rounded-lg border border-zinc-800 bg-zinc-950/65 p-3 space-y-2 flex flex-col">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="text-[11.5px] font-semibold text-amber-300 flex items-center gap-1.5">
+                    <Quote className="w-3.5 h-3.5" />
+                    <span>金句</span>
+                  </div>
+                  <span className="text-[10px] font-mono text-zinc-500">{quotes.length} 项</span>
+                </div>
+                {quotes.length === 0 ? (
+                  <div className="flex-1 rounded-md border border-dashed border-zinc-800/80 bg-zinc-900/40 py-4 px-2 text-center text-[11px] text-zinc-500">
+                    暂未提取到精彩金句…
+                  </div>
+                ) : (
+                  <div className="space-y-2 max-h-72 overflow-y-auto pr-1">
+                    {quotes.map((qt, i) => {
+                      const spk = getSpeakerBadge(qt.speakerId, qt.evidenceMs);
+                      return (
+                        <div
+                          key={i}
+                          className="rounded-lg border border-amber-500/25 bg-amber-950/15 p-2.5 space-y-1.5"
+                        >
+                          <div className="flex items-start justify-between gap-1.5">
+                            <p className="text-xs font-medium text-amber-100 leading-relaxed">
+                              「{qt.text}」
+                            </p>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                copySingleItem(
+                                  `「${qt.text}」${qt.context ? `（${qt.context}）` : ''}`,
+                                  '金句'
+                                )
+                              }
+                              title="复制该条金句"
+                              className="text-zinc-500 hover:text-amber-200 p-0.5 cursor-pointer shrink-0"
+                            >
+                              <Copy className="w-3 h-3" />
+                            </button>
+                          </div>
+                          {qt.context && (
+                            <p className="text-[10.5px] text-zinc-400 leading-snug">{qt.context}</p>
+                          )}
+                          <div className="flex items-center justify-between gap-2 pt-0.5">
+                            <button
+                              type="button"
+                              onClick={() => onJumpToMs(qt.evidenceMs)}
+                              className="text-[10px] font-mono text-blue-400 hover:underline cursor-pointer"
+                            >
+                              [{formatLiveMmSs(qt.evidenceMs)}]
+                            </button>
+                            {spk && (
+                              <span className={`px-1.5 py-0.2 rounded border text-[9.5px] ${spk.cls}`}>
+                                {spk.name}
+                              </span>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* 补充信息区：关键结论 / 背景线索 / 待确认信息 */}
+        {hasSupplementary && (
+          <div className="grid grid-cols-1 lg:grid-cols-3 gap-2.5 pt-1 border-t border-zinc-800/70">
             {snap.keyPoints.length > 0 && (
-              <div className="rounded-lg border border-zinc-800 bg-zinc-950/60 p-2.5 space-y-1.5">
+              <div className="rounded-lg border border-zinc-800 bg-zinc-950/55 p-2.5 space-y-1">
                 <div className="text-[11px] font-semibold text-cyan-300 flex items-center gap-1">
                   <Sparkles className="w-3 h-3" />
                   <span>关键结论与要点</span>
                 </div>
-                <ul className="space-y-1 text-xs text-zinc-200 list-disc pl-4">
+                <ul className="space-y-1 text-[11px] text-zinc-300 list-disc pl-4">
                   {snap.keyPoints.map((kp, i) => (
                     <li key={i}>{kp}</li>
                   ))}
@@ -1451,34 +1711,10 @@ export const ChatDynamicsAndInfoPanel: React.FC<ChatDynamicsAndInfoPanelProps> =
               </div>
             )}
 
-            {snap.profile.viewpoints.length > 0 && (
-              <div className="rounded-lg border border-zinc-800 bg-zinc-950/60 p-2.5 space-y-1.5">
-                <div className="text-[11px] font-semibold text-blue-300 flex items-center gap-1">
-                  <AlertCircle className="w-3 h-3" />
-                  <span>核心观点与立场</span>
-                </div>
-                <div className="space-y-1.5 max-h-40 overflow-y-auto">
-                  {snap.profile.viewpoints.map((vp, i) => (
-                    <button
-                      key={i}
-                      type="button"
-                      onClick={() => onJumpToMs(vp.evidenceMs)}
-                      className="w-full text-left text-[11px] text-zinc-200 hover:text-white flex items-start gap-1.5 cursor-pointer"
-                    >
-                      <span className="font-mono text-blue-400 shrink-0">
-                        [{formatLiveMmSs(vp.evidenceMs)}]
-                      </span>
-                      <span>{vp.title ? `${vp.title}：${vp.claim}` : vp.claim}</span>
-                    </button>
-                  ))}
-                </div>
-              </div>
-            )}
-
             {snap.profile.background.length > 0 && (
-              <div className="rounded-lg border border-zinc-800 bg-zinc-950/60 p-2.5 space-y-1.5">
+              <div className="rounded-lg border border-zinc-800 bg-zinc-950/55 p-2.5 space-y-1">
                 <div className="text-[11px] font-semibold text-emerald-300">背景与事实线索</div>
-                <div className="space-y-1 max-h-36 overflow-y-auto">
+                <div className="space-y-1 max-h-28 overflow-y-auto">
                   {snap.profile.background.map((b, i) => (
                     <button
                       key={i}
@@ -1496,25 +1732,15 @@ export const ChatDynamicsAndInfoPanel: React.FC<ChatDynamicsAndInfoPanelProps> =
               </div>
             )}
 
-            {snap.profile.stories.length > 0 && (
-              <div className="rounded-lg border border-zinc-800 bg-zinc-950/60 p-2.5 space-y-1.5">
-                <div className="text-[11px] font-semibold text-purple-300">提及案例与细节</div>
-                <div className="space-y-1 max-h-36 overflow-y-auto">
-                  {snap.profile.stories.map((st, i) => (
-                    <button
-                      key={i}
-                      type="button"
-                      onClick={() => onJumpToMs(st.evidenceMs)}
-                      className="w-full text-left text-[11px] text-zinc-300 hover:text-white flex items-start gap-1.5 cursor-pointer"
-                    >
-                      <span className="font-mono text-blue-400 shrink-0">
-                        [{formatLiveMmSs(st.evidenceMs)}]
-                      </span>
-                      <span>
-                        <span className="font-medium text-zinc-100">{st.title}：</span>
-                        {st.gist}
-                      </span>
-                    </button>
+            {capturedFields.length > 0 && (
+              <div className="rounded-lg border border-zinc-800 bg-zinc-950/55 p-2.5 space-y-1">
+                <div className="text-[11px] font-semibold text-amber-300">待确认信息收集</div>
+                <div className="space-y-1 max-h-28 overflow-y-auto text-[11px]">
+                  {capturedFields.map((tf) => (
+                    <div key={tf.id} className="text-zinc-300">
+                      <span className="text-zinc-400">{tf.label}：</span>
+                      <span className="text-zinc-100">{tf.value}</span>
+                    </div>
                   ))}
                 </div>
               </div>
@@ -1522,6 +1748,451 @@ export const ChatDynamicsAndInfoPanel: React.FC<ChatDynamicsAndInfoPanelProps> =
           </div>
         )}
       </section>
+    </div>
+  );
+};
+
+// ---------------- 4. 声音日记模式专属实时引导与对话工作台 ----------------
+export interface DiaryLivePanelProps {
+  snap: LiveSessionSnapshot;
+  analytics: LiveSpeechAnalyticsResult;
+  onJumpToMs: (ms: number) => void;
+  onOverrideOutline: (id: string, status: LiveOutlineItem['status']) => void;
+  onQuestionAction?: (questionId: string, action: 'adopted' | 'dismissed') => void;
+  onRequestInsight?: () => void;
+  onSendDiaryChat?: (text: string) => Promise<{ ok: boolean; error?: string }>;
+  onNotify?: (msg: string) => void;
+}
+
+export const DiaryLivePanel: React.FC<DiaryLivePanelProps> = ({
+  snap,
+  analytics,
+  onJumpToMs,
+  onOverrideOutline,
+  onQuestionAction,
+  onRequestInsight,
+  onSendDiaryChat,
+  onNotify,
+}) => {
+  const [chatInput, setChatInput] = useState('');
+  const [sendingChat, setSendingChat] = useState(false);
+
+  const diarySummary = snap.prep?.diarySummary?.trim() || '';
+  const targetMinutes = snap.prep?.diaryTargetMinutes && snap.prep.diaryTargetMinutes > 0
+    ? snap.prep.diaryTargetMinutes
+    : 10;
+  const targetMs = targetMinutes * 60 * 1000;
+  const durationPct = Math.min(100, Math.round((snap.elapsedMs / targetMs) * 100));
+
+  const outlineProgress = computeOutlineProgress(snap.outline);
+  const completionPct =
+    snap.outline.length > 0
+      ? outlineProgress.completionPct
+      : Math.min(100, Math.round((analytics.totalChars / 600) * 100));
+
+  const pendingQuestions = snap.questions.filter((q) => q.status === 'new').slice(0, 4);
+  const messages = snap.diaryMessages ?? [];
+  const latestAiAdvice = useMemo(() => {
+    for (let i = messages.length - 1; i >= 0; i -= 1) {
+      const m = messages[i];
+      if (m.role === 'assistant' && m.storyAdvice && m.storyAdvice.length > 0) {
+        return m.storyAdvice;
+      }
+    }
+    return [];
+  }, [messages]);
+
+  // 实时故事讲述建议（结合语速、结构要素、AI 对话反馈）
+  const storySuggestions = useMemo(() => {
+    const items: Array<{ label: string; detail: string; tone: 'good' | 'tip' | 'warn' }> = [];
+
+    if (analytics.utteranceCount === 0) {
+      items.push({
+        label: '开场建议',
+        detail: diarySummary
+          ? '先从今天事情里最让你有情绪波动的那一幕说起，像和老朋友聊天一样自然开场。'
+          : '先一句话交代今天的时间/地点/心情，再展开具体发生的事情。',
+        tone: 'tip',
+      });
+    } else {
+      if (analytics.pace.overallCpm > 310) {
+        items.push({
+          label: '放慢节奏',
+          detail: `当前语速 ${analytics.pace.overallCpm} 字/分偏快，关键情绪或转折处可留白 1 秒。`,
+          tone: 'warn',
+        });
+      } else if (analytics.pace.overallCpm > 0 && analytics.pace.overallCpm < 130) {
+        items.push({
+          label: '舒缓叙述',
+          detail: `当前语速 ${analytics.pace.overallCpm} 字/分较从容，很适合细腻的深夜倾诉感。`,
+          tone: 'good',
+        });
+      } else if (analytics.pace.overallCpm >= 130) {
+        items.push({
+          label: '节奏稳定',
+          detail: `语速 ${analytics.pace.overallCpm} 字/分，口语表达自然流畅。`,
+          tone: 'good',
+        });
+      }
+
+      if (snap.profile.stories.length === 0 && analytics.totalChars > 120) {
+        items.push({
+          label: '补充细节',
+          detail: '试着加入“当时看到了什么、对方说了哪句话”，能让日记更有画面感。',
+          tone: 'tip',
+        });
+      }
+      if (snap.profile.viewpoints.length === 0 && analytics.totalChars > 240) {
+        items.push({
+          label: '提炼感悟',
+          detail: '事件讲完后，不妨用一两句话总结这件事带给你的启发或心情变化。',
+          tone: 'tip',
+        });
+      }
+    }
+
+    for (const adv of latestAiAdvice.slice(0, 2)) {
+      items.push({
+        label: 'AI 教练',
+        detail: adv,
+        tone: 'tip',
+      });
+    }
+
+    return items.slice(0, 4);
+  }, [analytics, diarySummary, latestAiAdvice, snap.profile.stories.length, snap.profile.viewpoints.length]);
+
+  const handleSend = async (rawText?: string) => {
+    const text = (rawText ?? chatInput).trim();
+    if (!text || !onSendDiaryChat || sendingChat) return;
+    if (!rawText) setChatInput('');
+    setSendingChat(true);
+    try {
+      const res = await onSendDiaryChat(text);
+      if (!res.ok && res.error) {
+        onNotify?.(res.error);
+      }
+    } finally {
+      setSendingChat(false);
+    }
+  };
+
+  return (
+    <div className="space-y-4">
+      {/* 1. 顶部三联卡：记录完成度 + 录制时长 + 故事讲述建议 */}
+      <div className="grid grid-cols-1 lg:grid-cols-3 gap-3">
+        {/* 记录完成度 */}
+        <section className="rounded-xl border border-amber-500/30 bg-gradient-to-br from-amber-950/25 via-zinc-900/75 to-zinc-900/75 p-3.5 space-y-2.5">
+          <div className="flex items-center justify-between gap-2">
+            <span className="inline-flex items-center gap-1.5 text-xs font-bold text-amber-200">
+              <Target className="w-3.5 h-3.5 text-amber-400" />
+              <span>记录完成度</span>
+            </span>
+            <span className="text-base font-bold font-mono text-amber-300">{completionPct}%</span>
+          </div>
+          <div className="h-2 rounded-full bg-zinc-800 overflow-hidden border border-zinc-700/60">
+            <div
+              className="h-full rounded-full bg-gradient-to-r from-amber-500 to-emerald-400 transition-all duration-500"
+              style={{ width: `${completionPct}%` }}
+            />
+          </div>
+          {snap.outline.length > 0 ? (
+            <div className="flex flex-wrap gap-1 pt-0.5">
+              {snap.outline.map((item) => {
+                const isDone = item.status === 'covered';
+                const isPart = item.status === 'partial';
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() =>
+                      onOverrideOutline(
+                        item.id,
+                        isDone ? 'not_started' : isPart ? 'covered' : 'partial'
+                      )
+                    }
+                    title="点击切换完成状态"
+                    className={`px-2 py-0.5 rounded-md border text-[10.5px] cursor-pointer transition truncate max-w-[180px] ${
+                      isDone
+                        ? 'bg-emerald-500/20 border-emerald-500/45 text-emerald-200 line-through'
+                        : isPart
+                          ? 'bg-amber-500/20 border-amber-500/45 text-amber-200'
+                          : 'bg-zinc-950/70 border-zinc-800 text-zinc-400 hover:text-zinc-200'
+                    }`}
+                  >
+                    {isDone ? '✓ ' : isPart ? '◐ ' : '○ '}
+                    {item.text}
+                  </button>
+                );
+              })}
+            </div>
+          ) : (
+            <p className="text-[11px] text-zinc-400">
+              已记录 {analytics.totalChars} 字 · 建议按「经过 → 感受 → 总结」完成今日日记
+            </p>
+          )}
+        </section>
+
+        {/* 录制时长 */}
+        <section className="rounded-xl border border-zinc-800 bg-zinc-900/70 p-3.5 space-y-2.5">
+          <div className="flex items-center justify-between gap-2">
+            <span className="inline-flex items-center gap-1.5 text-xs font-bold text-zinc-100">
+              <Clock className="w-3.5 h-3.5 text-cyan-400" />
+              <span>录制时长</span>
+            </span>
+            <span className="text-[10.5px] font-mono text-zinc-400">
+              目标 {targetMinutes}:00
+            </span>
+          </div>
+          <div className="flex items-baseline justify-between gap-2">
+            <span className="text-2xl font-bold font-mono tabular-nums text-cyan-300">
+              {formatLiveMmSs(snap.elapsedMs)}
+            </span>
+            <span className="text-[11px] font-mono text-zinc-400">
+              {analytics.utteranceCount} 段 · {analytics.totalChars} 字
+            </span>
+          </div>
+          <div className="h-2 rounded-full bg-zinc-800 overflow-hidden border border-zinc-700/60">
+            <div
+              className="h-full rounded-full bg-gradient-to-r from-cyan-500 to-blue-400 transition-all duration-500"
+              style={{ width: `${durationPct}%` }}
+            />
+          </div>
+        </section>
+
+        {/* 故事讲述建议 */}
+        <section className="rounded-xl border border-zinc-800 bg-zinc-900/70 p-3.5 space-y-2">
+          <div className="flex items-center justify-between gap-2">
+            <span className="inline-flex items-center gap-1.5 text-xs font-bold text-zinc-100">
+              <Lightbulb className="w-3.5 h-3.5 text-emerald-400" />
+              <span>故事讲述建议</span>
+            </span>
+            <span className="text-[10px] text-zinc-500">{storySuggestions.length} 条</span>
+          </div>
+          <div className="space-y-1.5 max-h-28 overflow-y-auto pr-0.5">
+            {storySuggestions.map((sg, idx) => (
+              <div
+                key={idx}
+                className={`rounded-lg border px-2.5 py-1.5 text-[11px] leading-snug ${
+                  sg.tone === 'warn'
+                    ? 'border-amber-500/35 bg-amber-950/25 text-amber-200'
+                    : sg.tone === 'good'
+                      ? 'border-emerald-500/30 bg-emerald-950/20 text-emerald-200'
+                      : 'border-zinc-800 bg-zinc-950/70 text-zinc-300'
+                }`}
+              >
+                <span className="font-semibold mr-1.5">[{sg.label}]</span>
+                <span>{sg.detail}</span>
+              </div>
+            ))}
+          </div>
+        </section>
+      </div>
+
+      {/* 2. 主交互区：左栏「AI 提问与实时总结」 + 右栏「与 AI 搭档对话」 */}
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+        {/* 左栏：AI 提问 + 今日概要 & 实时总结 */}
+        <section className="lg:col-span-6 rounded-xl border border-zinc-800 bg-zinc-900/60 p-3.5 space-y-3 flex flex-col">
+          <div className="flex items-center justify-between gap-2">
+            <h3 className="text-xs font-bold text-zinc-100 flex items-center gap-1.5">
+              <Sparkles className="w-3.5 h-3.5 text-amber-400" />
+              <span>引导提问与实时总结</span>
+            </h3>
+            {onRequestInsight && (
+              <button
+                type="button"
+                disabled={
+                  snap.llmStatus === 'disabled' ||
+                  snap.llmStatus === 'thinking' ||
+                  snap.utterances.length === 0
+                }
+                onClick={onRequestInsight}
+                className="px-2 py-0.5 rounded border border-zinc-700 bg-zinc-800 hover:bg-zinc-700 disabled:opacity-45 text-[11px] text-zinc-200 cursor-pointer"
+              >
+                {snap.llmStatus === 'thinking' ? '思考中…' : '刷新提问与总结'}
+              </button>
+            )}
+          </div>
+
+          {diarySummary && (
+            <div className="rounded-lg border border-amber-500/25 bg-amber-950/15 px-3 py-2 space-y-1">
+              <div className="text-[10.5px] font-semibold text-amber-300">今日事情概要</div>
+              <p className="text-xs text-zinc-200 leading-relaxed">{diarySummary}</p>
+            </div>
+          )}
+
+          {/* AI 引导提问 */}
+          <div className="space-y-1.5">
+            <div className="text-[11px] font-semibold text-zinc-400">AI 引导提问</div>
+            {pendingQuestions.length > 0 ? (
+              <div className="space-y-1.5">
+                {pendingQuestions.map((q) => (
+                  <div
+                    key={q.id}
+                    className="rounded-lg border border-zinc-800 bg-zinc-950/75 p-2.5 space-y-1.5"
+                  >
+                    <p className="text-xs text-zinc-100 font-medium leading-snug">{q.text}</p>
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        {typeof q.evidenceMs === 'number' && q.evidenceMs >= 0 && (
+                          <button
+                            type="button"
+                            onClick={() => onJumpToMs(q.evidenceMs!)}
+                            title={`来自录音 ${formatLiveMmSs(q.evidenceMs)}，点击定位对应发言`}
+                            className="px-1.5 py-0.5 rounded border border-blue-500/35 bg-blue-500/15 hover:bg-blue-500/25 text-[10px] font-mono text-blue-300 shrink-0 cursor-pointer transition"
+                          >
+                            来自 {formatLiveMmSs(q.evidenceMs)}
+                          </button>
+                        )}
+                        {q.why && (
+                          <span className="text-[10.5px] text-zinc-400 truncate">{q.why}</span>
+                        )}
+                      </div>
+                      {onQuestionAction && (
+                        <div className="flex items-center gap-1 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => onQuestionAction(q.id, 'adopted')}
+                            className="px-1.5 py-0.5 rounded bg-emerald-600/20 hover:bg-emerald-600/35 border border-emerald-500/35 text-emerald-300 text-[10px] cursor-pointer"
+                          >
+                            已聊到
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => onQuestionAction(q.id, 'dismissed')}
+                            className="px-1.5 py-0.5 rounded bg-zinc-800 hover:bg-zinc-700 text-zinc-400 text-[10px] cursor-pointer"
+                          >
+                            跳过
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            ) : (
+              <div className="rounded-lg border border-dashed border-zinc-800 bg-zinc-950/40 py-3 px-3 text-[11px] text-zinc-500">
+                开始讲述后，AI 会结合今日概要实时给出温柔追问，帮你把故事讲完整。
+              </div>
+            )}
+          </div>
+
+          {/* 实时总结与段落摘要 */}
+          <div className="space-y-1.5 pt-1 border-t border-zinc-800/80">
+            <div className="text-[11px] font-semibold text-zinc-400">实时日记总结</div>
+            {snap.keyPoints.length > 0 ? (
+              <ul className="space-y-1 text-xs text-zinc-300 list-disc pl-4">
+                {snap.keyPoints.slice(0, 5).map((kp, i) => (
+                  <li key={i}>{kp}</li>
+                ))}
+              </ul>
+            ) : snap.turnSummaries.length > 0 ? (
+              <div className="space-y-1">
+                {snap.turnSummaries.slice(-3).map((ts, i) => (
+                  <button
+                    key={i}
+                    type="button"
+                    onClick={() => onJumpToMs(ts.startMs)}
+                    className="w-full text-left text-xs text-zinc-300 hover:text-white flex items-start gap-1.5 cursor-pointer"
+                  >
+                    <span className="font-mono text-[10.5px] text-blue-400 shrink-0">
+                      [{formatLiveMmSs(ts.startMs)}]
+                    </span>
+                    <span>{ts.summary}</span>
+                  </button>
+                ))}
+              </div>
+            ) : (
+              <p className="text-[11px] text-zinc-500">
+                随着讲述推进，这里会实时汇总你的核心经历与情绪脉络。
+              </p>
+            )}
+          </div>
+        </section>
+
+        {/* 右栏：与 AI 搭档对话，帮助完成录制 */}
+        <section className="lg:col-span-6 rounded-xl border border-zinc-800 bg-zinc-900/60 p-3.5 flex flex-col space-y-2.5 min-h-[340px]">
+          <div className="flex items-center justify-between gap-2">
+            <h3 className="text-xs font-bold text-zinc-100 flex items-center gap-1.5">
+              <MessageSquare className="w-3.5 h-3.5 text-cyan-400" />
+              <span>与 AI 搭档对话（协助完成录制）</span>
+            </h3>
+            <span className="text-[10px] text-zinc-500">随时提问或要灵感</span>
+          </div>
+
+          <div className="flex-1 min-h-[190px] max-h-[290px] overflow-y-auto space-y-2 pr-1">
+            {messages.length === 0 ? (
+              <div className="rounded-lg border border-cyan-500/25 bg-cyan-950/20 p-3 text-xs text-zinc-200 leading-relaxed space-y-1.5">
+                <p className="font-semibold text-cyan-300">AI 搭档已就绪</p>
+                <p>
+                  {diarySummary
+                    ? `我已了解你今天的事情概要：「${diarySummary.slice(0, 80)}${diarySummary.length > 80 ? '…' : ''}」。你可以直接开口录音，卡壳时也可以随时在下方和我聊天，我来帮你梳理或追问！`
+                    : '你可以直接对着麦克风讲述今天发生的事。任何时候卡壳、想找切入点或想整理思路，都可以在下方和我对话！'}
+                </p>
+              </div>
+            ) : (
+              messages.map((m) => (
+                <div
+                  key={m.id}
+                  className={`rounded-lg px-3 py-2 text-xs leading-relaxed ${
+                    m.role === 'user'
+                      ? 'ml-8 bg-blue-600/20 border border-blue-500/35 text-blue-100'
+                      : 'mr-4 bg-zinc-950/85 border border-zinc-800 text-zinc-200'
+                  }`}
+                >
+                  <div className="text-[10px] font-semibold mb-0.5 text-zinc-400">
+                    {m.role === 'user' ? '主播' : 'AI 搭档'}
+                  </div>
+                  <p className="whitespace-pre-wrap">{m.text}</p>
+                </div>
+              ))
+            )}
+          </div>
+
+          <div className="flex flex-wrap gap-1.5">
+            {[
+              '给我一个开场切入点',
+              '这段细节怎么讲更生动？',
+              '帮我总结刚才这段话',
+            ].map((quick) => (
+              <button
+                key={quick}
+                type="button"
+                disabled={sendingChat || !onSendDiaryChat}
+                onClick={() => void handleSend(quick)}
+                className="px-2 py-1 rounded-md border border-zinc-700/80 bg-zinc-950/70 hover:bg-zinc-800 disabled:opacity-45 text-[10.5px] text-zinc-300 cursor-pointer transition"
+              >
+                {quick}
+              </button>
+            ))}
+          </div>
+
+          <div className="flex items-center gap-2 pt-1">
+            <input
+              type="text"
+              value={chatInput}
+              onChange={(e) => setChatInput(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && !e.shiftKey) {
+                  e.preventDefault();
+                  void handleSend();
+                }
+              }}
+              placeholder="对 AI 搭档说点什么（如：接下来我该怎么收尾？）"
+              className="flex-1 h-8 px-2.5 rounded-lg bg-zinc-950 border border-zinc-700 text-xs text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-cyan-500"
+            />
+            <button
+              type="button"
+              disabled={!chatInput.trim() || sendingChat || !onSendDiaryChat}
+              onClick={() => void handleSend()}
+              className="h-8 px-3 rounded-lg bg-cyan-600 hover:bg-cyan-500 disabled:opacity-45 text-white text-xs font-medium inline-flex items-center gap-1 cursor-pointer transition shrink-0"
+            >
+              <Send className="w-3.5 h-3.5" />
+              <span>{sendingChat ? '思考中…' : '发送'}</span>
+            </button>
+          </div>
+        </section>
+      </div>
     </div>
   );
 };

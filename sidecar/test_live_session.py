@@ -29,6 +29,11 @@ ROOT_DIR = os.path.dirname(SIDECAR_DIR)
 if SIDECAR_DIR not in sys.path:
     sys.path.insert(0, SIDECAR_DIR)
 
+os.environ.setdefault(
+    "TAPWAVE_AI_USAGE_PATH",
+    os.path.join(tempfile.gettempdir(), "voxtrim_test_live_session_ai_usage.jsonl"),
+)
+
 import live_ws  # noqa: E402
 import live_session  # noqa: E402
 
@@ -1803,11 +1808,21 @@ class TestTrackEnergyTracker(unittest.TestCase):
                 "utterances": [],
             }
         )
-        self.assertIn("chatDynamics", chat_prompt)
+        self.assertIn("quotes", chat_prompt)
+        self.assertIn("有用信息收集箱", chat_prompt)
+        self.assertNotIn("chatDynamics", chat_prompt)
 
         norm = live_session.normalize_live_insight(
             {
-                "profile": {"background": [], "stories": [], "viewpoints": []},
+                "profile": {
+                    "background": [],
+                    "stories": [{"title": "上线复盘", "gist": "灰度发布提前发现问题", "evidenceMs": 1200, "speakerId": "spk_1"}],
+                    "viewpoints": [{"claim": "先小步验证再全量", "support": "降低回滚成本", "evidenceMs": 2200, "speakerId": "spk_1"}],
+                    "quotes": [
+                        {"text": "慢就是快，稳才能走得远", "context": "总结上线节奏", "evidenceMs": 3200, "speakerId": "spk_1"},
+                        {"text": "慢就是快，稳才能走得远", "context": "重复金句应去重", "evidenceMs": 3500},
+                    ],
+                },
                 "questions": [],
                 "turnSummaries": [],
                 "keyPoints": ["结论A"],
@@ -1823,6 +1838,11 @@ class TestTrackEnergyTracker(unittest.TestCase):
             scenario="chat",
             valid_speaker_ids=["spk_1"],
         )
+        quotes = norm["profile"].get("quotes") or []
+        self.assertEqual(len(quotes), 1)
+        self.assertEqual(quotes[0]["text"], "慢就是快，稳才能走得远")
+        self.assertEqual(quotes[0]["context"], "总结上线节奏")
+        self.assertEqual(quotes[0]["speakerId"], "spk_1")
         dyn = norm.get("chatDynamics")
         self.assertIsNotNone(dyn)
         self.assertEqual(dyn["trust"]["score"], 100)
@@ -1995,6 +2015,454 @@ class TestTrackEnergyTracker(unittest.TestCase):
         self.assertIn("传统方案延迟高", prompt)
         self.assertIn("先讲真实线上案例", prompt)
         self.assertIn("P2. Rust 零拷贝方案", prompt)
+
+    def test_live_insight_prompt_includes_logic_map_and_prev_context(self):
+        prompt = live_session.build_live_insight_prompt(
+            {
+                "scenario": "interview",
+                "prep": {"topic": "端侧 AI 语音架构"},
+                "speakers": [{"id": "spk_guest", "name": "李工", "role": "counterpart"}],
+                "utterances": [
+                    {"id": "u1", "text": "因为内存限制，所以我们选择了量化模型。", "startMs": 1000, "speakerId": "spk_guest"}
+                ],
+                "prevInsight": {
+                    "logicMap": {
+                        "rootTopic": "端侧 AI 语音架构",
+                        "nodes": [
+                            {"id": "n1", "parentId": "root", "kind": "viewpoint", "relation": "viewpoint", "headline": "端侧优先量化", "evidenceMs": 1000}
+                        ],
+                        "edges": [],
+                    }
+                },
+            }
+        )
+        self.assertIn('"logicMap"', prompt)
+        self.assertIn("已有逻辑连接导图", prompt)
+        self.assertIn("端侧优先量化", prompt)
+
+    def test_normalize_ai_logic_map_breaks_cycles_caps_depth_and_normalizes_edges(self):
+        raw_lm = {
+            "rootTopic": "端侧架构",
+            "nodes": [
+                {"id": "n1", "parentId": "root", "kind": "viewpoint", "relation": "viewpoint", "headline": "端侧量化必要", "summary": "内存受限必须量化", "evidenceMs": 1000, "speakerId": "spk_guest"},
+                {"id": "n2", "parentId": "n1", "kind": "story", "relation": "example", "headline": "60分钟压测", "summary": "首字延迟降至320ms", "evidenceMs": 5000},
+                {"id": "n3", "parentId": "n2", "kind": "utterance", "relation": "causal", "headline": "流式分段提速", "summary": "分段降低延迟", "evidenceMs": 9000},
+                {"id": "n4", "parentId": "n3", "kind": "utterance", "relation": "conclusion", "headline": "深度超4层节点", "summary": "应被提升到L2祖先下", "evidenceMs": 12000},
+                {"id": "cyc_a", "parentId": "cyc_b", "kind": "utterance", "relation": "contrast", "headline": "环节点A", "summary": "测试防环"},
+                {"id": "cyc_b", "parentId": "cyc_a", "kind": "utterance", "relation": "contrast", "headline": "环节点B", "summary": "测试防环"},
+            ],
+            "edges": [
+                {"source": "n1", "target": "n2", "relation": "example", "label": "案例佐证"},
+                {"source": "n1", "target": "missing", "relation": "echo", "label": "无效边"},
+                {"source": "n1", "target": "n1", "relation": "echo", "label": "自环边"},
+            ],
+        }
+        norm = live_session.normalize_ai_logic_map(
+            raw_lm,
+            valid_speaker_ids=["spk_guest"],
+            utterances=[{"id": "u1", "startMs": 1000, "endMs": 2000, "speakerId": "spk_guest", "text": "测试"}],
+            engine="deepseek:deepseek-chat",
+        )
+        self.assertIsNotNone(norm)
+        by_id = {n["id"]: n for n in norm["nodes"]}
+        self.assertEqual(by_id["n4"]["parentId"], "n2")
+        self.assertEqual(by_id["cyc_a"]["parentId"], "root")
+        self.assertEqual(len(norm["edges"]), 1)
+        self.assertEqual(norm["engine"], "deepseek:deepseek-chat")
+
+    def test_generate_logic_map_with_ai_handles_local_only_and_mocked_llm(self):
+        local_res = live_session.generate_logic_map_with_ai(
+            {
+                "utterances": [{"id": "u1", "text": "测试", "startMs": 0, "speakerId": "s1"}],
+                "speakers": [{"id": "s1", "name": "嘉宾"}],
+                "llmConfig": {"forceLocalOnly": True},
+            }
+        )
+        self.assertFalse(local_res["ok"])
+        self.assertIn("仅本地离线", local_res["error"])
+
+        mock_resp = json.dumps(
+            {
+                "rootTopic": "AI 播客剪辑",
+                "nodes": [
+                    {"id": "n1", "parentId": "root", "kind": "viewpoint", "relation": "viewpoint", "headline": "AI 自动结构化", "summary": "自动提炼逻辑导图", "evidenceMs": 1200, "speakerId": "s1"}
+                ],
+                "edges": [],
+            },
+            ensure_ascii=False,
+        )
+        with unittest.mock.patch.object(live_session.podcraft_ai, "call_cloud_llm", return_value=mock_resp):
+            ok_res = live_session.generate_logic_map_with_ai(
+                {
+                    "scenario": "interview",
+                    "title": "AI 播客剪辑",
+                    "utterances": [{"id": "u1", "text": "AI 自动结构化很关键", "startMs": 1200, "endMs": 3000, "speakerId": "s1"}],
+                    "speakers": [{"id": "s1", "name": "嘉宾"}],
+                    "llmConfig": {"provider": "deepseek", "model": "deepseek-chat", "apiKey": "sk-test"},
+                }
+            )
+        self.assertTrue(ok_res["ok"])
+        self.assertEqual(ok_res["logicMap"]["nodes"][0]["headline"], "AI 自动结构化")
+
+    def test_pinned_speaker_prefers_staying_put_and_suggests_split_when_voiceprint_diverges(self):
+        resolver = live_session.SpeakerResolver(
+            speakers=[
+                {"id": "spk_self", "name": "我", "role": "self"},
+                {"id": "spk_other", "name": "小李", "role": "counterpart"},
+            ],
+            first_speaker_id="spk_self",
+            auto_discover=True,
+            scenario="chat",
+            prep={"presetSpeakerNames": ["我", "小李", "老王"]},
+            pinned_speaker_id="spk_self",
+        )
+        base_feat = np.array([1.0, 0.5, 0.2, 0.1, 0.1, 0.05, 0.02, 0.01, 0.01], dtype=np.float32)
+        moderate_feat = np.array([0.85, 0.55, 0.22, 0.12, 0.1, 0.06, 0.02, 0.01, 0.01], dtype=np.float32)
+        divergent_feat = np.array([0.05, 0.02, 0.05, 0.1, 0.85, 0.6, 0.3, 0.2, 0.1], dtype=np.float32)
+
+        def _fake_extract(seg):
+            mean_val = float(np.mean(seg))
+            if mean_val < 0.15:
+                return base_feat.copy()
+            if mean_val < 0.45:
+                return moderate_feat.copy()
+            return divergent_feat.copy()
+
+        # Append 3 segments into ring buffer (each 1000ms)
+        resolver.append_audio((np.full(16000, 1000, dtype=np.int16)))     # 0..1000ms -> mean ~0.03 (base)
+        resolver.append_audio((np.full(16000, 9000, dtype=np.int16)))     # 1000..2000ms -> mean ~0.27 (moderate)
+        resolver.append_audio((np.full(16000, 22000, dtype=np.int16)))    # 2000..3000ms -> mean ~0.67 (divergent)
+
+        with unittest.mock.patch.object(live_session.podcraft_ai, "_extract_speaker_feature_vector", side_effect=_fake_extract):
+            s1, _, _ = resolver.resolve("u_1", 0, 1000, cloud_speaker_id="0", text="第一句基准发言")
+            self.assertEqual(s1, "spk_self")
+            self.assertIsNone(resolver.get_utterance_split_suggestion("u_1"))
+
+            # 中等声纹波动 + 即使云端给不同 ID，固定模式下仍不切换且不误报分离
+            s2, _, _ = resolver.resolve("u_2", 1000, 2000, cloud_speaker_id="1", text="第二句轻微波动")
+            self.assertEqual(s2, "spk_self")
+            self.assertIsNone(resolver.get_utterance_split_suggestion("u_2"))
+
+            # 声纹差异过大 -> 仍归属固定发言人，但给出分离建议（优先使用未用过的 presetSpeakerNames）
+            s3, _, _ = resolver.resolve("u_3", 2000, 3000, cloud_speaker_id="1", text="第三句明显换人声纹")
+            self.assertEqual(s3, "spk_self")
+            sug = resolver.get_utterance_split_suggestion("u_3")
+            self.assertIsNotNone(sug)
+            self.assertTrue(sug["isNewSpeaker"])
+            self.assertEqual(sug["suggestedSpeakerName"], "老王")
+            self.assertLess(sug["voiceprintSimilarity"], 0.72)
+
+    def test_dialogue_scenario_supports_dynamic_current_topic_and_topic_flow(self):
+        prompt = live_session.build_live_insight_prompt(
+            {
+                "scenario": "dialogue",
+                "prep": {"topic": "播客剪辑工作流", "outline": []},
+                "speakers": [{"id": "spk_self", "name": "主持人", "role": "self"}],
+                "utterances": [
+                    {"id": "u_1", "speakerId": "spk_self", "startMs": 1000, "endMs": 5000, "text": "今天我们聊聊 AI 降噪在户外录音里的表现。"}
+                ],
+                "prevInsight": {"currentTopic": "播客剪辑工作流", "topicFlow": []},
+            }
+        )
+        self.assertIn("currentTopic", prompt)
+        self.assertIn("topicFlow", prompt)
+
+        norm = live_session.normalize_live_insight(
+            {
+                "profile": {"background": [], "stories": [], "viewpoints": []},
+                "questions": [],
+                "turnSummaries": [],
+                "keyPoints": [],
+                "outlineCoverage": [],
+                "currentTopic": "户外录音 AI 降噪实测",
+                "topicFlow": [
+                    {"id": "t1", "topic": "开场寒暄", "status": "ended", "relevance": "medium", "startMs": 0},
+                    {"id": "t2", "topic": "户外录音 AI 降噪实测", "status": "active", "relevance": "high", "startMs": 1000},
+                ],
+            },
+            scenario="dialogue",
+            utterances=[{"id": "u_1", "startMs": 1000, "endMs": 5000, "speakerId": "spk_self"}],
+        )
+        self.assertEqual(norm["currentTopic"], "户外录音 AI 降噪实测")
+        self.assertEqual(len(norm["topicFlow"]), 2)
+        self.assertEqual(norm["topicFlow"][1]["status"], "active")
+
+    def test_xfyun_router_push_audio_and_multitrack(self):
+        ring = live_session.AudioRingBuffer()
+        pcm_arr = np.ones(1600, dtype=np.int16) * 500
+        pcm_bytes = pcm_arr.tobytes()
+        ring.append(pcm_arr)
+
+        mono_router = live_session.AsrRouter(
+            mode="xfyun",
+            asr_config={"provider": "xfyun", "cloudProxyUrl": "https://example.invalid"},
+            hotwords=[],
+            ring=ring,
+            on_status=lambda _s, _m: None,
+            on_partial=lambda _p: None,
+            on_final=lambda _f: None,
+            on_error=lambda _msg, _fatal: None,
+            on_engine_switch=lambda _eng, _reason: None,
+        )
+        self.assertEqual(mono_router.initial_engine_name, "xfyun_iat")
+        mono_router.push_audio(pcm_bytes)
+        mono_router.push_audio(pcm_bytes, start_ms=200)
+        q_items = []
+        while not mono_router._active._audio_q.empty():
+            q_items.append(mono_router._active._audio_q.get_nowait())
+        self.assertEqual(len(q_items), 2)
+        self.assertEqual(q_items[0][0], 0)
+        self.assertEqual(q_items[0][1], pcm_bytes)
+        self.assertEqual(q_items[1][0], 200)
+        self.assertEqual(q_items[1][1], pcm_bytes)
+
+        multi_router = live_session.AsrRouter(
+            mode="xfyun",
+            asr_config={"provider": "xfyun", "cloudProxyUrl": "https://example.invalid"},
+            hotwords=[],
+            ring=ring,
+            on_status=lambda _s, _m: None,
+            on_partial=lambda _p: None,
+            on_final=lambda _f: None,
+            on_error=lambda _msg, _fatal: None,
+            on_engine_switch=lambda _eng, _reason: None,
+            track_channels=[0, 1],
+        )
+        self.assertTrue(multi_router.is_multitrack)
+        multi_router.push_multitrack(
+            {
+                "startMs": 320,
+                "gatedChannels": {0: pcm_arr, 1: pcm_arr * 2},
+            }
+        )
+        multi_router.push_audio(pcm_bytes, start_ms=420)
+        multi_router.update_active_channels([0, 1])
+
+        w0_items = []
+        while not multi_router._active._workers[0]._audio_q.empty():
+            w0_items.append(multi_router._active._workers[0]._audio_q.get_nowait())
+        w1_items = []
+        while not multi_router._active._workers[1]._audio_q.empty():
+            w1_items.append(multi_router._active._workers[1]._audio_q.get_nowait())
+        self.assertEqual([x[0] for x in w0_items], [320, 420])
+        self.assertEqual([x[0] for x in w1_items], [320])
+
+
+class TestLiveLlmHotSwitch(unittest.TestCase):
+    def test_copilot_corrector_and_analyzer_hot_switch_llm_config(self):
+        statuses = []
+        copilot = live_session.LiveCopilot(
+            scenario="interview",
+            prep={"topic": "AI 播客"},
+            speakers=[{"id": "spk_1", "name": "主持人", "role": "self"}],
+            llm_config={"provider": "local_only", "forceLocalOnly": True},
+            on_status=lambda st, msg: statuses.append((st, msg)),
+            on_insight=lambda _ins: None,
+        )
+        analyzer = live_session.LiveSpeakerContentAnalyzer(
+            scenario="interview",
+            prep={},
+            speakers=[{"id": "spk_1", "name": "主持人", "role": "self"}],
+            llm_config={"provider": "local_only", "forceLocalOnly": True},
+        )
+        corrector = live_session.LiveTranscriptCorrector(
+            llm_config={"provider": "local_only", "forceLocalOnly": True},
+            topic="AI 播客",
+            hotwords=[],
+            enabled=True,
+            on_correction=lambda _u, _s, _c, _r: None,
+        )
+
+        copilot.start()
+        corrector.start()
+        self.assertFalse(copilot.enabled)
+        self.assertFalse(corrector.enabled)
+        self.assertEqual(statuses[-1][0], "disabled")
+
+        # 热切换为云端 AI 服务
+        cloud_cfg = {"provider": "deepseek", "apiKey": "sk-test-key", "model": "deepseek-chat"}
+        self.assertTrue(copilot.update_llm_config(cloud_cfg))
+        self.assertTrue(corrector.update_llm_config(cloud_cfg))
+        analyzer.update_llm_config(cloud_cfg)
+        self.assertTrue(copilot.enabled)
+        self.assertTrue(corrector.enabled)
+        self.assertEqual(analyzer.llm_config.get("provider"), "deepseek")
+        self.assertEqual(statuses[-1][0], "idle")
+
+        # 热切回纯本地模式，依然能优雅停止线程
+        local_cfg = {"provider": "local_only", "forceLocalOnly": True}
+        self.assertFalse(copilot.update_llm_config(local_cfg))
+        self.assertFalse(corrector.update_llm_config(local_cfg))
+        self.assertEqual(statuses[-1][0], "disabled")
+
+        copilot.wait_current_and_stop(timeout_sec=1.5)
+        corrector.stop(timeout_sec=1.5)
+        self.assertFalse(copilot._thread.is_alive())
+        self.assertFalse(corrector._thread.is_alive())
+
+    def test_asr_router_switch_mode_stops_old_and_starts_new_engine(self):
+        from unittest import mock
+
+        class _DummyEng:
+            def __init__(self, name: str):
+                self.name = name
+                self.started = False
+                self.stopped = False
+                self.paused = False
+
+            def start(self):
+                self.started = True
+
+            def stop(self, timeout_sec: float = 3.0):
+                self.stopped = True
+
+            def pause(self):
+                self.paused = True
+
+            def resume(self):
+                self.paused = False
+
+        ring = live_session.AudioRingBuffer()
+        switched_events = []
+        created = []
+
+        def _fake_local(**kwargs):
+            e = _DummyEng("local")
+            created.append(e)
+            return e
+
+        def _fake_xfyun(**kwargs):
+            e = _DummyEng("xfyun")
+            created.append(e)
+            return e
+
+        def _fake_volc(**kwargs):
+            e = _DummyEng("volc")
+            created.append(e)
+            return e
+
+        with mock.patch.object(live_session, "LocalStreamingAsr", side_effect=_fake_local), \
+             mock.patch.object(live_session, "XfyunStreamingAsr", side_effect=_fake_xfyun), \
+             mock.patch.object(live_session, "VolcStreamingAsr", side_effect=_fake_volc):
+            router = live_session.AsrRouter(
+                mode="local",
+                asr_config={"provider": "local_sensevoice"},
+                hotwords=[],
+                ring=ring,
+                on_status=lambda _s, _m: None,
+                on_partial=lambda _p: None,
+                on_final=lambda _f: None,
+                on_error=lambda _msg, _f: None,
+                on_engine_switch=lambda eng, reason: switched_events.append((eng, reason)),
+            )
+            router.start()
+            self.assertEqual(router.initial_engine_name, "local_sensevoice")
+            self.assertTrue(created[0].started)
+
+            eng_name_xf = router.switch_mode(
+                "xfyun",
+                asr_config={"provider": "xfyun", "cloudProxyUrl": "https://example.invalid"},
+            )
+            self.assertEqual(eng_name_xf, "xfyun_iat")
+            self.assertTrue(created[0].stopped)
+            self.assertTrue(created[1].started)
+            self.assertFalse(created[1].paused)
+
+            eng_name_volc = router.switch_mode(
+                "volcengine",
+                asr_config={"provider": "volcengine_doubao"},
+                paused=True,
+            )
+            self.assertEqual(eng_name_volc, "volcengine_sauc_bigmodel")
+            self.assertTrue(created[1].stopped)
+            self.assertTrue(created[2].started)
+            self.assertTrue(created[2].paused)
+            self.assertEqual([e[0] for e in switched_events], ["xfyun_iat", "volcengine_sauc_bigmodel"])
+
+    def test_discussion_ai_role_chat_fallback(self):
+        res = live_session.chat_diary_with_ai(
+            {
+                "title": "Q4 增长脑暴",
+                "prep": {
+                    "scenario": "chat",
+                    "topic": "播客分发增长",
+                    "aiParticipantRoleName": "反方质疑者",
+                    "aiParticipantPersona": "寻找盲区与潜在风险",
+                },
+                "utterances": [
+                    {"id": "u1", "text": "我觉得可以全平台铺短视频切片", "startMs": 0, "endMs": 2000}
+                ],
+                "userMessage": "从反方视角评估这个方案的风险",
+                "llmConfig": {"provider": "local_only", "forceLocalOnly": True},
+            }
+        )
+        self.assertTrue(res.get("ok"))
+        self.assertIn("反方质疑者", res.get("reply") or "")
+        self.assertEqual(res.get("engine"), "local_discussion_role")
+
+    def test_discussion_fixed_speaker_count_prompt_and_analyzer(self):
+        prompt = live_session.build_speaker_content_analysis_prompt(
+            {
+                "scenario": "chat",
+                "prep": {"topic": "产品评审", "chatParticipantMode": "fixed", "speakerCount": 3},
+                "speakers": [
+                    {"id": "spk_self", "name": "我", "role": "self"},
+                    {"id": "spk_other_1", "name": "参与者1", "role": "counterpart"},
+                    {"id": "spk_other_2", "name": "参与者2", "role": "counterpart"},
+                ],
+                "utterances": [
+                    {"id": "u1", "text": "我是做前端架构的，这部分延迟需要压到 50ms", "startMs": 0, "endMs": 2000, "speakerId": "spk_other_1"}
+                ],
+                "mode": "hybrid",
+                "allowNewSpeakers": False,
+                "maxSpeakers": 3,
+            }
+        )
+        self.assertIn("讨论模式给定人数=3人", prompt)
+        self.assertIn("内容聚合与身份猜测", prompt)
+        self.assertIn("inferredIdentity", prompt)
+
+        analyzer = live_session.LiveSpeakerContentAnalyzer(
+            scenario="chat",
+            prep={"chatParticipantMode": "fixed", "speakerCount": 3},
+            speakers=[],
+            llm_config={"provider": "local_only", "forceLocalOnly": True},
+            max_speakers=3,
+        )
+        self.assertEqual(analyzer.max_speakers, 3)
+        self.assertFalse(analyzer.allow_new_speakers)
+
+    def test_normalize_question_evidence_ms_and_fallback(self):
+        raw = {
+            "profile": {
+                "background": [],
+                "stories": [{"title": "二次创业", "gist": "转战音频赛道", "evidenceMs": 42000}],
+                "viewpoints": [{"claim": "实时性最重要", "support": "端侧延迟低于200ms", "evidenceMs": 68000}],
+            },
+            "questions": [
+                {"type": "deepen", "text": "端侧延迟具体是怎么压到200ms以内的？", "why": "技术细节", "relatedTo": "实时性最重要", "evidenceMs": 68500},
+                {"type": "follow_up", "text": "音频赛道和之前有什么不同？", "why": "挖转折", "relatedTo": "二次创业", "evidenceMs": "[00:42]"},
+                {"type": "pivot", "text": "后来融资节奏怎么安排的？", "why": "无显式时点回退", "relatedTo": "融资安排"},
+            ],
+            "turnSummaries": [],
+            "keyPoints": [],
+            "outlineCoverage": [],
+        }
+        utterances = [
+            {"id": "u1", "text": "之前做过一段企业服务", "startMs": 12000, "endMs": 15000, "speakerId": "guest"},
+            {"id": "u2", "text": "后来融资节奏其实很克制", "startMs": 95000, "endMs": 99000, "speakerId": "guest"},
+        ]
+        norm = live_session.normalize_live_insight(
+            raw,
+            scenario="interview",
+            valid_speaker_ids=["host", "guest"],
+            utterances=utterances,
+        )
+        qs = norm["questions"]
+        self.assertEqual(len(qs), 3)
+        self.assertEqual(qs[0]["evidenceMs"], 68500)
+        self.assertEqual(qs[1]["evidenceMs"], 42000)
+        self.assertEqual(qs[2]["evidenceMs"], 95000)
 
 
 if __name__ == "__main__":

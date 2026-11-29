@@ -1,7 +1,7 @@
 {
   "name": "voxtrim",
   "private": true,
-  "version": "3.1.0",
+  "version": "0.9.1",
   "description": "声裁 VoxTrim — 录声入稿，即裁定音",
   "type": "module",
   "scripts": {

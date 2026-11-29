@@ -10,6 +10,11 @@ export interface GlobalAuxPresetItem {
   fileName: string;
   filePath?: string;
   durationSec?: number;
+  sourceStartSec?: number;
+  sourceEndSec?: number;
+  customDurationSec?: number;
+  fadeInMs?: number;
+  fadeOutMs?: number;
   isDefault?: boolean;
   addedAt: string;
 }
@@ -120,13 +125,70 @@ export function removeGlobalAuxItem(
   return next;
 }
 
-export function toBgmTrackAsset(item: GlobalAuxPresetItem): BgmTrackAsset {
+export function isSameBgmSource(
+  a?: BgmTrackAsset | null,
+  b?: BgmTrackAsset | null
+): boolean {
+  if (!a || !b) return false;
+  const hasA = Boolean(a.filePath || a.audioUrl || a.fileName);
+  const hasB = Boolean(b.filePath || b.audioUrl || b.fileName);
+  if (!hasA || !hasB) return false;
+  if (a.filePath && b.filePath) {
+    return a.filePath === b.filePath;
+  }
+  if (a.audioUrl && b.audioUrl) {
+    return a.audioUrl === b.audioUrl;
+  }
+  return Boolean(a.fileName && b.fileName && a.fileName === b.fileName);
+}
+
+export function cloneBgmAssetForSlot(
+  source: BgmTrackAsset,
+  targetSlot: 'intro' | 'outro'
+): BgmTrackAsset {
+  return {
+    fileName: source.fileName,
+    filePath: source.filePath,
+    audioUrl: source.audioUrl,
+    durationSec: source.durationSec,
+    peaks: source.peaks ? [...source.peaks] : undefined,
+    enabled: true,
+    sourceStartSec: undefined,
+    sourceEndSec: undefined,
+    customDurationSec: undefined,
+    startOffsetSec: undefined,
+    fadeInMs: targetSlot === 'outro' ? 1000 : 800,
+    fadeOutMs: targetSlot === 'outro' ? 2000 : 800,
+    muted: false,
+    solo: false,
+  };
+}
+
+export function toBgmTrackAsset(
+  item: GlobalAuxPresetItem,
+  options?: { resetTrim?: boolean }
+): BgmTrackAsset {
+  const resetTrim = Boolean(options?.resetTrim);
   return {
     fileName: item.fileName,
     filePath: item.filePath,
     audioUrl: item.filePath ? buildPodAudioUrl(item.filePath, true) : undefined,
     durationSec: item.durationSec,
     enabled: true,
+    ...(resetTrim
+      ? {
+          sourceStartSec: undefined,
+          sourceEndSec: undefined,
+          customDurationSec: undefined,
+          startOffsetSec: undefined,
+        }
+      : {
+          sourceStartSec: item.sourceStartSec,
+          sourceEndSec: item.sourceEndSec,
+          customDurationSec: item.customDurationSec,
+          fadeInMs: item.fadeInMs,
+          fadeOutMs: item.fadeOutMs,
+        }),
   };
 }
 

@@ -60,7 +60,7 @@ describe('computePreviewTrackLoudnessScale', () => {
 describe('resolveProxyGainDb', () => {
   it('returns clamped 0.1dB-rounded autoGainDb for non-ref tracks when loudnessAligned is true', () => {
     expect(resolveProxyGainDb({ autoGainDb: 8.34 }, true)).toBe(8.3);
-    expect(resolveProxyGainDb({ autoGainDb: 22 }, true)).toBe(16);
+    expect(resolveProxyGainDb({ autoGainDb: 22 }, true)).toBe(18);
     expect(resolveProxyGainDb({ autoGainDb: -20 }, true)).toBe(-12);
   });
 

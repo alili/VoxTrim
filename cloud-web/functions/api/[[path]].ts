@@ -4,6 +4,7 @@ import {
   AiPricingRule,
   AiProviderId,
   AiRequestLogItem,
+  ShareAccessMode,
   ShareCommentItem,
   SharedDocumentPayload,
   ShareNoteType,
@@ -22,6 +23,7 @@ import {
 } from './_lib/auth';
 import {
   activateUserSubscription,
+  calculateAsrBillingMinutes,
   calculateAsrBillingPoints,
   calculateLlmBillingPoints,
   ensureBillingTables,
@@ -36,11 +38,14 @@ import {
   creditRechargeOrder,
   ensurePointsTables,
   ensureUserWallet,
+  freezeUserAsrMinutes,
   freezeUserPoints,
   mapOrderRow,
   mapTransactionRow,
   RECHARGE_PACKAGES,
+  releaseFrozenAsrMinutes,
   releaseFrozenPoints,
+  spendUserAsrMinutes,
   spendUserPoints,
   SUBSCRIPTION_PLANS,
 } from './_lib/points';
@@ -574,6 +579,83 @@ async function verifyAndConsumeEmailCode(
     .bind(row.id)
     .run();
   return { ok: true };
+}
+
+let shareAccessColumnsEnsured = false;
+
+async function ensureShareAccessColumns(db: D1Database): Promise<void> {
+  if (shareAccessColumnsEnsured) return;
+  try {
+    const { results } = await db.prepare('PRAGMA table_info(shared_documents)').all<{ name: string }>();
+    const names = new Set((results || []).map((r) => String(r.name)));
+    if (!names.has('access_mode')) {
+      await db.prepare("ALTER TABLE shared_documents ADD COLUMN access_mode TEXT NOT NULL DEFAULT 'public'").run();
+    }
+    if (!names.has('access_password_hash')) {
+      await db.prepare("ALTER TABLE shared_documents ADD COLUMN access_password_hash TEXT DEFAULT ''").run();
+    }
+    if (!names.has('owner_user_id')) {
+      await db.prepare("ALTER TABLE shared_documents ADD COLUMN owner_user_id TEXT DEFAULT ''").run();
+    }
+    shareAccessColumnsEnsured = true;
+  } catch {
+    // ignore if table not ready
+  }
+}
+
+async function verifyShareDocumentAccess(
+  request: Request,
+  env: Env,
+  _db: D1Database,
+  doc: Record<string, unknown>
+): Promise<
+  | { allowed: true }
+  | { allowed: false; status: number; code: string; error: string; accessMode: ShareAccessMode }
+> {
+  const mode = (
+    doc.access_mode === 'login' || doc.access_mode === 'password' ? doc.access_mode : 'public'
+  ) as ShareAccessMode;
+
+  if (mode === 'public') {
+    return { allowed: true };
+  }
+
+  if (mode === 'login') {
+    const userId = await requireUser(request, env);
+    if (!userId) {
+      return {
+        allowed: false,
+        status: 401,
+        code: 'SHARE_AUTH_REQUIRED',
+        error: '该文稿仅限登录用户查看，请先登录声裁账号',
+        accessMode: 'login',
+      };
+    }
+    return { allowed: true };
+  }
+
+  // password mode
+  const secret = env.ADMIN_JWT_SECRET || 'tapwave-dev-secret-change-me';
+  const shareToken = request.headers.get('X-Share-Access-Token') || '';
+  if (shareToken) {
+    const payload = await verifyAdminToken(shareToken, secret);
+    if (payload && payload.role === 'share_access' && payload.sub === String(doc.id)) {
+      return { allowed: true };
+    }
+  }
+  const directPwd = request.headers.get('X-Share-Password') || '';
+  const storedHash = String(doc.access_password_hash || '');
+  if (directPwd && storedHash && (await verifyPassword(directPwd, storedHash))) {
+    return { allowed: true };
+  }
+
+  return {
+    allowed: false,
+    status: 401,
+    code: 'SHARE_PASSWORD_REQUIRED',
+    error: '该文稿已启用密码保护，请输入访问密码',
+    accessMode: 'password',
+  };
 }
 
 function mapCommentRow(row: Record<string, unknown>): ShareCommentItem {
@@ -1161,9 +1243,13 @@ export const onRequest: PagesFunction<Env> = async (context) => {
     }
     // 1. 创建/更新文稿分享
     if (path === '/api/shares' && request.method === 'POST') {
+      await ensureShareAccessColumns(db);
       const body = (await request.json()) as {
         shareId?: string;
         editorToken?: string;
+        ownerOpenId?: string;
+        accessMode?: ShareAccessMode;
+        accessPassword?: string;
         title?: string;
         subtitle?: string;
         projectName?: string;
@@ -1195,20 +1281,44 @@ export const onRequest: PagesFunction<Env> = async (context) => {
       const sectionsJson = JSON.stringify(body.sections || []);
       const totalDurationSec = Number(body.totalDurationSec || 0);
       const wordCount = Number(body.wordCount || 0);
+      const requestedMode: ShareAccessMode | undefined =
+        body.accessMode === 'login' || body.accessMode === 'password' || body.accessMode === 'public'
+          ? body.accessMode
+          : undefined;
+      const rawPassword = typeof body.accessPassword === 'string' ? body.accessPassword.trim() : '';
 
       // 若提供了 shareId 和匹配的 editorToken，则更新已有分享
       if (body.shareId && body.editorToken) {
         const existing = await db
-          .prepare('SELECT id, editor_token FROM shared_documents WHERE id = ?')
+          .prepare('SELECT id, editor_token, access_mode, access_password_hash FROM shared_documents WHERE id = ?')
           .bind(body.shareId)
-          .first<{ id: string; editor_token: string }>();
+          .first<{ id: string; editor_token: string; access_mode?: string; access_password_hash?: string }>();
 
         if (existing && existing.editor_token === body.editorToken) {
+          const nextMode: ShareAccessMode =
+            requestedMode ||
+            (existing.access_mode === 'login' || existing.access_mode === 'password'
+              ? existing.access_mode
+              : 'public');
+          let nextPasswordHash = String(existing.access_password_hash || '');
+          if (nextMode === 'password') {
+            if (rawPassword) {
+              if (rawPassword.length < 4) {
+                return errorResponse('访问密码至少需要 4 位字符', 400);
+              }
+              nextPasswordHash = await hashPassword(rawPassword);
+            } else if (!nextPasswordHash) {
+              return errorResponse('密码模式需要设置至少 4 位的访问密码', 400);
+            }
+          } else {
+            nextPasswordHash = '';
+          }
+
           await db
             .prepare(
               `UPDATE shared_documents
                SET title = ?, subtitle = ?, project_name = ?, speakers_json = ?, sections_json = ?,
-                   total_duration_sec = ?, word_count = ?, updated_at = ?
+                   total_duration_sec = ?, word_count = ?, access_mode = ?, access_password_hash = ?, updated_at = ?
                WHERE id = ?`
             )
             .bind(
@@ -1219,6 +1329,8 @@ export const onRequest: PagesFunction<Env> = async (context) => {
               sectionsJson,
               totalDurationSec,
               wordCount,
+              nextMode,
+              nextPasswordHash,
               now,
               existing.id
             )
@@ -1228,6 +1340,7 @@ export const onRequest: PagesFunction<Env> = async (context) => {
             shareId: existing.id,
             editorToken: existing.editor_token,
             sharePath: `/s/${existing.id}`,
+            accessMode: nextMode,
             updatedAt: now,
           });
         }
@@ -1235,12 +1348,20 @@ export const onRequest: PagesFunction<Env> = async (context) => {
 
       const shareId = generateShortId('tw');
       const editorToken = generateSecretToken();
+      const accessMode: ShareAccessMode = requestedMode || 'public';
+      let accessPasswordHash = '';
+      if (accessMode === 'password') {
+        if (rawPassword.length < 4) {
+          return errorResponse('密码模式需要设置至少 4 位的访问密码', 400);
+        }
+        accessPasswordHash = await hashPassword(rawPassword);
+      }
 
       await db
         .prepare(
           `INSERT INTO shared_documents
-           (id, editor_token, title, subtitle, project_name, speakers_json, sections_json, total_duration_sec, word_count, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+           (id, editor_token, title, subtitle, project_name, speakers_json, sections_json, total_duration_sec, word_count, access_mode, access_password_hash, owner_user_id, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
         )
         .bind(
           shareId,
@@ -1252,6 +1373,9 @@ export const onRequest: PagesFunction<Env> = async (context) => {
           sectionsJson,
           totalDurationSec,
           wordCount,
+          accessMode,
+          accessPasswordHash,
+          String(body.ownerOpenId || ''),
           now,
           now
         )
@@ -1295,6 +1419,7 @@ export const onRequest: PagesFunction<Env> = async (context) => {
           shareId,
           editorToken,
           sharePath: `/s/${shareId}`,
+          accessMode,
           createdAt: now,
           updatedAt: now,
         },
@@ -1302,9 +1427,36 @@ export const onRequest: PagesFunction<Env> = async (context) => {
       );
     }
 
+    // 1.5 验证密码模式分享密码
+    const shareVerifyMatch = path.match(/^\/api\/shares\/([a-zA-Z0-9_-]+)\/verify-password$/);
+    if (shareVerifyMatch && request.method === 'POST') {
+      await ensureShareAccessColumns(db);
+      const shareId = shareVerifyMatch[1];
+      const doc = await db
+        .prepare('SELECT id, access_mode, access_password_hash FROM shared_documents WHERE id = ?')
+        .bind(shareId)
+        .first<Record<string, unknown>>();
+      if (!doc) {
+        return errorResponse('未找到该分享文稿，链接可能已失效或不存在', 404);
+      }
+      if (String(doc.access_mode || 'public') !== 'password') {
+        return jsonResponse({ ok: true, accessToken: '' });
+      }
+      const body = (await request.json().catch(() => ({}))) as { password?: string };
+      const password = String(body.password || '').trim();
+      const storedHash = String(doc.access_password_hash || '');
+      if (!password || !storedHash || !(await verifyPassword(password, storedHash))) {
+        return errorResponse('访问密码错误，请重新输入', 401);
+      }
+      const secret = env.ADMIN_JWT_SECRET || 'tapwave-dev-secret-change-me';
+      const accessToken = await signToken(shareId, 'share_access', secret, 86400 * 7);
+      return jsonResponse({ ok: true, accessToken });
+    }
+
     // 2. 获取公开分享文稿详情 & 备注
     const shareGetMatch = path.match(/^\/api\/shares\/([a-zA-Z0-9_-]+)$/);
     if (shareGetMatch && request.method === 'GET') {
+      await ensureShareAccessColumns(db);
       const shareId = shareGetMatch[1];
       const doc = await db
         .prepare('SELECT * FROM shared_documents WHERE id = ?')
@@ -1315,10 +1467,27 @@ export const onRequest: PagesFunction<Env> = async (context) => {
         return errorResponse('未找到该分享文稿，链接可能已失效或不存在', 404);
       }
 
+      const accessCheck = await verifyShareDocumentAccess(request, env, db, doc);
+      if (!accessCheck.allowed) {
+        return jsonResponse(
+          {
+            error: accessCheck.error,
+            code: accessCheck.code,
+            accessMode: accessCheck.accessMode,
+            title: String(doc.title || '加密分享文稿'),
+          },
+          accessCheck.status
+        );
+      }
+
       const { results: commentRows } = await db
         .prepare('SELECT * FROM share_comments WHERE share_id = ? ORDER BY created_at DESC')
         .bind(shareId)
         .all<Record<string, unknown>>();
+
+      const accessMode = (
+        doc.access_mode === 'login' || doc.access_mode === 'password' ? doc.access_mode : 'public'
+      ) as ShareAccessMode;
 
       const payload: SharedDocumentPayload = {
         id: String(doc.id),
@@ -1329,6 +1498,7 @@ export const onRequest: PagesFunction<Env> = async (context) => {
         sections: JSON.parse(String(doc.sections_json || '[]')),
         totalDurationSec: Number(doc.total_duration_sec || 0),
         wordCount: Number(doc.word_count || 0),
+        accessMode,
         comments: (commentRows || []).map(mapCommentRow),
         createdAt: String(doc.created_at),
         updatedAt: String(doc.updated_at),
@@ -1340,13 +1510,21 @@ export const onRequest: PagesFunction<Env> = async (context) => {
     // 3. 网页端提交新备注
     const shareCommentsMatch = path.match(/^\/api\/shares\/([a-zA-Z0-9_-]+)\/comments$/);
     if (shareCommentsMatch && request.method === 'POST') {
+      await ensureShareAccessColumns(db);
       const shareId = shareCommentsMatch[1];
       const exists = await db
-        .prepare('SELECT id FROM shared_documents WHERE id = ?')
+        .prepare('SELECT id, title, access_mode, access_password_hash FROM shared_documents WHERE id = ?')
         .bind(shareId)
-        .first<{ id: string }>();
+        .first<Record<string, unknown>>();
       if (!exists) {
         return errorResponse('分享文稿不存在', 404);
+      }
+      const accessCheck = await verifyShareDocumentAccess(request, env, db, exists);
+      if (!accessCheck.allowed) {
+        return jsonResponse(
+          { error: accessCheck.error, code: accessCheck.code, accessMode: accessCheck.accessMode },
+          accessCheck.status
+        );
       }
 
       const body = (await request.json()) as {
@@ -1424,7 +1602,22 @@ export const onRequest: PagesFunction<Env> = async (context) => {
     // 4. 更新备注状态（标记已解决/未解决）
     const commentPatchMatch = path.match(/^\/api\/shares\/([a-zA-Z0-9_-]+)\/comments\/([a-zA-Z0-9_-]+)$/);
     if (commentPatchMatch && request.method === 'PATCH') {
+      await ensureShareAccessColumns(db);
       const [, shareId, commentId] = commentPatchMatch;
+      const doc = await db
+        .prepare('SELECT id, access_mode, access_password_hash FROM shared_documents WHERE id = ?')
+        .bind(shareId)
+        .first<Record<string, unknown>>();
+      if (!doc) {
+        return errorResponse('分享文稿不存在', 404);
+      }
+      const accessCheck = await verifyShareDocumentAccess(request, env, db, doc);
+      if (!accessCheck.allowed) {
+        return jsonResponse(
+          { error: accessCheck.error, code: accessCheck.code, accessMode: accessCheck.accessMode },
+          accessCheck.status
+        );
+      }
       const body = (await request.json()) as { resolved?: boolean };
       const resolvedVal = body.resolved ? 1 : 0;
       const now = new Date().toISOString();
@@ -1589,6 +1782,8 @@ export const onRequest: PagesFunction<Env> = async (context) => {
       const featureRule = billingSettings.featureRules.find((r) => r.feature === feature);
 
       let directEstimatedPts = 0;
+      let directEstimatedMin = 0;
+      let directUseMinutes = false;
       if (ticketId) {
         const ticket = await db
           .prepare(`SELECT id, user_id, status FROM asr_billing_tickets WHERE id = ?`)
@@ -1599,6 +1794,7 @@ export const onRequest: PagesFunction<Env> = async (context) => {
         }
       } else {
         const wallet = await ensureUserWallet(db, userId);
+        directEstimatedMin = calculateAsrBillingMinutes(audioDurationSec);
         directEstimatedPts = calculateAsrBillingPoints({
           provider,
           feature,
@@ -1606,10 +1802,12 @@ export const onRequest: PagesFunction<Env> = async (context) => {
           featureRule,
           tierDiscount: entitlements.pointsDiscount,
         });
-        if (wallet.balancePoints < directEstimatedPts) {
+        if (wallet.balanceAsrMinutes >= directEstimatedMin) {
+          directUseMinutes = true;
+        } else if (wallet.balancePoints < directEstimatedPts) {
           return jsonResponse(
             {
-              error: `BILLING_402: 声望余额不足，本次转写预计需要 ${directEstimatedPts} 声望，当前可用 ${wallet.balancePoints} 声望`,
+              error: `BILLING_402: 云端转录时长与声望余额均不足（需 ${directEstimatedMin} 分钟或 ${directEstimatedPts} 声望，当前可用 ${wallet.balanceAsrMinutes} 分钟 / ${wallet.balancePoints} 声望）`,
               code: 'BILLING_402',
               requiredPoints: directEstimatedPts,
               availablePoints: wallet.balancePoints,
@@ -1656,6 +1854,7 @@ export const onRequest: PagesFunction<Env> = async (context) => {
         }
         const text = String(data.text || '').trim();
         let balancePoints: number | undefined;
+        let balanceAsrMinutes: number | undefined;
         if (!ticketId) {
           const logged = await recordAiLogToD1(db, {
             clientId: body.clientId,
@@ -1667,25 +1866,50 @@ export const onRequest: PagesFunction<Env> = async (context) => {
             latencyMs: Date.now() - t0,
             status: 'success',
           });
-          const updatedWallet = await spendUserPoints(db, {
-            userId,
-            points: directEstimatedPts,
-            relatedId: logged.id,
-            feature,
-            description: `deepseek/${body.model || 'deepseek-asr'} (${feature}, ${Math.round(audioDurationSec)}s)`,
-          });
-          await db
-            .prepare('UPDATE ai_request_logs SET user_id = ?, points_spent = ?, tier_discount = ? WHERE id = ?')
-            .bind(userId, directEstimatedPts, entitlements.pointsDiscount, logged.id)
-            .run()
-            .catch(() => {});
-          balancePoints = updatedWallet.balancePoints;
+          if (directUseMinutes) {
+            const updatedWallet = await spendUserAsrMinutes(db, {
+              userId,
+              minutes: directEstimatedMin,
+              relatedId: logged.id,
+              feature,
+              description: `deepseek/${body.model || 'deepseek-asr'} (${feature}, ${directEstimatedMin}分钟)`,
+            });
+            await db
+              .prepare('UPDATE ai_request_logs SET user_id = ?, points_spent = 0, tier_discount = ?, points_per_cny = ? WHERE id = ?')
+              .bind(userId, entitlements.pointsDiscount, POINTS_PER_CNY, logged.id)
+              .run()
+              .catch(() => {});
+            balancePoints = updatedWallet.balancePoints;
+            balanceAsrMinutes = updatedWallet.balanceAsrMinutes;
+          } else {
+            const updatedWallet = await spendUserPoints(db, {
+              userId,
+              points: directEstimatedPts,
+              relatedId: logged.id,
+              feature,
+              description: `deepseek/${body.model || 'deepseek-asr'} (${feature}, ${Math.round(audioDurationSec)}s)`,
+            });
+            await db
+              .prepare('UPDATE ai_request_logs SET user_id = ?, points_spent = ?, tier_discount = ?, points_per_cny = ? WHERE id = ?')
+              .bind(userId, directEstimatedPts, entitlements.pointsDiscount, POINTS_PER_CNY, logged.id)
+              .run()
+              .catch(() => {});
+            balancePoints = updatedWallet.balancePoints;
+            balanceAsrMinutes = updatedWallet.balanceAsrMinutes;
+          }
         }
         return jsonResponse({
           ok: true,
           provider: 'deepseek',
           text,
-          ...(typeof balancePoints === 'number' ? { balancePoints, pointsSpent: directEstimatedPts } : {}),
+          ...(typeof balancePoints === 'number'
+            ? {
+                balancePoints,
+                balanceAsrMinutes,
+                pointsSpent: directUseMinutes ? 0 : directEstimatedPts,
+                asrMinutesSpent: directUseMinutes ? directEstimatedMin : 0,
+              }
+            : {}),
         });
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
@@ -1744,6 +1968,7 @@ export const onRequest: PagesFunction<Env> = async (context) => {
 
       const billingSettings = await getBillingSettings(db);
       const featureRule = billingSettings.featureRules.find((r) => r.feature === feature);
+      const estimatedMinutes = calculateAsrBillingMinutes(estimatedDurationSec);
       const estimatedPoints = calculateAsrBillingPoints({
         provider,
         feature,
@@ -1753,10 +1978,11 @@ export const onRequest: PagesFunction<Env> = async (context) => {
       });
 
       const wallet = await ensureUserWallet(db, userId);
-      if (wallet.balancePoints < estimatedPoints) {
+      const useMinutesBilling = wallet.balanceAsrMinutes >= estimatedMinutes;
+      if (!useMinutesBilling && wallet.balancePoints < estimatedPoints) {
         return jsonResponse(
           {
-            error: `BILLING_402: 声望余额不足，本次转写预估需冻结 ${estimatedPoints} 声望，当前可用 ${wallet.balancePoints} 声望`,
+            error: `BILLING_402: 云端转录时长与声望余额均不足，本次预估需 ${estimatedMinutes} 分钟或 ${estimatedPoints} 声望，当前可用 ${wallet.balanceAsrMinutes} 分钟 / ${wallet.balancePoints} 声望`,
             code: 'BILLING_402',
             requiredPoints: estimatedPoints,
             availablePoints: wallet.balancePoints,
@@ -1771,12 +1997,16 @@ export const onRequest: PagesFunction<Env> = async (context) => {
       const nowIso = new Date(nowMs).toISOString();
       const expiresAt = new Date(nowMs + 2 * 3600 * 1000).toISOString();
 
-      await freezeUserPoints(db, userId, estimatedPoints);
+      if (useMinutesBilling) {
+        await freezeUserAsrMinutes(db, userId, estimatedMinutes);
+      } else {
+        await freezeUserPoints(db, userId, estimatedPoints);
+      }
       await db
         .prepare(
           `INSERT INTO asr_billing_tickets
-           (id, user_id, provider, model, feature, estimated_duration_sec, billed_duration_sec, estimated_points, frozen_points, settled_points, status, project_name, error_message, expires_at, created_at, settled_at)
-           VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, 0, 'reserved', ?, '', ?, ?, '')`
+           (id, user_id, provider, model, feature, estimated_duration_sec, billed_duration_sec, estimated_points, frozen_points, settled_points, billing_unit, estimated_minutes, frozen_minutes, settled_minutes, status, project_name, error_message, expires_at, created_at, settled_at)
+           VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, 0, ?, ?, ?, 0, 'reserved', ?, '', ?, ?, '')`
         )
         .bind(
           ticketId,
@@ -1785,8 +2015,11 @@ export const onRequest: PagesFunction<Env> = async (context) => {
           model,
           feature,
           estimatedDurationSec,
-          estimatedPoints,
-          estimatedPoints,
+          useMinutesBilling ? 0 : estimatedPoints,
+          useMinutesBilling ? 0 : estimatedPoints,
+          useMinutesBilling ? 'minutes' : 'points',
+          useMinutesBilling ? estimatedMinutes : 0,
+          useMinutesBilling ? estimatedMinutes : 0,
           (body.projectName || '未命名项目').slice(0, 120),
           expiresAt,
           nowIso
@@ -1799,7 +2032,9 @@ export const onRequest: PagesFunction<Env> = async (context) => {
           .prepare(`SELECT api_key, extra_json, enabled FROM ai_provider_keys WHERE provider = 'volcengine_doubao'`)
           .first<{ api_key?: string; extra_json?: string; enabled?: number }>();
         if (keyRow && Number(keyRow.enabled ?? 1) === 0) {
-          await releaseFrozenPoints(db, userId, estimatedPoints);
+          await (useMinutesBilling
+            ? releaseFrozenAsrMinutes(db, userId, estimatedMinutes)
+            : releaseFrozenPoints(db, userId, estimatedPoints));
           await db
             .prepare(`UPDATE asr_billing_tickets SET status = 'refunded', error_message = 'provider disabled', settled_at = ? WHERE id = ?`)
             .bind(nowIso, ticketId)
@@ -1831,7 +2066,9 @@ export const onRequest: PagesFunction<Env> = async (context) => {
           .prepare(`SELECT api_key, extra_json, enabled FROM ai_provider_keys WHERE provider = 'xfyun'`)
           .first<{ api_key?: string; extra_json?: string; enabled?: number }>();
         if (keyRow && Number(keyRow.enabled ?? 1) === 0) {
-          await releaseFrozenPoints(db, userId, estimatedPoints);
+          await (useMinutesBilling
+            ? releaseFrozenAsrMinutes(db, userId, estimatedMinutes)
+            : releaseFrozenPoints(db, userId, estimatedPoints));
           await db
             .prepare(`UPDATE asr_billing_tickets SET status = 'refunded', error_message = 'provider disabled', settled_at = ? WHERE id = ?`)
             .bind(nowIso, ticketId)
@@ -1840,7 +2077,9 @@ export const onRequest: PagesFunction<Env> = async (context) => {
         }
         const xfyunCreds = resolveXfyunCredentials(env, keyRow);
         if (!xfyunCreds) {
-          await releaseFrozenPoints(db, userId, estimatedPoints);
+          await (useMinutesBilling
+            ? releaseFrozenAsrMinutes(db, userId, estimatedMinutes)
+            : releaseFrozenPoints(db, userId, estimatedPoints));
           await db
             .prepare(`UPDATE asr_billing_tickets SET status = 'refunded', error_message = 'xfyun not configured', settled_at = ? WHERE id = ?`)
             .bind(nowIso, ticketId)
@@ -1858,9 +2097,13 @@ export const onRequest: PagesFunction<Env> = async (context) => {
       return jsonResponse({
         ok: true,
         ticketId,
-        estimatedPoints,
-        frozenPoints: estimatedPoints,
+        billingUnit: useMinutesBilling ? 'minutes' : 'points',
+        estimatedMinutes: useMinutesBilling ? estimatedMinutes : 0,
+        estimatedPoints: useMinutesBilling ? 0 : estimatedPoints,
+        frozenPoints: useMinutesBilling ? 0 : estimatedPoints,
+        frozenMinutes: useMinutesBilling ? estimatedMinutes : 0,
         availablePoints: freshWallet.balancePoints,
+        availableAsrMinutes: freshWallet.balanceAsrMinutes,
         expiresAt,
         ...(managedCredentials ? { managedCredentials } : {}),
       });
@@ -1903,6 +2146,8 @@ export const onRequest: PagesFunction<Env> = async (context) => {
       }
 
       const frozenPoints = Math.max(0, Number(ticket.frozen_points || 0));
+      const frozenMinutes = Math.max(0, Number(ticket.frozen_minutes || 0));
+      const billingUnit = String(ticket.billing_unit || 'points') === 'minutes' ? 'minutes' : 'points';
       const provider = String(ticket.provider || 'deepseek') as AiProviderId;
       const model = String(ticket.model || provider);
       const feature = String(ticket.feature || 'asr_transcribe') as AiFeatureId;
@@ -1910,11 +2155,14 @@ export const onRequest: PagesFunction<Env> = async (context) => {
       const nowIso = new Date().toISOString();
 
       if (body.status === 'error') {
-        const wallet = await releaseFrozenPoints(db, userId, frozenPoints);
+        const wallet =
+          billingUnit === 'minutes'
+            ? await releaseFrozenAsrMinutes(db, userId, frozenMinutes)
+            : await releaseFrozenPoints(db, userId, frozenPoints);
         await db
           .prepare(
             `UPDATE asr_billing_tickets
-             SET status = 'refunded', settled_points = 0, error_message = ?, settled_at = ?
+             SET status = 'refunded', settled_points = 0, settled_minutes = 0, error_message = ?, settled_at = ?
              WHERE id = ? AND status = 'reserved'`
           )
           .bind((body.errorMessage || '转写失败全额退冻').slice(0, 300), nowIso, ticketId)
@@ -1928,7 +2176,14 @@ export const onRequest: PagesFunction<Env> = async (context) => {
           status: 'error',
           errorMessage: body.errorMessage || 'ASR Ticket Refunded',
         });
-        return jsonResponse({ ok: true, settledPoints: 0, refundedFrozenPoints: frozenPoints, wallet });
+        return jsonResponse({
+          ok: true,
+          settledPoints: 0,
+          settledMinutes: 0,
+          refundedFrozenPoints: frozenPoints,
+          refundedFrozenMinutes: frozenMinutes,
+          wallet,
+        });
       }
 
       const billedSec = Math.max(
@@ -1938,13 +2193,18 @@ export const onRequest: PagesFunction<Env> = async (context) => {
       const { entitlements } = await getUserEntitlements(db, userId);
       const billingSettings = await getBillingSettings(db);
       const featureRule = billingSettings.featureRules.find((r) => r.feature === feature);
-      const settledPoints = calculateAsrBillingPoints({
-        provider,
-        feature,
-        durationSec: billedSec,
-        featureRule,
-        tierDiscount: entitlements.pointsDiscount,
-      });
+      const settledMinutes =
+        billingUnit === 'minutes' ? calculateAsrBillingMinutes(billedSec) : 0;
+      const settledPoints =
+        billingUnit === 'minutes'
+          ? 0
+          : calculateAsrBillingPoints({
+              provider,
+              feature,
+              durationSec: billedSec,
+              featureRule,
+              tierDiscount: entitlements.pointsDiscount,
+            });
 
       const logged = await recordAiLogToD1(db, {
         projectName,
@@ -1955,36 +2215,49 @@ export const onRequest: PagesFunction<Env> = async (context) => {
         status: 'success',
       });
 
-      const wallet = await spendUserPoints(db, {
-        userId,
-        points: settledPoints,
-        frozenToRelease: frozenPoints,
-        relatedId: logged.id,
-        feature,
-        description: `${provider}/${model} (${feature}, ${Math.round(billedSec)}s)`,
-      });
+      const wallet =
+        billingUnit === 'minutes'
+          ? await spendUserAsrMinutes(db, {
+              userId,
+              minutes: settledMinutes,
+              frozenToRelease: frozenMinutes,
+              relatedId: logged.id,
+              feature,
+              description: `${provider}/${model} (${feature}, ${settledMinutes}分钟)`,
+            })
+          : await spendUserPoints(db, {
+              userId,
+              points: settledPoints,
+              frozenToRelease: frozenPoints,
+              relatedId: logged.id,
+              feature,
+              description: `${provider}/${model} (${feature}, ${Math.round(billedSec)}s)`,
+            });
 
       await db.batch([
         db
           .prepare(
             `UPDATE asr_billing_tickets
-             SET status = 'settled', billed_duration_sec = ?, settled_points = ?, settled_at = ?
+             SET status = 'settled', billed_duration_sec = ?, settled_points = ?, settled_minutes = ?, settled_at = ?
              WHERE id = ? AND status = 'reserved'`
           )
-          .bind(billedSec, settledPoints, nowIso, ticketId),
+          .bind(billedSec, settledPoints, settledMinutes, nowIso, ticketId),
         db
           .prepare(
             `UPDATE ai_request_logs
-             SET user_id = ?, points_spent = ?, tier_discount = ?
+             SET user_id = ?, points_spent = ?, tier_discount = ?, points_per_cny = ?
              WHERE id = ?`
           )
-          .bind(userId, settledPoints, entitlements.pointsDiscount, logged.id),
+          .bind(userId, settledPoints, entitlements.pointsDiscount, POINTS_PER_CNY, logged.id),
       ]);
 
       return jsonResponse({
         ok: true,
+        billingUnit,
         settledPoints,
+        settledMinutes,
         refundedFrozenPoints: Math.max(0, frozenPoints - settledPoints),
+        refundedFrozenMinutes: Math.max(0, frozenMinutes - settledMinutes),
         wallet,
       });
     }
@@ -2263,6 +2536,40 @@ export const onRequest: PagesFunction<Env> = async (context) => {
           )
           .bind(String(body.featureId).trim(), userId)
           .first<XfyunVoiceprintRow>();
+      }
+
+      if (!existingRow) {
+        const { entitlements } = await getUserEntitlements(db, userId);
+        if (entitlements.maxVoiceprints <= 0) {
+          return jsonResponse(
+            {
+              error:
+                'ENTITLEMENT_403: 「讯飞持久声纹库」为 Pro 创作版及以上专属功能，请先升级套餐后再保存声纹',
+              code: 'ENTITLEMENT_403',
+              requiredTier: 'pro',
+            },
+            403
+          );
+        }
+        if (entitlements.maxVoiceprints < 9999) {
+          const countRow = await db
+            .prepare(
+              'SELECT COUNT(*) AS cnt FROM xfyun_voiceprint_profiles WHERE user_id = ?'
+            )
+            .bind(userId)
+            .first<{ cnt: number }>();
+          const currentCount = Number(countRow?.cnt || 0);
+          if (currentCount >= entitlements.maxVoiceprints) {
+            return jsonResponse(
+              {
+                error: `ENTITLEMENT_403: 当前套餐最多保存 ${entitlements.maxVoiceprints} 条持久声纹，升级 Ultra 专业版可解锁无限声纹库`,
+                code: 'ENTITLEMENT_403',
+                requiredTier: 'studio',
+              },
+              403
+            );
+          }
+        }
       }
 
       const featureId = existingRow?.feature_id || generateVoiceprintFeatureId();
@@ -2713,13 +3020,14 @@ export const onRequest: PagesFunction<Env> = async (context) => {
         });
         await db
           .prepare(
-            'UPDATE ai_request_logs SET user_id = ?, points_spent = ?, margin_multiplier = ?, tier_discount = ? WHERE id = ?'
+            'UPDATE ai_request_logs SET user_id = ?, points_spent = ?, margin_multiplier = ?, tier_discount = ?, points_per_cny = ? WHERE id = ?'
           )
           .bind(
             userId,
             pointsSpent,
             billingSettings.marginMultiplier,
             entitlements.pointsDiscount,
+            POINTS_PER_CNY,
             logged.id
           )
           .run()
@@ -2899,6 +3207,8 @@ export const onRequest: PagesFunction<Env> = async (context) => {
       const user = await requireAdmin(request, env);
       if (!user) return errorResponse('需要管理员权限', 401);
 
+      await ensurePointsTables(db);
+
       const range = url.searchParams.get('range') || '30d';
       const providerFilter = url.searchParams.get('provider') || 'all';
       const featureFilter = url.searchParams.get('feature') || 'all';
@@ -2938,6 +3248,7 @@ export const onRequest: PagesFunction<Env> = async (context) => {
              COALESCE(SUM(estimated_cost_usd), 0) as total_cost_usd,
              COALESCE(SUM(estimated_cost_cny), 0) as total_cost_cny,
              COALESCE(SUM(points_spent), 0) as total_points_spent,
+             COALESCE(SUM(CASE WHEN points_spent = 0 AND audio_duration_sec > 0 AND status = 'success' AND provider != 'local_sensevoice' THEN audio_duration_sec ELSE 0 END), 0) as total_minute_billed_sec,
              COALESCE(SUM(input_tokens), 0) as total_input_tokens,
              COALESCE(SUM(output_tokens), 0) as total_output_tokens,
              COALESCE(SUM(audio_duration_sec), 0) as total_audio_sec,
@@ -2954,7 +3265,8 @@ export const onRequest: PagesFunction<Env> = async (context) => {
              COUNT(*) as requests,
              COALESCE(SUM(estimated_cost_cny), 0) as cost_cny,
              COALESCE(SUM(estimated_cost_usd), 0) as cost_usd,
-             COALESCE(SUM(points_spent), 0) as points_spent
+             COALESCE(SUM(points_spent), 0) as points_spent,
+             COALESCE(SUM(CASE WHEN points_spent = 0 AND audio_duration_sec > 0 AND status = 'success' AND provider != 'local_sensevoice' THEN audio_duration_sec ELSE 0 END), 0) as minute_billed_sec
            FROM ai_request_logs ${whereSql}
            GROUP BY substr(created_at, 1, 10)
            ORDER BY date ASC`
@@ -3005,7 +3317,11 @@ export const onRequest: PagesFunction<Env> = async (context) => {
       const successReq = Number(summaryRow?.success_requests || 0);
       const totalCostCny = Number(Number(summaryRow?.total_cost_cny || 0).toFixed(4));
       const totalPointsSpent = Number(summaryRow?.total_points_spent || 0);
-      const estimatedRevenueCny = Number((totalPointsSpent / POINTS_PER_CNY).toFixed(4));
+      const totalMinuteBilledSec = Number(summaryRow?.total_minute_billed_sec || 0);
+      const minuteBilledRevenueCny = (totalMinuteBilledSec / 60) * 0.22;
+      const estimatedRevenueCny = Number(
+        (totalPointsSpent / POINTS_PER_CNY + minuteBilledRevenueCny).toFixed(4)
+      );
       const grossMarginPct =
         estimatedRevenueCny > 0
           ? Number((((estimatedRevenueCny - totalCostCny) / estimatedRevenueCny) * 100).toFixed(1))
@@ -3030,7 +3346,8 @@ export const onRequest: PagesFunction<Env> = async (context) => {
         dailyTrend: (dailyRows || []).map((r) => {
           const costCny = Number(Number(r.cost_cny || 0).toFixed(4));
           const pointsSpent = Number(r.points_spent || 0);
-          const revenueCny = Number((pointsSpent / POINTS_PER_CNY).toFixed(4));
+          const minSec = Number(r.minute_billed_sec || 0);
+          const revenueCny = Number((pointsSpent / POINTS_PER_CNY + (minSec / 60) * 0.22).toFixed(4));
           const grossProfitCny = Number((revenueCny - costCny).toFixed(4));
           const grossMarginPct =
             revenueCny > 0 ? Number(((grossProfitCny / revenueCny) * 100).toFixed(1)) : 0;
@@ -3336,12 +3653,29 @@ export const onRequest: PagesFunction<Env> = async (context) => {
       await ensurePointsTables(db);
       const wallet = await ensureUserWallet(db, userId);
       const { subscription, entitlements } = await getUserEntitlements(db, userId);
-      const { results: txRows } = await db
-        .prepare(
-          `SELECT * FROM point_transactions WHERE user_id = ? ORDER BY created_at DESC LIMIT 50`
-        )
-        .bind(userId)
-        .all<Record<string, unknown>>();
+      let txRows: Record<string, unknown>[] = [];
+      try {
+        const joinedRes = await db
+          .prepare(
+            `SELECT pt.*, l.project_name as log_project_name
+             FROM point_transactions pt
+             LEFT JOIN ai_request_logs l ON pt.related_id = l.id
+             WHERE pt.user_id = ?
+             ORDER BY pt.created_at DESC
+             LIMIT 200`
+          )
+          .bind(userId)
+          .all<Record<string, unknown>>();
+        txRows = joinedRes.results || [];
+      } catch {
+        const fallbackRes = await db
+          .prepare(
+            `SELECT * FROM point_transactions WHERE user_id = ? ORDER BY created_at DESC LIMIT 200`
+          )
+          .bind(userId)
+          .all<Record<string, unknown>>();
+        txRows = fallbackRes.results || [];
+      }
 
       return jsonResponse({
         wallet,
@@ -3373,6 +3707,7 @@ export const onRequest: PagesFunction<Env> = async (context) => {
       const orderName = subPlan ? subPlan.name : pkg!.name;
       const amountFen = subPlan ? subPlan.amountFen : pkg!.amountFen;
       const points = subPlan ? subPlan.monthlyGrantPoints : pkg!.points;
+      const asrMinutes = subPlan ? subPlan.monthlyGrantAsrMinutes : (pkg!.asrMinutes || 0);
       const subscriptionTier = subPlan ? subPlan.tier : '';
       const billingCycle = subPlan ? subPlan.billingCycle : '';
 
@@ -3400,8 +3735,8 @@ export const onRequest: PagesFunction<Env> = async (context) => {
       await db
         .prepare(
           `INSERT INTO wechat_pay_orders
-           (out_trade_no, user_id, package_id, order_type, subscription_tier, billing_cycle, amount_fen, points, status, code_url, transaction_id, paid_at, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, '', '', ?, ?)`
+           (out_trade_no, user_id, package_id, order_type, subscription_tier, billing_cycle, amount_fen, points, asr_minutes, status, code_url, transaction_id, paid_at, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, '', '', ?, ?)`
         )
         .bind(
           outTradeNo,
@@ -3412,6 +3747,7 @@ export const onRequest: PagesFunction<Env> = async (context) => {
           billingCycle,
           amountFen,
           points,
+          asrMinutes,
           codeUrl,
           nowIso,
           nowIso
@@ -3624,6 +3960,11 @@ export const onRequest: PagesFunction<Env> = async (context) => {
              COALESCE(w.monthly_grant_points, 0) as monthly_grant_points,
              COALESCE(w.recharged_points, 0) as recharged_points,
              COALESCE(w.frozen_points, 0) as frozen_points,
+             COALESCE(w.balance_asr_minutes, 0) as balance_asr_minutes,
+             COALESCE(w.monthly_grant_asr_minutes, 0) as monthly_grant_asr_minutes,
+             COALESCE(w.recharged_asr_minutes, 0) as recharged_asr_minutes,
+             COALESCE(w.frozen_asr_minutes, 0) as frozen_asr_minutes,
+             COALESCE(w.total_spent_asr_minutes, 0) as total_spent_asr_minutes,
              COALESCE(w.total_recharged_points, 0) as total_recharged_points,
              COALESCE(w.total_recharged_fen, 0) as total_recharged_fen,
              COALESCE(w.total_spent_points, 0) as total_spent_points,
@@ -3654,6 +3995,11 @@ export const onRequest: PagesFunction<Env> = async (context) => {
         monthlyGrantPoints: Number(r.monthly_grant_points || 0),
         rechargedPoints: Number(r.recharged_points || 0),
         frozenPoints: Number(r.frozen_points || 0),
+        balanceAsrMinutes: Number(r.balance_asr_minutes || 0),
+        monthlyGrantAsrMinutes: Number(r.monthly_grant_asr_minutes || 0),
+        rechargedAsrMinutes: Number(r.recharged_asr_minutes || 0),
+        frozenAsrMinutes: Number(r.frozen_asr_minutes || 0),
+        totalSpentAsrMinutes: Number(r.total_spent_asr_minutes || 0),
         totalRechargedPoints: Number(r.total_recharged_points || 0),
         totalRechargedFen: Number(r.total_recharged_fen || 0),
         totalSpentPoints: Number(r.total_spent_points || 0),
@@ -3995,6 +4341,12 @@ export const onRequest: PagesFunction<Env> = async (context) => {
           bonusPoints: Number(userRow.bonus_points || 0),
           rechargedPoints: Number(userRow.recharged_points || 0),
           frozenPoints: Number(userRow.frozen_points || 0),
+          balanceAsrMinutes: Number(userRow.balance_asr_minutes || 0),
+          monthlyGrantAsrMinutes: Number(userRow.monthly_grant_asr_minutes || 0),
+          bonusAsrMinutes: Number(userRow.bonus_asr_minutes || 0),
+          rechargedAsrMinutes: Number(userRow.recharged_asr_minutes || 0),
+          frozenAsrMinutes: Number(userRow.frozen_asr_minutes || 0),
+          totalSpentAsrMinutes: Number(userRow.total_spent_asr_minutes || 0),
           totalRechargedPoints: Number(userRow.total_recharged_points || 0),
           totalRechargedFen: Number(userRow.total_recharged_fen || 0),
           totalSpentPoints: Number(userRow.total_spent_points || 0),

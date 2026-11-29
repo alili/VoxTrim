@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import {
   AlertCircle,
   Clock,
+  Copy,
   FileAudio,
   Library,
   Mic,
@@ -10,7 +11,6 @@ import {
   Play,
   Trash2,
   Upload,
-  Volume2,
 } from 'lucide-react';
 import {
   AuxAudioSlot,
@@ -19,6 +19,7 @@ import {
 } from '../types/podcast';
 import { formatMmSs } from '../engine/timelineEngine';
 import { audioPreview } from '../engine/audioPreviewEngine';
+import { cloneBgmAssetForSlot, isSameBgmSource } from '../engine/globalAuxLibrary';
 
 interface AuxBgmConfigMenuProps {
   state: PodcastProjectState;
@@ -58,6 +59,26 @@ export const AuxBgmConfigMenu: React.FC<AuxBgmConfigMenuProps> = ({
     setPreviewingSlot(started ? slot : null);
   };
 
+  const isSameIntroOutro = isSameBgmSource(state.introBgm, state.outroBgm);
+
+  const handleReuseOtherSlotBgm = (targetSlot: 'intro' | 'outro') => {
+    const sourceSlot = targetSlot === 'intro' ? 'outro' : 'intro';
+    const sourceAsset = sourceSlot === 'intro' ? state.introBgm : state.outroBgm;
+    if (!sourceAsset || (!sourceAsset.filePath && !sourceAsset.audioUrl)) return;
+    const cloned = cloneBgmAssetForSlot(sourceAsset, targetSlot);
+    onUpdateState((p) => ({
+      ...p,
+      ...(targetSlot === 'intro'
+        ? { introBgm: cloned, bgmWavPath: cloned.filePath ?? p.bgmWavPath }
+        : { outroBgm: cloned }),
+    }));
+    onNotify(
+      `🎵 已复用${sourceSlot === 'intro' ? '片头' : '片尾'}音乐「${sourceAsset.fileName}」作为${
+        targetSlot === 'intro' ? '片头' : '片尾'
+      } BGM（可独立设置剪辑长度）`
+    );
+  };
+
   const renderSlotCard = (
     slot: AuxAudioSlot,
     label: string,
@@ -65,6 +86,11 @@ export const AuxBgmConfigMenu: React.FC<AuxBgmConfigMenuProps> = ({
     bgm?: BgmTrackAsset | null
   ) => {
     const isPreviewing = previewingSlot === slot;
+    const peerAsset = slot === 'intro' ? state.outroBgm : slot === 'outro' ? state.introBgm : null;
+    const canReusePeer =
+      (slot === 'intro' || slot === 'outro') &&
+      Boolean(peerAsset?.filePath || peerAsset?.audioUrl) &&
+      !isSameBgmSource(bgm, peerAsset);
 
     return (
       <div
@@ -93,6 +119,17 @@ export const AuxBgmConfigMenu: React.FC<AuxBgmConfigMenuProps> = ({
 
           {!bgm ? (
             <div className="flex items-center gap-1 shrink-0">
+              {canReusePeer && (slot === 'intro' || slot === 'outro') && (
+                <button
+                  type="button"
+                  onClick={() => handleReuseOtherSlotBgm(slot)}
+                  title={`复用${slot === 'intro' ? '片尾' : '片头'}同一首音乐（可独立剪辑不同长度）`}
+                  className="px-2 py-0.5 rounded bg-cyan-500/15 hover:bg-cyan-500/25 border border-cyan-500/35 text-[11px] text-cyan-200 font-medium flex items-center gap-1 cursor-pointer transition"
+                >
+                  <Copy className="w-3 h-3 text-cyan-400" />
+                  <span>{slot === 'intro' ? '复用片尾' : '复用片头'}</span>
+                </button>
+              )}
               {onOpenGlobalAuxLibrary && (
                 <button
                   type="button"
@@ -102,6 +139,16 @@ export const AuxBgmConfigMenu: React.FC<AuxBgmConfigMenuProps> = ({
                 >
                   <Library className="w-3 h-3 text-purple-400" />
                   <span>从库选</span>
+                </button>
+              )}
+              {canReusePeer && (slot === 'intro' || slot === 'outro') && (
+                <button
+                  type="button"
+                  onClick={() => handleReuseOtherSlotBgm(slot)}
+                  title={`复用${slot === 'intro' ? '片尾' : '片头'}同一首音乐（独立剪辑长度）`}
+                  className="px-1.5 py-0.5 rounded bg-cyan-500/15 hover:bg-cyan-500/25 border border-cyan-500/35 text-[10px] text-cyan-200 cursor-pointer transition"
+                >
+                  {slot === 'intro' ? '复用片尾' : '复用片头'}
                 </button>
               )}
               <button
@@ -151,6 +198,16 @@ export const AuxBgmConfigMenu: React.FC<AuxBgmConfigMenuProps> = ({
                   <Library className="w-3 h-3" />
                 </button>
               )}
+              {canReusePeer && (slot === 'intro' || slot === 'outro') && (
+                <button
+                  type="button"
+                  onClick={() => handleReuseOtherSlotBgm(slot)}
+                  title={`复用${slot === 'intro' ? '片尾' : '片头'}同一首音乐（独立剪辑长度）`}
+                  className="px-1.5 py-0.5 rounded bg-cyan-500/15 hover:bg-cyan-500/25 border border-cyan-500/35 text-[10px] text-cyan-200 cursor-pointer transition"
+                >
+                  {slot === 'intro' ? '复用片尾' : '复用片头'}
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => onImportBgm(slot)}
@@ -185,6 +242,11 @@ export const AuxBgmConfigMenu: React.FC<AuxBgmConfigMenuProps> = ({
             <span className="inline-flex items-center gap-1.5 min-w-0 truncate text-zinc-200 font-mono">
               <FileAudio className="w-3 h-3 text-zinc-400 shrink-0" />
               <span className="truncate">{bgm.fileName}</span>
+              {(slot === 'intro' || slot === 'outro') && isSameIntroOutro && (
+                <span className="px-1 py-0 rounded bg-cyan-500/15 border border-cyan-500/30 text-[9.5px] font-sans text-cyan-300 shrink-0">
+                  同曲·独立时长
+                </span>
+              )}
             </span>
             {typeof bgm.durationSec === 'number' && bgm.durationSec > 0 && (
               <span className="font-mono text-zinc-400 shrink-0">
@@ -508,6 +570,94 @@ export const AuxBgmConfigMenu: React.FC<AuxBgmConfigMenuProps> = ({
         </div>
 
         {renderSlotCard('outro', '片尾 BGM', '结尾收束垫乐', state.outroBgm)}
+
+        {state.outroBgm && (
+          <div className="p-2 rounded bg-zinc-950/70 border border-zinc-800 space-y-2 text-[11px]">
+            <div className="flex items-center justify-between text-[10px]">
+              <span className="text-zinc-400 flex items-center gap-1">
+                <Clock className="w-3 h-3 text-emerald-400" />
+                <span>片尾 BGM 播放时长（独立设置）</span>
+              </span>
+              <span className="font-mono text-emerald-300">
+                {typeof state.outroBgm.customDurationSec === 'number' &&
+                state.outroBgm.customDurationSec > 0
+                  ? `${state.outroBgm.customDurationSec}s (自定义)`
+                  : typeof state.outroBgm.sourceEndSec === 'number'
+                  ? `${Math.max(
+                      0.5,
+                      state.outroBgm.sourceEndSec - (state.outroBgm.sourceStartSec ?? 0)
+                    ).toFixed(1)}s (截取)`
+                  : '自动'}
+              </span>
+            </div>
+
+            <div className="flex items-center gap-1 overflow-x-auto text-[10px]">
+              <button
+                type="button"
+                onClick={() =>
+                  onUpdateState((p) => ({
+                    ...p,
+                    outroBgm: p.outroBgm
+                      ? { ...p.outroBgm, customDurationSec: undefined }
+                      : null,
+                  }))
+                }
+                className={`px-1.5 py-0.5 rounded border transition cursor-pointer shrink-0 ${
+                  !state.outroBgm.customDurationSec
+                    ? 'bg-emerald-600/30 text-emerald-200 border-emerald-500/60 font-medium'
+                    : 'bg-zinc-900 text-zinc-400 border-zinc-800 hover:text-zinc-200'
+                }`}
+              >
+                自动
+              </button>
+              {[5, 10, 15, 20, 30].map((sec) => (
+                <button
+                  key={sec}
+                  type="button"
+                  onClick={() =>
+                    onUpdateState((p) => ({
+                      ...p,
+                      outroBgm: p.outroBgm
+                        ? { ...p.outroBgm, customDurationSec: sec }
+                        : null,
+                    }))
+                  }
+                  className={`px-1.5 py-0.5 rounded border transition cursor-pointer shrink-0 ${
+                    state.outroBgm?.customDurationSec === sec
+                      ? 'bg-emerald-600/30 text-emerald-200 border-emerald-500/60 font-medium'
+                      : 'bg-zinc-900 text-zinc-400 border-zinc-800 hover:text-zinc-200'
+                  }`}
+                >
+                  {sec}s
+                </button>
+              ))}
+
+              <div className="flex items-center gap-1 shrink-0 ml-auto pl-1">
+                <span className="text-[10px] text-zinc-500">自定义:</span>
+                <input
+                  type="number"
+                  step="0.5"
+                  min={1}
+                  max={600}
+                  value={state.outroBgm.customDurationSec ?? ''}
+                  placeholder="秒"
+                  onChange={(e) => {
+                    const val =
+                      e.target.value === '' ? undefined : Math.max(0.5, Number(e.target.value));
+                    onUpdateState((p) => ({
+                      ...p,
+                      outroBgm: p.outroBgm
+                        ? { ...p.outroBgm, customDurationSec: val }
+                        : null,
+                    }));
+                  }}
+                  className="w-12 px-1 py-0.5 rounded bg-zinc-900 border border-zinc-700 text-zinc-100 font-mono text-[10px] text-center focus:border-emerald-500 focus:outline-none"
+                />
+                <span className="text-zinc-500 text-[10px]">s</span>
+              </div>
+            </div>
+          </div>
+        )}
       </div>
 
       {/* ================= 4. 全局辅助音频库入口 ================= */}

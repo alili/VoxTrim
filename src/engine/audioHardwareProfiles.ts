@@ -53,6 +53,37 @@ function buildGenericChannels(count: number, prefix = '音轨'): HardwareChannel
   return out;
 }
 
+const DEFAULT_DEVICE_PREFIX_RE = /^(default|默认|通讯|communications)\s*[-–—:]\s*/i;
+const PLACEHOLDER_MIC_LABEL_RE =
+  /^(default|默认|默认麦克风|系统默认|麦克风\s*\d*|microphone\s*\d*)$/i;
+const BUILTIN_OR_NON_MULTITRACK_RE =
+  /macbook|\bimac\b|mac\s*mini|mac\s*studio|mac\s*pro|studio\s*display|pro\s*display|built-?in|internal\s*(?:mic|microphone|audio)|内建麦克风|内置麦克风|电脑麦克风|系统麦克风|realtek|microphone\s*array|麦克风阵列|intel.*smart\s*sound|high\s*definition\s*audio|conexant|amd\s*audio|stereo\s*mix|立体声混音|laptop\s*mic|pc\s*mic|airpods|earpods|\biphone\b|\bipad\b|continuity|hands-?free|facetime|webcam|headset|耳机麦克风|蓝牙/i;
+const EXTERNAL_MULTITRACK_LABEL_RE =
+  /focusrite|scarlett|clarett|motu|audient|\bevo\s*\d|universal\s*audio|\bvolt\s*\d|apollo|presonus|audiobox|steinberg|\bur\d{2}|behringer|\bumc\d+|tascam|mixcast|\bssl\s*\d|solid\s*state\s*logic|yamaha\s*(?:ag|mg)|m-?audio|apogee|antelope|\brme\b|babyface|arturia|minifuse|komplete\s*audio|mackie|soundcraft|roland|allen\s*&\s*heath|elgato\s*wave|maono|fifine|alctron|lewitt|shure.*(?:mvx|motiv)|sound\s*blaster|dji\s*mic|hollyland|\blark\b|saramonic|\bblink\b|\bboya\b|comica|sennheiser|wireless|一拖二|无线麦|领夹麦|usb\s*audio\s*codec|audio\s*interface|multitrack|multi-?track|aggregate|blackhole|loopback|mixer|podcaster|声卡|调音台|话放|多轨|聚合设备|\b[2468]i[2468]\b|\b[2468]x[2468]\b|\b[2468]\s*ch\b/i;
+
+/**
+ * 判断设备名称是否属于电脑内置麦克风、主板板载、显示器/摄像头/耳机或通用占位名等非外接多路设备。
+ */
+export function isBuiltInOrNonMultitrackMic(deviceLabel: string): boolean {
+  const raw = (deviceLabel || '').trim();
+  if (!raw) return true;
+  const stripped = raw.replace(DEFAULT_DEVICE_PREFIX_RE, '').trim();
+  const candidates = stripped && stripped !== raw ? [stripped] : [raw];
+  return candidates.some(
+    (name) => PLACEHOLDER_MIC_LABEL_RE.test(name) || BUILTIN_OR_NON_MULTITRACK_RE.test(name)
+  );
+}
+
+/**
+ * 判断设备名称是否明确指向外接多路声卡、双通道无线麦接收器、调音台或聚合设备。
+ */
+export function isExternalMultitrackDeviceLabel(deviceLabel: string): boolean {
+  const raw = (deviceLabel || '').trim();
+  if (!raw) return false;
+  const stripped = raw.replace(DEFAULT_DEVICE_PREFIX_RE, '').trim();
+  return EXTERNAL_MULTITRACK_LABEL_RE.test(raw) || EXTERNAL_MULTITRACK_LABEL_RE.test(stripped);
+}
+
 /**
  * 根据系统暴露的音频输入设备名称与探测到的声道数，识别录音硬件型号并给出推荐音轨映射。
  */
@@ -236,8 +267,11 @@ export function identifyAudioHardware(
     };
   }
 
-  // 3. 通用多声道声卡/聚合设备
-  if (chCount >= 2) {
+  // 3. 通用多声道声卡/聚合设备（内置麦/非多路设备即使暴露立体声左右声道，也不拆分为多路输入）
+  const isBuiltIn = isBuiltInOrNonMultitrackMic(label);
+  const isExternalMultitrack =
+    !isBuiltIn && (chCount >= 3 || (chCount === 2 && isExternalMultitrackDeviceLabel(label)));
+  if (isExternalMultitrack) {
     return {
       kind: 'generic_multitrack',
       brand: 'Generic',
@@ -361,35 +395,6 @@ export function syncTrackMappingsToSpeakerCount(
       role,
     };
   });
-}
-
-/**
- * 在多麦组合模式下，根据目标人数同步选中的独立麦克风列表。
- */
-export function syncMultiDeviceSelectionToCount(
-  devices: ReadonlyArray<{ deviceId: string }>,
-  currentSelectedIds: string[],
-  targetCount: number
-): string[] {
-  if (devices.length === 0) return [];
-  const validSet = new Set(devices.map((d) => d.deviceId));
-  const minCount = devices.length >= 2 ? 2 : devices.length;
-  const desired = Math.max(minCount, Math.min(devices.length, Math.floor(targetCount)));
-
-  const next: string[] = [];
-  for (const id of currentSelectedIds) {
-    if (validSet.has(id) && !next.includes(id)) {
-      next.push(id);
-      if (next.length >= desired) return next;
-    }
-  }
-  for (const d of devices) {
-    if (!next.includes(d.deviceId)) {
-      next.push(d.deviceId);
-      if (next.length >= desired) break;
-    }
-  }
-  return next;
 }
 
 /**

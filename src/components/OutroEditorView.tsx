@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Copy,
   Minus,
   Music,
   Pause,
@@ -15,6 +16,7 @@ import {
   computeIntroBgmDuckMultiplier,
   formatMmSs,
   IntroBgmVoiceWindow,
+  resolveWaveformZoomShortcutAction,
   TimelineComputation,
 } from '../engine/timelineEngine';
 import { audioPreview, resolveEditedPlayheadToSource } from '../engine/audioPreviewEngine';
@@ -27,6 +29,7 @@ import {
   sampleCalibratedWaveformPoint,
 } from '../engine/waveformEnvelopeLoader';
 import { BgmSourceTrimmer } from './BgmSourceTrimmer';
+import { cloneBgmAssetForSlot, isSameBgmSource } from '../engine/globalAuxLibrary';
 
 function hexToRgba(hex: string, alpha: number): string {
   const clean = hex.replace('#', '');
@@ -131,6 +134,17 @@ export const OutroEditorView: React.FC<OutroEditorViewProps> = ({
   const [playheadSec, setPlayheadSec] = useState<number>(outroStartSec);
   const playheadRef = useRef<number>(outroStartSec);
   const [isPlaying, setIsPlaying] = useState<boolean>(false);
+  const isPlayingRef = useRef<boolean>(false);
+  isPlayingRef.current = isPlaying;
+
+  useEffect(() => {
+    return () => {
+      if (isPlayingRef.current) {
+        isPlayingRef.current = false;
+        audioPreview.pauseMultiTrackPlayback();
+      }
+    };
+  }, []);
   const [zoom, setZoom] = useState<number>(1);
   const scrollViewportRef = useRef<HTMLDivElement | null>(null);
   const trackAreaRef = useRef<HTMLDivElement | null>(null);
@@ -318,18 +332,66 @@ export const OutroEditorView: React.FC<OutroEditorViewProps> = ({
     setIsPlaying(true);
   };
 
+  const togglePlayRef = useRef<() => void>(() => {});
+  togglePlayRef.current = togglePlay;
+  const zoomControlRef = useRef<{ zoom: number; applyZoom: (nextZoom: number) => void }>({
+    zoom: 1,
+    applyZoom: () => {},
+  });
+
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if ((e.code === 'Space' || e.key === ' ') && !e.repeat) {
-        const tag = (e.target as HTMLElement | null)?.tagName;
-        if (tag === 'INPUT' || tag === 'TEXTAREA') return;
+      const target = e.target as HTMLElement | null;
+      const tag = target?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target?.isContentEditable) {
+        if ((target as HTMLInputElement).type !== 'range' && (target as HTMLInputElement).type !== 'checkbox') {
+          return;
+        }
+      }
+      const zoomAction = resolveWaveformZoomShortcutAction(e);
+      if (zoomAction) {
         e.preventDefault();
-        togglePlay();
+        e.stopPropagation();
+        e.stopImmediatePropagation();
+        const factor = zoomAction === 'zoom_in' ? 1.5 : 1 / 1.5;
+        zoomControlRef.current.applyZoom(zoomControlRef.current.zoom * factor);
+        return;
+      }
+      if ((e.code === 'Space' || e.key === ' ' || e.key === 'Spacebar') && !e.repeat) {
+        e.preventDefault();
+        e.stopPropagation();
+        if (target && (tag === 'BUTTON' || tag === 'INPUT')) target.blur();
+        togglePlayRef.current();
       }
     };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  });
+    window.addEventListener('keydown', onKey, true);
+    return () => window.removeEventListener('keydown', onKey, true);
+  }, []);
+
+  // Ctrl/Cmd + Wheel zoom inside Outro Editor
+  useEffect(() => {
+    const vp = scrollViewportRef.current;
+    if (!vp) return;
+    const onWheel = (e: WheelEvent) => {
+      if (e.ctrlKey || e.metaKey) {
+        e.preventDefault();
+        const rect = vp.getBoundingClientRect();
+        const localX = Math.max(0, Math.min(vp.clientWidth, e.clientX - rect.left));
+        const anchorNorm = (vp.scrollLeft + localX) / Math.max(1, vp.scrollWidth);
+        const factor = Math.exp(-e.deltaY * 0.008);
+        setZoom((z) => {
+          const nextZoom = Math.max(1, Math.min(MAX_OUTRO_ZOOM, Number((z * factor).toFixed(2))));
+          requestAnimationFrame(() => {
+            const totalWidth = vp.clientWidth * nextZoom;
+            vp.scrollLeft = Math.max(0, anchorNorm * totalWidth - localX);
+          });
+          return nextZoom;
+        });
+      }
+    };
+    vp.addEventListener('wheel', onWheel, { passive: false });
+    return () => vp.removeEventListener('wheel', onWheel);
+  }, []);
 
   // 绘制人声轨尾部波形预览（与音轨视图完全一致的三层 DAW 波形渲染 + 0dB/-6dB 参考线）
   useEffect(() => {
@@ -679,9 +741,26 @@ export const OutroEditorView: React.FC<OutroEditorViewProps> = ({
       } else if (dragAction.kind === 'trim_outro_right') {
         const maxDur = Math.max(totalEditedSec - outroStartSec + 30, bgmSliceDur * 2, 60);
         const nextDur = Number(Math.max(1.0, Math.min(maxDur, snap(dragAction.origDurSec + deltaSec))).toFixed(1));
-        onUpdateState((prev) =>
-          prev.outroBgm ? { ...prev, outroBgm: { ...prev.outroBgm, customDurationSec: nextDur } } : prev
-        );
+        onUpdateState((prev) => {
+          if (!prev.outroBgm) return prev;
+          const prevSliceStart = Math.max(0, prev.outroBgm.sourceStartSec ?? 0);
+          const prevSliceEnd = prev.outroBgm.sourceEndSec;
+          const shouldExpandSlice =
+            typeof prevSliceEnd === 'number' &&
+            nextDur > prevSliceEnd - prevSliceStart &&
+            prevSliceEnd < bgmTotalDur;
+          const nextSourceEnd = shouldExpandSlice
+            ? Math.min(bgmTotalDur, Number((prevSliceStart + nextDur).toFixed(1)))
+            : prevSliceEnd;
+          return {
+            ...prev,
+            outroBgm: {
+              ...prev.outroBgm,
+              customDurationSec: nextDur,
+              ...(shouldExpandSlice ? { sourceEndSec: nextSourceEnd } : {}),
+            },
+          };
+        });
       }
     };
     const onUp = () => {
@@ -715,6 +794,7 @@ export const OutroEditorView: React.FC<OutroEditorViewProps> = ({
       curVp.scrollLeft = Math.max(0, anchorX - curVp.clientWidth * 0.5);
     });
   };
+  zoomControlRef.current = { zoom, applyZoom: applyOutroZoom };
 
   const updateOutroFade = (patch: { fadeInMs?: number; fadeOutMs?: number }) => {
     onUpdateState((prev) => ({
@@ -893,6 +973,7 @@ export const OutroEditorView: React.FC<OutroEditorViewProps> = ({
               type="button"
               onClick={() => applyOutroZoom(zoom / 1.5)}
               disabled={zoom <= 1}
+              title="缩小片尾时间轴 (快捷键: - 或 ⌘+滚轮)"
               className="p-0.5 hover:text-zinc-100 disabled:opacity-35 cursor-pointer disabled:cursor-default"
             >
               <Minus className="w-3 h-3" />
@@ -904,12 +985,21 @@ export const OutroEditorView: React.FC<OutroEditorViewProps> = ({
               step={1}
               value={zoomToSliderVal(zoom)}
               onChange={(e) => applyOutroZoom(sliderValToZoom(Number(e.target.value)))}
+              onKeyDown={(e) => {
+                if (e.code === 'Space' || e.key === ' ' || e.key === 'Spacebar') {
+                  e.preventDefault();
+                  (e.target as HTMLInputElement).blur();
+                  togglePlay();
+                }
+              }}
+              title={`对数无级标尺缩放（1x ~ ${MAX_OUTRO_ZOOM}x，也可 Ctrl/Cmd+滚轮）`}
               className="w-20 accent-emerald-500 cursor-pointer"
             />
             <button
               type="button"
               onClick={() => applyOutroZoom(zoom * 1.5)}
               disabled={zoom >= MAX_OUTRO_ZOOM}
+              title="放大片尾时间轴 (快捷键: +/= 或 ⌘+滚轮)"
               className="p-0.5 hover:text-zinc-100 disabled:opacity-35 cursor-pointer disabled:cursor-default"
             >
               <Plus className="w-3 h-3" />
@@ -967,7 +1057,9 @@ export const OutroEditorView: React.FC<OutroEditorViewProps> = ({
                   <span>片尾 BGM</span>
                 </div>
                 <div className="text-[9px] text-zinc-500 truncate">
-                  {state.outroBgm?.enabled ? `${outroDurSec.toFixed(1)}s · 自动音量` : '未启用'}
+                  {state.outroBgm?.enabled
+                    ? `${outroDurSec.toFixed(1)}s${isSameBgmSource(state.introBgm, state.outroBgm) ? ' · 同片头曲' : ' · 自动音量'}`
+                    : '未启用'}
                 </div>
               </div>
               <div className="flex items-center gap-1 shrink-0">
@@ -1001,6 +1093,21 @@ export const OutroEditorView: React.FC<OutroEditorViewProps> = ({
                     </button>
                   </>
                 )}
+                {(state.introBgm?.filePath || state.introBgm?.audioUrl) &&
+                  !isSameBgmSource(state.introBgm, state.outroBgm) && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onUpdateState((p) =>
+                          p.introBgm ? { ...p, outroBgm: cloneBgmAssetForSlot(p.introBgm, 'outro') } : p
+                        )
+                      }
+                      title="复用片头同一首音乐作为片尾 BGM（可独立截取不同长度）"
+                      className="p-1 rounded bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/35 text-emerald-300 cursor-pointer"
+                    >
+                      <Copy className="w-3 h-3" />
+                    </button>
+                  )}
                 <button
                   type="button"
                   onClick={() => onImportBgm('outro')}
@@ -1148,8 +1255,22 @@ export const OutroEditorView: React.FC<OutroEditorViewProps> = ({
                     </div>
                   </div>
                 ) : (
-                  <div className="absolute inset-0 flex items-center justify-center text-[11px] text-zinc-600">
-                    未开启片尾 BGM（点击左侧上传按钮导入）
+                  <div className="absolute inset-0 flex items-center justify-center gap-2 text-[11px] text-zinc-600">
+                    <span>未开启片尾 BGM（点击左侧上传按钮导入）</span>
+                    {(state.introBgm?.filePath || state.introBgm?.audioUrl) && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onUpdateState((p) =>
+                            p.introBgm ? { ...p, outroBgm: cloneBgmAssetForSlot(p.introBgm, 'outro') } : p
+                          )
+                        }
+                        className="px-2 py-0.5 rounded bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/35 text-emerald-300 text-[10.5px] font-medium inline-flex items-center gap-1 cursor-pointer transition"
+                      >
+                        <Copy className="w-3 h-3" />
+                        <span>复用片头音乐</span>
+                      </button>
+                    )}
                   </div>
                 )}
               </div>

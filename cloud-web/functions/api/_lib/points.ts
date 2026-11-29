@@ -8,8 +8,10 @@ import {
 
 export interface RechargePackage {
   id: string;
+  packageKind: 'asr_minutes' | 'points';
   name: string;
   amountFen: number;
+  asrMinutes: number;
   points: number;
   bonusPoints: number;
   badge?: string;
@@ -21,41 +23,70 @@ export interface SubscriptionPlanItem {
   billingCycle: 'month' | 'year';
   name: string;
   amountFen: number;
+  monthlyGrantAsrMinutes: number;
   monthlyGrantPoints: number;
   badge?: string;
 }
 
 export const RECHARGE_PACKAGES: RechargePackage[] = [
   {
+    id: 'asr_2h',
+    packageKind: 'asr_minutes',
+    name: '2 小时转录包（赠 400 声望）',
+    amountFen: 2900,
+    asrMinutes: 120,
+    points: 400,
+    bonusPoints: 400,
+    badge: '含 2h AI 配套',
+  },
+  {
+    id: 'asr_5h',
+    packageKind: 'asr_minutes',
+    name: '5 小时转录包（赠 1,000 声望）',
+    amountFen: 6900,
+    asrMinutes: 300,
+    points: 1000,
+    bonusPoints: 1000,
+    badge: '省 5% · 赠千点',
+  },
+  {
+    id: 'asr_10h',
+    packageKind: 'asr_minutes',
+    name: '10 小时转录包（赠 2,000 声望）',
+    amountFen: 13900,
+    asrMinutes: 600,
+    points: 2000,
+    bonusPoints: 2000,
+    badge: '高频推荐',
+  },
+  {
     id: 'pack_10',
-    name: '体验加油包 10,000 声点',
+    packageKind: 'points',
+    name: 'AI 声望包 1,000 点',
     amountFen: 1000,
-    points: 10000,
+    asrMinutes: 0,
+    points: 1000,
     bonusPoints: 0,
   },
   {
     id: 'pack_30',
-    name: '创作加油包 33,000 声点',
+    packageKind: 'points',
+    name: 'AI 声望包 3,200 点',
     amountFen: 3000,
-    points: 33000,
-    bonusPoints: 3000,
-    badge: '多送 10%',
+    asrMinutes: 0,
+    points: 3200,
+    bonusPoints: 200,
+    badge: '多送 7%',
   },
   {
     id: 'pack_100',
-    name: '专业加油包 120,000 声点',
+    packageKind: 'points',
+    name: 'AI 声望包 11,000 点',
     amountFen: 10000,
-    points: 120000,
-    bonusPoints: 20000,
-    badge: '多送 20%',
-  },
-  {
-    id: 'pack_300',
-    name: '工作室大包 375,000 声点',
-    amountFen: 30000,
-    points: 375000,
-    bonusPoints: 75000,
-    badge: '多送 25%',
+    asrMinutes: 0,
+    points: 11000,
+    bonusPoints: 1000,
+    badge: '多送 10%',
   },
 ];
 
@@ -65,39 +96,44 @@ export const SUBSCRIPTION_PLANS: SubscriptionPlanItem[] = [
     tier: 'pro',
     billingCycle: 'month',
     name: 'Pro 创作版（月付）',
-    amountFen: 3900,
-    monthlyGrantPoints: 30000,
+    amountFen: 4900,
+    monthlyGrantAsrMinutes: 180,
+    monthlyGrantPoints: 600,
   },
   {
     id: 'sub_pro_year',
     tier: 'pro',
     billingCycle: 'year',
     name: 'Pro 创作版（年付）',
-    amountFen: 32800,
-    monthlyGrantPoints: 30000,
-    badge: '立省 30%',
+    amountFen: 49900,
+    monthlyGrantAsrMinutes: 180,
+    monthlyGrantPoints: 600,
+    badge: '立省 15%',
   },
   {
     id: 'sub_studio_month',
     tier: 'studio',
     billingCycle: 'month',
-    name: 'Studio 工作室版（月付）',
-    amountFen: 9900,
-    monthlyGrantPoints: 100000,
-    badge: '开放 BYOK + 9 折',
+    name: 'Ultra 专业版（月付）',
+    amountFen: 12800,
+    monthlyGrantAsrMinutes: 360,
+    monthlyGrantPoints: 1800,
+    badge: '6h 转录 + BYOK',
   },
   {
     id: 'sub_studio_year',
     tier: 'studio',
     billingCycle: 'year',
-    name: 'Studio 工作室版（年付）',
-    amountFen: 88800,
-    monthlyGrantPoints: 100000,
-    badge: '开放 BYOK + 9 折',
+    name: 'Ultra 专业版（年付）',
+    amountFen: 128800,
+    monthlyGrantAsrMinutes: 360,
+    monthlyGrantPoints: 1800,
+    badge: '立省 16% + BYOK',
   },
 ];
 
-export const WELCOME_BONUS_POINTS = 3000;
+export const WELCOME_BONUS_POINTS = 100;
+export const WELCOME_BONUS_ASR_MINUTES = 30;
 
 export interface UserWallet {
   userId: string;
@@ -107,6 +143,12 @@ export interface UserWallet {
   bonusPoints: number;
   rechargedPoints: number;
   frozenPoints: number;
+  balanceAsrMinutes: number;
+  monthlyGrantAsrMinutes: number;
+  bonusAsrMinutes: number;
+  rechargedAsrMinutes: number;
+  frozenAsrMinutes: number;
+  totalSpentAsrMinutes: number;
   totalRechargedPoints: number;
   totalRechargedFen: number;
   totalSpentPoints: number;
@@ -118,12 +160,14 @@ export interface PointTransactionItem {
   userId: string;
   txType: 'bonus' | 'recharge' | 'spend' | 'adjust';
   pointsDelta: number;
+  asrMinutesDelta: number;
   balanceAfter: number;
   amountFen: number;
   relatedId: string;
   feature: string;
   description: string;
   createdAt: string;
+  projectName?: string;
 }
 
 export interface WechatPayOrderItem {
@@ -135,6 +179,7 @@ export interface WechatPayOrderItem {
   billingCycle: string;
   amountFen: number;
   points: number;
+  asrMinutes: number;
   status: 'pending' | 'paid' | 'closed' | 'failed';
   codeUrl: string;
   transactionId: string;
@@ -216,9 +261,17 @@ export async function ensurePointsTables(db: D1Database): Promise<void> {
     `ALTER TABLE user_wallets ADD COLUMN bonus_points INTEGER NOT NULL DEFAULT 0`,
     `ALTER TABLE user_wallets ADD COLUMN recharged_points INTEGER NOT NULL DEFAULT 0`,
     `ALTER TABLE user_wallets ADD COLUMN frozen_points INTEGER NOT NULL DEFAULT 0`,
+    `ALTER TABLE user_wallets ADD COLUMN balance_asr_minutes INTEGER NOT NULL DEFAULT 0`,
+    `ALTER TABLE user_wallets ADD COLUMN monthly_grant_asr_minutes INTEGER NOT NULL DEFAULT 0`,
+    `ALTER TABLE user_wallets ADD COLUMN bonus_asr_minutes INTEGER NOT NULL DEFAULT 0`,
+    `ALTER TABLE user_wallets ADD COLUMN recharged_asr_minutes INTEGER NOT NULL DEFAULT 0`,
+    `ALTER TABLE user_wallets ADD COLUMN frozen_asr_minutes INTEGER NOT NULL DEFAULT 0`,
+    `ALTER TABLE user_wallets ADD COLUMN total_spent_asr_minutes INTEGER NOT NULL DEFAULT 0`,
     `ALTER TABLE wechat_pay_orders ADD COLUMN order_type TEXT NOT NULL DEFAULT 'points_pack'`,
     `ALTER TABLE wechat_pay_orders ADD COLUMN subscription_tier TEXT DEFAULT ''`,
     `ALTER TABLE wechat_pay_orders ADD COLUMN billing_cycle TEXT DEFAULT ''`,
+    `ALTER TABLE wechat_pay_orders ADD COLUMN asr_minutes INTEGER NOT NULL DEFAULT 0`,
+    `ALTER TABLE point_transactions ADD COLUMN asr_minutes_delta INTEGER NOT NULL DEFAULT 0`,
     `ALTER TABLE ai_request_logs ADD COLUMN user_id TEXT DEFAULT ''`,
     `ALTER TABLE ai_request_logs ADD COLUMN points_spent INTEGER NOT NULL DEFAULT 0`,
   ];
@@ -257,6 +310,20 @@ export function mapWalletRow(row: Record<string, unknown>): UserWallet {
       ? computedAvailable
       : Math.max(0, rawBalance - frozenPoints);
 
+  const monthlyGrantAsrMinutes = Math.max(0, Number(row.monthly_grant_asr_minutes || 0));
+  const bonusAsrMinutes = Math.max(0, Number(row.bonus_asr_minutes || 0));
+  const rechargedAsrMinutes = Math.max(0, Number(row.recharged_asr_minutes || 0));
+  const frozenAsrMinutes = Math.max(0, Number(row.frozen_asr_minutes || 0));
+  const rawAsrBalance = Number(row.balance_asr_minutes || 0);
+  const computedAsrAvail = Math.max(
+    0,
+    monthlyGrantAsrMinutes + bonusAsrMinutes + rechargedAsrMinutes - frozenAsrMinutes
+  );
+  const balanceAsrMinutes =
+    monthlyGrantAsrMinutes + bonusAsrMinutes + rechargedAsrMinutes > 0
+      ? computedAsrAvail
+      : Math.max(0, rawAsrBalance - frozenAsrMinutes);
+
   return {
     userId: String(row.user_id),
     balancePoints,
@@ -265,6 +332,12 @@ export function mapWalletRow(row: Record<string, unknown>): UserWallet {
     bonusPoints,
     rechargedPoints,
     frozenPoints,
+    balanceAsrMinutes,
+    monthlyGrantAsrMinutes,
+    bonusAsrMinutes,
+    rechargedAsrMinutes,
+    frozenAsrMinutes,
+    totalSpentAsrMinutes: Number(row.total_spent_asr_minutes || 0),
     totalRechargedPoints: Number(row.total_recharged_points || 0),
     totalRechargedFen: Number(row.total_recharged_fen || 0),
     totalSpentPoints: Number(row.total_spent_points || 0),
@@ -274,18 +347,21 @@ export function mapWalletRow(row: Record<string, unknown>): UserWallet {
 
 export function mapTransactionRow(row: Record<string, unknown>): PointTransactionItem {
   const txType = String(row.tx_type || 'spend');
+  const rawProject = String(row.log_project_name || row.project_name || '').trim();
   return {
     id: String(row.id),
     userId: String(row.user_id),
     txType:
       txType === 'bonus' || txType === 'recharge' || txType === 'adjust' ? txType : 'spend',
     pointsDelta: Number(row.points_delta || 0),
+    asrMinutesDelta: Number(row.asr_minutes_delta || 0),
     balanceAfter: Number(row.balance_after || 0),
     amountFen: Number(row.amount_fen || 0),
     relatedId: String(row.related_id || ''),
     feature: String(row.feature || ''),
     description: String(row.description || ''),
     createdAt: String(row.created_at || ''),
+    ...(rawProject ? { projectName: rawProject } : {}),
   };
 }
 
@@ -300,6 +376,7 @@ export function mapOrderRow(row: Record<string, unknown>): WechatPayOrderItem {
     billingCycle: String(row.billing_cycle || ''),
     amountFen: Number(row.amount_fen || 0),
     points: Number(row.points || 0),
+    asrMinutes: Number(row.asr_minutes || 0),
     status:
       status === 'paid' || status === 'closed' || status === 'failed' ? status : 'pending',
     codeUrl: String(row.code_url || ''),
@@ -323,19 +400,21 @@ async function releaseExpiredTicketsForUser(db: D1Database, userId: string): Pro
   const nowIso = new Date().toISOString();
   const { results } = await db
     .prepare(
-      `SELECT id, frozen_points FROM asr_billing_tickets
+      `SELECT id, frozen_points, frozen_minutes FROM asr_billing_tickets
        WHERE user_id = ? AND status = 'reserved' AND expires_at < ?`
     )
     .bind(userId, nowIso)
-    .all<{ id: string; frozen_points: number }>()
-    .catch(() => ({ results: [] as Array<{ id: string; frozen_points: number }> }));
+    .all<{ id: string; frozen_points: number; frozen_minutes?: number }>()
+    .catch(() => ({ results: [] as Array<{ id: string; frozen_points: number; frozen_minutes?: number }> }));
 
   const expired = results || [];
   if (expired.length === 0) return;
 
-  let totalToRelease = 0;
+  let totalToReleasePts = 0;
+  let totalToReleaseMin = 0;
   for (const t of expired) {
-    totalToRelease += Math.max(0, Number(t.frozen_points || 0));
+    totalToReleasePts += Math.max(0, Number(t.frozen_points || 0));
+    totalToReleaseMin += Math.max(0, Number(t.frozen_minutes || 0));
   }
   const stmts: D1PreparedStatement[] = expired.map((t) =>
     db
@@ -346,17 +425,19 @@ async function releaseExpiredTicketsForUser(db: D1Database, userId: string): Pro
       )
       .bind(nowIso, t.id)
   );
-  if (totalToRelease > 0) {
+  if (totalToReleasePts > 0 || totalToReleaseMin > 0) {
     stmts.push(
       db
         .prepare(
           `UPDATE user_wallets
            SET frozen_points = MAX(0, frozen_points - ?),
                balance_points = MAX(0, monthly_grant_points + bonus_points + recharged_points - MAX(0, frozen_points - ?)),
+               frozen_asr_minutes = MAX(0, frozen_asr_minutes - ?),
+               balance_asr_minutes = MAX(0, monthly_grant_asr_minutes + bonus_asr_minutes + recharged_asr_minutes - MAX(0, frozen_asr_minutes - ?)),
                updated_at = ?
            WHERE user_id = ?`
         )
-        .bind(totalToRelease, totalToRelease, nowIso, userId)
+        .bind(totalToReleasePts, totalToReleasePts, totalToReleaseMin, totalToReleaseMin, nowIso, userId)
     );
   }
   await db.batch(stmts).catch(() => {});
@@ -376,32 +457,49 @@ export async function ensureUserWallet(db: D1Database, userId: string): Promise<
       db
         .prepare(
           `INSERT OR IGNORE INTO user_wallets
-           (user_id, balance_points, monthly_grant_points, monthly_grant_expires_at, bonus_points, recharged_points, frozen_points, total_recharged_points, total_recharged_fen, total_spent_points, updated_at)
-           VALUES (?, ?, 0, '', ?, 0, 0, 0, 0, 0, ?)`
+           (user_id, balance_points, monthly_grant_points, monthly_grant_expires_at, bonus_points, recharged_points, frozen_points, balance_asr_minutes, monthly_grant_asr_minutes, bonus_asr_minutes, recharged_asr_minutes, frozen_asr_minutes, total_spent_asr_minutes, total_recharged_points, total_recharged_fen, total_spent_points, updated_at)
+           VALUES (?, ?, 0, '', ?, 0, 0, ?, 0, ?, 0, 0, 0, 0, 0, 0, ?)`
         )
-        .bind(userId, WELCOME_BONUS_POINTS, WELCOME_BONUS_POINTS, nowIso),
+        .bind(
+          userId,
+          WELCOME_BONUS_POINTS,
+          WELCOME_BONUS_POINTS,
+          WELCOME_BONUS_ASR_MINUTES,
+          WELCOME_BONUS_ASR_MINUTES,
+          nowIso
+        ),
       db
         .prepare(
           `INSERT INTO point_transactions
-           (id, user_id, tx_type, points_delta, balance_after, amount_fen, related_id, feature, description, created_at)
-           VALUES (?, ?, 'bonus', ?, ?, 0, '', '', '新用户注册体验声点 (1000点=1元)', ?)`
+           (id, user_id, tx_type, points_delta, asr_minutes_delta, balance_after, amount_fen, related_id, feature, description, created_at)
+           VALUES (?, ?, 'bonus', ?, ?, ?, 0, '', '', '新用户注册体验：30 分钟云端转录 + 100 AI 声望', ?)`
         )
-        .bind(txId, userId, WELCOME_BONUS_POINTS, WELCOME_BONUS_POINTS, nowIso),
+        .bind(
+          txId,
+          userId,
+          WELCOME_BONUS_POINTS,
+          WELCOME_BONUS_ASR_MINUTES,
+          WELCOME_BONUS_POINTS,
+          nowIso
+        ),
     ]);
   } else {
     // 清理过期冻结票据
     await releaseExpiredTicketsForUser(db, userId);
 
-    // 清理已过期的月度赠点
+    // 清理已过期的月度赠点与月度转录时长
     const exp = String(existing.monthly_grant_expires_at || '');
     const monthlyPts = Number(existing.monthly_grant_points || 0);
-    if (monthlyPts > 0 && exp && Date.parse(exp) < Date.now()) {
+    const monthlyMin = Number(existing.monthly_grant_asr_minutes || 0);
+    if ((monthlyPts > 0 || monthlyMin > 0) && exp && Date.parse(exp) < Date.now()) {
       await db
         .prepare(
           `UPDATE user_wallets
            SET monthly_grant_points = 0,
+               monthly_grant_asr_minutes = 0,
                monthly_grant_expires_at = '',
                balance_points = MAX(0, bonus_points + recharged_points - frozen_points),
+               balance_asr_minutes = MAX(0, bonus_asr_minutes + recharged_asr_minutes - frozen_asr_minutes),
                updated_at = ?
            WHERE user_id = ?`
         )
@@ -411,13 +509,15 @@ export async function ensureUserWallet(db: D1Database, userId: string): Promise<
     }
   }
 
-  // 检查是否需要为有效 Pro / Studio 订阅发放当月赠点
+  // 检查是否需要为有效 Pro / Studio 订阅发放当月转录时长与 AI 声望
   const sub = await getUserSubscription(db, userId);
   if (sub.tier !== 'free' && sub.status === 'active') {
     const { monthKey, expiresAtIso } = getMonthKeyAndEndIso();
     if (sub.lastGrantMonth !== monthKey) {
-      const grantPoints = buildEntitlementsForTier(sub.tier).monthlyGrantPoints;
-      if (grantPoints > 0) {
+      const ent = buildEntitlementsForTier(sub.tier);
+      const grantPoints = ent.monthlyGrantPoints;
+      const grantMinutes = ent.monthlyGrantAsrMinutes;
+      if (grantPoints > 0 || grantMinutes > 0) {
         const curRow = await db
           .prepare('SELECT * FROM user_wallets WHERE user_id = ?')
           .bind(userId)
@@ -438,25 +538,28 @@ export async function ensureUserWallet(db: D1Database, userId: string): Promise<
             .prepare(
               `UPDATE user_wallets
                SET monthly_grant_points = ?,
+                   monthly_grant_asr_minutes = ?,
                    monthly_grant_expires_at = ?,
                    balance_points = MAX(0, ? + bonus_points + recharged_points - frozen_points),
+                   balance_asr_minutes = MAX(0, ? + bonus_asr_minutes + recharged_asr_minutes - frozen_asr_minutes),
                    updated_at = ?
                WHERE user_id = ?`
             )
-            .bind(grantPoints, expiresAtIso, grantPoints, nowIso, userId),
+            .bind(grantPoints, grantMinutes, expiresAtIso, grantPoints, grantMinutes, nowIso, userId),
           db
             .prepare(
               `INSERT INTO point_transactions
-               (id, user_id, tx_type, points_delta, balance_after, amount_fen, related_id, feature, description, created_at)
-               VALUES (?, ?, 'bonus', ?, ?, 0, ?, '', ?, ?)`
+               (id, user_id, tx_type, points_delta, asr_minutes_delta, balance_after, amount_fen, related_id, feature, description, created_at)
+               VALUES (?, ?, 'bonus', ?, ?, ?, 0, ?, '', ?, ?)`
             )
             .bind(
               generateId('ptx'),
               userId,
               grantPoints,
+              grantMinutes,
               Math.max(0, nextBalance),
               monthKey,
-              `${sub.tier === 'studio' ? 'Studio' : 'Pro'} 会员 ${monthKey} 月度赠送声点`,
+              `${sub.tier === 'studio' ? 'Ultra' : 'Pro'} 会员 ${monthKey} 月度赠送：${grantMinutes} 分钟转录 + ${grantPoints} 声望`,
               nowIso
             ),
         ]);
@@ -479,6 +582,12 @@ export async function ensureUserWallet(db: D1Database, userId: string): Promise<
         bonusPoints: WELCOME_BONUS_POINTS,
         rechargedPoints: 0,
         frozenPoints: 0,
+        balanceAsrMinutes: WELCOME_BONUS_ASR_MINUTES,
+        monthlyGrantAsrMinutes: 0,
+        bonusAsrMinutes: WELCOME_BONUS_ASR_MINUTES,
+        rechargedAsrMinutes: 0,
+        frozenAsrMinutes: 0,
+        totalSpentAsrMinutes: 0,
         totalRechargedPoints: 0,
         totalRechargedFen: 0,
         totalSpentPoints: 0,
@@ -495,7 +604,7 @@ export async function freezeUserPoints(
   const freeze = Math.max(0, Math.round(points));
   if (freeze === 0) return wallet;
   if (wallet.balancePoints < freeze) {
-    throw new Error(`声点余额不足：需预冻 ${freeze} 点，当前可用 ${wallet.balancePoints} 点`);
+    throw new Error(`声望余额不足：需预冻 ${freeze} 声望，当前可用 ${wallet.balancePoints} 声望`);
   }
   const nowIso = new Date().toISOString();
   await db
@@ -531,6 +640,135 @@ export async function releaseFrozenPoints(
     .bind(release, release, nowIso, userId)
     .run();
   return ensureUserWallet(db, userId);
+}
+
+export async function freezeUserAsrMinutes(
+  db: D1Database,
+  userId: string,
+  minutes: number
+): Promise<UserWallet> {
+  const wallet = await ensureUserWallet(db, userId);
+  const freeze = Math.max(0, Math.round(minutes));
+  if (freeze === 0) return wallet;
+  if (wallet.balanceAsrMinutes < freeze) {
+    throw new Error(`云端转录时长不足：需预冻 ${freeze} 分钟，当前可用 ${wallet.balanceAsrMinutes} 分钟`);
+  }
+  const nowIso = new Date().toISOString();
+  await db
+    .prepare(
+      `UPDATE user_wallets
+       SET frozen_asr_minutes = frozen_asr_minutes + ?,
+           balance_asr_minutes = MAX(0, monthly_grant_asr_minutes + bonus_asr_minutes + recharged_asr_minutes - (frozen_asr_minutes + ?)),
+           updated_at = ?
+       WHERE user_id = ?`
+    )
+    .bind(freeze, freeze, nowIso, userId)
+    .run();
+  return ensureUserWallet(db, userId);
+}
+
+export async function releaseFrozenAsrMinutes(
+  db: D1Database,
+  userId: string,
+  minutes: number
+): Promise<UserWallet> {
+  const wallet = await ensureUserWallet(db, userId);
+  const release = Math.max(0, Math.round(minutes));
+  if (release === 0) return wallet;
+  const nowIso = new Date().toISOString();
+  await db
+    .prepare(
+      `UPDATE user_wallets
+       SET frozen_asr_minutes = MAX(0, frozen_asr_minutes - ?),
+           balance_asr_minutes = MAX(0, monthly_grant_asr_minutes + bonus_asr_minutes + recharged_asr_minutes - MAX(0, frozen_asr_minutes - ?)),
+           updated_at = ?
+       WHERE user_id = ?`
+    )
+    .bind(release, release, nowIso, userId)
+    .run();
+  return ensureUserWallet(db, userId);
+}
+
+export async function spendUserAsrMinutes(
+  db: D1Database,
+  params: {
+    userId: string;
+    minutes: number;
+    frozenToRelease?: number;
+    relatedId?: string;
+    feature?: string;
+    description: string;
+  }
+): Promise<UserWallet> {
+  const wallet = await ensureUserWallet(db, params.userId);
+  const deduct = Math.max(0, Math.round(params.minutes));
+  const release = Math.max(0, Math.round(params.frozenToRelease || 0));
+  if (deduct === 0 && release === 0) return wallet;
+
+  let rem = deduct;
+  const fromMonthly = Math.min(wallet.monthlyGrantAsrMinutes, rem);
+  rem -= fromMonthly;
+  const fromBonus = Math.min(wallet.bonusAsrMinutes, rem);
+  rem -= fromBonus;
+  const fromRecharged = Math.min(wallet.rechargedAsrMinutes, rem);
+  rem -= fromRecharged;
+
+  const actualDeduct = fromMonthly + fromBonus + fromRecharged;
+  const nextMonthly = wallet.monthlyGrantAsrMinutes - fromMonthly;
+  const nextBonus = wallet.bonusAsrMinutes - fromBonus;
+  const nextRecharged = wallet.rechargedAsrMinutes - fromRecharged;
+  const nextFrozen = Math.max(0, wallet.frozenAsrMinutes - release);
+  const nextBalance = Math.max(0, nextMonthly + nextBonus + nextRecharged - nextFrozen);
+
+  const nowIso = new Date().toISOString();
+  const stmts: D1PreparedStatement[] = [
+    db
+      .prepare(
+        `UPDATE user_wallets
+         SET monthly_grant_asr_minutes = ?,
+             bonus_asr_minutes = ?,
+             recharged_asr_minutes = ?,
+             frozen_asr_minutes = ?,
+             balance_asr_minutes = ?,
+             total_spent_asr_minutes = total_spent_asr_minutes + ?,
+             updated_at = ?
+         WHERE user_id = ?`
+      )
+      .bind(
+        nextMonthly,
+        nextBonus,
+        nextRecharged,
+        nextFrozen,
+        nextBalance,
+        actualDeduct,
+        nowIso,
+        params.userId
+      ),
+  ];
+
+  if (actualDeduct > 0) {
+    stmts.push(
+      db
+        .prepare(
+          `INSERT INTO point_transactions
+           (id, user_id, tx_type, points_delta, asr_minutes_delta, balance_after, amount_fen, related_id, feature, description, created_at)
+           VALUES (?, ?, 'spend', 0, ?, ?, 0, ?, ?, ?, ?)`
+        )
+        .bind(
+          generateId('ptx'),
+          params.userId,
+          -actualDeduct,
+          wallet.balancePoints,
+          params.relatedId || '',
+          params.feature || '',
+          params.description.slice(0, 200),
+          nowIso
+        )
+    );
+  }
+
+  await db.batch(stmts);
+  return ensureUserWallet(db, params.userId);
 }
 
 export async function creditRechargeOrder(
@@ -585,53 +823,103 @@ export async function creditRechargeOrder(
           wallet.balancePoints,
           currentOrder.amountFen,
           currentOrder.outTradeNo,
-          `开通 ${targetTier === 'studio' ? 'Studio 工作室版' : 'Pro 创作版'}（${cycle === 'year' ? '年付' : '月付'}）`,
+          `开通 ${targetTier === 'studio' ? 'Ultra 专业版' : 'Pro 创作版'}（${cycle === 'year' ? '年付' : '月付'}）`,
           nowIso
         )
         .run();
     } else {
-      const newBalance = wallet.balancePoints + currentOrder.points;
       const pkg = RECHARGE_PACKAGES.find((p) => p.id === currentOrder.packageId);
-      const desc = pkg
-        ? `微信支付充值：${pkg.name}`
-        : `微信支付充值 ${currentOrder.points} 声点`;
+      const addedMinutes = Math.max(0, currentOrder.asrMinutes || pkg?.asrMinutes || 0);
+      const addedPoints = Math.max(0, currentOrder.points || pkg?.points || 0);
+      const newBalance = wallet.balancePoints + addedPoints;
 
-      await db.batch([
-        db
-          .prepare(
-            `UPDATE user_wallets
-             SET recharged_points = recharged_points + ?,
-                 balance_points = MAX(0, monthly_grant_points + bonus_points + (recharged_points + ?) - frozen_points),
-                 total_recharged_points = total_recharged_points + ?,
-                 total_recharged_fen = total_recharged_fen + ?,
-                 updated_at = ?
-             WHERE user_id = ?`
-          )
-          .bind(
-            currentOrder.points,
-            currentOrder.points,
-            currentOrder.points,
-            currentOrder.amountFen,
-            nowIso,
-            currentOrder.userId
-          ),
-        db
-          .prepare(
-            `INSERT INTO point_transactions
-             (id, user_id, tx_type, points_delta, balance_after, amount_fen, related_id, feature, description, created_at)
-             VALUES (?, ?, 'recharge', ?, ?, ?, ?, '', ?, ?)`
-          )
-          .bind(
-            generateId('ptx'),
-            currentOrder.userId,
-            currentOrder.points,
-            newBalance,
-            currentOrder.amountFen,
-            currentOrder.outTradeNo,
-            desc,
-            nowIso
-          ),
-      ]);
+      if (addedMinutes > 0) {
+        const desc = pkg
+          ? `微信支付购买：${pkg.name}`
+          : `微信支付购买 ${addedMinutes} 分钟云端转录${addedPoints > 0 ? `（赠 ${addedPoints} 声望）` : ''}`;
+        await db.batch([
+          db
+            .prepare(
+              `UPDATE user_wallets
+               SET recharged_asr_minutes = recharged_asr_minutes + ?,
+                   balance_asr_minutes = MAX(0, monthly_grant_asr_minutes + bonus_asr_minutes + (recharged_asr_minutes + ?) - frozen_asr_minutes),
+                   bonus_points = bonus_points + ?,
+                   balance_points = MAX(0, monthly_grant_points + (bonus_points + ?) + recharged_points - frozen_points),
+                   total_recharged_points = total_recharged_points + ?,
+                   total_recharged_fen = total_recharged_fen + ?,
+                   updated_at = ?
+               WHERE user_id = ?`
+            )
+            .bind(
+              addedMinutes,
+              addedMinutes,
+              addedPoints,
+              addedPoints,
+              addedPoints,
+              currentOrder.amountFen,
+              nowIso,
+              currentOrder.userId
+            ),
+          db
+            .prepare(
+              `INSERT INTO point_transactions
+               (id, user_id, tx_type, points_delta, asr_minutes_delta, balance_after, amount_fen, related_id, feature, description, created_at)
+               VALUES (?, ?, 'recharge', ?, ?, ?, ?, ?, '', ?, ?)`
+            )
+            .bind(
+              generateId('ptx'),
+              currentOrder.userId,
+              addedPoints,
+              addedMinutes,
+              newBalance,
+              currentOrder.amountFen,
+              currentOrder.outTradeNo,
+              desc,
+              nowIso
+            ),
+        ]);
+      } else {
+        const desc = pkg
+          ? `微信支付充值：${pkg.name}`
+          : `微信支付充值 ${addedPoints} 声望`;
+
+        await db.batch([
+          db
+            .prepare(
+              `UPDATE user_wallets
+               SET recharged_points = recharged_points + ?,
+                   balance_points = MAX(0, monthly_grant_points + bonus_points + (recharged_points + ?) - frozen_points),
+                   total_recharged_points = total_recharged_points + ?,
+                   total_recharged_fen = total_recharged_fen + ?,
+                   updated_at = ?
+               WHERE user_id = ?`
+            )
+            .bind(
+              addedPoints,
+              addedPoints,
+              addedPoints,
+              currentOrder.amountFen,
+              nowIso,
+              currentOrder.userId
+            ),
+          db
+            .prepare(
+              `INSERT INTO point_transactions
+               (id, user_id, tx_type, points_delta, asr_minutes_delta, balance_after, amount_fen, related_id, feature, description, created_at)
+               VALUES (?, ?, 'recharge', ?, 0, ?, ?, ?, '', ?, ?)`
+            )
+            .bind(
+              generateId('ptx'),
+              currentOrder.userId,
+              addedPoints,
+              newBalance,
+              currentOrder.amountFen,
+              currentOrder.outTradeNo,
+              desc,
+              nowIso
+            ),
+        ]);
+      }
     }
   }
 
@@ -740,7 +1028,7 @@ export async function adjustUserPoints(
   const wallet = await ensureUserWallet(db, params.userId);
   const delta = Math.round(params.pointsDelta);
   if (delta === 0) {
-    throw new Error('调整声点不能为 0');
+    throw new Error('调整声望不能为 0');
   }
 
   let nextMonthly = wallet.monthlyGrantPoints;
@@ -753,7 +1041,7 @@ export async function adjustUserPoints(
     let rem = Math.abs(delta);
     const totalAvail = nextMonthly + nextBonus + nextRecharged - wallet.frozenPoints;
     if (totalAvail < rem) {
-      throw new Error(`扣减后余额不能为负数（当前可用 ${wallet.balancePoints} 声点）`);
+      throw new Error(`扣减后余额不能为负数（当前可用 ${wallet.balancePoints} 声望）`);
     }
     const dM = Math.min(nextMonthly, rem);
     nextMonthly -= dM;
@@ -792,7 +1080,7 @@ export async function adjustUserPoints(
         params.userId,
         delta,
         nextBalance,
-        (params.description || (delta > 0 ? '管理员手动增加声点' : '管理员手动扣减声点')).slice(0, 200),
+        (params.description || (delta > 0 ? '管理员手动增加声望' : '管理员手动扣减声望')).slice(0, 200),
         nowIso
       ),
   ]);

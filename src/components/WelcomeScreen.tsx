@@ -1,10 +1,16 @@
-import React, { useMemo } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  BookOpen,
+  CheckCircle2,
+  ChevronDown,
   ChevronRight,
   ClipboardList,
+  Copy,
   FileJson,
+  FolderOpen,
   FolderPlus,
   History,
+  MessageCircle,
   MessageSquare,
   Mic,
   Plus,
@@ -13,16 +19,34 @@ import {
   Rocket,
   Save,
   Scissors,
-  Sparkles,
+  Share2,
+  Trash2,
   Users,
 } from 'lucide-react';
-import { formatRecentTime, RecentProjectItem } from '../engine/recentProjects';
-import { getPlansForShow, loadPlanningStudioState } from '../engine/planningStore';
+import { useContextMenu, type ContextMenuItem } from './contextMenu';
+import {
+  getSavedShareRecord,
+  syncCommentsFromCloud,
+  type CloudShareRecord,
+} from '../engine/cloudSyncClient';
+import {
+  copyTextToClipboard,
+  isTauriRuntime,
+  revealPathInFileManager,
+} from '../engine/tauriBridge';
+import { formatRecentDuration, formatRecentTime, RecentProjectItem } from '../engine/recentProjects';
+import {
+  getPlansForShow,
+  loadPlanningStudioState,
+  savePlanningStudioState,
+  selectActiveShow,
+} from '../engine/planningStore';
 import { loadRecentLiveSessions, useLiveSession } from '../engine/liveSessionStore';
 import { formatLiveMmSs } from '../engine/liveMinutesExporter';
 import type { PlanningNavTab } from './PlanningWorkspace';
+import type { EpisodePlanStatus } from '../types/planningAndPublish';
 
-export type RecordingScenarioMode = 'dialogue' | 'chat' | 'listen';
+export type RecordingScenarioMode = 'dialogue' | 'chat' | 'listen' | 'diary';
 
 interface WelcomeScreenProps {
   recentProjects: RecentProjectItem[];
@@ -35,8 +59,9 @@ interface WelcomeScreenProps {
   onImportAudioFiles: () => void;
   onOpenProjectFile: () => void;
   onOpenProjectFilePath: (filePath: string) => void;
+  onRemoveRecentProject?: (filePath: string) => void;
   onClearRecentProjects: () => void;
-  onOpenImportModal: () => void;
+  onNotify?: (msg: string) => void;
   onOpenPublish: () => void;
   onDropFiles: (files: FileList) => void;
 }
@@ -54,7 +79,7 @@ const RECORDING_MODE_OPTIONS: Array<{
   {
     id: 'dialogue',
     title: '播客模式',
-    badge: '分轨 + .podcraft',
+    badge: '分轨 + 专业剪辑',
     description: '多人深度对谈，硬件分轨录音与防串音，停录自动保存工程与 SRT',
     icon: Mic,
     cardCls:
@@ -64,9 +89,9 @@ const RECORDING_MODE_OPTIONS: Array<{
   },
   {
     id: 'chat',
-    title: '聊天模式',
-    badge: '自由 / 固定人数',
-    description: '自由闲聊与会议脑暴，预设参与人、实时收集信息并评估四维动态',
+    title: '讨论模式',
+    badge: '信息收集 · AI 参会',
+    description: '围绕主题头脑风暴与信息收集，支持选择 AI 作为角色参与讨论',
     icon: MessageSquare,
     cardCls:
       'border-cyan-500/30 bg-cyan-950/20 hover:border-cyan-400/60 hover:bg-cyan-950/35',
@@ -84,7 +109,44 @@ const RECORDING_MODE_OPTIONS: Array<{
     iconCls: 'bg-purple-500/15 border-purple-500/35 text-purple-400',
     badgeCls: 'bg-purple-500/15 text-purple-300 border-purple-500/30',
   },
+  {
+    id: 'diary',
+    title: '声音日记',
+    badge: 'AI 搭档 · 日历',
+    description: '录入今日概要，AI 搭档陪伴自述并给出故事建议（短视频后续规划）',
+    icon: BookOpen,
+    cardCls:
+      'border-amber-500/30 bg-amber-950/20 hover:border-amber-400/60 hover:bg-amber-950/35',
+    iconCls: 'bg-amber-500/15 border-amber-500/35 text-amber-400',
+    badgeCls: 'bg-amber-500/15 text-amber-300 border-amber-500/30',
+  },
 ];
+
+const PLAN_DRAFT_STATUS_META: Record<
+  EpisodePlanStatus,
+  { label: string; cls: string }
+> = {
+  draft: {
+    label: '构思草稿',
+    cls: 'bg-zinc-800 text-zinc-300 border-zinc-700',
+  },
+  outlined: {
+    label: '大纲已定',
+    cls: 'bg-indigo-500/15 text-indigo-300 border-indigo-500/30',
+  },
+  guest_shared: {
+    label: '已发嘉宾',
+    cls: 'bg-cyan-500/15 text-cyan-300 border-cyan-500/30',
+  },
+  ready_to_record: {
+    label: '待录制',
+    cls: 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30',
+  },
+  recorded: {
+    label: '已录制',
+    cls: 'bg-zinc-800/70 text-zinc-400 border-zinc-700/60',
+  },
+};
 
 export const WelcomeScreen: React.FC<WelcomeScreenProps> = ({
   recentProjects,
@@ -94,31 +156,140 @@ export const WelcomeScreen: React.FC<WelcomeScreenProps> = ({
   onImportAudioFiles,
   onOpenProjectFile,
   onOpenProjectFilePath,
+  onRemoveRecentProject,
   onClearRecentProjects,
-  onOpenImportModal,
+  onNotify,
   onOpenPublish,
   onDropFiles,
 }) => {
+  const { openContextMenuFromEvent } = useContextMenu();
   const liveSnap = useLiveSession();
   const isLiveActive = liveSnap.phase === 'recording' || liveSnap.phase === 'paused';
 
+  const [planningState, setPlanningState] = useState(() => loadPlanningStudioState());
+
   const planningSummary = useMemo(() => {
-    const st = loadPlanningStudioState();
-    const shows = [...(st.shows || [])]
+    const shows = [...(planningState.shows || [])]
       .sort((a, b) => (b.updatedAt || b.createdAt).localeCompare(a.updatedAt || a.createdAt))
-      .map((show) => ({
-        show,
-        planCount: getPlansForShow(st, show.id).length,
-        episodeCount: show.pastEpisodes.length,
-      }));
+      .map((show) => {
+        const plans = getPlansForShow(planningState, show.id);
+        return {
+          show,
+          plans,
+          planCount: plans.length,
+          episodeCount: show.pastEpisodes.length,
+        };
+      });
     return {
       shows,
-      planCount: st.plans.length,
-      peopleCount: st.people.length,
+      planCount: planningState.plans.length,
+      peopleCount: planningState.people.length,
     };
-  }, []);
+  }, [planningState]);
 
   const recentLiveCount = useMemo(() => loadRecentLiveSessions().length, []);
+  const hasShows = planningSummary.shows.length > 0;
+  const primaryShow = useMemo(() => {
+    if (!hasShows) return undefined;
+    if (planningState.activeShowId) {
+      const matched = planningSummary.shows.find((s) => s.show.id === planningState.activeShowId);
+      if (matched) return matched;
+    }
+    return planningSummary.shows[0];
+  }, [hasShows, planningState.activeShowId, planningSummary.shows]);
+
+  const activeShowDrafts = useMemo(() => {
+    if (!primaryShow) return [];
+    return [...primaryShow.plans]
+      .filter((p) => p.status !== 'recorded')
+      .sort((a, b) => (b.updatedAt || b.createdAt).localeCompare(a.updatedAt || a.createdAt));
+  }, [primaryShow]);
+  const [showPickerOpen, setShowPickerOpen] = useState(false);
+  const showPickerRef = useRef<HTMLDivElement | null>(null);
+
+  const visibleRecentProjects = useMemo(() => recentProjects.slice(0, 6), [recentProjects]);
+  const sharedRecentMap = useMemo(() => {
+    const map: Record<string, CloudShareRecord> = {};
+    for (const proj of visibleRecentProjects) {
+      const rec = getSavedShareRecord(proj.title);
+      if (rec) {
+        map[proj.filePath] = rec;
+      }
+    }
+    return map;
+  }, [visibleRecentProjects]);
+
+  const [shareFeedbackMap, setShareFeedbackMap] = useState<
+    Record<
+      string,
+      | { status: 'loading' }
+      | { status: 'ready'; total: number; resolved: number; pending: number }
+      | { status: 'error' }
+    >
+  >({});
+
+  useEffect(() => {
+    let cancelled = false;
+    const targets = visibleRecentProjects.filter((p) => Boolean(sharedRecentMap[p.filePath]));
+    if (targets.length === 0) {
+      setShareFeedbackMap({});
+      return;
+    }
+
+    const initial: Record<string, { status: 'loading' }> = {};
+    for (const p of targets) {
+      initial[p.filePath] = { status: 'loading' };
+    }
+    setShareFeedbackMap(initial);
+
+    void Promise.all(
+      targets.map(async (proj) => {
+        try {
+          const res = await syncCommentsFromCloud(proj.title);
+          if (cancelled) return;
+          const total = res.comments.length;
+          const resolved = res.comments.filter((c) => c.resolved).length;
+          setShareFeedbackMap((prev) => ({
+            ...prev,
+            [proj.filePath]: {
+              status: 'ready',
+              total,
+              resolved,
+              pending: total - resolved,
+            },
+          }));
+        } catch {
+          if (cancelled) return;
+          setShareFeedbackMap((prev) => ({
+            ...prev,
+            [proj.filePath]: { status: 'error' },
+          }));
+        }
+      })
+    );
+
+    return () => {
+      cancelled = true;
+    };
+  }, [visibleRecentProjects, sharedRecentMap]);
+
+  useEffect(() => {
+    if (!showPickerOpen) return;
+    const handlePointerDown = (e: MouseEvent) => {
+      if (showPickerRef.current && !showPickerRef.current.contains(e.target as Node)) {
+        setShowPickerOpen(false);
+      }
+    };
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setShowPickerOpen(false);
+    };
+    window.addEventListener('mousedown', handlePointerDown);
+    window.addEventListener('keydown', handleKeyDown);
+    return () => {
+      window.removeEventListener('mousedown', handlePointerDown);
+      window.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [showPickerOpen]);
 
   return (
     <div
@@ -133,144 +304,241 @@ export const WelcomeScreen: React.FC<WelcomeScreenProps> = ({
       className="flex-1 min-w-0 h-full min-h-0 overflow-y-auto flex items-start justify-center p-5 lg:p-8 bg-zinc-950"
     >
       <div className="w-full max-w-6xl my-auto space-y-6">
-        {/* 顶部品牌头 */}
-        <div className="text-center space-y-2.5">
-          <div className="w-12 h-12 rounded-2xl bg-blue-500/15 border border-blue-500/30 text-blue-400 flex items-center justify-center mx-auto shadow-lg shadow-blue-950/30">
-            <img src="/icon.svg" alt="声裁" className="w-7 h-7 rounded-lg" />
+        {/* 顶部栏：品牌头 + 右上角轻量节目切换 */}
+        <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
+          <div className="flex items-center gap-3.5 min-w-0">
+            <div className="w-11 h-11 rounded-2xl bg-blue-500/15 border border-blue-500/30 text-blue-400 flex items-center justify-center shrink-0 shadow-lg shadow-blue-950/30">
+              <img src="/icon.svg" alt="声裁" className="w-6 h-6 rounded-lg" />
+            </div>
+            <div className="min-w-0">
+              <h1 className="text-xl font-bold text-zinc-100 tracking-tight">
+                欢迎使用 声裁
+              </h1>
+              <p className="text-xs text-zinc-400 mt-0.5 leading-relaxed">
+                从选题筹备、现场录制到多轨精剪与发布的全流程播客工作台；支持直接拖放音频或{' '}
+                <code className="px-1.5 py-0.5 rounded bg-zinc-800 text-zinc-200">.podcraft</code>{' '}
+                工程文件到此处立即开剪。
+              </p>
+            </div>
           </div>
-          <h1 className="text-xl lg:text-2xl font-bold text-zinc-100 tracking-tight">
-            欢迎使用 声裁
-          </h1>
-          <p className="text-xs text-zinc-400 max-w-2xl mx-auto leading-relaxed">
-            从选题筹备、现场录制到多轨精剪与发布的全流程播客工作台；支持直接拖放音频或{' '}
-            <code className="px-1.5 py-0.5 rounded bg-zinc-800 text-zinc-200">.podcraft</code>{' '}
-            工程文件到此处立即开剪。
-          </p>
-        </div>
 
-        {/* 核心三模块：做计划 / 录音频 / 剪节目 */}
-        <div className="grid grid-cols-1 lg:grid-cols-3 gap-4 items-stretch">
-          {/* 01 · 做计划 */}
-          <section className="rounded-3xl border border-indigo-500/30 bg-gradient-to-b from-indigo-950/25 via-zinc-900/75 to-zinc-900/90 p-5 flex flex-col justify-between gap-4 shadow-xl">
-            <div className="space-y-3.5">
-              <div className="flex items-start justify-between gap-2">
-                <div className="flex items-center gap-2.5">
-                  <div className="w-9 h-9 rounded-xl bg-indigo-500/15 border border-indigo-500/35 text-indigo-300 flex items-center justify-center shrink-0">
-                    <ClipboardList className="w-4 h-4" />
-                  </div>
-                  <div>
-                    <div className="flex items-center gap-2">
-                      <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-indigo-500/15 text-indigo-300 border border-indigo-500/30">
-                        01
-                      </span>
-                      <h2 className="text-base font-bold text-zinc-100">做计划</h2>
+          {/* 右上角轻量节目切换器 */}
+          <div ref={showPickerRef} className="relative flex items-center gap-2 shrink-0 self-start sm:self-center">
+            {!primaryShow ? (
+              <>
+                <button
+                  type="button"
+                  onClick={() => onOpenPlanning('people')}
+                  className="px-2.5 py-1.5 rounded-xl border border-zinc-800 bg-zinc-900/70 hover:bg-zinc-800 text-[11.5px] text-zinc-300 inline-flex items-center gap-1.5 cursor-pointer transition"
+                  title="管理嘉宾库"
+                >
+                  <Users className="w-3.5 h-3.5 text-emerald-400" />
+                  <span>嘉宾库 ({planningSummary.peopleCount})</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onOpenPlanning('plan', { openCreateShow: true })}
+                  className="px-3 py-1.5 rounded-xl border border-indigo-500/40 bg-indigo-500/15 hover:bg-indigo-500/25 text-xs font-medium text-indigo-200 inline-flex items-center gap-1.5 cursor-pointer transition"
+                >
+                  <ClipboardList className="w-3.5 h-3.5 text-indigo-300" />
+                  <span>规划新节目</span>
+                </button>
+              </>
+            ) : (
+              <>
+                <button
+                  type="button"
+                  onClick={() => onOpenPlanning('plan', { showId: primaryShow.show.id })}
+                  className="px-2.5 py-1.5 rounded-xl border border-indigo-500/35 bg-indigo-500/15 hover:bg-indigo-500/25 text-xs font-medium text-indigo-200 inline-flex items-center gap-1.5 cursor-pointer transition"
+                  title="进入选题策划与新建节目规划"
+                >
+                  <ClipboardList className="w-3.5 h-3.5 text-indigo-300" />
+                  <span>规划新节目</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setShowPickerOpen((v) => !v)}
+                  className="px-2.5 py-1.5 rounded-xl border border-zinc-800 bg-zinc-900/80 hover:border-indigo-500/45 hover:bg-zinc-900 text-left inline-flex items-center gap-2 cursor-pointer transition max-w-[260px]"
+                  title="切换节目或进入选题策划"
+                >
+                  {primaryShow.show.coverUrl ? (
+                    <img
+                      src={primaryShow.show.coverUrl}
+                      alt={primaryShow.show.title}
+                      className="w-5 h-5 rounded-md object-cover border border-zinc-700 shrink-0"
+                    />
+                  ) : (
+                    <div className="w-5 h-5 rounded-md bg-indigo-500/15 border border-indigo-500/30 text-indigo-300 flex items-center justify-center shrink-0">
+                      <Radio className="w-3 h-3" />
                     </div>
-                    <p className="text-[11.5px] text-zinc-400 mt-0.5">
-                      新节目建档、RSS 复盘与嘉宾采访大纲
-                    </p>
-                  </div>
-                </div>
-              </div>
-
-              {/* 新节目入口 */}
-              <button
-                type="button"
-                onClick={() => onOpenPlanning('plan', { openCreateShow: true })}
-                className="w-full p-4 rounded-2xl bg-indigo-600 hover:bg-indigo-500 text-white text-left space-y-1.5 shadow-lg shadow-indigo-950/40 transition cursor-pointer group"
-              >
-                <div className="flex items-center justify-between font-semibold text-sm">
-                  <span className="flex items-center gap-2">
-                    <Plus className="w-4 h-4" />
-                    <span>新节目</span>
+                  )}
+                  <span className="text-xs font-medium text-zinc-200 truncate">
+                    {primaryShow.show.title}
                   </span>
-                  <ChevronRight className="w-4 h-4 opacity-80 group-hover:translate-x-0.5 transition" />
-                </div>
-                <p className="text-xs text-indigo-100/85 leading-snug">
-                  从零注册一档新播客，或导入已有 RSS 订阅源并 AI 策划选题
-                </p>
-              </button>
-
-              {/* 已注册节目列表 */}
-              <div className="space-y-2">
-                <div className="flex items-center justify-between px-0.5">
-                  <span className="text-[11px] font-semibold text-zinc-300 flex items-center gap-1.5">
-                    <Radio className="w-3.5 h-3.5 text-indigo-400" />
-                    <span>已注册节目</span>
-                    <span className="px-1.5 py-0.2 rounded-full bg-zinc-800 text-zinc-400 font-mono text-[10px]">
+                  {planningSummary.shows.length > 1 && (
+                    <span className="text-[10px] font-mono px-1.5 py-0.2 rounded-full bg-zinc-800 text-zinc-400 shrink-0">
                       {planningSummary.shows.length}
                     </span>
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => onOpenPlanning('people')}
-                    className="text-[11px] text-emerald-400 hover:text-emerald-300 inline-flex items-center gap-1 cursor-pointer transition"
-                  >
-                    <Users className="w-3 h-3" />
-                    <span>嘉宾库 ({planningSummary.peopleCount})</span>
-                  </button>
-                </div>
+                  )}
+                  <ChevronDown
+                    className={`w-3.5 h-3.5 text-zinc-400 shrink-0 transition-transform ${
+                      showPickerOpen ? 'rotate-180' : ''
+                    }`}
+                  />
+                </button>
 
-                {planningSummary.shows.length === 0 ? (
-                  <div className="p-4 rounded-xl border border-dashed border-zinc-800 bg-zinc-950/40 text-center text-[11px] text-zinc-500 leading-relaxed">
-                    暂无已注册节目，点击上方「新节目」开始创建或导入 RSS
-                  </div>
-                ) : (
-                  <div className="space-y-1.5 max-h-48 overflow-y-auto pr-0.5">
-                    {planningSummary.shows.map(({ show, planCount, episodeCount }) => (
+                {showPickerOpen && (
+                  <div className="absolute right-0 top-full mt-2 w-72 rounded-2xl border border-zinc-700/80 bg-zinc-900/95 backdrop-blur-md shadow-2xl p-2 z-50 space-y-1.5">
+                    <div className="flex items-center justify-between px-2 py-1">
+                      <span className="text-[11px] font-semibold text-zinc-400">
+                        切换节目 · 选题策划
+                      </span>
                       <button
-                        key={show.id}
                         type="button"
-                        onClick={() => onOpenPlanning('plan', { showId: show.id })}
-                        className="w-full px-3 py-2 rounded-xl border border-zinc-800 bg-zinc-950/65 hover:border-indigo-500/50 hover:bg-zinc-900 text-left flex items-center justify-between gap-2.5 transition cursor-pointer group"
+                        onClick={() => {
+                          setShowPickerOpen(false);
+                          onOpenPlanning('people');
+                        }}
+                        className="text-[11px] text-emerald-400 hover:text-emerald-300 inline-flex items-center gap-1 cursor-pointer transition"
                       >
-                        <div className="flex items-center gap-2.5 min-w-0 flex-1">
-                          {show.coverUrl ? (
-                            <img
-                              src={show.coverUrl}
-                              alt={show.title}
-                              className="w-8 h-8 rounded-lg object-cover border border-zinc-700 shrink-0"
-                            />
-                          ) : (
-                            <div className="w-8 h-8 rounded-lg bg-indigo-500/15 border border-indigo-500/30 text-indigo-300 flex items-center justify-center shrink-0">
-                              <Radio className="w-4 h-4" />
-                            </div>
-                          )}
-                          <div className="min-w-0 flex-1">
-                            <div className="flex items-center gap-1.5">
-                              <span className="text-xs font-semibold text-zinc-100 group-hover:text-white truncate">
-                                {show.title}
-                              </span>
-                              <span
-                                className={`px-1.5 py-0.2 rounded text-[9px] font-medium shrink-0 border ${
-                                  show.source === 'rss'
-                                    ? 'bg-amber-500/15 text-amber-300 border-amber-500/30'
-                                    : 'bg-indigo-500/15 text-indigo-300 border-indigo-500/30'
-                                }`}
-                              >
-                                {show.source === 'rss' ? 'RSS' : '自建'}
-                              </span>
-                            </div>
-                            <div className="text-[10.5px] text-zinc-400 truncate mt-0.5">
-                              {planCount} 份规划
-                              {episodeCount > 0 ? ` · ${episodeCount} 期往期` : ''}
+                        <Users className="w-3 h-3" />
+                        <span>嘉宾库 ({planningSummary.peopleCount})</span>
+                      </button>
+                    </div>
+
+                    <div className="max-h-60 overflow-y-auto space-y-1 pr-0.5">
+                      {planningSummary.shows.map(({ show, planCount, episodeCount }) => {
+                        const isSelected = primaryShow?.show.id === show.id;
+                        return (
+                        <div
+                          key={show.id}
+                          onClick={() => {
+                            const next = selectActiveShow(planningState, show.id);
+                            savePlanningStudioState(next);
+                            setPlanningState(next);
+                            setShowPickerOpen(false);
+                          }}
+                          onContextMenu={(e) => {
+                            const items: ContextMenuItem[] = [
+                              {
+                                type: 'header',
+                                id: `hdr-show-${show.id}`,
+                                label: `节目 · ${show.title}`,
+                                meta: `${planCount} 份规划`,
+                              },
+                              {
+                                type: 'action',
+                                id: 'show-open-plan',
+                                label: '进入节目规划',
+                                icon: ClipboardList,
+                                tone: 'primary',
+                                onSelect: () => {
+                                  setShowPickerOpen(false);
+                                  onOpenPlanning('plan', { showId: show.id });
+                                },
+                              },
+                              {
+                                type: 'action',
+                                id: 'show-open-rss',
+                                label: '查看往期 RSS 复盘',
+                                icon: Radio,
+                                onSelect: () => {
+                                  setShowPickerOpen(false);
+                                  onOpenPlanning('rss', { showId: show.id });
+                                },
+                              },
+                              {
+                                type: 'action',
+                                id: 'show-open-people',
+                                label: '管理嘉宾库',
+                                icon: Users,
+                                onSelect: () => {
+                                  setShowPickerOpen(false);
+                                  onOpenPlanning('people');
+                                },
+                              },
+                            ];
+                            openContextMenuFromEvent(e, items);
+                          }}
+                          className={`w-full px-2.5 py-2 rounded-xl border text-left flex items-center justify-between gap-2 transition cursor-pointer group ${
+                            isSelected
+                              ? 'border-indigo-500/45 bg-indigo-500/10'
+                              : 'border-transparent hover:border-indigo-500/40 hover:bg-zinc-800/80'
+                          }`}
+                        >
+                          <div className="flex items-center gap-2 min-w-0 flex-1">
+                            {show.coverUrl ? (
+                              <img
+                                src={show.coverUrl}
+                                alt={show.title}
+                                className="w-7 h-7 rounded-lg object-cover border border-zinc-700 shrink-0"
+                              />
+                            ) : (
+                              <div className="w-7 h-7 rounded-lg bg-indigo-500/15 border border-indigo-500/30 text-indigo-300 flex items-center justify-center shrink-0">
+                                <Radio className="w-3.5 h-3.5" />
+                              </div>
+                            )}
+                            <div className="min-w-0 flex-1">
+                              <div className="flex items-center gap-1.5">
+                                <span className="text-xs font-medium text-zinc-100 group-hover:text-white truncate">
+                                  {show.title}
+                                </span>
+                                <span
+                                  className={`px-1 py-0.2 rounded text-[9px] font-medium shrink-0 border ${
+                                    show.source === 'rss'
+                                      ? 'bg-amber-500/15 text-amber-300 border-amber-500/30'
+                                      : 'bg-indigo-500/15 text-indigo-300 border-indigo-500/30'
+                                  }`}
+                                >
+                                  {show.source === 'rss' ? 'RSS' : '自建'}
+                                </span>
+                              </div>
+                              <div className="text-[10px] text-zinc-400 truncate">
+                                {planCount} 份规划
+                                {episodeCount > 0 ? ` · ${episodeCount} 期往期` : ''}
+                              </div>
                             </div>
                           </div>
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setShowPickerOpen(false);
+                              onOpenPlanning('plan', { showId: show.id });
+                            }}
+                            className="px-1.5 py-0.5 rounded-md text-[10px] text-indigo-300 hover:bg-indigo-500/20 shrink-0 cursor-pointer"
+                            title="进入节目策划"
+                          >
+                            策划 →
+                          </button>
                         </div>
-                        <ChevronRight className="w-3.5 h-3.5 text-zinc-500 group-hover:text-zinc-200 shrink-0" />
+                        );
+                      })}
+                    </div>
+
+                    <div className="pt-1 border-t border-zinc-800">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setShowPickerOpen(false);
+                          onOpenPlanning('plan', { openCreateShow: true });
+                        }}
+                        className="w-full px-2.5 py-1.5 rounded-xl text-xs font-medium text-indigo-300 hover:text-indigo-200 hover:bg-indigo-500/15 flex items-center gap-1.5 cursor-pointer transition"
+                      >
+                        <Plus className="w-3.5 h-3.5" />
+                        <span>新建 / 导入节目</span>
                       </button>
-                    ))}
+                    </div>
                   </div>
                 )}
-              </div>
-            </div>
+              </>
+            )}
+          </div>
+        </div>
 
-            <div className="pt-3 border-t border-zinc-800/80 text-[11px] text-zinc-500 flex items-center justify-between">
-              <span>筹备完成后可直连发布台同步 Shownotes</span>
-              <span className="font-mono text-zinc-400">PLAN</span>
-            </div>
-          </section>
-
-          {/* 02 · 录音频（三种模式） */}
+        {/* 下方主任务二选一：选择录制 或 已有音频直接剪辑 */}
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 items-stretch">
+          {/* 左卡 · 录音频 */}
           <section className="rounded-3xl border border-rose-500/35 bg-gradient-to-b from-rose-950/25 via-zinc-900/75 to-zinc-900/90 p-5 flex flex-col justify-between gap-4 shadow-xl">
             <div className="space-y-3.5">
               <div className="flex items-start justify-between gap-2">
@@ -280,13 +548,13 @@ export const WelcomeScreen: React.FC<WelcomeScreenProps> = ({
                   </div>
                   <div>
                     <div className="flex items-center gap-2">
-                      <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-rose-500/15 text-rose-300 border border-rose-500/30">
-                        02
+                      <h2 className="text-base font-bold text-zinc-100">开始录制</h2>
+                      <span className="text-[10px] font-medium px-2 py-0.5 rounded-full bg-rose-500/15 text-rose-300 border border-rose-500/30">
+                        4 种现场模式
                       </span>
-                      <h2 className="text-base font-bold text-zinc-100">录音频</h2>
                     </div>
                     <p className="text-[11.5px] text-zinc-400 mt-0.5">
-                      三种录制模式 · 实时转写与 AI 现场助手
+                      现场分轨录音 · 实时转写与 AI 现场助手
                     </p>
                   </div>
                 </div>
@@ -304,7 +572,7 @@ export const WelcomeScreen: React.FC<WelcomeScreenProps> = ({
                 )}
               </div>
 
-              <div className="space-y-2.5">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                 {RECORDING_MODE_OPTIONS.map((mode) => {
                   const Icon = mode.icon;
                   return (
@@ -312,7 +580,7 @@ export const WelcomeScreen: React.FC<WelcomeScreenProps> = ({
                       key={mode.id}
                       type="button"
                       onClick={() => onOpenRecordingMode(mode.id)}
-                      className={`w-full p-3 rounded-2xl border text-left transition cursor-pointer group ${mode.cardCls}`}
+                      className={`w-full p-3 rounded-2xl border text-left transition cursor-pointer group flex flex-col justify-between ${mode.cardCls}`}
                     >
                       <div className="flex items-start justify-between gap-2">
                         <div className="flex items-start gap-2.5 min-w-0">
@@ -326,19 +594,24 @@ export const WelcomeScreen: React.FC<WelcomeScreenProps> = ({
                               <span className="text-xs font-bold text-zinc-100 group-hover:text-white">
                                 {mode.title}
                               </span>
-                              <span
-                                className={`px-1.5 py-0.5 rounded-full border text-[10px] font-medium ${mode.badgeCls}`}
-                              >
-                                {mode.badge}
-                              </span>
+                              {(mode.id === 'chat' || mode.id === 'listen') && (
+                                <span className="px-1.5 py-0.5 rounded-full border border-amber-400/35 bg-amber-500/15 text-[10px] font-semibold text-amber-300">
+                                  Ultra
+                                </span>
+                              )}
                             </div>
-                            <p className="text-[11px] text-zinc-300/85 leading-snug">
-                              {mode.description}
-                            </p>
+                            <span
+                              className={`inline-block px-1.5 py-0.5 rounded-full border text-[10px] font-medium ${mode.badgeCls}`}
+                            >
+                              {mode.badge}
+                            </span>
                           </div>
                         </div>
                         <ChevronRight className="w-4 h-4 text-zinc-500 group-hover:text-zinc-200 group-hover:translate-x-0.5 transition shrink-0 mt-1" />
                       </div>
+                      <p className="text-[11px] text-zinc-300/85 leading-snug mt-2">
+                        {mode.description}
+                      </p>
                     </button>
                   );
                 })}
@@ -358,11 +631,11 @@ export const WelcomeScreen: React.FC<WelcomeScreenProps> = ({
                     : '进入录制页 / 打开已有报告'}
                 </span>
               </button>
-              <span className="font-mono text-zinc-500">REC · 3 MODES</span>
+              <span className="font-mono text-zinc-500">REC · 4 MODES</span>
             </div>
           </section>
 
-          {/* 03 · 剪节目 */}
+          {/* 右卡 · 已有音频直接剪辑 */}
           <section className="rounded-3xl border border-blue-500/30 bg-gradient-to-b from-blue-950/25 via-zinc-900/75 to-zinc-900/90 p-5 flex flex-col justify-between gap-4 shadow-xl">
             <div className="space-y-3.5">
               <div className="flex items-start justify-between gap-2">
@@ -372,13 +645,13 @@ export const WelcomeScreen: React.FC<WelcomeScreenProps> = ({
                   </div>
                   <div>
                     <div className="flex items-center gap-2">
-                      <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-blue-500/15 text-blue-300 border border-blue-500/30">
-                        03
+                      <h2 className="text-base font-bold text-zinc-100">直接剪辑</h2>
+                      <span className="text-[10px] font-medium px-2 py-0.5 rounded-full bg-blue-500/15 text-blue-300 border border-blue-500/30">
+                        已有音频
                       </span>
-                      <h2 className="text-base font-bold text-zinc-100">剪节目</h2>
                     </div>
                     <p className="text-[11.5px] text-zinc-400 mt-0.5">
-                      多轨对齐、文字精剪、片头片尾与导出发布
+                      已经录好音频或已有工程？导入即可多轨对齐、文字精剪与发布
                     </p>
                   </div>
                 </div>
@@ -418,31 +691,17 @@ export const WelcomeScreen: React.FC<WelcomeScreenProps> = ({
                 </p>
               </button>
 
-              <div className="grid grid-cols-1 gap-2">
-                <button
-                  type="button"
-                  onClick={onOpenImportModal}
-                  className="w-full px-3.5 py-2 rounded-xl border border-zinc-800 bg-zinc-950/60 hover:border-blue-500/45 hover:bg-zinc-900 text-left flex items-center justify-between gap-2 transition cursor-pointer group"
-                >
-                  <span className="flex items-center gap-2 text-xs text-zinc-300 group-hover:text-white">
-                    <Sparkles className="w-3.5 h-3.5 text-blue-400 shrink-0" />
-                    <span>导入前预设：录制模式 / 识别后端 / BGM</span>
-                  </span>
-                  <ChevronRight className="w-3.5 h-3.5 text-zinc-500 group-hover:text-zinc-200 shrink-0" />
-                </button>
-
-                <button
-                  type="button"
-                  onClick={onOpenPublish}
-                  className="w-full px-3.5 py-2 rounded-xl border border-zinc-800 bg-zinc-950/60 hover:border-amber-500/45 hover:bg-zinc-900 text-left flex items-center justify-between gap-2 transition cursor-pointer group"
-                >
-                  <span className="flex items-center gap-2 text-xs text-zinc-300 group-hover:text-white">
-                    <Rocket className="w-3.5 h-3.5 text-amber-400 shrink-0" />
-                    <span>发布工作台：Shownotes & wav.pub</span>
-                  </span>
-                  <ChevronRight className="w-3.5 h-3.5 text-zinc-500 group-hover:text-zinc-200 shrink-0" />
-                </button>
-              </div>
+              <button
+                type="button"
+                onClick={onOpenPublish}
+                className="w-full px-3.5 py-2.5 rounded-xl border border-zinc-800 bg-zinc-950/60 hover:border-amber-500/45 hover:bg-zinc-900 text-left flex items-center justify-between gap-2 transition cursor-pointer group"
+              >
+                <span className="flex items-center gap-2 text-xs text-zinc-300 group-hover:text-white">
+                  <Rocket className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                  <span>发布工作台：Shownotes & wav.pub</span>
+                </span>
+                <ChevronRight className="w-3.5 h-3.5 text-zinc-500 group-hover:text-zinc-200 shrink-0" />
+              </button>
             </div>
 
             <div className="pt-3 border-t border-zinc-800/80 text-[11px] text-zinc-500 flex items-center justify-between">
@@ -451,6 +710,79 @@ export const WelcomeScreen: React.FC<WelcomeScreenProps> = ({
             </div>
           </section>
         </div>
+
+        {/* 当前节目规划草稿 */}
+        {primaryShow && activeShowDrafts.length > 0 && (
+          <div className="rounded-2xl border border-indigo-500/25 bg-zinc-900/55 p-4 space-y-3">
+            <div className="flex items-center justify-between text-xs px-0.5">
+              <span className="flex items-center gap-1.5 font-medium text-zinc-200">
+                <ClipboardList className="w-3.5 h-3.5 text-indigo-400" />
+                <span>当前节目规划草稿</span>
+                <span className="text-[11px] text-zinc-400 font-normal">
+                  · {primaryShow.show.title} ({activeShowDrafts.length})
+                </span>
+              </span>
+              <button
+                type="button"
+                onClick={() => onOpenPlanning('plan', { showId: primaryShow.show.id })}
+                className="text-[11px] text-indigo-300 hover:text-indigo-200 hover:underline cursor-pointer"
+              >
+                进入策划工作台 →
+              </button>
+            </div>
+            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2">
+              {activeShowDrafts.slice(0, 6).map((plan) => {
+                const statusMeta = PLAN_DRAFT_STATUS_META[plan.status] || PLAN_DRAFT_STATUS_META.draft;
+                const displayTitle =
+                  plan.selectedTopicTitle?.trim() || plan.title.trim() || '未命名规划草稿';
+                const previewText = plan.initialIdea?.trim() || plan.guestBackground?.trim() || '';
+                return (
+                  <button
+                    key={plan.id}
+                    type="button"
+                    onClick={() => {
+                      const next = {
+                        ...selectActiveShow(planningState, primaryShow.show.id),
+                        activePlanId: plan.id,
+                      };
+                      savePlanningStudioState(next);
+                      setPlanningState(next);
+                      onOpenPlanning('plan', { showId: primaryShow.show.id });
+                    }}
+                    className="group p-3 rounded-xl bg-zinc-950/75 hover:bg-zinc-800/90 border border-zinc-800/80 hover:border-indigo-500/45 transition cursor-pointer text-left flex flex-col justify-between gap-2"
+                  >
+                    <div className="space-y-1.5 min-w-0">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-xs font-medium text-zinc-100 group-hover:text-white truncate">
+                          {displayTitle}
+                        </span>
+                        <span
+                          className={`text-[10px] px-1.5 py-0.5 rounded border shrink-0 ${statusMeta.cls}`}
+                        >
+                          {statusMeta.label}
+                        </span>
+                      </div>
+                      {previewText && (
+                        <p className="text-[11px] text-zinc-400 line-clamp-1">
+                          {previewText}
+                        </p>
+                      )}
+                    </div>
+                    <div className="flex items-center justify-between text-[10px] text-zinc-500">
+                      <span>
+                        {plan.questions.length > 0 ? `${plan.questions.length} 个提纲问题` : '待完善提纲'}
+                        {plan.plannedRecordDate ? ` · 拟录 ${plan.plannedRecordDate}` : ''}
+                      </span>
+                      <span className="text-indigo-300 opacity-0 group-hover:opacity-100 transition font-medium">
+                        继续规划 →
+                      </span>
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        )}
 
         {/* 近期编辑工程 */}
         {recentProjects.length > 0 && (
@@ -468,11 +800,90 @@ export const WelcomeScreen: React.FC<WelcomeScreenProps> = ({
                 清空记录
               </button>
             </div>
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-2 max-h-52 overflow-y-auto pr-0.5">
-              {recentProjects.slice(0, 6).map((proj) => (
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-2 max-h-56 overflow-y-auto pr-0.5">
+              {visibleRecentProjects.map((proj) => {
+                const shareRec = sharedRecentMap[proj.filePath];
+                const feedbackState = shareFeedbackMap[proj.filePath];
+                return (
                 <div
                   key={proj.filePath}
                   onClick={() => onOpenProjectFilePath(proj.filePath)}
+                  onContextMenu={(e) => {
+                    const items: ContextMenuItem[] = [
+                      {
+                        type: 'header',
+                        id: `hdr-recent-${proj.filePath}`,
+                        label: `近期工程 · ${proj.title}`,
+                      },
+                      {
+                        type: 'action',
+                        id: 'recent-open',
+                        label: '打开工程',
+                        icon: FileJson,
+                        tone: 'primary',
+                        onSelect: () => onOpenProjectFilePath(proj.filePath),
+                      },
+                      ...(shareRec
+                        ? [
+                            {
+                              type: 'action' as const,
+                              id: 'recent-copy-share-url',
+                              label: '复制分享文稿链接',
+                              icon: Share2,
+                              onSelect: () => {
+                                void copyTextToClipboard(shareRec.shareUrl).then((ok) => {
+                                  if (ok) onNotify?.('已复制分享文稿链接');
+                                });
+                              },
+                            },
+                          ]
+                        : []),
+                      {
+                        type: 'action',
+                        id: 'recent-copy-path',
+                        label: '复制工程路径',
+                        icon: Copy,
+                        onSelect: () => {
+                          void copyTextToClipboard(proj.filePath).then((ok) => {
+                            if (ok) onNotify?.('已复制工程文件路径');
+                          });
+                        },
+                      },
+                    ];
+                    if (isTauriRuntime()) {
+                      items.push({
+                        type: 'action',
+                        id: 'recent-reveal',
+                        label: '在访达中显示 / 定位文件',
+                        icon: FolderOpen,
+                        onSelect: () => {
+                          void revealPathInFileManager(proj.filePath).then((res) => {
+                            if (!res.ok) onNotify?.(res.error || '定位文件失败');
+                          });
+                        },
+                      });
+                    }
+                    items.push({ type: 'separator', id: 'sep-recent-1' });
+                    if (onRemoveRecentProject) {
+                      items.push({
+                        type: 'action',
+                        id: 'recent-remove',
+                        label: '从最近列表移除',
+                        icon: Trash2,
+                        tone: 'danger',
+                        onSelect: () => onRemoveRecentProject(proj.filePath),
+                      });
+                    }
+                    items.push({
+                      type: 'action',
+                      id: 'recent-clear-all',
+                      label: '清空全部记录',
+                      icon: Trash2,
+                      tone: 'danger',
+                      onSelect: onClearRecentProjects,
+                    });
+                    openContextMenuFromEvent(e, items);
+                  }}
                   className="group flex items-center justify-between p-2.5 rounded-xl bg-zinc-950/75 hover:bg-zinc-800/90 border border-zinc-800/80 hover:border-zinc-700 transition cursor-pointer text-left"
                 >
                   <div className="min-w-0 flex-1 pr-3">
@@ -486,6 +897,11 @@ export const WelcomeScreen: React.FC<WelcomeScreenProps> = ({
                           {proj.tracksCount} 轨
                         </span>
                       )}
+                      {formatRecentDuration(proj.durationSec) && (
+                        <span className="text-[10px] px-1.5 py-0.5 rounded bg-blue-500/10 text-blue-300 border border-blue-500/25 font-mono shrink-0">
+                          {formatRecentDuration(proj.durationSec)}
+                        </span>
+                      )}
                     </div>
                     <p
                       className="text-[10px] text-zinc-500 truncate mt-0.5 font-mono"
@@ -493,6 +909,53 @@ export const WelcomeScreen: React.FC<WelcomeScreenProps> = ({
                     >
                       {proj.filePath}
                     </p>
+                    {shareRec && (
+                      <div className="mt-1.5 flex flex-wrap items-center gap-2">
+                        {!feedbackState || feedbackState.status === 'loading' ? (
+                          <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-indigo-500/10 border border-indigo-500/25 text-[10px] text-indigo-300">
+                            <Share2 className="w-2.5 h-2.5" />
+                            <span>已分享文稿 · 同步反馈中…</span>
+                          </span>
+                        ) : feedbackState.status === 'error' ? (
+                          <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-zinc-800/80 border border-zinc-700 text-[10px] text-zinc-400">
+                            <Share2 className="w-2.5 h-2.5 text-indigo-400" />
+                            <span>已分享文稿</span>
+                          </span>
+                        ) : feedbackState.total === 0 ? (
+                          <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-blue-500/10 border border-blue-500/25 text-[10px] text-blue-300">
+                            <Share2 className="w-2.5 h-2.5" />
+                            <span>已分享文稿 · 暂无反馈</span>
+                          </span>
+                        ) : feedbackState.pending === 0 ? (
+                          <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-emerald-500/10 border border-emerald-500/30 text-[10px] text-emerald-300">
+                            <CheckCircle2 className="w-2.5 h-2.5" />
+                            <span>
+                              反馈已处理 ({feedbackState.resolved}/{feedbackState.total})
+                            </span>
+                          </span>
+                        ) : (
+                          <div className="inline-flex items-center gap-2 px-1.5 py-0.5 rounded-md bg-amber-500/10 border border-amber-500/30 text-[10px] text-amber-300">
+                            <span className="inline-flex items-center gap-1">
+                              <MessageCircle className="w-2.5 h-2.5" />
+                              <span>
+                                反馈进度 {feedbackState.resolved}/{feedbackState.total} ·{' '}
+                                {feedbackState.pending} 条待处理
+                              </span>
+                            </span>
+                            <span className="w-12 h-1.5 rounded-full bg-zinc-800 overflow-hidden shrink-0">
+                              <span
+                                className="block h-full rounded-full bg-amber-400 transition-all"
+                                style={{
+                                  width: `${Math.round(
+                                    (feedbackState.resolved / feedbackState.total) * 100
+                                  )}%`,
+                                }}
+                              />
+                            </span>
+                          </div>
+                        )}
+                      </div>
+                    )}
                   </div>
                   <div className="flex items-center gap-2 shrink-0">
                     <span className="text-[10px] text-zinc-400">
@@ -503,7 +966,8 @@ export const WelcomeScreen: React.FC<WelcomeScreenProps> = ({
                     </span>
                   </div>
                 </div>
-              ))}
+                );
+              })}
             </div>
           </div>
         )}

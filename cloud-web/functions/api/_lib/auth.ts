@@ -31,13 +31,13 @@ async function importHmacKey(secret: string): Promise<CryptoKey> {
 
 export interface AdminTokenPayload {
   sub: string;
-  role: 'admin' | 'user';
+  role: 'admin' | 'user' | 'share_access';
   exp: number;
 }
 
 export async function signToken(
   sub: string,
-  role: 'admin' | 'user',
+  role: 'admin' | 'user' | 'share_access',
   secret: string,
   ttlSec = 86400 * 7
 ): Promise<string> {

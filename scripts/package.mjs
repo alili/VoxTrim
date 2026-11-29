@@ -2,6 +2,7 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
+import crypto from 'node:crypto';
 import { execSync } from 'node:child_process';
 import readline from 'node:readline';
 import { fileURLToPath } from 'node:url';
@@ -149,6 +150,18 @@ function syncVersions(newVersion) {
   );
   fs.writeFileSync(cargoPath, cargoContent, 'utf8');
   log(`✔ 已更新 src-tauri/Cargo.toml 版本号: ${newVersion}`, colors.green);
+
+  // 4. src/engine/appUpdater.ts (FALLBACK_CLIENT_VERSION)
+  const updaterPath = path.join(ROOT_DIR, 'src', 'engine', 'appUpdater.ts');
+  if (fs.existsSync(updaterPath)) {
+    let updaterContent = fs.readFileSync(updaterPath, 'utf8');
+    updaterContent = updaterContent.replace(
+      /export const FALLBACK_CLIENT_VERSION = '[^']+';/,
+      `export const FALLBACK_CLIENT_VERSION = '${newVersion}';`
+    );
+    fs.writeFileSync(updaterPath, updaterContent, 'utf8');
+    log(`✔ 已更新 src/engine/appUpdater.ts 版本号: ${newVersion}`, colors.green);
+  }
 }
 
 // 获取本地日期 YYYY-MM-DD
@@ -403,6 +416,32 @@ read -p "按回车键退出..."
   run(`rm -f "${zipPath}"`);
   run(`cd "${appDir}" && ditto -c -k --keepParent "声裁.app" "${zipName}"`);
   log(`✔ 已生成 ZIP 便携包: application/${zipName}`, colors.green);
+
+  // 计算 ZIP SHA-256 与文件大小，并生成 latest-manifest.json 供在线升级后台导入
+  const zipStat = fs.statSync(zipPath);
+  const zipSha256 = crypto
+    .createHash('sha256')
+    .update(fs.readFileSync(zipPath))
+    .digest('hex');
+  const manifest = {
+    version: targetVersion,
+    platform: `macos-${process.arch === 'arm64' ? 'aarch64' : process.arch}`,
+    channel: 'stable',
+    zipFileName: zipName,
+    dmgFileName: dmgName,
+    downloadUrl: '',
+    dmgUrl: '',
+    sha256: zipSha256,
+    fileSize: zipStat.size,
+    releaseNotes: summary,
+    isMandatory: false,
+    publishedAt: new Date().toISOString(),
+  };
+  const manifestPath = path.join(appDir, 'latest-manifest.json');
+  fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2) + '\n', 'utf8');
+  log(`✔ 已生成在线升级清单: application/latest-manifest.json`, colors.green);
+  log(`  ZIP SHA-256: ${zipSha256}`, colors.cyan);
+  log(`  ZIP 大小: ${(zipStat.size / 1024 / 1024).toFixed(2)} MB (${zipStat.size} bytes)`, colors.cyan);
 
   log(`\n======================================================`, colors.bold);
   log(`🎉 发布与打包全部完成！(版本: v${targetVersion})`, colors.green + colors.bold);

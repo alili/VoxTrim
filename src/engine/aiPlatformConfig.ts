@@ -11,6 +11,16 @@ export type AiProviderId =
   | 'volcengine_doubao'
   | 'xfyun';
 
+export type CustomGatewayId = `custom:${string}`;
+export type CustomGatewayType =
+  | 'openai_compatible'
+  | 'deepseek'
+  | 'gemini'
+  | 'anthropic'
+  | 'volcengine_doubao';
+
+export type AiProviderSelectionId = AiProviderId | CustomGatewayId;
+
 export type AiFeatureId =
   | 'asr_transcribe'
   | 'speaker_separation'
@@ -18,11 +28,46 @@ export type AiFeatureId =
   | 'transcript_analysis'
   | 'shownotes_generate';
 
-export type LlmFeatureProvider = 'local_only' | 'deepseek' | 'gemini' | 'openai';
+export type AsrFeatureProvider =
+  | 'local_sensevoice'
+  | 'deepseek'
+  | 'volcengine_doubao'
+  | 'xfyun'
+  | CustomGatewayId;
+
+export type LlmFeatureProvider = 'local_only' | 'deepseek' | 'gemini' | 'openai' | CustomGatewayId;
+
+export interface CustomAiGateway {
+  id: CustomGatewayId;
+  name: string;
+  type: CustomGatewayType;
+  apiKey: string;
+  baseUrl: string;
+  model: string;
+  volcAppId?: string;
+  volcAccessToken?: string;
+  volcSsdVersion?: '200' | '300';
+  createdAt?: string;
+}
+
+export interface CustomGatewayTypeDescriptor {
+  type: CustomGatewayType;
+  label: string;
+  shortLabel: string;
+  description: string;
+  defaultName: string;
+  defaultBaseUrl: string;
+  defaultModel: string;
+  keyPlaceholder: string;
+  baseUrlPlaceholder: string;
+  modelPlaceholder: string;
+  supportedFeatures: AiFeatureId[];
+}
 
 export interface AiPlatformConfig {
   version: 1;
   byokEnabled?: boolean;
+  customGateways?: CustomAiGateway[];
   providers: {
     deepseek: {
       apiKey: string;
@@ -55,7 +100,7 @@ export interface AiPlatformConfig {
     };
   };
   routing: {
-    asrProvider: 'local_sensevoice' | 'deepseek' | 'volcengine_doubao' | 'xfyun';
+    asrProvider: AsrFeatureProvider;
     asrFallbackToLocal: boolean;
     enableSingleFileSpeakerSep: boolean;
     analysisProvider: LlmFeatureProvider;
@@ -184,6 +229,156 @@ export const AI_PROVIDERS_CATALOG: AiProviderDescriptor[] = [
 
 const BROWSER_STORAGE_KEY = 'tapwave_local_ai_config_v1';
 
+export const CUSTOM_GATEWAY_TYPE_CATALOG: CustomGatewayTypeDescriptor[] = [
+  {
+    type: 'openai_compatible',
+    label: 'OpenAI 兼容网关',
+    shortLabel: 'OpenAI 兼容',
+    description: '适用于 OpenAI、OpenRouter、硅基流动、通义千问、智谱、Kimi、OneAPI、Ollama 等兼容接口',
+    defaultName: 'OpenAI 兼容网关',
+    defaultBaseUrl: 'https://api.openai.com/v1',
+    defaultModel: 'gpt-4o-mini',
+    keyPlaceholder: 'sk-...',
+    baseUrlPlaceholder: 'https://api.openai.com/v1',
+    modelPlaceholder: 'gpt-4o-mini / qwen-plus / deepseek-v3',
+    supportedFeatures: ['live_correction', 'transcript_analysis', 'shownotes_generate'],
+  },
+  {
+    type: 'deepseek',
+    label: 'DeepSeek 自定义网关',
+    shortLabel: 'DeepSeek',
+    description: '支持 DeepSeek 官方或中转地址，同时提供语音转写与大模型文本分析能力',
+    defaultName: 'DeepSeek 自定义网关',
+    defaultBaseUrl: 'https://api.deepseek.com/v1',
+    defaultModel: 'deepseek-chat',
+    keyPlaceholder: 'sk-...',
+    baseUrlPlaceholder: 'https://api.deepseek.com/v1',
+    modelPlaceholder: 'deepseek-chat / deepseek-reasoner',
+    supportedFeatures: [
+      'asr_transcribe',
+      'live_correction',
+      'transcript_analysis',
+      'shownotes_generate',
+    ],
+  },
+  {
+    type: 'gemini',
+    label: 'Google Gemini 网关',
+    shortLabel: 'Gemini',
+    description: '支持 Google AI Studio 官方 Key 或自定义 Gemini 反代网关，超大上下文长文分析',
+    defaultName: 'Gemini 自定义网关',
+    defaultBaseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+    defaultModel: 'gemini-2.5-flash',
+    keyPlaceholder: 'AIza...',
+    baseUrlPlaceholder: 'https://generativelanguage.googleapis.com/v1beta',
+    modelPlaceholder: 'gemini-2.5-flash / gemini-4-carbon',
+    supportedFeatures: ['live_correction', 'transcript_analysis', 'shownotes_generate'],
+  },
+  {
+    type: 'anthropic',
+    label: 'Anthropic Claude 网关',
+    shortLabel: 'Claude',
+    description: '支持 Anthropic 官方 /messages 接口或兼容中转网关，适合高质量长文提炼与公众号写作',
+    defaultName: 'Claude 自定义网关',
+    defaultBaseUrl: 'https://api.anthropic.com/v1',
+    defaultModel: 'claude-3-7-sonnet-latest',
+    keyPlaceholder: 'sk-ant-...',
+    baseUrlPlaceholder: 'https://api.anthropic.com/v1',
+    modelPlaceholder: 'claude-3-7-sonnet-latest',
+    supportedFeatures: ['live_correction', 'transcript_analysis', 'shownotes_generate'],
+  },
+  {
+    type: 'volcengine_doubao',
+    label: '火山引擎豆包语音',
+    shortLabel: '火山豆包',
+    description: '填入自有火山引擎 App ID 与 Access Token，直连高精度中文 ASR 与说话人分离',
+    defaultName: '火山豆包自定义网关',
+    defaultBaseUrl: '',
+    defaultModel: '',
+    keyPlaceholder: 'Access Token',
+    baseUrlPlaceholder: '',
+    modelPlaceholder: '',
+    supportedFeatures: ['asr_transcribe', 'speaker_separation'],
+  },
+];
+
+export function isCustomGatewayId(id: string): id is CustomGatewayId {
+  return typeof id === 'string' && id.startsWith('custom:');
+}
+
+export function getCustomGatewayTypeMeta(type: CustomGatewayType): CustomGatewayTypeDescriptor {
+  return (
+    CUSTOM_GATEWAY_TYPE_CATALOG.find((item) => item.type === type) ??
+    CUSTOM_GATEWAY_TYPE_CATALOG[0]
+  );
+}
+
+export function getCustomGatewayById(
+  config: AiPlatformConfig,
+  id: string
+): CustomAiGateway | null {
+  if (!isCustomGatewayId(id)) return null;
+  return (config.customGateways ?? []).find((gw) => gw.id === id) ?? null;
+}
+
+export function hasCustomGatewayCredentials(gw: CustomAiGateway): boolean {
+  if (gw.type === 'volcengine_doubao') {
+    return Boolean(gw.volcAppId?.trim() && gw.volcAccessToken?.trim());
+  }
+  return Boolean(gw.apiKey.trim());
+}
+
+export function createCustomGateway(input: {
+  type: CustomGatewayType;
+  name?: string;
+  baseUrl?: string;
+  apiKey?: string;
+  model?: string;
+  volcAppId?: string;
+  volcAccessToken?: string;
+  volcSsdVersion?: '200' | '300';
+}): CustomAiGateway {
+  const meta = getCustomGatewayTypeMeta(input.type);
+  const rand = Math.random().toString(36).slice(2, 7);
+  return {
+    id: `custom:gw_${Date.now()}_${rand}`,
+    name: input.name?.trim() || meta.defaultName,
+    type: input.type,
+    apiKey: input.apiKey?.trim() ?? '',
+    baseUrl: input.baseUrl?.trim() ?? meta.defaultBaseUrl,
+    model: input.model?.trim() ?? meta.defaultModel,
+    volcAppId: input.volcAppId?.trim() ?? '',
+    volcAccessToken: input.volcAccessToken?.trim() ?? '',
+    volcSsdVersion: input.volcSsdVersion === '300' ? '300' : '200',
+    createdAt: new Date().toISOString(),
+  };
+}
+
+export function removeCustomGateway(
+  config: AiPlatformConfig,
+  gatewayId: CustomGatewayId
+): AiPlatformConfig {
+  const nextGateways = (config.customGateways ?? []).filter((gw) => gw.id !== gatewayId);
+  const nextRouting = { ...config.routing };
+  if (nextRouting.asrProvider === gatewayId) {
+    nextRouting.asrProvider = 'local_sensevoice';
+  }
+  if (nextRouting.analysisProvider === gatewayId) {
+    nextRouting.analysisProvider = 'local_only';
+  }
+  if (nextRouting.shownotesProvider === gatewayId) {
+    nextRouting.shownotesProvider = 'local_only';
+  }
+  if (nextRouting.liveCorrectionProvider === gatewayId) {
+    nextRouting.liveCorrectionProvider = 'local_only';
+  }
+  return {
+    ...config,
+    customGateways: nextGateways,
+    routing: nextRouting,
+  };
+}
+
 export interface GeminiModelPreset {
   id: string;
   label: string;
@@ -246,6 +441,7 @@ export function createDefaultAiPlatformConfig(): AiPlatformConfig {
   return {
     version: 1,
     byokEnabled: false,
+    customGateways: [],
     providers: {
       deepseek: {
         apiKey: '',
@@ -314,22 +510,76 @@ export function normalizeAiPlatformConfig(raw: unknown): AiPlatformConfig {
     ? obj.routing
     : {}) as Record<string, unknown>;
 
-  const asrProvider =
+  const validTypes = new Set<CustomGatewayType>(
+    CUSTOM_GATEWAY_TYPE_CATALOG.map((item) => item.type)
+  );
+  const seenGatewayIds = new Set<string>();
+  const customGateways: CustomAiGateway[] = [];
+  if (Array.isArray(obj.customGateways)) {
+    for (const rawGw of obj.customGateways) {
+      if (!rawGw || typeof rawGw !== 'object') continue;
+      const g = rawGw as Record<string, unknown>;
+      const rawId = typeof g.id === 'string' ? g.id.trim() : '';
+      if (!isCustomGatewayId(rawId) || seenGatewayIds.has(rawId)) continue;
+      const gwType: CustomGatewayType = validTypes.has(g.type as CustomGatewayType)
+        ? (g.type as CustomGatewayType)
+        : 'openai_compatible';
+      const meta = getCustomGatewayTypeMeta(gwType);
+      seenGatewayIds.add(rawId);
+      customGateways.push({
+        id: rawId,
+        name:
+          typeof g.name === 'string' && g.name.trim() ? g.name.trim() : meta.defaultName,
+        type: gwType,
+        apiKey: typeof g.apiKey === 'string' ? g.apiKey : '',
+        baseUrl:
+          typeof g.baseUrl === 'string' && g.baseUrl.trim()
+            ? g.baseUrl.trim()
+            : meta.defaultBaseUrl,
+        model:
+          typeof g.model === 'string' && g.model.trim()
+            ? g.model.trim()
+            : meta.defaultModel,
+        volcAppId: typeof g.volcAppId === 'string' ? g.volcAppId : '',
+        volcAccessToken: typeof g.volcAccessToken === 'string' ? g.volcAccessToken : '',
+        volcSsdVersion: g.volcSsdVersion === '300' ? '300' : '200',
+        createdAt: typeof g.createdAt === 'string' ? g.createdAt : undefined,
+      });
+    }
+  }
+
+  const findNormalizedGateway = (id: unknown): CustomAiGateway | undefined =>
+    typeof id === 'string' && isCustomGatewayId(id)
+      ? customGateways.find((gw) => gw.id === id)
+      : undefined;
+
+  const rawAsrGw = findNormalizedGateway(routing.asrProvider);
+  const asrProvider: AsrFeatureProvider =
     routing.asrProvider === 'deepseek' ||
     routing.asrProvider === 'volcengine_doubao' ||
     routing.asrProvider === 'xfyun' ||
     routing.asrProvider === 'local_sensevoice'
       ? routing.asrProvider
-      : def.routing.asrProvider;
+      : rawAsrGw &&
+          getCustomGatewayTypeMeta(rawAsrGw.type).supportedFeatures.includes('asr_transcribe')
+        ? rawAsrGw.id
+        : def.routing.asrProvider;
 
-  const normalizeLlmProvider = (val: unknown, fallback: LlmFeatureProvider): LlmFeatureProvider =>
-    val === 'local_only' || val === 'deepseek' || val === 'gemini' || val === 'openai'
-      ? val
-      : fallback;
+  const normalizeLlmProvider = (val: unknown, fallback: LlmFeatureProvider): LlmFeatureProvider => {
+    if (val === 'local_only' || val === 'deepseek' || val === 'gemini' || val === 'openai') {
+      return val;
+    }
+    const gw = findNormalizedGateway(val);
+    if (gw && gw.type !== 'volcengine_doubao') {
+      return gw.id;
+    }
+    return fallback;
+  };
 
   return {
     version: 1,
     byokEnabled: Boolean(obj.byokEnabled),
+    customGateways,
     providers: {
       deepseek: {
         apiKey: typeof ds.apiKey === 'string' ? ds.apiKey : def.providers.deepseek.apiKey,
@@ -552,29 +802,69 @@ export function hasProviderCredentials(
   return true;
 }
 
+export function isOpenAiEnabledInConfig(
+  config: AiPlatformConfig | undefined | null,
+  allowByok: boolean = getCachedAllowByok()
+): boolean {
+  if (!config || !allowByok) return false;
+  if (config.providers.openai.apiKey.trim()) return true;
+  if (
+    config.routing.analysisProvider === 'openai' ||
+    config.routing.shownotesProvider === 'openai' ||
+    config.routing.liveCorrectionProvider === 'openai'
+  ) {
+    return true;
+  }
+  return (config.customGateways ?? []).some((gw) => gw.type === 'openai_compatible');
+}
+
 export function isFeatureUsingProvider(
   config: AiPlatformConfig,
   featureId: AiFeatureId,
-  providerId: AiProviderId
+  providerId: AiProviderSelectionId
 ): boolean {
-  switch (featureId) {
-    case 'asr_transcribe':
-      return config.routing.asrProvider === providerId;
-    case 'speaker_separation':
-      if (providerId === 'volcengine_doubao' || providerId === 'xfyun') {
+  if (isCustomGatewayId(providerId)) {
+    const gw = getCustomGatewayById(config, providerId);
+    if (!gw) return false;
+    switch (featureId) {
+      case 'asr_transcribe':
+        return config.routing.asrProvider === providerId;
+      case 'speaker_separation':
         return (
+          gw.type === 'volcengine_doubao' &&
           config.routing.asrProvider === providerId &&
           config.routing.enableSingleFileSpeakerSep
         );
+      case 'transcript_analysis':
+        return config.routing.analysisProvider === providerId;
+      case 'shownotes_generate':
+        return config.routing.shownotesProvider === providerId;
+      case 'live_correction':
+        return config.routing.liveCorrectionProvider === providerId;
+    }
+  }
+
+  switch (featureId) {
+    case 'asr_transcribe':
+      return config.routing.asrProvider === providerId;
+    case 'speaker_separation': {
+      const activeAsr = config.routing.asrProvider;
+      const activeAsrGw = isCustomGatewayId(activeAsr)
+        ? getCustomGatewayById(config, activeAsr)
+        : null;
+      const isCloudSpeakerSepActive =
+        (activeAsr === 'volcengine_doubao' ||
+          activeAsr === 'xfyun' ||
+          activeAsrGw?.type === 'volcengine_doubao') &&
+        config.routing.enableSingleFileSpeakerSep;
+      if (providerId === 'volcengine_doubao' || providerId === 'xfyun') {
+        return activeAsr === providerId && config.routing.enableSingleFileSpeakerSep;
       }
       if (providerId === 'local_sensevoice') {
-        return (
-          (config.routing.asrProvider !== 'volcengine_doubao' &&
-            config.routing.asrProvider !== 'xfyun') ||
-          !config.routing.enableSingleFileSpeakerSep
-        );
+        return !isCloudSpeakerSepActive;
       }
       return false;
+    }
     case 'transcript_analysis':
       if (providerId === 'local_sensevoice') {
         return config.routing.analysisProvider === 'local_only';
@@ -596,13 +886,46 @@ export function isFeatureUsingProvider(
 export function toggleFeatureForProvider(
   config: AiPlatformConfig,
   featureId: AiFeatureId,
-  providerId: AiProviderId
+  providerId: AiProviderSelectionId
 ): AiPlatformConfig {
   const next: AiPlatformConfig = {
     ...config,
     routing: { ...config.routing },
   };
   const currentlyActive = isFeatureUsingProvider(config, featureId, providerId);
+
+  if (isCustomGatewayId(providerId)) {
+    const gw = getCustomGatewayById(config, providerId);
+    if (!gw) return next;
+    const meta = getCustomGatewayTypeMeta(gw.type);
+    if (!meta.supportedFeatures.includes(featureId)) return next;
+
+    switch (featureId) {
+      case 'asr_transcribe':
+        next.routing.asrProvider = currentlyActive ? 'local_sensevoice' : providerId;
+        break;
+      case 'speaker_separation':
+        if (gw.type === 'volcengine_doubao') {
+          if (currentlyActive) {
+            next.routing.enableSingleFileSpeakerSep = false;
+          } else {
+            next.routing.asrProvider = providerId;
+            next.routing.enableSingleFileSpeakerSep = true;
+          }
+        }
+        break;
+      case 'transcript_analysis':
+        next.routing.analysisProvider = currentlyActive ? 'local_only' : providerId;
+        break;
+      case 'shownotes_generate':
+        next.routing.shownotesProvider = currentlyActive ? 'local_only' : providerId;
+        break;
+      case 'live_correction':
+        next.routing.liveCorrectionProvider = currentlyActive ? 'local_only' : providerId;
+        break;
+    }
+    return next;
+  }
 
   switch (featureId) {
     case 'asr_transcribe':
@@ -662,8 +985,66 @@ export function buildAsrConfigFromPlatform(
 ): AsrConfig {
   const v = config.providers.volcengine_doubao;
   const ds = config.providers.deepseek;
-  const useByok = Boolean((options?.allowByok ?? cachedAllowByok) && config.byokEnabled);
+  const allowStudioByok = Boolean(options?.allowByok ?? cachedAllowByok);
+  const useByok = Boolean(allowStudioByok && config.byokEnabled);
   const authToken = existing?.authToken || loadAccountSession()?.token || '';
+
+  if (isCustomGatewayId(config.routing.asrProvider)) {
+    const gw = getCustomGatewayById(config, config.routing.asrProvider);
+    if (gw && allowStudioByok && hasCustomGatewayCredentials(gw)) {
+      if (gw.type === 'volcengine_doubao') {
+        return {
+          ...(existing ?? {}),
+          provider: 'volcengine_doubao',
+          apiKey: '',
+          baseUrl: '',
+          model: existing?.model ?? '',
+          fallbackToLocal: config.routing.asrFallbackToLocal,
+          volcApiKey: '',
+          volcAccessKeyId: '',
+          volcSecretAccessKey: '',
+          volcAppId: gw.volcAppId?.trim() || '',
+          volcAccessToken: gw.volcAccessToken?.trim() || '',
+          volcSsdVersion: gw.volcSsdVersion === '300' ? '300' : '200',
+          volcUsername: '',
+          volcAccountId: '',
+          enableSingleFileSpeakerSep: config.routing.enableSingleFileSpeakerSep,
+          cloudProxyUrl: getCloudBaseUrl(),
+          authToken: authToken || undefined,
+          allowByok: true,
+          customGatewayName: gw.name,
+        };
+      }
+      if (gw.type === 'deepseek') {
+        return {
+          ...(existing ?? {}),
+          provider: 'deepseek',
+          apiKey: gw.apiKey.trim(),
+          baseUrl: gw.baseUrl.trim().replace(/\/v1\/?$/, '') || 'https://api.deepseek.com',
+          model: gw.model.trim() || existing?.model || '',
+          fallbackToLocal: config.routing.asrFallbackToLocal,
+          enableSingleFileSpeakerSep: config.routing.enableSingleFileSpeakerSep,
+          cloudProxyUrl: getCloudBaseUrl(),
+          authToken: authToken || undefined,
+          allowByok: true,
+          customGatewayName: gw.name,
+        };
+      }
+    }
+    return {
+      ...(existing ?? {}),
+      provider: 'local_sensevoice',
+      apiKey: '',
+      baseUrl: '',
+      model: existing?.model ?? '',
+      fallbackToLocal: config.routing.asrFallbackToLocal,
+      enableSingleFileSpeakerSep: config.routing.enableSingleFileSpeakerSep,
+      cloudProxyUrl: getCloudBaseUrl(),
+      authToken: authToken || undefined,
+      allowByok: false,
+    };
+  }
+
   return {
     ...(existing ?? {}),
     provider: config.routing.asrProvider,
@@ -710,7 +1091,44 @@ export function buildLlmConfigForFeature(
     };
   }
   const authToken = fallback?.authToken || loadAccountSession()?.token || '';
-  const canByok = Boolean((options?.allowByok ?? cachedAllowByok) && config.byokEnabled);
+  const allowStudioByok = Boolean(options?.allowByok ?? cachedAllowByok);
+  const canByok = Boolean(allowStudioByok && config.byokEnabled);
+
+  if (isCustomGatewayId(chosen)) {
+    const gw = getCustomGatewayById(config, chosen);
+    if (gw && allowStudioByok && gw.apiKey.trim()) {
+      const meta = getCustomGatewayTypeMeta(gw.type);
+      const runtimeProvider: LlmConfig['provider'] =
+        gw.type === 'openai_compatible'
+          ? 'openai'
+          : gw.type === 'gemini'
+            ? 'gemini'
+            : gw.type === 'anthropic'
+              ? 'anthropic'
+              : 'deepseek';
+      return {
+        provider: runtimeProvider,
+        apiKey: gw.apiKey.trim(),
+        baseUrl: gw.baseUrl.trim() || meta.defaultBaseUrl,
+        model: gw.model.trim() || meta.defaultModel,
+        cloudProxyUrl: getCloudBaseUrl(),
+        preferCloudProxy: false,
+        authToken: authToken || undefined,
+        allowByok: true,
+        customGatewayName: gw.name,
+      };
+    }
+    return {
+      provider: 'deepseek',
+      apiKey: '',
+      baseUrl: 'https://api.deepseek.com/v1',
+      model: 'deepseek-chat',
+      cloudProxyUrl: getCloudBaseUrl(),
+      preferCloudProxy: true,
+      authToken: authToken || undefined,
+      allowByok: false,
+    };
+  }
 
   if (chosen === 'gemini') {
     const key = canByok ? config.providers.gemini.apiKey.trim() : '';
@@ -780,6 +1198,12 @@ export function applyPlatformConfigToProjectState(
 export function clearAllAiPlatformSecrets(config: AiPlatformConfig): AiPlatformConfig {
   return {
     ...config,
+    customGateways: (config.customGateways ?? []).map((gw) => ({
+      ...gw,
+      apiKey: '',
+      volcAppId: '',
+      volcAccessToken: '',
+    })),
     providers: {
       deepseek: { ...config.providers.deepseek, apiKey: '' },
       gemini: { ...config.providers.gemini, apiKey: '' },

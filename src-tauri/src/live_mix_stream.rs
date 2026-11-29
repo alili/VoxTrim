@@ -771,7 +771,7 @@ pub fn build_prepared_live_mix(spec: LiveMixSpec, rev: u64) -> Result<PreparedLi
         let base_gain = if muted_or_unsoloed {
             0.0
         } else if spec.loudness_aligned {
-            (0.90 * db_to_linear(tr.auto_gain_db.clamp(-12.0, 8.0))).min(1.65)
+            0.92 * db_to_linear(tr.auto_gain_db.clamp(-12.0, 18.0))
         } else {
             0.90
         };
@@ -1726,5 +1726,86 @@ pub fn stream_live_mix_range(
             break;
         }
         cursor += send_bytes as u64;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::f32::consts::PI;
+
+    #[test]
+    fn test_live_mix_preserves_high_auto_gain_without_165_cap() {
+        let dir = std::env::temp_dir().join("podcraft_live_mix_gain_test");
+        let _ = std::fs::create_dir_all(&dir);
+        let wav_path = dir.join("quiet_guest.wav");
+
+        let spec = hound::WavSpec {
+            channels: 1,
+            sample_rate: 48_000,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        };
+        let mut writer = hound::WavWriter::create(&wav_path, spec).unwrap();
+        for i in 0..48_000 {
+            let t = i as f32 / 48_000.0;
+            let s = (2.0 * PI * 300.0 * t).sin() * 0.05;
+            writer.write_sample((s * 32767.0) as i16).unwrap();
+        }
+        writer.finalize().unwrap();
+
+        let mix = build_prepared_live_mix(
+            LiveMixSpec {
+                client_rev: Some(1),
+                recording_mode: "same_room_sync".into(),
+                loudness_aligned: true,
+                auto_solo_mode: "off".into(),
+                duck_attenuation_db: -16.0,
+                de_click_enabled: false,
+                de_click_strength: "medium".into(),
+                bgm_duck_db: -18.0,
+                highlight_gap_sec: 0.8,
+                cold_open_enabled: false,
+                cold_open_duration_sec: 0.0,
+                intro_voiceover_duration_sec: 0.0,
+                total_edited_duration_sec: 1.0,
+                tracks: vec![LiveMixTrackSpec {
+                    id: "sp_1".into(),
+                    file_path: wav_path.to_string_lossy().to_string(),
+                    sync_offset_ms: 0,
+                    auto_gain_db: 14.0,
+                    muted: false,
+                    solo: false,
+                }],
+                playback_spans: vec![LiveMixSpanSpec {
+                    edited_start_sec: 0.0,
+                    edited_end_sec: 1.0,
+                    source_start_sec: 0.0,
+                    source_end_sec: 1.0,
+                }],
+                highlights: vec![],
+                intro_voiceover: None,
+                intro_bgm: None,
+                outro_bgm: None,
+                active_intervals: vec![],
+                primary_intervals: vec![],
+                laughter_ranges: vec![],
+                track_mutes: vec![],
+                mouth_click_ranges: vec![],
+                bleep_ranges: vec![],
+            },
+            1,
+        )
+        .expect("build_prepared_live_mix should succeed");
+
+        let expected = 0.92 * db_to_linear(14.0);
+        assert!(
+            (mix.tracks[0].base_gain - expected).abs() < 0.01 && mix.tracks[0].base_gain > 4.0,
+            "Expected base_gain ~{} (>4.0), got {}",
+            expected,
+            mix.tracks[0].base_gain
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

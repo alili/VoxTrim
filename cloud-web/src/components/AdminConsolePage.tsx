@@ -1,7 +1,9 @@
 import React, { useEffect, useState } from 'react';
+import { AdminAppReleasesTab } from './AdminAppReleasesTab';
 import {
   Activity,
   ArrowLeft,
+  BarChart3,
   Coins,
   Cpu,
   DollarSign,
@@ -45,35 +47,19 @@ import {
   AiPricingRule,
   SubscriptionTier,
 } from '../types/cloud';
+import {
+  FEATURE_LABELS,
+  formatLocalDateTime,
+  getLocalTimezoneLabel,
+  PROVIDER_LABELS,
+} from '../utils/adminFormat';
 
 interface AdminConsolePageProps {
   onNavigateHome: () => void;
 }
 
-const PROVIDER_LABELS: Record<string, string> = {
-  deepseek: 'DeepSeek',
-  gemini: 'Google Gemini',
-  openai: 'OpenAI',
-  volcengine_doubao: '火山引擎豆包',
-  xfyun: '科大讯飞（听写 + 声纹）',
-  local_sensevoice: '本地 SenseVoice',
-};
-
-const FEATURE_LABELS: Record<string, string> = {
-  episode_plan_generate: 'AI 选题与访谈策划',
-  asr_transcribe: '语音转写 ASR',
-  speaker_separation: '说话人分离',
-  live_asr: '实时录制转写',
-  live_correction: '录制流式纠错',
-  live_insight: '实时 AI 洞察',
-  live_summary: '实时全场总结',
-  live_minutes: '录制纪要分析',
-  transcript_analysis: '节目摘要分析',
-  shownotes_generate: 'Shownotes 生成',
-  live_speaker_analysis: '直播说话人分析',
-};
-
 export const AdminConsolePage: React.FC<AdminConsolePageProps> = ({ onNavigateHome }) => {
+  const localTzLabel = getLocalTimezoneLabel();
   const [token, setToken] = useState<string | null>(() => getStoredAdminToken());
   const [adminUser, setAdminUser] = useState<string | null>(null);
   const [checkingAuth, setCheckingAuth] = useState(true);
@@ -83,13 +69,15 @@ export const AdminConsolePage: React.FC<AdminConsolePageProps> = ({ onNavigateHo
   const [loginError, setLoginError] = useState<string | null>(null);
   const [loggingIn, setLoggingIn] = useState(false);
 
-  const [activeTab, setActiveTab] = useState<'stats' | 'points'>('stats');
+  const [activeTab, setActiveTab] = useState<'stats' | 'points' | 'releases'>('stats');
 
   const [range, setRange] = useState('30d');
   const [providerFilter, setProviderFilter] = useState('all');
   const [featureFilter, setFeatureFilter] = useState('all');
   const [stats, setStats] = useState<AdminStatsResponse | null>(null);
   const [loadingStats, setLoadingStats] = useState(false);
+  const [logsPage, setLogsPage] = useState(1);
+  const [logsPageSize, setLogsPageSize] = useState(15);
 
   // 用户积分与充值视图状态
   const [pointsData, setPointsData] = useState<AdminUsersPointsResponse | null>(null);
@@ -111,7 +99,7 @@ export const AdminConsolePage: React.FC<AdminConsolePageProps> = ({ onNavigateHo
 
   // 计费毛利与 Feature 规则配置弹窗
   const [showBillingModal, setShowBillingModal] = useState(false);
-  const [marginMultiplier, setMarginMultiplier] = useState(2.5);
+  const [marginMultiplier, setMarginMultiplier] = useState(3.35);
   const [featureBillingRules, setFeatureBillingRules] = useState<AiFeatureBillingRule[]>([]);
   const [savingBilling, setSavingBilling] = useState(false);
 
@@ -357,7 +345,7 @@ export const AdminConsolePage: React.FC<AdminConsolePageProps> = ({ onNavigateHo
   };
 
   if (checkingAuth) {
-    return (
+  return (
       <div className="min-h-screen flex items-center justify-center bg-slate-50">
         <RefreshCw className="w-6 h-6 animate-spin text-indigo-600" />
       </div>
@@ -365,7 +353,7 @@ export const AdminConsolePage: React.FC<AdminConsolePageProps> = ({ onNavigateHo
   }
 
   if (!adminUser || !token) {
-    return (
+  return (
       <div className="min-h-screen flex items-center justify-center bg-slate-50 px-4">
         <div className="max-w-sm w-full bg-white rounded-2xl border border-slate-200 p-6 shadow-sm">
           <button
@@ -428,14 +416,14 @@ export const AdminConsolePage: React.FC<AdminConsolePageProps> = ({ onNavigateHo
     );
   }
 
-  const maxDailyCost = Math.max(
-    0.0001,
-    ...(stats?.dailyTrend.map((d) => d.costCny) || [0.0001])
-  );
   const totalProviderCost = Math.max(
     0.0001,
     ...(stats?.byProvider.map((p) => p.costCny) || [0.0001])
   );
+
+  const openUserDetailWindow = (userId: string) => {
+    window.open(`/admin/users/${encodeURIComponent(userId)}`, '_blank', 'noopener');
+  };
 
   return (
     <div className="min-h-screen bg-slate-50 flex flex-col">
@@ -473,6 +461,16 @@ export const AdminConsolePage: React.FC<AdminConsolePageProps> = ({ onNavigateHo
                 }`}
               >
                 用户积分与充值
+              </button>
+              <button
+                onClick={() => setActiveTab('releases')}
+                className={`px-3 py-1.5 rounded-lg font-medium transition ${
+                  activeTab === 'releases'
+                    ? 'bg-white text-indigo-700 shadow-2xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                客户端版本发布
               </button>
             </div>
             <span className="text-xs px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 font-medium">
@@ -567,7 +565,9 @@ export const AdminConsolePage: React.FC<AdminConsolePageProps> = ({ onNavigateHo
       </header>
 
       <main className="flex-1 max-w-[1440px] w-full mx-auto p-4 lg:p-8 space-y-6">
-        {activeTab === 'points' ? (
+        {activeTab === 'releases' ? (
+          <AdminAppReleasesTab token={token} />
+        ) : activeTab === 'points' ? (
           <>
             {/* 用户积分 KPI 卡片 */}
             <section className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
@@ -590,7 +590,7 @@ export const AdminConsolePage: React.FC<AdminConsolePageProps> = ({ onNavigateHo
                 <div className="text-2xl font-bold text-slate-900">
                   {(pointsData?.summary.totalBalancePoints ?? 0).toLocaleString()}
                 </div>
-                <div className="text-xs text-slate-400 mt-1">1 元 = 1,000 声点（1 声点 = 1 厘）</div>
+                <div className="text-xs text-slate-400 mt-1">1 元 = 100 声望（1 声望 = 1 分）</div>
               </div>
 
               <div className="bg-white rounded-2xl border border-slate-200 p-5 shadow-2xs">
@@ -646,7 +646,7 @@ export const AdminConsolePage: React.FC<AdminConsolePageProps> = ({ onNavigateHo
                     10,
                     ...pointsData.dailyTrend.map((d) => Math.max(d.spentPoints, d.rechargedPoints))
                   );
-                  return (
+  return (
                     <div className="h-48 flex items-end gap-2 pt-6 overflow-x-auto">
                       {pointsData.dailyTrend.map((d) => {
                         const spentPct =
@@ -655,7 +655,7 @@ export const AdminConsolePage: React.FC<AdminConsolePageProps> = ({ onNavigateHo
                           d.rechargedPoints > 0
                             ? Math.max(6, Math.round((d.rechargedPoints / maxPts) * 100))
                             : 0;
-                        return (
+  return (
                           <div
                             key={d.date}
                             className="flex-1 min-w-[36px] flex flex-col items-center gap-1.5 group"
@@ -707,7 +707,7 @@ export const AdminConsolePage: React.FC<AdminConsolePageProps> = ({ onNavigateHo
                     <tr className="bg-slate-50 text-slate-500 border-b border-slate-200">
                       <th className="py-2.5 px-4 font-medium">用户</th>
                       <th className="py-2.5 px-4 font-medium">会员等级</th>
-                      <th className="py-2.5 px-4 font-medium">可用声点 (含冻结)</th>
+                      <th className="py-2.5 px-4 font-medium">可用声望 (含冻结)</th>
                       <th className="py-2.5 px-4 font-medium">累计充值</th>
                       <th className="py-2.5 px-4 font-medium">累计花销</th>
                       <th className="py-2.5 px-4 font-medium">今日花销</th>
@@ -726,7 +726,14 @@ export const AdminConsolePage: React.FC<AdminConsolePageProps> = ({ onNavigateHo
                     {pointsData?.users.map((u) => (
                       <tr key={u.id} className="hover:bg-slate-50/70">
                         <td className="py-2.5 px-4">
-                          <div className="font-semibold text-slate-800">{u.nickname}</div>
+                          <button
+                            type="button"
+                            onClick={() => openUserDetailWindow(u.id)}
+                            className="font-semibold text-slate-800 hover:text-indigo-600 transition text-left"
+                            title="在新窗口打开用户详情图表视图"
+                          >
+                            {u.nickname}
+                          </button>
                           <div className="text-[11px] text-slate-400 font-mono">
                             {u.email || (u.githubLogin ? `@${u.githubLogin}` : u.id)}
                           </div>
@@ -739,7 +746,7 @@ export const AdminConsolePage: React.FC<AdminConsolePageProps> = ({ onNavigateHo
                           >
                             <option value="free">Free</option>
                             <option value="pro">Pro</option>
-                            <option value="studio">Studio</option>
+                            <option value="studio">Ultra</option>
                           </select>
                         </td>
                         <td className="py-2.5 px-4 font-mono font-bold text-indigo-700">
@@ -760,10 +767,20 @@ export const AdminConsolePage: React.FC<AdminConsolePageProps> = ({ onNavigateHo
                         <td className="py-2.5 px-4 font-mono text-slate-700">
                           {u.todaySpentPoints.toLocaleString()}
                         </td>
-                        <td className="py-2.5 px-4 font-mono text-slate-400 whitespace-nowrap">
-                          {u.lastLoginAt ? u.lastLoginAt.replace('T', ' ').slice(0, 16) : '-'}
+                        <td
+                          className="py-2.5 px-4 font-mono text-slate-400 whitespace-nowrap"
+                          title={u.lastLoginAt ? `UTC: ${u.lastLoginAt}` : undefined}
+                        >
+                          {formatLocalDateTime(u.lastLoginAt, false)}
                         </td>
                         <td className="py-2.5 px-4 text-right whitespace-nowrap space-x-2">
+                          <button
+                            onClick={() => openUserDetailWindow(u.id)}
+                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-slate-200 bg-white text-slate-700 text-[11px] font-medium hover:border-indigo-300 hover:text-indigo-700 hover:bg-indigo-50/50 transition"
+                          >
+                            <BarChart3 className="w-3 h-3" />
+                            图表详情
+                          </button>
                           <button
                             onClick={() => setTxUserFilter(txUserFilter === u.id ? '' : u.id)}
                             className={`px-2.5 py-1 rounded-lg border text-[11px] font-medium ${
@@ -819,7 +836,7 @@ export const AdminConsolePage: React.FC<AdminConsolePageProps> = ({ onNavigateHo
                 <table className="w-full text-left border-collapse text-xs">
                   <thead>
                     <tr className="bg-slate-50 text-slate-500 border-b border-slate-200">
-                      <th className="py-2.5 px-4 font-medium">时间</th>
+                      <th className="py-2.5 px-4 font-medium">时间 ({localTzLabel})</th>
                       <th className="py-2.5 px-4 font-medium">用户</th>
                       <th className="py-2.5 px-4 font-medium">类型</th>
                       <th className="py-2.5 px-4 font-medium">积分变动</th>
@@ -838,8 +855,11 @@ export const AdminConsolePage: React.FC<AdminConsolePageProps> = ({ onNavigateHo
                     )}
                     {pointTransactions.map((tx) => (
                       <tr key={tx.id} className="hover:bg-slate-50/70">
-                        <td className="py-2.5 px-4 font-mono text-slate-500 whitespace-nowrap">
-                          {tx.createdAt.replace('T', ' ').slice(0, 19)}
+                        <td
+                          className="py-2.5 px-4 font-mono text-slate-500 whitespace-nowrap"
+                          title={`UTC: ${tx.createdAt}`}
+                        >
+                          {formatLocalDateTime(tx.createdAt, true)}
                         </td>
                         <td className="py-2.5 px-4">
                           <span className="font-medium text-slate-800">{tx.userNickname}</span>
@@ -956,39 +976,170 @@ export const AdminConsolePage: React.FC<AdminConsolePageProps> = ({ onNavigateHo
 
         {/* 图表与分布 */}
         <section className="grid grid-cols-1 lg:grid-cols-12 gap-5">
-          {/* 每日成本趋势 */}
-          <div className="lg:col-span-6 bg-white rounded-2xl border border-slate-200 p-5 shadow-2xs">
-            <h2 className="text-sm font-bold text-slate-900 mb-4">每日 AI 成本趋势 (CNY)</h2>
+          {/* 每日成本趋势与毛利表格 */}
+          <div className="lg:col-span-6 bg-white rounded-2xl border border-slate-200 p-5 shadow-2xs flex flex-col gap-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h2 className="text-sm font-bold text-slate-900">每日 AI 成本趋势与毛利 (CNY)</h2>
+                <p className="text-[11px] text-slate-400 mt-0.5">
+                  100 声望 = ¥1.00（历史 10 倍数据已统一折算）
+                </p>
+              </div>
+              <div className="flex items-center gap-3 text-[11px] text-slate-500">
+                <span className="inline-flex items-center gap-1">
+                  <span className="w-2.5 h-2.5 rounded-xs bg-indigo-500 inline-block" />
+                  实际成本
+                </span>
+                <span className="inline-flex items-center gap-1">
+                  <span className="w-2.5 h-2.5 rounded-xs bg-emerald-500 inline-block" />
+                  点数折算收入
+                </span>
+              </div>
+            </div>
             {!stats || stats.dailyTrend.length === 0 ? (
               <div className="h-44 flex items-center justify-center text-xs text-slate-400">
                 暂无请求数据
               </div>
             ) : (
-              <div className="h-44 flex items-end gap-2 pt-4">
-                {stats.dailyTrend.map((d) => {
-                  const pct = Math.max(6, Math.round((d.costCny / maxDailyCost) * 100));
+              <>
+                {(() => {
+                  const maxVal = Math.max(
+                    0.01,
+                    ...stats.dailyTrend.map((d) => Math.max(d.costCny, d.revenueCny || 0))
+                  );
                   return (
-                    <div
-                      key={d.date}
-                      className="flex-1 flex flex-col items-center gap-1.5 group min-w-[20px]"
-                      title={`${d.date}: ¥${d.costCny.toFixed(4)} (${d.requests} 次请求)`}
-                    >
-                      <span className="text-[10px] text-slate-500 opacity-0 group-hover:opacity-100 transition">
-                        ¥{d.costCny.toFixed(3)}
-                      </span>
-                      <div className="w-full bg-slate-100 rounded-t-md h-32 flex items-end overflow-hidden">
-                        <div
-                          className="w-full bg-indigo-500 group-hover:bg-indigo-600 rounded-t-md transition-all"
-                          style={{ height: `${pct}%` }}
-                        />
-                      </div>
-                      <span className="text-[10px] text-slate-400 truncate max-w-full">
-                        {d.date.slice(5)}
-                      </span>
+                    <div className="h-36 flex items-end gap-2 pt-3 overflow-x-auto">
+                      {stats.dailyTrend.map((d) => {
+                        const costPct =
+                          d.costCny > 0 ? Math.max(6, Math.round((d.costCny / maxVal) * 100)) : 0;
+                        const revPct =
+                          (d.revenueCny || 0) > 0
+                            ? Math.max(6, Math.round(((d.revenueCny || 0) / maxVal) * 100))
+                            : 0;
+                        return (
+                          <div
+                            key={d.date}
+                            className="flex-1 flex flex-col items-center gap-1 group min-w-[26px]"
+                            title={`${d.date} | 成本 ¥${d.costCny.toFixed(4)} | 扣点 ${d.pointsSpent.toLocaleString()} (¥${(d.revenueCny || 0).toFixed(4)}) | 毛利 ¥${(d.grossProfitCny || 0).toFixed(4)} (${(d.grossMarginPct || 0).toFixed(1)}%)`}
+                          >
+                            <div className="w-full bg-slate-50 rounded-t-md h-24 flex items-end justify-center gap-0.5 px-0.5 overflow-hidden">
+                              <div
+                                className="w-2 bg-indigo-500 group-hover:bg-indigo-600 rounded-t-xs transition-all"
+                                style={{ height: `${costPct}%` }}
+                              />
+                              <div
+                                className="w-2 bg-emerald-500 group-hover:bg-emerald-600 rounded-t-xs transition-all"
+                                style={{ height: `${revPct}%` }}
+                              />
+                            </div>
+                            <span className="text-[10px] text-slate-400 truncate max-w-full font-mono">
+                              {d.date.slice(5)}
+                            </span>
+                          </div>
+                        );
+                      })}
                     </div>
                   );
-                })}
-              </div>
+                })()}
+
+                {/* 每日实际消耗成本、扣除点数与毛利明细表格 */}
+                <div className="border border-slate-200 rounded-xl overflow-hidden">
+                  <div className="max-h-60 overflow-y-auto overflow-x-auto">
+                    <table className="w-full text-left border-collapse text-xs">
+                      <thead className="sticky top-0 bg-slate-50 z-10">
+                        <tr className="text-slate-500 border-b border-slate-200">
+                          <th className="py-2 px-3 font-medium">日期</th>
+                          <th className="py-2 px-3 font-medium text-right">请求</th>
+                          <th className="py-2 px-3 font-medium text-right">实际成本</th>
+                          <th className="py-2 px-3 font-medium text-right">扣除点数</th>
+                          <th className="py-2 px-3 font-medium text-right">毛利 (CNY)</th>
+                          <th className="py-2 px-3 font-medium text-right">毛利率</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100">
+                        {[...stats.dailyTrend].reverse().map((d) => {
+                          const profit = d.grossProfitCny ?? (d.revenueCny || 0) - d.costCny;
+                          const margin = d.grossMarginPct ?? 0;
+                          return (
+                            <tr key={d.date} className="hover:bg-slate-50/70">
+                              <td className="py-2 px-3 font-mono text-slate-700 whitespace-nowrap">
+                                {d.date}
+                              </td>
+                              <td className="py-2 px-3 font-mono text-right text-slate-500">
+                                {d.requests}
+                              </td>
+                              <td className="py-2 px-3 font-mono text-right text-slate-800 whitespace-nowrap">
+                                ¥{d.costCny.toFixed(4)}
+                              </td>
+                              <td className="py-2 px-3 font-mono text-right text-indigo-700 whitespace-nowrap">
+                                {(d.pointsSpent ?? 0).toLocaleString()}
+                                <span className="text-[10px] text-slate-400 ml-1">
+                                  (¥{(d.revenueCny ?? 0).toFixed(2)})
+                                </span>
+                              </td>
+                              <td
+                                className={`py-2 px-3 font-mono text-right font-semibold whitespace-nowrap ${
+                                  profit >= 0 ? 'text-emerald-600' : 'text-rose-600'
+                                }`}
+                              >
+                                {profit >= 0 ? `+¥${profit.toFixed(4)}` : `-¥${Math.abs(profit).toFixed(4)}`}
+                              </td>
+                              <td className="py-2 px-3 text-right whitespace-nowrap">
+                                <span
+                                  className={`px-1.5 py-0.5 rounded-md font-mono text-[11px] font-semibold ${
+                                    margin >= 30
+                                      ? 'bg-emerald-50 text-emerald-700'
+                                      : margin >= 0
+                                        ? 'bg-amber-50 text-amber-700'
+                                        : 'bg-rose-50 text-rose-700'
+                                  }`}
+                                >
+                                  {margin.toFixed(1)}%
+                                </span>
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                      <tfoot className="bg-slate-50 border-t border-slate-200 font-semibold text-slate-800">
+                        <tr>
+                          <td className="py-2 px-3">合计</td>
+                          <td className="py-2 px-3 font-mono text-right">
+                            {stats.summary.totalRequests}
+                          </td>
+                          <td className="py-2 px-3 font-mono text-right">
+                            ¥{stats.summary.totalCostCny.toFixed(4)}
+                          </td>
+                          <td className="py-2 px-3 font-mono text-right text-indigo-700">
+                            {(stats.summary.totalPointsSpent ?? 0).toLocaleString()}
+                            <span className="text-[10px] text-slate-400 ml-1">
+                              (¥{(stats.summary.estimatedRevenueCny ?? 0).toFixed(2)})
+                            </span>
+                          </td>
+                          {(() => {
+                            const totalProfit =
+                              (stats.summary.estimatedRevenueCny ?? 0) - stats.summary.totalCostCny;
+                            return (
+                              <td
+                                className={`py-2 px-3 font-mono text-right ${
+                                  totalProfit >= 0 ? 'text-emerald-600' : 'text-rose-600'
+                                }`}
+                              >
+                                {totalProfit >= 0
+                                  ? `+¥${totalProfit.toFixed(4)}`
+                                  : `-¥${Math.abs(totalProfit).toFixed(4)}`}
+                              </td>
+                            );
+                          })()}
+                          <td className="py-2 px-3 font-mono text-right">
+                            {(stats.summary.grossMarginPct ?? 0).toFixed(1)}%
+                          </td>
+                        </tr>
+                      </tfoot>
+                    </table>
+                  </div>
+                </div>
+              </>
             )}
           </div>
 
@@ -1046,16 +1197,48 @@ export const AdminConsolePage: React.FC<AdminConsolePageProps> = ({ onNavigateHo
         </section>
 
         {/* 请求明细表格 */}
+        {(() => {
+          const allLogs = stats?.recentLogs ?? [];
+          const totalLogs = allLogs.length;
+          const totalLogPages = Math.max(1, Math.ceil(totalLogs / logsPageSize));
+          const safeLogsPage = Math.min(Math.max(1, logsPage), totalLogPages);
+          const startIdx = (safeLogsPage - 1) * logsPageSize;
+          const pagedLogs = allLogs.slice(startIdx, startIdx + logsPageSize);
+  return (
         <section className="bg-white rounded-2xl border border-slate-200 shadow-2xs overflow-hidden">
-          <div className="px-5 py-4 border-b border-slate-100 flex items-center justify-between">
-            <h2 className="text-sm font-bold text-slate-900">最近 AI 请求明细</h2>
-            <span className="text-xs text-slate-400">最多显示最近 100 条</span>
+          <div className="px-5 py-4 border-b border-slate-100 flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <h2 className="text-sm font-bold text-slate-900">最近 AI 请求明细</h2>
+              <span className="text-xs text-slate-400">
+                {totalLogs > 0
+                  ? `共 ${totalLogs} 条 · 显示第 ${startIdx + 1}–${Math.min(startIdx + logsPageSize, totalLogs)} 条`
+                  : '最多显示最近 100 条'}
+              </span>
+            </div>
+            {totalLogs > 0 && (
+              <div className="flex items-center gap-2 text-xs text-slate-500">
+                <span>每页</span>
+                <select
+                  value={logsPageSize}
+                  onChange={(e) => {
+                    setLogsPageSize(Number(e.target.value));
+                    setLogsPage(1);
+                  }}
+                  className="px-2 py-1 rounded-lg border border-slate-200 bg-white text-slate-700 outline-none focus:border-indigo-500"
+                >
+                  <option value={10}>10 条</option>
+                  <option value={15}>15 条</option>
+                  <option value={30}>30 条</option>
+                  <option value={50}>50 条</option>
+                </select>
+              </div>
+            )}
           </div>
           <div className="overflow-x-auto">
             <table className="w-full text-left border-collapse text-xs">
               <thead>
                 <tr className="bg-slate-50 text-slate-500 border-b border-slate-200">
-                  <th className="py-2.5 px-4 font-medium">时间</th>
+                  <th className="py-2.5 px-4 font-medium">时间 ({localTzLabel})</th>
                   <th className="py-2.5 px-4 font-medium">项目</th>
                   <th className="py-2.5 px-4 font-medium">功能</th>
                   <th className="py-2.5 px-4 font-medium">服务商 / 模型</th>
@@ -1066,17 +1249,20 @@ export const AdminConsolePage: React.FC<AdminConsolePageProps> = ({ onNavigateHo
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
-                {(!stats || stats.recentLogs.length === 0) && (
+                {totalLogs === 0 && (
                   <tr>
                     <td colSpan={8} className="py-10 text-center text-slate-400">
                       暂无 AI 请求上报记录
                     </td>
                   </tr>
                 )}
-                {stats?.recentLogs.map((log) => (
+                {pagedLogs.map((log) => (
                   <tr key={log.id} className="hover:bg-slate-50/70">
-                    <td className="py-2.5 px-4 text-slate-500 font-mono whitespace-nowrap">
-                      {log.createdAt.replace('T', ' ').slice(0, 19)}
+                    <td
+                      className="py-2.5 px-4 text-slate-500 font-mono whitespace-nowrap"
+                      title={`UTC: ${log.createdAt}`}
+                    >
+                      {formatLocalDateTime(log.createdAt, true)}
                     </td>
                     <td className="py-2.5 px-4 text-slate-800 font-medium max-w-[160px] truncate">
                       {log.projectName}
@@ -1118,14 +1304,41 @@ export const AdminConsolePage: React.FC<AdminConsolePageProps> = ({ onNavigateHo
               </tbody>
             </table>
           </div>
+          {totalLogPages > 1 && (
+            <div className="px-5 py-3 border-t border-slate-100 flex items-center justify-between text-xs text-slate-600 bg-slate-50/50">
+              <span>
+                第 <strong className="text-slate-900">{safeLogsPage}</strong> / {totalLogPages} 页
+              </span>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  disabled={safeLogsPage <= 1}
+                  onClick={() => setLogsPage((p) => Math.max(1, p - 1))}
+                  className="px-3 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 disabled:opacity-45 disabled:cursor-not-allowed cursor-pointer"
+                >
+                  上一页
+                </button>
+                <button
+                  type="button"
+                  disabled={safeLogsPage >= totalLogPages}
+                  onClick={() => setLogsPage((p) => Math.min(totalLogPages, p + 1))}
+                  className="px-3 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 disabled:opacity-45 disabled:cursor-not-allowed cursor-pointer"
+                >
+                  下一页
+                </button>
+              </div>
+            </div>
+          )}
         </section>
+          );
+        })()}
           </>
         )}
       </main>
 
       {/* 管理员手动调整积分弹窗 */}
       {adjustTarget && (
-        <div className="fixed inset-0 z-50 bg-slate-900/40 flex items-center justify-center p-4">
+        <div className="fixed inset-0 z-[60] bg-slate-900/40 flex items-center justify-center p-4">
           <form
             onSubmit={handleAdjustPoints}
             className="bg-white rounded-2xl max-w-md w-full shadow-xl border border-slate-200 overflow-hidden"
@@ -1469,41 +1682,93 @@ export const AdminConsolePage: React.FC<AdminConsolePageProps> = ({ onNavigateHo
         <div className="fixed inset-0 z-50 bg-slate-900/40 backdrop-blur-xs flex items-center justify-center p-4">
           <div className="bg-white rounded-2xl border border-slate-200 shadow-2xl max-w-3xl w-full max-h-[85vh] flex flex-col overflow-hidden">
             <div className="px-5 py-4 border-b border-slate-100 flex items-center justify-between">
-              <h3 className="text-sm font-bold text-slate-900">AI 流量计费毛利与功能规则 (1,000 声点 = ¥1.00)</h3>
+              <h3 className="text-sm font-bold text-slate-900">AI 流量计费毛利与功能规则 (100 声望 = ¥1.00)</h3>
               <button onClick={() => setShowBillingModal(false)} className="text-slate-400 hover:text-slate-600">
                 <X className="w-4 h-4" />
               </button>
             </div>
             <div className="p-5 overflow-y-auto space-y-4 text-xs">
-              <div className="flex items-center gap-3 p-3 rounded-xl bg-amber-50 border border-amber-200">
-                <span className="font-semibold text-amber-900">全局毛利系数 (K_margin)：</span>
-                <input
-                  type="number"
-                  step="0.1"
-                  min="1"
-                  value={marginMultiplier}
-                  onChange={(e) => setMarginMultiplier(Number(e.target.value) || 2.5)}
-                  className="w-24 px-2.5 py-1 rounded-lg border border-amber-300 bg-white font-mono"
-                />
-                <span className="text-amber-700">推荐 2.5（兼顾最高 25% 充值赠点与支付手续费后净毛利 ≥ 46%）</span>
+              <div className="flex flex-wrap items-center justify-between gap-3 p-3 rounded-xl bg-amber-50 border border-amber-200">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="font-semibold text-amber-900">全局毛利系数 (K_margin)：</span>
+                  <input
+                    type="number"
+                    step="0.1"
+                    min="1"
+                    value={marginMultiplier}
+                    onChange={(e) => setMarginMultiplier(Number(e.target.value) || 3.35)}
+                    className="w-24 px-2.5 py-1 rounded-lg border border-amber-300 bg-white font-mono"
+                  />
+                  <span className="text-amber-700">推荐 3.35（综合倍率 = 全局系数 × 业务倍率，对应 ≥70% 毛利）</span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const recommended: Record<string, { mult: number; min: number }> = {
+                      wechat_article_generate: { mult: 1.25, min: 5 },
+                      shownotes_generate: { mult: 1.2, min: 4 },
+                      episode_plan_generate: { mult: 1.15, min: 3 },
+                      transcript_analysis: { mult: 1.15, min: 3 },
+                      live_minutes: { mult: 1.15, min: 3 },
+                      live_summary: { mult: 1.1, min: 2 },
+                      live_insight: { mult: 1.05, min: 1 },
+                      live_speaker_analysis: { mult: 1.05, min: 1 },
+                      live_correction: { mult: 1.0, min: 1 },
+                    };
+                    setMarginMultiplier(3.35);
+                    setFeatureBillingRules((prev) =>
+                      prev.map((item) => {
+                        const rec = recommended[item.feature];
+                        return rec
+                          ? { ...item, featureMultiplier: rec.mult, minPoints: rec.min }
+                          : item;
+                      })
+                    );
+                  }}
+                  className="px-2.5 py-1 rounded-lg bg-amber-600 text-white font-medium hover:bg-amber-700 cursor-pointer"
+                >
+                  套用复杂度分层推荐值
+                </button>
               </div>
 
               <table className="w-full text-left border-collapse">
                 <thead>
                   <tr className="bg-slate-50 text-slate-500 border-b border-slate-200">
                     <th className="py-2 px-3">功能 Feature</th>
-                    <th className="py-2 px-3">模式</th>
+                    <th className="py-2 px-3">复杂度档位</th>
                     <th className="py-2 px-3">业务倍率</th>
+                    <th className="py-2 px-3">综合倍率 / 毛利率</th>
                     <th className="py-2 px-3">ASR 点/分</th>
                     <th className="py-2 px-3">最低点</th>
                     <th className="py-2 px-3">单次封顶</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
-                  {featureBillingRules.map((rule, idx) => (
+                  {featureBillingRules.map((rule, idx) => {
+                    const tierInfo =
+                      rule.billingMode === 'audio_minute'
+                        ? { label: 'ASR按时长', cls: 'bg-sky-50 text-sky-700 border-sky-200' }
+                        : rule.feature === 'wechat_article_generate' ||
+                            rule.feature === 'shownotes_generate' ||
+                            rule.feature === 'episode_plan_generate'
+                          ? { label: 'S级·深度交付', cls: 'bg-purple-50 text-purple-700 border-purple-200' }
+                          : rule.feature === 'transcript_analysis' ||
+                              rule.feature === 'live_minutes' ||
+                              rule.feature === 'live_summary'
+                            ? { label: 'A级·整期分析', cls: 'bg-indigo-50 text-indigo-700 border-indigo-200' }
+                            : rule.feature === 'live_insight' || rule.feature === 'live_speaker_analysis'
+                              ? { label: 'B级·过程辅助', cls: 'bg-amber-50 text-amber-700 border-amber-200' }
+                              : { label: 'C级·高频轻量', cls: 'bg-emerald-50 text-emerald-700 border-emerald-200' };
+                    const effectiveMult = Math.max(0.1, marginMultiplier * rule.featureMultiplier);
+                    const marginPct = Math.max(0, Math.round((1 - 1 / effectiveMult) * 100));
+  return (
                     <tr key={rule.feature}>
                       <td className="py-2 px-3 font-medium text-slate-800">{rule.displayName}</td>
-                      <td className="py-2 px-3 text-slate-500">{rule.billingMode}</td>
+                      <td className="py-2 px-3">
+                        <span className={`inline-block px-1.5 py-0.5 rounded border text-[10px] font-semibold ${tierInfo.cls}`}>
+                          {tierInfo.label}
+                        </span>
+                      </td>
                       <td className="py-2 px-3">
                         <input
                           type="number"
@@ -1517,6 +1782,15 @@ export const AdminConsolePage: React.FC<AdminConsolePageProps> = ({ onNavigateHo
                           }}
                           className="w-16 px-2 py-1 rounded border border-slate-200 font-mono"
                         />
+                      </td>
+                      <td className="py-2 px-3 font-mono text-[11px]">
+                        {rule.billingMode === 'audio_minute' ? (
+                          <span className="text-slate-400">按时长计费</span>
+                        ) : (
+                          <span className="text-emerald-700 font-semibold">
+                            {effectiveMult.toFixed(2)}x ({marginPct}%)
+                          </span>
+                        )}
                       </td>
                       <td className="py-2 px-3">
                         <input
@@ -1558,7 +1832,8 @@ export const AdminConsolePage: React.FC<AdminConsolePageProps> = ({ onNavigateHo
                         />
                       </td>
                     </tr>
-                  ))}
+                    );
+                  })}
                 </tbody>
               </table>
             </div>

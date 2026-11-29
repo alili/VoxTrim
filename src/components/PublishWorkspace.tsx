@@ -24,6 +24,8 @@ import {
   Upload,
   Users,
 } from 'lucide-react';
+import { useContextMenu, type ContextMenuItem } from './contextMenu';
+import { copyTextToClipboard } from '../engine/tauriBridge';
 import {
   PodcastProjectState,
   PodcastShownotes,
@@ -101,6 +103,7 @@ export const PublishWorkspace: React.FC<PublishWorkspaceProps> = ({
   onSeekToSec,
   onNotify,
 }) => {
+  const { openContextMenuFromEvent } = useContextMenu();
   const [workspaceMode, setWorkspaceMode] = useState<'podcast' | 'wechat_article'>('podcast');
   const [activeSection, setActiveSection] = useState<EditorSectionId>('meta');
   const [rightMode, setRightMode] = useState<RightPaneMode>('wavpub');
@@ -302,20 +305,20 @@ export const PublishWorkspace: React.FC<PublishWorkspaceProps> = ({
 
       if (!srtTranscript.trim()) {
         onUpdateState((prev) => ({ ...prev, shownotes: localDraft }));
-        onNotify('⚠️ 当前工程暂无转写文字稿，已基于章节与音轨生成本地基础 Shownotes');
+        onNotify('⚠️ 当前工程暂无转写文字稿，已基于章节与音轨生成本地基础 Shownotes，已经保存');
         return;
       }
 
       if (cloudAvailability.canUseCloud) {
         try {
-          const res = await runPythonSidecarShownotes(state, srtTranscript);
+          const res = await runPythonSidecarShownotes(state, srtTranscript, localDraft.guests);
           if (
             res?.shownotes &&
             (res.shownotes.summary?.trim() || (res.shownotes.timeline?.length ?? 0) > 0)
           ) {
             const merged = mergeCloudShownotes(localDraft, res.shownotes);
             onUpdateState((prev) => ({ ...prev, shownotes: merged }));
-            onNotify(`✨ 已由 ${cloudAvailability.provider} AI 生成完整 Shownotes！`);
+            onNotify(`✨ 已由 ${cloudAvailability.provider} AI 生成完整 Shownotes，已经保存！`);
             return;
           }
         } catch (err) {
@@ -324,7 +327,7 @@ export const PublishWorkspace: React.FC<PublishWorkspaceProps> = ({
       }
 
       onUpdateState((prev) => ({ ...prev, shownotes: localDraft }));
-      onNotify('✨ 已基于当前精剪文稿与时间轴在本地生成 Shownotes！');
+      onNotify('✨ 已基于当前精剪文稿与时间轴在本地生成 Shownotes，已经保存！');
     } finally {
       setGenerating(false);
     }
@@ -1189,6 +1192,48 @@ export const PublishWorkspace: React.FC<PublishWorkspaceProps> = ({
                     shownotes.guests.map((g) => (
                       <div
                         key={g.id}
+                        onContextMenu={(e) => {
+                          const items: ContextMenuItem[] = [
+                            {
+                              type: 'header',
+                              id: `hdr-pub-g-${g.id}`,
+                              label: `嘉宾 · ${g.name || '未命名'}`,
+                              meta: g.roleLabel,
+                            },
+                            {
+                              type: 'action',
+                              id: 'pub-g-copy',
+                              label: '复制嘉宾简介',
+                              icon: Copy,
+                              onSelect: () => {
+                                const text = [
+                                  `${g.name}（${g.roleLabel}）`,
+                                  g.bio,
+                                  g.socialAccount,
+                                ]
+                                  .filter(Boolean)
+                                  .join(' · ');
+                                void copyTextToClipboard(text).then((ok) => {
+                                  if (ok) onNotify('已复制嘉宾简介');
+                                });
+                              },
+                            },
+                            { type: 'separator', id: 'sep-pub-g-1' },
+                            {
+                              type: 'action',
+                              id: 'pub-g-remove',
+                              label: '移除该嘉宾',
+                              icon: Trash2,
+                              tone: 'danger',
+                              onSelect: () =>
+                                updateShownotes((sn) => ({
+                                  ...sn,
+                                  guests: sn.guests.filter((item) => item.id !== g.id),
+                                })),
+                            },
+                          ];
+                          openContextMenuFromEvent(e, items);
+                        }}
                         className="p-3.5 rounded-xl border border-zinc-800 bg-zinc-950/60 space-y-2.5"
                       >
                         <div className="flex items-center gap-2">
@@ -1342,6 +1387,51 @@ export const PublishWorkspace: React.FC<PublishWorkspaceProps> = ({
                     shownotes.timeline.map((item) => (
                       <div
                         key={item.id}
+                        onContextMenu={(e) => {
+                          const items: ContextMenuItem[] = [
+                            {
+                              type: 'header',
+                              id: `hdr-pub-tl-${item.id}`,
+                              label: `章节 · ${item.title || '未命名章节'}`,
+                              meta: formatTimecode(item.timeSec),
+                            },
+                            {
+                              type: 'action',
+                              id: 'pub-tl-seek',
+                              label: '跳转到音频时间点',
+                              icon: Clock,
+                              tone: 'primary',
+                              onSelect: () => onSeekToSec(item.timeSec),
+                            },
+                            {
+                              type: 'action',
+                              id: 'pub-tl-copy',
+                              label: '复制单条时间戳',
+                              icon: Copy,
+                              onSelect: () => {
+                                void copyTextToClipboard(
+                                  `${formatTimecode(item.timeSec)} ${item.title}`
+                                ).then((ok) => {
+                                  if (ok) onNotify('已复制单条时间戳');
+                                });
+                              },
+                            },
+                            { type: 'separator', id: 'sep-pub-tl-1' },
+                            {
+                              type: 'action',
+                              id: 'pub-tl-del',
+                              label: '删除该章节节点',
+                              icon: Trash2,
+                              tone: 'danger',
+                              onSelect: () =>
+                                updateShownotes((sn) => ({
+                                  ...sn,
+                                  timeline: sn.timeline.filter((t) => t.id !== item.id),
+                                })),
+                            },
+                          ];
+                          openContextMenuFromEvent(e, items);
+                        }}
                         className="p-3.5 rounded-xl border border-zinc-800 bg-zinc-950/60 flex items-start gap-3"
                       >
                         <div className="flex flex-col gap-1.5 shrink-0 w-20">

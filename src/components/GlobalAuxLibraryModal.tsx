@@ -22,7 +22,7 @@ interface GlobalAuxLibraryModalProps {
   };
   onClose: () => void;
   onAddFileToLibrary: (slot: AuxAudioSlot) => void;
-  onApplyPreset: (item: GlobalAuxPresetItem) => void;
+  onApplyPreset: (item: GlobalAuxPresetItem, targetSlot?: AuxAudioSlot) => void;
   onToggleDefault: (item: GlobalAuxPresetItem) => void;
   onRemoveItem: (item: GlobalAuxPresetItem) => void;
 }
@@ -181,6 +181,13 @@ export const GlobalAuxLibraryModal: React.FC<GlobalAuxLibraryModalProps> = ({
                             {item.durationSec.toFixed(1)}s
                           </span>
                         )}
+                        {(item.customDurationSec || item.sourceEndSec !== undefined) && (
+                          <span className="px-1.5 py-0.5 rounded bg-cyan-500/15 border border-cyan-500/35 text-[10px] font-mono text-cyan-300 shrink-0">
+                            {item.customDurationSec
+                              ? `剪辑 ${item.customDurationSec.toFixed(1)}s`
+                              : `${(item.sourceStartSec ?? 0).toFixed(1)}–${item.sourceEndSec!.toFixed(1)}s`}
+                          </span>
+                        )}
                         {item.isDefault && (
                           <span className="px-1.5 py-0.5 rounded bg-amber-500/20 border border-amber-500/40 text-[10px] font-medium text-amber-300 shrink-0">
                             新工程默认
@@ -217,6 +224,21 @@ export const GlobalAuxLibraryModal: React.FC<GlobalAuxLibraryModalProps> = ({
                         />
                         <span>{item.isDefault ? '已默认' : '设为默认'}</span>
                       </button>
+
+                      {(item.slot === 'intro' || item.slot === 'outro') && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onApplyPreset(item, item.slot === 'intro' ? 'outro' : 'intro')
+                          }
+                          title={`将此音乐同时用于${
+                            item.slot === 'intro' ? '片尾' : '片头'
+                          }（独立剪辑长度）`}
+                          className="px-2 py-1 rounded-lg border border-cyan-500/35 bg-cyan-500/15 hover:bg-cyan-500/25 text-[11px] font-medium text-cyan-200 cursor-pointer transition"
+                        >
+                          {item.slot === 'intro' ? '用于片尾' : '用于片头'}
+                        </button>
+                      )}
 
                       <button
                         type="button"

@@ -7,11 +7,13 @@ import {
   buildLlmConfigForFeature,
   clearAllAiPlatformSecrets,
   countConfiguredProviders,
+  createCustomGateway,
   createDefaultAiPlatformConfig,
   hasProviderCredentials,
   isFeatureUsingProvider,
   maskSecretKey,
   normalizeAiPlatformConfig,
+  removeCustomGateway,
   toggleFeatureForProvider,
 } from '../engine/aiPlatformConfig';
 import {
@@ -159,5 +161,123 @@ describe('AI Platform Configuration Engine', () => {
     expect(studio.apiKey).toBe('sk-studio-secret');
     expect(studio.preferCloudProxy).toBe(false);
     expect(studio.allowByok).toBe(true);
+  });
+
+  it('supports Studio custom gateways with type selection, custom keys, routing, and cleanup', () => {
+    const openRouterGw = createCustomGateway({
+      type: 'openai_compatible',
+      name: 'OpenRouter 网关',
+      baseUrl: 'https://openrouter.ai/api/v1',
+      apiKey: 'sk-or-custom-123',
+      model: 'anthropic/claude-3.5-sonnet',
+    });
+    const claudeGw = createCustomGateway({
+      type: 'anthropic',
+      name: 'Claude 直连',
+      apiKey: 'sk-ant-custom-456',
+    });
+    const volcGw = createCustomGateway({
+      type: 'volcengine_doubao',
+      name: '自有火山分轨',
+      volcAppId: 'app-999',
+      volcAccessToken: 'tok-999',
+      volcSsdVersion: '300',
+    });
+
+    let cfg = createDefaultAiPlatformConfig();
+    cfg.customGateways = [openRouterGw, claudeGw, volcGw];
+    cfg = toggleFeatureForProvider(cfg, 'transcript_analysis', openRouterGw.id);
+    cfg = toggleFeatureForProvider(cfg, 'shownotes_generate', claudeGw.id);
+    cfg = toggleFeatureForProvider(cfg, 'speaker_separation', volcGw.id);
+
+    expect(isFeatureUsingProvider(cfg, 'transcript_analysis', openRouterGw.id)).toBe(true);
+    expect(isFeatureUsingProvider(cfg, 'shownotes_generate', claudeGw.id)).toBe(true);
+    expect(isFeatureUsingProvider(cfg, 'speaker_separation', volcGw.id)).toBe(true);
+
+    const normalized = normalizeAiPlatformConfig(cfg);
+    expect(normalized.customGateways?.length).toBe(3);
+    expect(normalized.routing.analysisProvider).toBe(openRouterGw.id);
+    expect(normalized.routing.shownotesProvider).toBe(claudeGw.id);
+    expect(normalized.routing.asrProvider).toBe(volcGw.id);
+
+    // Studio resolves custom gateway directly without cloud proxy
+    const analysisLlm = buildLlmConfigForFeature(normalized, 'transcript_analysis', undefined, {
+      allowByok: true,
+    });
+    expect(analysisLlm.provider).toBe('openai');
+    expect(analysisLlm.baseUrl).toBe('https://openrouter.ai/api/v1');
+    expect(analysisLlm.apiKey).toBe('sk-or-custom-123');
+    expect(analysisLlm.model).toBe('anthropic/claude-3.5-sonnet');
+    expect(analysisLlm.allowByok).toBe(true);
+    expect(analysisLlm.preferCloudProxy).toBe(false);
+
+    const claudeLlm = buildLlmConfigForFeature(normalized, 'shownotes_generate', undefined, {
+      allowByok: true,
+    });
+    expect(claudeLlm.provider).toBe('anthropic');
+    expect(claudeLlm.baseUrl).toBe('https://api.anthropic.com/v1');
+    expect(claudeLlm.apiKey).toBe('sk-ant-custom-456');
+
+    const volcAsr = buildAsrConfigFromPlatform(normalized, undefined, { allowByok: true });
+    expect(volcAsr.provider).toBe('volcengine_doubao');
+    expect(volcAsr.volcAppId).toBe('app-999');
+    expect(volcAsr.volcAccessToken).toBe('tok-999');
+    expect(volcAsr.volcSsdVersion).toBe('300');
+    expect(volcAsr.allowByok).toBe(true);
+
+    // Non-Studio falls back safely without leaking custom keys
+    const nonStudioLlm = buildLlmConfigForFeature(normalized, 'transcript_analysis', undefined, {
+      allowByok: false,
+    });
+    expect(nonStudioLlm.apiKey).toBe('');
+    expect(nonStudioLlm.preferCloudProxy).toBe(true);
+    expect(nonStudioLlm.allowByok).toBe(false);
+
+    const nonStudioAsr = buildAsrConfigFromPlatform(normalized, undefined, { allowByok: false });
+    expect(nonStudioAsr.provider).toBe('local_sensevoice');
+    expect(nonStudioAsr.allowByok).toBe(false);
+
+    // Removing gateway resets routing and clears secrets cleanly
+    const removed = removeCustomGateway(normalized, openRouterGw.id);
+    expect(removed.routing.analysisProvider).toBe('local_only');
+    expect(removed.customGateways?.length).toBe(2);
+
+    const cleared = clearAllAiPlatformSecrets(removed);
+    expect(cleared.customGateways?.every((g) => !g.apiKey && !g.volcAccessToken)).toBe(true);
+  });
+
+  it('detects whether OpenAI is enabled in config and respects allowByok', async () => {
+    const { isOpenAiEnabledInConfig } = await import('../engine/aiPlatformConfig');
+    const base = createDefaultAiPlatformConfig();
+    expect(isOpenAiEnabledInConfig(base, false)).toBe(false);
+    expect(isOpenAiEnabledInConfig(base, true)).toBe(false);
+
+    const withKey = {
+      ...base,
+      providers: {
+        ...base.providers,
+        openai: { ...base.providers.openai, apiKey: 'sk-test-123' },
+      },
+    };
+    expect(isOpenAiEnabledInConfig(withKey, false)).toBe(false);
+    expect(isOpenAiEnabledInConfig(withKey, true)).toBe(true);
+
+    const withRouting = {
+      ...base,
+      routing: { ...base.routing, analysisProvider: 'openai' as const },
+    };
+    expect(isOpenAiEnabledInConfig(withRouting, true)).toBe(true);
+
+    const withGateway = {
+      ...base,
+      customGateways: [
+        createCustomGateway({
+          type: 'openai_compatible',
+          name: 'OpenAI 网关',
+          apiKey: 'sk-gw',
+        }),
+      ],
+    };
+    expect(isOpenAiEnabledInConfig(withGateway, true)).toBe(true);
   });
 });

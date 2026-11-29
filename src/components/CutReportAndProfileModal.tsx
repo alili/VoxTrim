@@ -672,7 +672,7 @@ export const CutReportAndProfileModal: React.FC<CutReportAndProfileModalProps> =
 
   const handleExportHabitConfig = async () => {
     if (!canUseModuleFeature(entitlements ?? DEFAULT_FREE_ENTITLEMENTS, 'style_profile_export')) {
-      const msg = '「脱敏剪辑风格配置文件 (.podcraft-style.json) 导出」为 Pro 创作版及以上专属功能';
+      const msg = '「脱敏剪辑风格配置文件 (.podcraft-style.json) 导出」为 Ultra 专业版专属功能';
       onNotify(`🔒 ${msg}`);
       onRequestUpgrade?.(msg, 'plans');
       return;

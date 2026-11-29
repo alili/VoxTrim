@@ -27,6 +27,7 @@ import {
   VolumeX,
 } from 'lucide-react';
 import { TextEditorModeWorkspace } from './TextEditorModeWorkspace';
+import { AccountAuthSession } from '../engine/accountAuth';
 import { WechatAuthSession } from '../engine/wechatAuth';
 import {
   EditInteractionMode,
@@ -122,6 +123,7 @@ interface TranscriptWorkspaceProps {
   onRenameSpeakerTrack?: (trackId: string, newName?: string, newRole?: SpeakerRole) => void;
   onReorderBlocks?: (newBlocks: TranscriptBlock[]) => void;
   onOpenShownotes?: (tab?: 'summary' | 'guests' | 'timeline' | 'activity' | 'benefits') => void;
+  onDeleteTokenIds?: (tokenIds: string[]) => void;
   onSeekToHighlight?: (hl: HighlightClip) => void;
   onRemoveHighlight?: (id: string) => void;
   onUpdateState?: (updater: (prev: PodcastProjectState) => PodcastProjectState) => void;
@@ -133,6 +135,9 @@ interface TranscriptWorkspaceProps {
   onTogglePlay?: () => void;
   onSeekAndPlay?: (sec: number) => void;
   onChangePlaybackRate?: (rate: number) => void;
+  onToggleAutoCruise?: () => void;
+  accountSession?: AccountAuthSession | null;
+  onJumpToMultitrackSpan?: (startSec: number, endSec: number, speakerId?: string) => void;
   wechatSession?: WechatAuthSession | null;
   onOpenWechatLogin?: () => void;
 }
@@ -589,6 +594,7 @@ export const TranscriptWorkspace: React.FC<TranscriptWorkspaceProps> = React.mem
     onRenameSpeakerTrack,
     onReorderBlocks,
     onOpenShownotes,
+    onDeleteTokenIds,
     onSeekToHighlight,
     onRemoveHighlight,
     onUpdateState,
@@ -600,6 +606,9 @@ export const TranscriptWorkspace: React.FC<TranscriptWorkspaceProps> = React.mem
     onTogglePlay,
     onSeekAndPlay,
     onChangePlaybackRate,
+    onToggleAutoCruise,
+    accountSession = null,
+    onJumpToMultitrackSpan,
     wechatSession = null,
     onOpenWechatLogin,
   }) => {
@@ -765,45 +774,6 @@ export const TranscriptWorkspace: React.FC<TranscriptWorkspaceProps> = React.mem
 
     const transcriptScrollRef = useRef<HTMLDivElement>(null);
     const transcriptManualScrollUntilRef = useRef(0);
-    const [tokenContextMenu, setTokenContextMenu] = useState<{
-      x: number;
-      y: number;
-    } | null>(null);
-
-    const isSelectedTokensAllFullVolume = useMemo(() => {
-      if (selectedIds.size === 0) return false;
-      const selTokens = timeline.mappedTokens.filter(
-        (m) => !m.token.deleted && selectedIds.has(m.tokenId)
-      );
-      const blockIds = new Set(selTokens.map((m) => m.blockId).filter(Boolean));
-      const relevantBlocks = state.blocks.filter((b) => blockIds.has(b.blockId));
-      return (
-        relevantBlocks.length > 0 &&
-        relevantBlocks.every((b) => Boolean(b.overlapNote?.keepFullVolume))
-      );
-    }, [selectedIds, timeline.mappedTokens, state.blocks]);
-
-    const isSelectedTokensAllBleeped = useMemo(() => {
-      if (selectedIds.size === 0) return false;
-      const selTokens = timeline.mappedTokens.filter(
-        (m) => !m.token.deleted && selectedIds.has(m.tokenId) && m.token.type !== 'silence'
-      );
-      return selTokens.length > 0 && selTokens.every((m) => Boolean(m.token.bleeped));
-    }, [selectedIds, timeline.mappedTokens]);
-
-    useEffect(() => {
-      if (!tokenContextMenu) return;
-      const close = () => setTokenContextMenu(null);
-      const onKey = (ev: KeyboardEvent) => {
-        if (ev.key === 'Escape') close();
-      };
-      window.addEventListener('pointerdown', close);
-      window.addEventListener('keydown', onKey);
-      return () => {
-        window.removeEventListener('pointerdown', close);
-        window.removeEventListener('keydown', onKey);
-      };
-    }, [tokenContextMenu]);
 
     useEffect(() => {
       if (!activeBlockId) return;
@@ -1248,6 +1218,9 @@ export const TranscriptWorkspace: React.FC<TranscriptWorkspaceProps> = React.mem
           onApplyManualCorrection={onApplyManualCorrection}
           onRenameSpeakerTrack={onRenameSpeakerTrack}
           onAddSelectedToHighlight={onAddSelectedToHighlight}
+          onDeleteTokenIds={onDeleteTokenIds}
+          onRestoreTokens={onRestoreTokens}
+          onToggleHideDeleted={onToggleHideDeleted}
           onRetranscribe={onRetranscribe}
           onOpenAiTimeline={() => onOpenShownotes?.('timeline')}
           onSeekToHighlight={onSeekToHighlight}
@@ -1261,6 +1234,9 @@ export const TranscriptWorkspace: React.FC<TranscriptWorkspaceProps> = React.mem
           onTogglePlay={onTogglePlay}
           onSeekAndPlay={onSeekAndPlay}
           onChangePlaybackRate={onChangePlaybackRate}
+          onToggleAutoCruise={onToggleAutoCruise}
+          accountSession={accountSession}
+          onJumpToMultitrackSpan={onJumpToMultitrackSpan}
           wechatSession={wechatSession}
           onOpenWechatLogin={onOpenWechatLogin}
         />

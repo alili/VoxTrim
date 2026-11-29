@@ -1,4 +1,8 @@
-import { LiveSpeakerSource, LiveUtterance } from '../types/liveSession';
+import {
+  LiveSpeakerSource,
+  LiveSpeakerSplitSuggestion,
+  LiveUtterance,
+} from '../types/liveSession';
 
 export interface AggregatedUtteranceBlock {
   /** 使用首段 utterance.id 作为稳定区块键 */
@@ -18,6 +22,7 @@ export interface AggregatedUtteranceBlock {
   voiceprintConfidence?: number;
   contentConfidence?: number;
   speakerReason?: string;
+  splitSuggestion?: LiveSpeakerSplitSuggestion;
   totalChars: number;
 }
 
@@ -102,7 +107,7 @@ export function separatorBetweenUtterances(prevText: string, nextText: string): 
 export function buildSingleUtteranceBlock(u: LiveUtterance): AggregatedUtteranceBlock {
   const cleanText = u.text.trim();
   const confirmed = isSpeakerConfirmedUtterance(u);
-  const uncertain = isUtteranceUncertain(u);
+  const uncertain = Boolean(u.splitSuggestion) || isUtteranceUncertain(u);
   const cluster = u.voiceprintCluster || u.speakerLabel;
   return {
     id: u.id,
@@ -119,6 +124,7 @@ export function buildSingleUtteranceBlock(u: LiveUtterance): AggregatedUtterance
     voiceprintConfidence: u.voiceprintConfidence,
     contentConfidence: u.contentConfidence,
     speakerReason: u.speakerReason,
+    splitSuggestion: u.splitSuggestion,
     totalChars: cleanText.length,
   };
 }
@@ -146,7 +152,7 @@ export function aggregateLiveUtterances(
     const prevBlock = blocks[blocks.length - 1];
     const prev = prevBlock.utterances[prevBlock.utterances.length - 1];
 
-    if (curr.speakerId !== prevBlock.speakerId) {
+    if (curr.speakerId !== prevBlock.speakerId || curr.splitSuggestion || prevBlock.splitSuggestion) {
       blocks.push(buildSingleUtteranceBlock(curr));
       continue;
     }

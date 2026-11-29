@@ -1,4 +1,5 @@
 export type ShareNoteType = 'comment' | 'cut' | 'typo' | 'highlight';
+export type ShareAccessMode = 'public' | 'login' | 'password';
 
 export interface SharedSpeaker {
   id: string;
@@ -14,6 +15,13 @@ export interface SharedParagraphSpan {
   speakerColor: string;
   text: string;
   isFiller?: boolean;
+  deleted?: boolean;
+  bleeped?: boolean;
+  trackMuted?: boolean;
+  proofreadStatus?: 'pending' | 'confirmed';
+  proofreadKind?: 'delete' | 'highlight' | 'mark';
+  proofreadColor?: string;
+  proofreadAuthor?: string;
   startSec: number;
   endSec: number;
 }
@@ -64,6 +72,7 @@ export interface SharedDocumentPayload {
   sections: SharedSection[];
   totalDurationSec: number;
   wordCount: number;
+  accessMode?: ShareAccessMode;
   comments: ShareCommentItem[];
   createdAt: string;
   updatedAt: string;
@@ -80,6 +89,7 @@ export type AiFeatureId =
   | 'live_minutes'
   | 'transcript_analysis'
   | 'shownotes_generate'
+  | 'wechat_article_generate'
   | 'live_speaker_analysis';
 
 export type SubscriptionTier = 'free' | 'pro' | 'studio';
@@ -91,9 +101,13 @@ export interface UserEntitlements {
   maxGuests: number;
   maxPlans: number;
   allowCloudOutlineShare: boolean;
+  allowAiInterviewMap: boolean;
   maxRecordingDurationMin: number;
   maxRecordingTracks: number;
   allowMultiScenarioRecord: boolean;
+  allowHybridLiveAsr: boolean;
+  allowMergedTrackAsr: boolean;
+  allowAiLogicMap: boolean;
   maxEditTracks: number;
   allowMultiDeviceAlign: boolean;
   maxActiveDocShares: number;
@@ -105,6 +119,9 @@ export interface UserEntitlements {
   allowFlagshipModels: boolean;
   allowVolcengineAsr: boolean;
   allowByok: boolean;
+  allowWechatArticle: boolean;
+  maxVoiceprints: number;
+  monthlyGrantAsrMinutes: number;
   monthlyGrantPoints: number;
   pointsDiscount: number;
 }
@@ -185,6 +202,10 @@ export interface AdminStatsResponse {
     requests: number;
     costCny: number;
     costUsd: number;
+    pointsSpent: number;
+    revenueCny: number;
+    grossProfitCny: number;
+    grossMarginPct: number;
   }>;
   byProvider: Array<{
     provider: string;
@@ -216,6 +237,11 @@ export interface AdminUserPointsItem {
   monthlyGrantPoints?: number;
   rechargedPoints?: number;
   frozenPoints?: number;
+  balanceAsrMinutes?: number;
+  monthlyGrantAsrMinutes?: number;
+  rechargedAsrMinutes?: number;
+  frozenAsrMinutes?: number;
+  totalSpentAsrMinutes?: number;
   totalRechargedPoints: number;
   totalRechargedFen: number;
   totalSpentPoints: number;
@@ -254,10 +280,126 @@ export interface AdminPointTransactionItem {
   userGithubLogin: string;
   txType: 'bonus' | 'recharge' | 'spend' | 'adjust';
   pointsDelta: number;
+  asrMinutesDelta?: number;
   balanceAfter: number;
   amountFen: number;
   relatedId: string;
   feature: string;
   description: string;
   createdAt: string;
+}
+
+export interface AdminUserDetailProfile extends AdminUserPointsItem {
+  avatarUrl: string;
+  emailVerified: boolean;
+  bonusPoints: number;
+  bonusAsrMinutes?: number;
+  monthlyGrantExpiresAt: string;
+  billingCycle: string;
+  subscriptionStatus: string;
+  currentPeriodStart: string;
+}
+
+export interface AdminUserDetailDailyTrendItem {
+  date: string;
+  spentPoints: number;
+  rechargedPoints: number;
+  bonusPoints: number;
+  adjustPoints: number;
+  spendCount: number;
+  rechargeCount: number;
+}
+
+export interface AdminUserDetailFeatureItem {
+  feature: string;
+  requests: number;
+  spentPoints: number;
+  costCny: number;
+}
+
+export interface AdminUserDetailProviderItem {
+  provider: string;
+  requests: number;
+  spentPoints: number;
+  costCny: number;
+  tokens: number;
+  audioSec: number;
+}
+
+export interface AdminUserDetailProjectItem {
+  projectName: string;
+  requests: number;
+  spentPoints: number;
+  costCny: number;
+  lastUsedAt: string;
+}
+
+export interface AdminUserDetailModelItem {
+  provider: string;
+  model: string;
+  requests: number;
+  spentPoints: number;
+  costCny: number;
+  tokens: number;
+  audioSec: number;
+}
+
+export interface AdminUserDetailTransactionItem extends AdminPointTransactionItem {
+  provider?: string;
+  model?: string;
+}
+
+export interface AdminUserDetailTxTypeItem {
+  txType: 'bonus' | 'recharge' | 'spend' | 'adjust';
+  count: number;
+  totalPoints: number;
+}
+
+export interface AdminUserDetailResponse {
+  user: AdminUserDetailProfile;
+  aiSummary: {
+    totalRequests: number;
+    successRequests: number;
+    errorRequests: number;
+    successRate: number;
+    totalPointsSpent: number;
+    totalCostCny: number;
+    totalInputTokens: number;
+    totalOutputTokens: number;
+    totalAudioSec: number;
+    avgLatencyMs: number;
+  };
+  dailyTrend: AdminUserDetailDailyTrendItem[];
+  byFeature: AdminUserDetailFeatureItem[];
+  byProvider: AdminUserDetailProviderItem[];
+  byModel: AdminUserDetailModelItem[];
+  byProject: AdminUserDetailProjectItem[];
+  byTxType: AdminUserDetailTxTypeItem[];
+  recentTransactions: AdminUserDetailTransactionItem[];
+  recentLogs: Array<AiRequestLogItem & { pointsSpent: number }>;
+}
+
+export interface AdminUserPaginatedResponse<T> {
+  items: T[];
+  total: number;
+  page: number;
+  pageSize: number;
+  totalPages: number;
+}
+
+export interface AppReleaseItem {
+  id: string;
+  version: string;
+  platform: string;
+  channel: string;
+  downloadUrl: string;
+  dmgUrl: string;
+  sha256: string;
+  fileSize: number;
+  releaseNotes: string;
+  isMandatory: boolean;
+  isActive: boolean;
+  publishedAt: string;
+  createdAt: string;
+  updatedAt: string;
 }

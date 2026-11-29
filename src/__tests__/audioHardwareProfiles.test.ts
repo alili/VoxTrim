@@ -3,7 +3,6 @@ import {
   buildDefaultTrackMappings,
   identifyAudioHardware,
   resolveTrackDisplaySpeakerName,
-  syncMultiDeviceSelectionToCount,
   syncTrackMappingsToSpeakerCount,
 } from '../engine/audioHardwareProfiles';
 import {
@@ -85,6 +84,50 @@ describe('audioHardwareProfiles', () => {
     const mono = identifyAudioHardware('MacBook Pro 麦克风', 1);
     expect(mono.kind).toBe('mono_mic');
     expect(mono.supportsMultitrack).toBe(false);
+  });
+
+  it('keeps built-in, placeholder, and non-multitrack 2ch/array mics as mono_mic', () => {
+    const nonMultitrackCases: Array<[string, number]> = [
+      ['MacBook Pro 麦克风', 2],
+      ['MacBook Air Microphone', 2],
+      ['Built-in Microphone', 2],
+      ['内建麦克风', 2],
+      ['Microphone Array (Realtek(R) Audio)', 4],
+      ['默认 - MacBook Pro 麦克风', 2],
+      ['Default', 2],
+      ['', 2],
+      ['AirPods Pro', 2],
+      ['USB Webcam', 2],
+      ['Dell Monitor Audio', 2],
+    ];
+    for (const [label, ch] of nonMultitrackCases) {
+      const profile = identifyAudioHardware(label, ch);
+      expect(profile.kind).toBe('mono_mic');
+      expect(profile.supportsMultitrack).toBe(false);
+      expect(profile.channels).toHaveLength(1);
+    }
+  });
+
+  it('recognizes external 2ch multitrack interfaces/wireless receivers and 3+ch external devices', () => {
+    const external2chLabels = [
+      'Focusrite Scarlett 2i2',
+      '默认 - Focusrite Scarlett 2i2',
+      'DJI Mic 2',
+      'Hollyland Lark Max',
+      'MOTU M2',
+      '聚合设备',
+    ];
+    for (const label of external2chLabels) {
+      const profile = identifyAudioHardware(label, 2);
+      expect(profile.kind).toBe('generic_multitrack');
+      expect(profile.supportsMultitrack).toBe(true);
+      expect(profile.channels).toHaveLength(2);
+    }
+
+    const custom4ch = identifyAudioHardware('Custom Audio Box', 4);
+    expect(custom4ch.kind).toBe('generic_multitrack');
+    expect(custom4ch.supportsMultitrack).toBe(true);
+    expect(custom4ch.channels).toHaveLength(4);
   });
 
   it('builds default track-to-speaker mappings for P4next', () => {
@@ -178,24 +221,6 @@ describe('audioHardwareProfiles', () => {
     ]);
     expect(rodeTwo[0].enabled).toBe(false);
     expect(rodeTwo[1].enabled).toBe(false);
-  });
-
-  it('syncs multi-device mic selection to target speaker count', () => {
-    const devs = [
-      { deviceId: 'mic-1' },
-      { deviceId: 'mic-2' },
-      { deviceId: 'mic-3' },
-      { deviceId: 'mic-4' },
-    ];
-    expect(syncMultiDeviceSelectionToCount(devs, ['mic-2'], 3)).toEqual([
-      'mic-2',
-      'mic-1',
-      'mic-3',
-    ]);
-    expect(syncMultiDeviceSelectionToCount(devs, ['mic-1', 'mic-2', 'mic-3', 'mic-4'], 2)).toEqual([
-      'mic-1',
-      'mic-2',
-    ]);
   });
 
   it('resolves display speaker names from explicit mapping, host/guest form fields, or channel fallback', () => {

@@ -38,7 +38,7 @@ export interface StartGithubOAuthOptions {
   onStateCreated?: (state: string, authUrl: string) => void;
 }
 
-const ACCOUNT_SESSION_STORAGE_KEY = 'tapwave_account_auth_session_v1';
+export const ACCOUNT_SESSION_STORAGE_KEY = 'tapwave_account_auth_session_v1';
 
 function isTauriRuntime(): boolean {
   return (
@@ -675,6 +675,12 @@ export interface UserWallet {
   bonusPoints?: number;
   rechargedPoints?: number;
   frozenPoints?: number;
+  balanceAsrMinutes?: number;
+  monthlyGrantAsrMinutes?: number;
+  bonusAsrMinutes?: number;
+  rechargedAsrMinutes?: number;
+  frozenAsrMinutes?: number;
+  totalSpentAsrMinutes?: number;
   totalRechargedPoints: number;
   totalRechargedFen: number;
   totalSpentPoints: number;
@@ -687,6 +693,7 @@ export interface SubscriptionPlanInfo {
   billingCycle: 'month' | 'year';
   name: string;
   amountFen: number;
+  monthlyGrantAsrMinutes?: number;
   monthlyGrantPoints: number;
   badge?: string;
 }
@@ -702,8 +709,10 @@ export interface UserSubscriptionInfo {
 
 export interface RechargePackage {
   id: string;
+  packageKind?: 'asr_minutes' | 'points';
   name: string;
   amountFen: number;
+  asrMinutes?: number;
   points: number;
   bonusPoints?: number;
   badge?: string;
@@ -714,12 +723,14 @@ export interface PointTransaction {
   userId: string;
   txType: 'bonus' | 'recharge' | 'spend' | 'adjust' | string;
   pointsDelta: number;
+  asrMinutesDelta?: number;
   balanceAfter: number;
   amountFen?: number;
   relatedId?: string;
   feature?: string;
   description: string;
   createdAt: string;
+  projectName?: string;
 }
 
 export interface UserWalletOverview {
@@ -733,8 +744,7 @@ export interface UserWalletOverview {
 
 export interface WechatRechargeOrder {
   ok?: boolean;
-  payChannel?: 'miniprogram' | 'wechat_native' | 'sandbox';
-  mode?: 'miniprogram' | 'wechat_v3' | 'sandbox';
+  mode?: 'wechat_v3' | 'sandbox';
   outTradeNo: string;
   packageId: string;
   orderType?: 'subscription' | 'points_pack';
@@ -744,18 +754,6 @@ export interface WechatRechargeOrder {
   amountFen: number;
   points: number;
   codeUrl: string;
-  nativePayError?: string;
-  sunCodeDataUrl?: string;
-  sunCodeError?: string;
-  miniProgramPage?: string;
-  miniProgramScene?: string;
-  miniProgramEnvVersion?: string;
-  voxtrimUser?: {
-    id: string;
-    nickname: string;
-    email?: string;
-    githubLogin?: string;
-  };
   status: 'pending' | 'paid' | 'failed' | 'expired' | string;
   paidAt?: string;
   createdAt?: string;
@@ -884,5 +882,18 @@ export async function confirmSandboxWechatOrder(
     order: data.order as WechatRechargeOrder,
     wallet: data.wallet as UserWallet,
   };
+}
+
+export const WALLET_BALANCE_CHANGED_EVENT = 'voxtrim:wallet-balance-changed';
+
+export function notifyWalletBalanceChanged(balancePoints?: number): void {
+  if (typeof window === 'undefined' || typeof window.dispatchEvent !== 'function') {
+    return;
+  }
+  const detail =
+    typeof balancePoints === 'number' && Number.isFinite(balancePoints)
+      ? { balancePoints }
+      : {};
+  window.dispatchEvent(new CustomEvent(WALLET_BALANCE_CHANGED_EVENT, { detail }));
 }
 

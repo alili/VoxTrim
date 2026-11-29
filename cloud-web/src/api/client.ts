@@ -1,9 +1,15 @@
 import {
   AdminPointTransactionItem,
   AdminStatsResponse,
+  AdminUserDetailResponse,
+  AdminUserDetailTransactionItem,
+  AdminUserPaginatedResponse,
   AdminUsersPointsResponse,
   AiPricingRule,
+  AiRequestLogItem,
   BillingConfigResponse,
+  AppReleaseItem,
+  ShareAccessMode,
   ShareCommentItem,
   SharedDocumentPayload,
   ShareNoteType,
@@ -11,6 +17,67 @@ import {
 } from '../types/cloud';
 
 const ADMIN_TOKEN_KEY = 'tapwave_cloud_admin_token';
+const USER_TOKEN_KEY = 'tapwave_cloud_user_token';
+const SHARE_ACCESS_PREFIX = 'tapwave_share_access_';
+
+export class ApiRequestError extends Error {
+  status: number;
+  code?: string;
+  accessMode?: ShareAccessMode;
+  title?: string;
+
+  constructor(
+    message: string,
+    opts?: { status?: number; code?: string; accessMode?: ShareAccessMode; title?: string }
+  ) {
+    super(message);
+    this.name = 'ApiRequestError';
+    this.status = opts?.status ?? 500;
+    this.code = opts?.code;
+    this.accessMode = opts?.accessMode;
+    this.title = opts?.title;
+  }
+}
+
+export function getStoredUserToken(): string | null {
+  try {
+    return localStorage.getItem(USER_TOKEN_KEY);
+  } catch {
+    return null;
+  }
+}
+
+export function setStoredUserToken(token: string | null): void {
+  try {
+    if (token) {
+      localStorage.setItem(USER_TOKEN_KEY, token);
+    } else {
+      localStorage.removeItem(USER_TOKEN_KEY);
+    }
+  } catch {
+    // ignore
+  }
+}
+
+export function getStoredShareAccessToken(shareId: string): string | null {
+  try {
+    return localStorage.getItem(`${SHARE_ACCESS_PREFIX}${shareId}`);
+  } catch {
+    return null;
+  }
+}
+
+export function setStoredShareAccessToken(shareId: string, token: string | null): void {
+  try {
+    if (token) {
+      localStorage.setItem(`${SHARE_ACCESS_PREFIX}${shareId}`, token);
+    } else {
+      localStorage.removeItem(`${SHARE_ACCESS_PREFIX}${shareId}`);
+    }
+  } catch {
+    // ignore
+  }
+}
 
 export function getStoredAdminToken(): string | null {
   try {
@@ -34,15 +101,72 @@ export function setStoredAdminToken(token: string | null): void {
 
 async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
   const resp = await fetch(url, init);
-  const data = (await resp.json().catch(() => ({}))) as { error?: string };
+  const data = (await resp.json().catch(() => ({}))) as {
+    error?: string;
+    code?: string;
+    accessMode?: ShareAccessMode;
+    title?: string;
+  };
   if (!resp.ok) {
-    throw new Error(data.error || `请求失败 (${resp.status})`);
+    throw new ApiRequestError(data.error || `请求失败 (${resp.status})`, {
+      status: resp.status,
+      code: data.code,
+      accessMode: data.accessMode,
+      title: data.title,
+    });
   }
   return data as T;
 }
 
+function buildShareAuthHeaders(shareId: string, extra?: Record<string, string>): Record<string, string> {
+  const headers: Record<string, string> = { ...(extra || {}) };
+  const userToken = getStoredUserToken();
+  if (userToken) {
+    headers.Authorization = `Bearer ${userToken}`;
+  }
+  const shareToken = getStoredShareAccessToken(shareId);
+  if (shareToken) {
+    headers['X-Share-Access-Token'] = shareToken;
+  }
+  return headers;
+}
+
+export async function userLogin(
+  email: string,
+  password: string
+): Promise<{ token: string; user: { id: string; email?: string; nickname?: string } }> {
+  const res = await requestJson<{
+    ok: boolean;
+    token: string;
+    user: { id: string; email?: string; nickname?: string };
+  }>('/api/auth/login', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ email, password }),
+  });
+  setStoredUserToken(res.token);
+  return { token: res.token, user: res.user };
+}
+
+export async function verifySharePassword(shareId: string, password: string): Promise<string> {
+  const res = await requestJson<{ ok: boolean; accessToken: string }>(
+    `/api/shares/${encodeURIComponent(shareId)}/verify-password`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ password }),
+    }
+  );
+  if (res.accessToken) {
+    setStoredShareAccessToken(shareId, res.accessToken);
+  }
+  return res.accessToken;
+}
+
 export async function fetchSharedDocument(shareId: string): Promise<SharedDocumentPayload> {
-  return requestJson<SharedDocumentPayload>(`/api/shares/${encodeURIComponent(shareId)}`);
+  return requestJson<SharedDocumentPayload>(`/api/shares/${encodeURIComponent(shareId)}`, {
+    headers: buildShareAuthHeaders(shareId),
+  });
 }
 
 export async function createShareComment(
@@ -62,7 +186,7 @@ export async function createShareComment(
     `/api/shares/${encodeURIComponent(shareId)}/comments`,
     {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: buildShareAuthHeaders(shareId, { 'Content-Type': 'application/json' }),
       body: JSON.stringify({ ...payload, source: 'web' }),
     }
   );
@@ -74,11 +198,14 @@ export async function toggleShareCommentResolved(
   commentId: string,
   resolved: boolean
 ): Promise<void> {
-  await requestJson(`/api/shares/${encodeURIComponent(shareId)}/comments/${encodeURIComponent(commentId)}`, {
-    method: 'PATCH',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ resolved }),
-  });
+  await requestJson(
+    `/api/shares/${encodeURIComponent(shareId)}/comments/${encodeURIComponent(commentId)}`,
+    {
+      method: 'PATCH',
+      headers: buildShareAuthHeaders(shareId, { 'Content-Type': 'application/json' }),
+      body: JSON.stringify({ resolved }),
+    }
+  );
 }
 
 export async function adminLogin(username: string, password: string): Promise<{ token: string; username: string }> {
@@ -193,6 +320,58 @@ export async function fetchAdminUsersPoints(
   });
 }
 
+export async function fetchAdminUserDetail(
+  token: string,
+  params: { userId: string; range?: string }
+): Promise<AdminUserDetailResponse> {
+  const qs = new URLSearchParams({ userId: params.userId });
+  if (params.range) qs.set('range', params.range);
+  return requestJson<AdminUserDetailResponse>(`/api/admin/user-detail?${qs.toString()}`, {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+}
+
+export interface AdminUserDatePageParams {
+  userId: string;
+  page?: number;
+  pageSize?: number;
+  startIso?: string;
+  endIso?: string;
+}
+
+function buildAdminUserDatePageQuery(params: AdminUserDatePageParams): string {
+  const qs = new URLSearchParams({ userId: params.userId });
+  if (params.page && params.page > 0) qs.set('page', String(params.page));
+  if (params.pageSize && params.pageSize > 0) qs.set('pageSize', String(params.pageSize));
+  if (params.startIso) qs.set('startIso', params.startIso);
+  if (params.endIso) qs.set('endIso', params.endIso);
+  return qs.toString();
+}
+
+export async function fetchAdminUserSpendTransactions(
+  token: string,
+  params: AdminUserDatePageParams
+): Promise<AdminUserPaginatedResponse<AdminUserDetailTransactionItem>> {
+  return requestJson<AdminUserPaginatedResponse<AdminUserDetailTransactionItem>>(
+    `/api/admin/user-detail/spend-transactions?${buildAdminUserDatePageQuery(params)}`,
+    {
+      headers: { Authorization: `Bearer ${token}` },
+    }
+  );
+}
+
+export async function fetchAdminUserAiLogs(
+  token: string,
+  params: AdminUserDatePageParams
+): Promise<AdminUserPaginatedResponse<AiRequestLogItem & { pointsSpent: number }>> {
+  return requestJson<AdminUserPaginatedResponse<AiRequestLogItem & { pointsSpent: number }>>(
+    `/api/admin/user-detail/ai-logs?${buildAdminUserDatePageQuery(params)}`,
+    {
+      headers: { Authorization: `Bearer ${token}` },
+    }
+  );
+}
+
 export async function fetchAdminPointTransactions(
   token: string,
   params: { userId?: string; type?: string }
@@ -257,5 +436,74 @@ export async function updateAdminUserSubscription(
       Authorization: `Bearer ${token}`,
     },
     body: JSON.stringify(payload),
+  });
+}
+
+export async function fetchAdminAppReleases(
+  token: string
+): Promise<{ items: AppReleaseItem[] }> {
+  return requestJson<{ items: AppReleaseItem[] }>('/api/admin/app-releases', {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+}
+
+export async function createAdminAppRelease(
+  token: string,
+  payload: {
+    version: string;
+    platform: string;
+    channel: string;
+    downloadUrl: string;
+    dmgUrl?: string;
+    sha256?: string;
+    fileSize?: number;
+    releaseNotes?: string;
+    isMandatory?: boolean;
+    isActive?: boolean;
+  }
+): Promise<{ ok: boolean; item: AppReleaseItem }> {
+  return requestJson<{ ok: boolean; item: AppReleaseItem }>('/api/admin/app-releases', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function updateAdminAppRelease(
+  token: string,
+  id: string,
+  payload: Partial<{
+    version: string;
+    platform: string;
+    channel: string;
+    downloadUrl: string;
+    dmgUrl: string;
+    sha256: string;
+    fileSize: number;
+    releaseNotes: string;
+    isMandatory: boolean;
+    isActive: boolean;
+  }>
+): Promise<{ ok: boolean; item: AppReleaseItem }> {
+  return requestJson<{ ok: boolean; item: AppReleaseItem }>(
+    `/api/admin/app-releases/${encodeURIComponent(id)}`,
+    {
+      method: 'PUT',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify(payload),
+    }
+  );
+}
+
+export async function deleteAdminAppRelease(token: string, id: string): Promise<{ ok: boolean }> {
+  return requestJson<{ ok: boolean }>(`/api/admin/app-releases/${encodeURIComponent(id)}`, {
+    method: 'DELETE',
+    headers: { Authorization: `Bearer ${token}` },
   });
 }

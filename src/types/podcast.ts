@@ -84,6 +84,7 @@ export interface TranscriptToken {
   fillerTag?: 'pure' | 'semantic_keep';
   sensitiveHint?: boolean;
   deleted?: boolean;
+  deletedBy?: string;
   cutByWaveform?: boolean;
   subwordTrimmed?: boolean;
   mouthClickCleaned?: boolean;
@@ -141,6 +142,40 @@ export interface HighlightMuteInterval {
   label?: string;
 }
 
+export interface BleepRange {
+  id: string;
+  sourceStartMs: number;
+  sourceEndMs: number;
+  style?: 'sine_1khz_bleep';
+}
+
+export type ProofreadAnnotationKind = 'suggest_delete' | 'suggest_highlight' | 'color_mark';
+export type ProofreadMarkColor = 'rose' | 'amber' | 'sky' | 'emerald' | 'purple';
+export type ProofreadMarkStyle = 'strikethrough' | 'underline' | 'highlight';
+export type ProofreadAnnotationStatus = 'pending' | 'confirmed' | 'dismissed';
+
+export interface DocumentProofreadAnnotation {
+  id: string;
+  kind: ProofreadAnnotationKind;
+  status: ProofreadAnnotationStatus;
+  markStyle: ProofreadMarkStyle;
+  markColor: ProofreadMarkColor;
+  tokenIds: string[];
+  sourceStartMs: number;
+  sourceEndMs: number;
+  speakerId?: string;
+  quoteText: string;
+  note?: string;
+  authorName: string;
+  authorColor: string;
+  source?: 'desktop' | 'web';
+  externalId?: string;
+  linkedHighlightId?: string;
+  createdAt: string;
+  resolvedBy?: string;
+  resolvedAt?: string;
+}
+
 export interface HighlightClip {
   id: string;
   speakerId: string;
@@ -152,6 +187,12 @@ export interface HighlightClip {
   /** 片头编辑器中自定义的起始时间（秒，相对于 00:00）；未设置时按默认顺序自动拼接 */
   introStartSec?: number;
   selectionSource: 'ai_auto' | 'manual_pick' | 'waveform_pick';
+  /** 意见提出人（文稿校对建议或手动/AI 提出） */
+  proposedBy?: string;
+  /** 剪辑台确认采纳人 */
+  confirmedBy?: string;
+  /** 剪辑台确认采纳时间 */
+  confirmedAt?: string;
   /** 在该金句区间被完全静音的音轨 ID 列表 */
   mutedTrackIds?: string[];
   /** 在该金句区间内部，某些音轨的部分时间片段静音区间 */
@@ -201,7 +242,9 @@ export interface AsrConfig {
   volcSsdVersion?: '200' | '300';
   volcStreamResourceId?: string;
   enableSingleFileSpeakerSep?: boolean;
+  maxSpeakers?: number;
   mergedTrackAsr?: boolean;
+  designatedMixTrackIndex?: number | null;
   useSavedXfyunVoiceprints?: boolean;
   cloudProxyUrl?: string;
   authToken?: string;
@@ -491,6 +534,12 @@ export interface PodcastProjectState {
   aiEpisodeSummary?: string;
   shownotes?: PodcastShownotes;
   playbackRate: number;
+  /** 是否开启自动挡扫听模式（原速起步/回听，连续播放指定秒数后自动加速） */
+  autoCruiseEnabled?: boolean;
+  /** 自动挡触发加速的连续播放时长（秒），默认 5 */
+  autoCruiseDelaySec?: number;
+  /** 自动挡触发后的目标扫听倍速，默认 1.5 */
+  autoCruiseTargetRate?: number;
   hideDeletedTokens: boolean;
   recordingMode: RecordingMode;
   autoSoloMode: AutoSoloMode;
@@ -502,6 +551,8 @@ export interface PodcastProjectState {
   stripSilenceEnabled: boolean;
   stripSilenceThresholdSec: number;
   stripSilenceTargetSec: number;
+  /** 智能缩短空白的上下随机波动值（秒），默认 0.15s */
+  stripSilenceJitterSec?: number;
   groupingMode: TranscriptGroupingMode;
   speakerFilter: string; // 'all' | speakerId
   interactionMode: EditInteractionMode;
@@ -510,6 +561,8 @@ export interface PodcastProjectState {
   cutPrerollEnabled?: boolean;
   cutPrerollSec?: number;
   pauseCutJumpEnabled?: boolean;
+  /** 自由剪辑空白区间是否触发回跳，默认 false；吸附剪辑默认均回跳 */
+  freeCutBlankPrerollEnabled?: boolean;
   coldOpenEnabled: boolean;
   minClipSec: number;
   maxClipSec: number;
@@ -521,7 +574,9 @@ export interface PodcastProjectState {
   tracks: SpeakerTrack[];
   blocks: TranscriptBlock[];
   highlights: HighlightClip[];
+  documentAnnotations?: DocumentProofreadAnnotation[];
   trackMuteRanges?: TrackMuteRange[];
+  bleepRanges?: BleepRange[];
   glossary: GlossaryItem[];
   emotionCurve: EmotionMarker[];
   llmConfig: LlmConfig;

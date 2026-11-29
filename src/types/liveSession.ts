@@ -1,4 +1,4 @@
-export type LiveScenario = 'chat' | 'dialogue' | 'listen' | 'interview' | 'sales';
+export type LiveScenario = 'chat' | 'dialogue' | 'listen' | 'interview' | 'sales' | 'diary';
 export type LiveSpeechAssistMode = 'both' | 'teleprompter' | 'summary';
 
 export interface LiveSpeechSlide {
@@ -9,7 +9,8 @@ export interface LiveSpeechSlide {
   speakerNotes?: string;
   rawText: string;
 }
-export type LiveAsrEngineMode = 'auto' | 'volcengine' | 'xfyun' | 'local';
+export type LiveAsrEngineMode = 'auto' | 'hybrid' | 'volcengine' | 'xfyun' | 'local';
+export type LiveCloudRefineProvider = 'auto' | 'xfyun' | 'volcengine_doubao';
 export type LiveAudioFormat = 'm4a' | 'mp3' | 'wav';
 export type LiveSpeakerRole = 'self' | 'counterpart';
 export type LiveSpeakerKind =
@@ -77,6 +78,7 @@ export interface LiveSessionPrep {
   hasHost?: boolean;
   captureAudience?: boolean;
   asrEngine: LiveAsrEngineMode;
+  cloudRefineProvider?: LiveCloudRefineProvider;
   audioFormat?: LiveAudioFormat;
   enableStreamCorrection?: boolean;
   enableRealtimeEditSuggestions?: boolean;
@@ -85,6 +87,7 @@ export interface LiveSessionPrep {
   speakerAnalysisMode?: LiveSpeakerAnalysisMode;
   referenceMaterials?: string;
   chatParticipantMode?: 'fixed' | 'open';
+  pinFirstSpeaker?: boolean;
   /** 聊天模式等事先指定的参与人名字列表（录制中作为快捷备选） */
   presetSpeakerNames?: string[];
   /** 演讲模式辅助功能：提词+总结 / 专注提词 / 专注总结 */
@@ -93,6 +96,18 @@ export interface LiveSessionPrep {
   speechSlides?: LiveSpeechSlide[];
   /** 演讲模式导入的源文件名（如 .pptx / .md / .txt） */
   speechSourceFileName?: string;
+  /** 声音日记模式：今天的事情概要 */
+  diarySummary?: string;
+  /** 声音日记模式：目标录制时长（分钟） */
+  diaryTargetMinutes?: number;
+  /** 播客模式：关联的节目规划 ID 与标题 */
+  linkedPlanId?: string;
+  linkedPlanTitle?: string;
+  /** 讨论模式：是否启用 AI 作为角色参与讨论 */
+  aiParticipantEnabled?: boolean;
+  aiParticipantRoleId?: string;
+  aiParticipantRoleName?: string;
+  aiParticipantPersona?: string;
   outline: Array<{ id: string; text: string }>;
   targetFields?: Array<{ id: string; label: string }>;
 }
@@ -182,6 +197,15 @@ export interface LiveEditConfig {
   customHabitWords?: string[];
 }
 
+export interface LiveSpeakerSplitSuggestion {
+  suggestedSpeakerId?: string;
+  suggestedSpeakerName: string;
+  isNewSpeaker: boolean;
+  voiceprintDistance: number;
+  voiceprintSimilarity: number;
+  reason: string;
+}
+
 export interface LiveUtterance {
   id: string;
   text: string;
@@ -208,6 +232,12 @@ export interface LiveUtterance {
   /** 硬件多轨模式下的物理通道索引与主导占比 */
   trackChannelIndex?: number;
   trackDominanceRatio?: number;
+  /** 固定发言人模式下检测到声纹差异过大时，建议分离给其他发言人 */
+  splitSuggestion?: LiveSpeakerSplitSuggestion;
+  /** 是否已由在线 API 精准识别异步精修替换 */
+  refinedByCloud?: boolean;
+  /** 精修所使用的云端 ASR 引擎名 */
+  refineEngine?: string;
 }
 
 export interface LiveSpeakerSuggestionCandidate {
@@ -221,6 +251,10 @@ export interface LivePartial {
   startMs: number;
   endMs: number;
   speakerId?: string;
+  /** 硬件多轨模式下对应的物理通道索引 */
+  trackChannelIndex?: number;
+  /** 多轨按轨道/发言人区分的唯一键（单轨为 'mono'） */
+  key?: string;
 }
 
 export interface LiveProfileBackgroundItem {
@@ -241,6 +275,13 @@ export interface LiveProfileViewpointItem {
   title?: string;
   claim: string;
   support: string;
+  evidenceMs: number;
+  speakerId?: string;
+}
+
+export interface LiveProfileQuoteItem {
+  text: string;
+  context?: string;
   evidenceMs: number;
   speakerId?: string;
 }
@@ -268,6 +309,7 @@ export interface LiveProfile {
   background: LiveProfileBackgroundItem[];
   stories: LiveProfileStoryItem[];
   viewpoints: LiveProfileViewpointItem[];
+  quotes?: LiveProfileQuoteItem[];
   sales?: LiveSalesProfile;
 }
 
@@ -285,6 +327,8 @@ export interface LiveQuestion {
   why: string;
   relatedTo: string;
   targetField?: string;
+  /** 触发该提问建议的录音时点（毫秒，允许为 0 表示 00:00） */
+  evidenceMs?: number;
   status: 'new' | 'adopted' | 'dismissed';
   /** 生成该提问的 AI 洞察轮次序号 */
   insightSeq?: number;
@@ -326,6 +370,65 @@ export interface LiveAiChatDynamics {
   summary?: string;
 }
 
+export type LiveAiLogicRelation =
+  | 'viewpoint'
+  | 'story'
+  | 'causal'
+  | 'contrast'
+  | 'progression'
+  | 'example'
+  | 'conclusion'
+  | 'outline';
+
+export type LiveAiLogicNodeKind =
+  | 'viewpoint'
+  | 'story'
+  | 'utterance'
+  | 'support'
+  | 'outline';
+
+export type LiveAiLogicEdgeRelation =
+  | 'causal'
+  | 'contrast'
+  | 'progression'
+  | 'example'
+  | 'conclusion'
+  | 'echo'
+  | 'support_of';
+
+export interface LiveAiLogicNode {
+  id: string;
+  parentId?: string;
+  kind: LiveAiLogicNodeKind;
+  relation: LiveAiLogicRelation;
+  relationLabel?: string;
+  headline: string;
+  summary: string;
+  support?: string;
+  evidenceMs: number;
+  speakerId?: string;
+  isRecurring?: boolean;
+  questionHint?: string;
+  questionReason?: string;
+}
+
+export interface LiveAiLogicEdge {
+  source: string;
+  target: string;
+  relation: LiveAiLogicEdgeRelation;
+  label: string;
+  dashed?: boolean;
+}
+
+export interface LiveAiLogicMap {
+  rootTopic: string;
+  nodes: LiveAiLogicNode[];
+  edges: LiveAiLogicEdge[];
+  generatedAt?: number;
+  engine?: string;
+  basedOnUtteranceCount?: number;
+}
+
 export interface LiveFinalSummary {
   overview: string;
   keyTakeaways: string[];
@@ -348,6 +451,16 @@ export interface LiveContentDuplicateHint {
   targetSpeakerId: string;
   confidence: number;
   reason: string;
+}
+
+export interface LiveDiaryChatMessage {
+  id: string;
+  role: 'user' | 'assistant';
+  text: string;
+  createdAt: number;
+  storyAdvice?: string[];
+  roleName?: string;
+  topic?: string;
 }
 
 export interface LiveSessionSnapshot {
@@ -381,6 +494,8 @@ export interface LiveSessionSnapshot {
   editSuggestions?: LiveEditSuggestion[];
   goldenQuotes?: LiveGoldenQuote[];
   partial: LivePartial | null;
+  /** 多轨并发实时听写列表；partial 始终指向最近更新的一条活跃 partial */
+  partials?: LivePartial[];
   profile: LiveProfile;
   questions: LiveQuestion[];
   turnSummaries: LiveTurnSummary[];
@@ -390,12 +505,19 @@ export interface LiveSessionSnapshot {
   currentTopic?: string;
   topicFlow?: LiveTopicFlowItem[];
   chatDynamics?: LiveAiChatDynamics | null;
+  aiLogicMap?: LiveAiLogicMap | null;
+  logicMapStatus?: 'idle' | 'generating' | 'error';
+  logicMapError?: string | null;
+  diaryMessages?: LiveDiaryChatMessage[];
+  discussionAiMessages?: LiveDiaryChatMessage[];
   lastInsightAt: number | null;
   analyzingUpToUtteranceId: string | null;
   analyzedUpToUtteranceId: string | null;
   finalSummary: LiveFinalSummary | null;
   errorMessage: string | null;
   speakerAnalysisMode?: LiveSpeakerAnalysisMode;
+  pinnedSpeakerId?: string | null;
+  maxSpeakers?: number | null;
   contentDuplicateHints?: LiveContentDuplicateHint[];
   speakerAnalysisStatus?: 'idle' | 'analyzing' | 'done' | 'error';
   speakerAnalysisSummary?: string | null;
@@ -472,6 +594,7 @@ export type LiveSidecarEvent =
       startMs: number;
       endMs: number;
       speakerId?: string;
+      trackChannelIndex?: number;
     }
   | {
       type: 'final';
@@ -484,8 +607,13 @@ export type LiveSidecarEvent =
   | {
       type: 'utterance_update';
       utteranceId: string;
-      speakerId: string;
-      speakerSource: LiveSpeakerSource;
+      speakerId?: string;
+      speakerSource?: LiveSpeakerSource;
+      text?: string;
+      rawText?: string;
+      words?: LiveUtteranceWord[];
+      refinedByCloud?: boolean;
+      refineEngine?: string;
       voiceprintCluster?: string;
       contentConfidence?: number;
       speakerReason?: string;
@@ -545,6 +673,7 @@ export type LiveSidecarEvent =
       currentTopic?: string;
       topicFlow?: LiveTopicFlowItem[];
       chatDynamics?: LiveAiChatDynamics | null;
+      logicMap?: LiveAiLogicMap | null;
       basedOnUtteranceId?: string;
       generatedAt?: number;
     }
@@ -575,6 +704,13 @@ export type LiveSidecarEvent =
       dominantChannel: number | null;
       activeChannels: number[];
       bleedChannels: number[];
+    }
+  | {
+      type: 'voiceprint_enrolled';
+      ok: boolean;
+      speakerId: string;
+      profile?: Record<string, unknown>;
+      error?: string;
     }
   | {
       type: 'process_exit';

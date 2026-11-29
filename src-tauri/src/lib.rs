@@ -3,6 +3,7 @@ pub mod live_mix_stream;
 pub mod live_session;
 pub mod models;
 pub mod native_audio;
+pub mod updater;
 pub mod video_export;
 pub mod wechat_auth;
 
@@ -233,11 +234,13 @@ async fn inspect_and_align_tracks(
 ) -> Result<Vec<TrackInspectionResult>, String> {
     tauri::async_runtime::spawn_blocking(move || {
         inspect_and_align_project_with_progress(&req, |p: ImportProgressPayload| {
-            let base_pct = ((p.completed as f64 / (p.total.max(1) as f64)) * 45.0).round() as u8;
+            let frac = ((p.completed as f64) + (p.sub_percent as f64 / 100.0).clamp(0.0, 1.0))
+                / (p.total.max(1) as f64);
+            let base_pct = (3.0 + frac.clamp(0.0, 1.0) * 29.0).round() as u8;
             let _ = app.emit(
                 "load-progress",
                 UiLoadProgressEvent {
-                    percent: base_pct.clamp(3, 48),
+                    percent: base_pct.clamp(3, 32),
                     stage: p.stage,
                     message: p.message,
                 },
@@ -540,6 +543,31 @@ async fn load_ai_usage_records(app: AppHandle, limit: Option<usize>) -> Result<S
 }
 
 #[tauri::command]
+async fn append_ai_usage_record(app: AppHandle, record_json: String) -> Result<bool, String> {
+    let path = resolve_ai_usage_log_path(&app)?;
+    let trimmed = record_json.trim().to_string();
+    if trimmed.is_empty() {
+        return Ok(false);
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        use std::io::Write;
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|e| format!("创建 AI 用量目录失败: {}", e))?;
+        }
+        let mut file = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .map_err(|e| format!("打开 AI 用量日志文件失败 ({}): {}", path.display(), e))?;
+        writeln!(file, "{}", trimmed)
+            .map_err(|e| format!("写入 AI 用量日志失败 ({}): {}", path.display(), e))?;
+        Ok(true)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
 async fn clear_ai_usage_records(app: AppHandle) -> Result<bool, String> {
     let path = resolve_ai_usage_log_path(&app)?;
     tauri::async_runtime::spawn_blocking(move || {
@@ -699,6 +727,61 @@ async fn get_dependencies_status(app: AppHandle) -> Result<DependenciesStatusDto
         missing_models,
         recommended_mode,
     })
+}
+
+#[tauri::command]
+fn reveal_path_in_finder(path: String) -> Result<(), String> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return Err("文件路径为空".to_string());
+    }
+    let orig = std::path::PathBuf::from(trimmed);
+    let (target, is_exact) = if orig.exists() {
+        (orig, true)
+    } else if let Some(parent) = orig.parent().filter(|p| p.exists()) {
+        (parent.to_path_buf(), false)
+    } else {
+        return Err(format!("文件或所在目录不存在: {}", trimmed));
+    };
+
+    #[cfg(target_os = "macos")]
+    {
+        let mut cmd = std::process::Command::new("open");
+        if is_exact {
+            cmd.arg("-R").arg(&target);
+        } else {
+            cmd.arg(&target);
+        }
+        cmd.spawn()
+            .map_err(|e| format!("无法在访达中打开: {}", e))?;
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let mut cmd = std::process::Command::new("explorer");
+        if is_exact && target.is_file() {
+            cmd.arg(format!("/select,{}", target.display()));
+        } else {
+            cmd.arg(&target);
+        }
+        cmd.spawn()
+            .map_err(|e| format!("无法在资源管理器中打开: {}", e))?;
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let dir = if target.is_dir() {
+            target.as_path()
+        } else {
+            target.parent().unwrap_or(target.as_path())
+        };
+        std::process::Command::new("xdg-open")
+            .arg(dir)
+            .spawn()
+            .map_err(|e| format!("无法在文件管理器中打开: {}", e))?;
+    }
+
+    Ok(())
 }
 
 #[tauri::command]
@@ -866,6 +949,9 @@ pub(crate) fn needs_wav_transcode(file_path: &str) -> bool {
         || lower.ends_with(".ogg")
         || lower.ends_with(".opus")
         || lower.ends_with(".wma")
+        || lower.ends_with(".mp3")
+        || lower.ends_with(".m4a")
+        || lower.ends_with(".aac")
 }
 
 pub(crate) fn transcode_to_cached_proxy_wav(input_path: &str, gain_db: f64) -> Result<String, String> {
@@ -877,14 +963,14 @@ pub(crate) fn transcode_to_cached_proxy_wav(input_path: &str, gain_db: f64) -> R
         .map(|d| d.as_secs())
         .unwrap_or(0);
     let clamped_gain_db = if gain_db.is_finite() {
-        gain_db.clamp(-12.0, 16.0)
+        gain_db.clamp(-12.0, 18.0)
     } else {
         0.0
     };
     let gain_tenths = (clamped_gain_db * 10.0).round() as i64;
 
     let mut hasher = DefaultHasher::new();
-    "px_v2".hash(&mut hasher);
+    "px_v3".hash(&mut hasher);
     input_path.hash(&mut hasher);
     meta.len().hash(&mut hasher);
     mtime.hash(&mut hasher);
@@ -994,6 +1080,10 @@ fn read_proxy_wav_chunk(proxy_wav_path: &str, chunk_idx: u64) -> Result<Vec<u8>,
 }
 
 pub(crate) fn transcode_to_cached_wav(input_path: &str) -> Result<String, String> {
+    transcode_to_cached_wav_with_gain(input_path, 0.0)
+}
+
+pub(crate) fn transcode_to_cached_wav_with_gain(input_path: &str, gain_db: f64) -> Result<String, String> {
     let meta = fs::metadata(input_path).map_err(|e| e.to_string())?;
     let mtime = meta
         .modified()
@@ -1001,8 +1091,18 @@ pub(crate) fn transcode_to_cached_wav(input_path: &str) -> Result<String, String
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
         .map(|d| d.as_secs())
         .unwrap_or(0);
+    let clamped_gain_db = if gain_db.is_finite() {
+        gain_db.clamp(-12.0, 18.0)
+    } else {
+        0.0
+    };
+    let gain_tenths = (clamped_gain_db * 10.0).round() as i64;
 
     let mut hasher = DefaultHasher::new();
+    if gain_tenths != 0 {
+        "pb_v2".hash(&mut hasher);
+        gain_tenths.hash(&mut hasher);
+    }
     input_path.hash(&mut hasher);
     meta.len().hash(&mut hasher);
     mtime.hash(&mut hasher);
@@ -1018,26 +1118,37 @@ pub(crate) fn transcode_to_cached_wav(input_path: &str) -> Result<String, String
     let tmp_wav = cache_dir.join(format!("pb_{:016x}_{}.tmp.wav", hasher.finish(), std::process::id()));
     let tmp_str = tmp_wav.to_string_lossy().to_string();
 
+    let mut args: Vec<String> = vec![
+        "-nostdin".into(),
+        "-loglevel".into(),
+        "error".into(),
+        "-y".into(),
+        "-threads".into(),
+        "0".into(),
+        "-i".into(),
+        input_path.into(),
+        "-vn".into(),
+    ];
+    if clamped_gain_db.abs() >= 0.05 {
+        args.push("-af".into());
+        args.push(format!(
+            "highpass=f=70,volume={:.2}dB,alimiter=limit=0.89:attack=7:release=100:level=disabled",
+            clamped_gain_db
+        ));
+    }
+    args.extend([
+        "-ar".into(),
+        "48000".into(),
+        "-sample_fmt".into(),
+        "s16".into(),
+        tmp_str.clone(),
+    ]);
+
     let status = Command::new(find_ffmpeg_bin())
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .args([
-            "-nostdin",
-            "-loglevel",
-            "error",
-            "-y",
-            "-threads",
-            "0",
-            "-i",
-            input_path,
-            "-vn",
-            "-ar",
-            "48000",
-            "-sample_fmt",
-            "s16",
-            &tmp_str,
-        ])
+        .args(&args)
         .status()
         .map_err(|e| e.to_string())?;
 
@@ -1523,7 +1634,7 @@ fn handle_audio_http_client(mut stream: TcpStream) {
             } else if k == "gainDb" {
                 if let Ok(db) = v.parse::<f64>() {
                     if db.is_finite() {
-                        proxy_gain_db = db.clamp(-12.0, 16.0);
+                        proxy_gain_db = db.clamp(-12.0, 18.0);
                     }
                 }
             }
@@ -1548,8 +1659,9 @@ fn handle_audio_http_client(mut stream: TcpStream) {
     let serve_path = if use_proxy {
         transcode_to_cached_proxy_wav(&decoded_path, proxy_gain_db)
             .unwrap_or_else(|_| decoded_path.clone())
-    } else if force_transcode_wav || needs_wav_transcode(&decoded_path) {
-        transcode_to_cached_wav(&decoded_path).unwrap_or_else(|_| decoded_path.clone())
+    } else if force_transcode_wav || needs_wav_transcode(&decoded_path) || proxy_gain_db.abs() >= 0.05 {
+        transcode_to_cached_wav_with_gain(&decoded_path, proxy_gain_db)
+            .unwrap_or_else(|_| decoded_path.clone())
     } else {
         decoded_path
     };
@@ -1704,6 +1816,55 @@ fn get_audio_server_port() -> u16 {
     ensure_local_audio_http_server()
 }
 
+fn format_app_window_title(raw_title: Option<&str>) -> String {
+    let base = raw_title.map(str::trim).filter(|s| !s.is_empty());
+    #[cfg(debug_assertions)]
+    let suffix = "声裁（开发版）";
+    #[cfg(not(debug_assertions))]
+    let suffix = "声裁";
+    match base {
+        Some(t) if t == suffix || t == "声裁" => suffix.to_string(),
+        Some(t) => format!("{} - {}", t, suffix),
+        None => suffix.to_string(),
+    }
+}
+
+#[tauri::command]
+fn set_window_title(window: tauri::WebviewWindow, title: String) -> Result<(), String> {
+    let formatted = format_app_window_title(Some(&title));
+    window.set_title(&formatted).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn open_project_window(
+    app: tauri::AppHandle,
+    window_query: String,
+    title: Option<String>,
+) -> Result<String, String> {
+    static WINDOW_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let seq = WINDOW_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let label = format!("project-{}-{}", now_ms, seq);
+    let clean_query = window_query.trim_start_matches('?');
+    let url_path = if clean_query.is_empty() {
+        "index.html".to_string()
+    } else {
+        format!("index.html?{}", clean_query)
+    };
+    let resolved_title = format_app_window_title(title.as_deref());
+    tauri::WebviewWindowBuilder::new(&app, &label, tauri::WebviewUrl::App(url_path.into()))
+        .title(&resolved_title)
+        .inner_size(1440.0, 920.0)
+        .min_inner_size(1180.0, 760.0)
+        .center()
+        .build()
+        .map_err(|e| e.to_string())?;
+    Ok(label)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let _ = ensure_local_audio_http_server();
@@ -1722,6 +1883,78 @@ pub fn run() {
     do_register_file_association();
 
     let app = tauri::Builder::default()
+        .setup(|app| {
+            #[cfg(debug_assertions)]
+            if let Some(win) = app.get_webview_window("main") {
+                let _ = win.set_title("声裁（开发版）");
+            }
+            #[cfg(target_os = "macos")]
+            {
+                use tauri::menu::{Menu, MenuItem, PredefinedMenuItem, Submenu};
+                let app_menu = Submenu::with_items(
+                    app,
+                    "声裁",
+                    true,
+                    &[
+                        &PredefinedMenuItem::about(app, Some("关于 声裁"), None)?,
+                        &PredefinedMenuItem::separator(app)?,
+                        &PredefinedMenuItem::hide(app, Some("隐藏 声裁"))?,
+                        &PredefinedMenuItem::hide_others(app, Some("隐藏其他"))?,
+                        &PredefinedMenuItem::show_all(app, Some("全部显示"))?,
+                        &PredefinedMenuItem::separator(app)?,
+                        &PredefinedMenuItem::quit(app, Some("退出 声裁"))?,
+                    ],
+                )?;
+                let close_project_item = MenuItem::with_id(
+                    app,
+                    "close_project",
+                    "关闭当前工程",
+                    true,
+                    Some("CmdOrCtrl+W"),
+                )?;
+                let file_menu = Submenu::with_items(app, "文件", true, &[&close_project_item])?;
+                let edit_menu = Submenu::with_items(
+                    app,
+                    "编辑",
+                    true,
+                    &[
+                        &PredefinedMenuItem::undo(app, Some("撤销"))?,
+                        &PredefinedMenuItem::redo(app, Some("重做"))?,
+                        &PredefinedMenuItem::separator(app)?,
+                        &PredefinedMenuItem::cut(app, Some("剪切"))?,
+                        &PredefinedMenuItem::copy(app, Some("复制"))?,
+                        &PredefinedMenuItem::paste(app, Some("粘贴"))?,
+                        &PredefinedMenuItem::select_all(app, Some("全选"))?,
+                    ],
+                )?;
+                let window_menu = Submenu::with_items(
+                    app,
+                    "窗口",
+                    true,
+                    &[
+                        &PredefinedMenuItem::minimize(app, Some("最小化"))?,
+                        &PredefinedMenuItem::maximize(app, Some("缩放"))?,
+                        &PredefinedMenuItem::separator(app)?,
+                        &PredefinedMenuItem::fullscreen(app, Some("进入全屏幕"))?,
+                    ],
+                )?;
+                let menu = Menu::with_items(app, &[&app_menu, &file_menu, &edit_menu, &window_menu])?;
+                app.set_menu(menu)?;
+            }
+            Ok(())
+        })
+        .on_menu_event(|app, event| {
+            if event.id().as_ref() == "close_project" {
+                let target_win = app
+                    .webview_windows()
+                    .into_values()
+                    .find(|w| w.is_focused().unwrap_or(false))
+                    .or_else(|| app.get_webview_window("main"));
+                if let Some(win) = target_win {
+                    let _ = win.emit("close-project", ());
+                }
+            }
+        })
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_fs::init())
         .register_uri_scheme_protocol("podaudio", |_ctx, request| {
@@ -1804,6 +2037,8 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             get_audio_server_port,
+            set_window_title,
+            open_project_window,
             inspect_and_align_tracks,
             render_podcast_export,
             export_daw_project,
@@ -1820,12 +2055,14 @@ pub fn run() {
             set_custom_models_dir,
             get_pending_open_file,
             register_file_association,
+            reveal_path_in_finder,
             get_local_ai_config_path,
             load_local_ai_config,
             save_local_ai_config,
             load_client_admin_config,
             save_client_admin_config,
             load_ai_usage_records,
+            append_ai_usage_record,
             clear_ai_usage_records,
             wechat_auth::load_wechat_auth_state,
             wechat_auth::save_wechat_auth_state,
@@ -1839,11 +2076,16 @@ pub fn run() {
             live_session::live_session_send,
             live_session::live_session_stop,
             native_audio::native_audio_list_devices,
+            native_audio::native_audio_list_output_devices,
+            native_audio::native_audio_set_default_output_device,
             native_audio::native_audio_start_capture,
             native_audio::native_audio_start_multi_device_capture,
             native_audio::native_audio_pause_capture,
             native_audio::native_audio_resume_capture,
             native_audio::native_audio_stop_capture,
+            updater::get_app_version_info,
+            updater::download_and_install_update,
+            updater::cancel_app_update,
         ])
         .build(tauri::generate_context!())
         .expect("error while building PodCraft Studio Tauri application");

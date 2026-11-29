@@ -561,6 +561,297 @@ pub async fn native_audio_list_devices() -> Result<Vec<NativeAudioDeviceDto>, St
     .map_err(|e| format!("枚举音频设备失败: {}", e))?
 }
 
+fn resolve_output_device_channels_and_rate(dev: &cpal::Device) -> (usize, u32) {
+    let mut max_ch = 2usize;
+    let mut best_rate = 48000u32;
+
+    if let Ok(def_cfg) = dev.default_output_config() {
+        max_ch = max_ch.max(def_cfg.channels() as usize);
+        best_rate = def_cfg.sample_rate().0;
+    }
+
+    if let Ok(configs) = dev.supported_output_configs() {
+        for cfg in configs {
+            max_ch = max_ch.max(cfg.channels() as usize);
+            let max_r = cfg.max_sample_rate().0;
+            let min_r = cfg.min_sample_rate().0;
+            if min_r <= 48000 && max_r >= 48000 {
+                best_rate = 48000;
+            } else if max_r > 0 {
+                best_rate = max_r;
+            }
+        }
+    }
+
+    (max_ch, best_rate)
+}
+
+#[tauri::command]
+pub async fn native_audio_list_output_devices() -> Result<Vec<NativeAudioDeviceDto>, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let host = cpal::default_host();
+        let default_name = host
+            .default_output_device()
+            .and_then(|d| d.name().ok())
+            .unwrap_or_default();
+
+        let devices = host
+            .output_devices()
+            .map_err(|e| format!("无法列出音频输出设备: {}", e))?;
+
+        let mut result = Vec::new();
+        for dev in devices {
+            let Ok(name) = dev.name() else {
+                continue;
+            };
+            let (channel_count, sample_rate) = resolve_output_device_channels_and_rate(&dev);
+            result.push(NativeAudioDeviceDto {
+                is_default: !default_name.is_empty() && name == default_name,
+                name,
+                channel_count,
+                sample_rate,
+            });
+        }
+        Ok(result)
+    })
+    .await
+    .map_err(|e| format!("枚举音频输出设备失败: {}", e))?
+}
+
+#[cfg(target_os = "macos")]
+mod macos_output_switch {
+    use std::ffi::c_void;
+    use std::mem;
+    use std::ptr;
+
+    #[repr(C)]
+    struct AudioObjectPropertyAddress {
+        m_selector: u32,
+        m_scope: u32,
+        m_element: u32,
+    }
+
+    #[repr(C)]
+    struct AudioBuffer {
+        m_number_channels: u32,
+        m_data_byte_size: u32,
+        m_data: *mut c_void,
+    }
+
+    #[repr(C)]
+    struct AudioBufferList {
+        m_number_buffers: u32,
+        m_buffers: [AudioBuffer; 1],
+    }
+
+    const K_AUDIO_OBJECT_SYSTEM_OBJECT: u32 = 1;
+    const K_AUDIO_OBJECT_PROPERTY_SCOPE_GLOBAL: u32 = 0x676c6f62; // 'glob'
+    const K_AUDIO_DEVICE_PROPERTY_SCOPE_OUTPUT: u32 = 0x6f757470; // 'outp'
+    const K_AUDIO_OBJECT_PROPERTY_ELEMENT_MAIN: u32 = 0;
+    const K_AUDIO_HARDWARE_PROPERTY_DEVICES: u32 = 0x64657623; // 'dev#'
+    const K_AUDIO_HARDWARE_PROPERTY_DEFAULT_OUTPUT_DEVICE: u32 = 0x644f7574; // 'dOut'
+    const K_AUDIO_OBJECT_PROPERTY_NAME: u32 = 0x6c6e616d; // 'lnam'
+    const K_AUDIO_DEVICE_PROPERTY_STREAM_CONFIGURATION: u32 = 0x736c6179; // 'slay'
+    const K_CF_STRING_ENCODING_UTF8: u32 = 0x08000100;
+
+    #[link(name = "CoreAudio", kind = "framework")]
+    extern "C" {
+        fn AudioObjectGetPropertyDataSize(
+            in_object_id: u32,
+            in_address: *const AudioObjectPropertyAddress,
+            in_qualifier_data_size: u32,
+            in_qualifier_data: *const c_void,
+            out_data_size: *mut u32,
+        ) -> i32;
+
+        fn AudioObjectGetPropertyData(
+            in_object_id: u32,
+            in_address: *const AudioObjectPropertyAddress,
+            in_qualifier_data_size: u32,
+            in_qualifier_data: *const c_void,
+            io_data_size: *mut u32,
+            out_data: *mut c_void,
+        ) -> i32;
+
+        fn AudioObjectSetPropertyData(
+            in_object_id: u32,
+            in_address: *const AudioObjectPropertyAddress,
+            in_qualifier_data_size: u32,
+            in_qualifier_data: *const c_void,
+            in_data_size: u32,
+            in_data: *const c_void,
+        ) -> i32;
+    }
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    extern "C" {
+        fn CFStringGetCString(
+            the_string: *const c_void,
+            buffer: *mut u8,
+            buffer_size: isize,
+            encoding: u32,
+        ) -> u8;
+        fn CFRelease(cf: *const c_void);
+    }
+
+    unsafe fn get_device_name(device_id: u32) -> Option<String> {
+        let addr = AudioObjectPropertyAddress {
+            m_selector: K_AUDIO_OBJECT_PROPERTY_NAME,
+            m_scope: K_AUDIO_OBJECT_PROPERTY_SCOPE_GLOBAL,
+            m_element: K_AUDIO_OBJECT_PROPERTY_ELEMENT_MAIN,
+        };
+        let mut cf_str: *const c_void = ptr::null();
+        let mut size = mem::size_of::<*const c_void>() as u32;
+        let status = AudioObjectGetPropertyData(
+            device_id,
+            &addr,
+            0,
+            ptr::null(),
+            &mut size,
+            (&mut cf_str as *mut *const c_void).cast::<c_void>(),
+        );
+        if status != 0 || cf_str.is_null() {
+            return None;
+        }
+        let mut buf = [0u8; 512];
+        let ok = CFStringGetCString(
+            cf_str,
+            buf.as_mut_ptr(),
+            buf.len() as isize,
+            K_CF_STRING_ENCODING_UTF8,
+        );
+        CFRelease(cf_str);
+        if ok == 0 {
+            return None;
+        }
+        let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+        Some(String::from_utf8_lossy(&buf[..end]).to_string())
+    }
+
+    unsafe fn has_output_channels(device_id: u32) -> bool {
+        let addr = AudioObjectPropertyAddress {
+            m_selector: K_AUDIO_DEVICE_PROPERTY_STREAM_CONFIGURATION,
+            m_scope: K_AUDIO_DEVICE_PROPERTY_SCOPE_OUTPUT,
+            m_element: K_AUDIO_OBJECT_PROPERTY_ELEMENT_MAIN,
+        };
+        let mut size = 0u32;
+        if AudioObjectGetPropertyDataSize(device_id, &addr, 0, ptr::null(), &mut size) != 0
+            || size == 0
+        {
+            return false;
+        }
+        let mut raw = vec![0u8; size as usize];
+        if AudioObjectGetPropertyData(
+            device_id,
+            &addr,
+            0,
+            ptr::null(),
+            &mut size,
+            raw.as_mut_ptr().cast::<c_void>(),
+        ) != 0
+        {
+            return false;
+        }
+        let list = &*(raw.as_ptr().cast::<AudioBufferList>());
+        let count = list.m_number_buffers as usize;
+        if count == 0 {
+            return false;
+        }
+        let buffers = std::slice::from_raw_parts(list.m_buffers.as_ptr(), count);
+        buffers.iter().any(|b| b.m_number_channels > 0)
+    }
+
+    pub fn set_default_output_by_name(target_name: &str) -> Result<(), String> {
+        unsafe {
+            let addr = AudioObjectPropertyAddress {
+                m_selector: K_AUDIO_HARDWARE_PROPERTY_DEVICES,
+                m_scope: K_AUDIO_OBJECT_PROPERTY_SCOPE_GLOBAL,
+                m_element: K_AUDIO_OBJECT_PROPERTY_ELEMENT_MAIN,
+            };
+            let mut size = 0u32;
+            let status = AudioObjectGetPropertyDataSize(
+                K_AUDIO_OBJECT_SYSTEM_OBJECT,
+                &addr,
+                0,
+                ptr::null(),
+                &mut size,
+            );
+            if status != 0 || size == 0 {
+                return Err(format!("获取 CoreAudio 设备列表失败 ({})", status));
+            }
+            let count = size as usize / mem::size_of::<u32>();
+            let mut ids = vec![0u32; count];
+            let status2 = AudioObjectGetPropertyData(
+                K_AUDIO_OBJECT_SYSTEM_OBJECT,
+                &addr,
+                0,
+                ptr::null(),
+                &mut size,
+                ids.as_mut_ptr().cast::<c_void>(),
+            );
+            if status2 != 0 {
+                return Err(format!("读取 CoreAudio 设备列表失败 ({})", status2));
+            }
+
+            let mut matched_id: Option<u32> = None;
+            for id in ids {
+                if !has_output_channels(id) {
+                    continue;
+                }
+                if let Some(name) = get_device_name(id) {
+                    if name == target_name {
+                        matched_id = Some(id);
+                        break;
+                    }
+                }
+            }
+
+            let Some(mut dev_id) = matched_id else {
+                return Err(format!("未找到音频输出设备: {}", target_name));
+            };
+
+            let set_addr = AudioObjectPropertyAddress {
+                m_selector: K_AUDIO_HARDWARE_PROPERTY_DEFAULT_OUTPUT_DEVICE,
+                m_scope: K_AUDIO_OBJECT_PROPERTY_SCOPE_GLOBAL,
+                m_element: K_AUDIO_OBJECT_PROPERTY_ELEMENT_MAIN,
+            };
+            let set_status = AudioObjectSetPropertyData(
+                K_AUDIO_OBJECT_SYSTEM_OBJECT,
+                &set_addr,
+                0,
+                ptr::null(),
+                mem::size_of::<u32>() as u32,
+                (&mut dev_id as *mut u32).cast::<c_void>(),
+            );
+            if set_status != 0 {
+                return Err(format!("切换系统默认音频输出设备失败 (OSStatus {})", set_status));
+            }
+            Ok(())
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn native_audio_set_default_output_device(device_name: String) -> Result<(), String> {
+    let trimmed = device_name.trim().to_string();
+    if trimmed.is_empty() {
+        return Err("设备名称不能为空".to_string());
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        #[cfg(target_os = "macos")]
+        {
+            macos_output_switch::set_default_output_by_name(&trimmed)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = trimmed;
+            Err("当前操作系统暂不支持原生切换默认输出设备，请使用系统音频设置".to_string())
+        }
+    })
+    .await
+    .map_err(|e| format!("切换音频输出设备失败: {}", e))?
+}
+
 struct MultiChannelDownsampler {
     channel_count: usize,
     ratio: f64,

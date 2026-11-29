@@ -8,6 +8,7 @@ import {
   FileAudio,
   FileJson,
   FileText,
+  Fingerprint,
   FolderOpen,
   GripVertical,
   KeyRound,
@@ -24,10 +25,13 @@ import {
   SidecarCapabilitiesDto,
 } from '../engine/tauriBridge';
 import { getCloudBaseUrl } from '../engine/cloudSyncClient';
+import { UserEntitlements } from '../engine/billingClient';
 
 interface ImportTracksModalProps {
   open: boolean;
   state: PodcastProjectState;
+  entitlements?: UserEntitlements;
+  onRequestUpgrade?: (reason: string, tab?: 'plans' | 'wallet') => void;
   onClose: () => void;
   onUpdateState: (updater: (prev: PodcastProjectState) => PodcastProjectState) => void;
   onPickNativeAudioFiles: () => void;
@@ -37,6 +41,8 @@ interface ImportTracksModalProps {
   onOpenSubtitleCorrection?: () => void;
   onRetranscribe?: () => void;
   onOpenDepGuide?: () => void;
+  savedVoiceprintCount?: number;
+  onOpenVoiceprintLibrary?: () => void;
 }
 
 export const ImportTracksModal: React.FC<ImportTracksModalProps> = ({
@@ -51,6 +57,8 @@ export const ImportTracksModal: React.FC<ImportTracksModalProps> = ({
   onOpenSubtitleCorrection,
   onRetranscribe,
   onOpenDepGuide,
+  savedVoiceprintCount = 0,
+  onOpenVoiceprintLibrary,
 }) => {
   const [capabilities, setCapabilities] = useState<SidecarCapabilitiesDto | null>(null);
   const [dragTrackIndex, setDragTrackIndex] = useState<number | null>(null);
@@ -606,6 +614,40 @@ export const ImportTracksModal: React.FC<ImportTracksModalProps> = ({
                   <span>API 异常时回退本地模型</span>
                 </label>
               </div>
+
+              <div className="flex items-center justify-between gap-2 pt-1.5 border-t border-zinc-800/80 text-[11px]">
+                <label className="inline-flex items-center gap-1.5 text-indigo-200 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={asrConfig.useSavedXfyunVoiceprints ?? true}
+                    onChange={(e) =>
+                      onUpdateState((p) => ({
+                        ...p,
+                        asrConfig: {
+                          ...(p.asrConfig ?? asrConfig),
+                          useSavedXfyunVoiceprints: e.target.checked,
+                        },
+                      }))
+                    }
+                  />
+                  <span>
+                    优先复用已保存的讯飞声纹库自动识人（当前 {savedVoiceprintCount} 位）
+                  </span>
+                </label>
+                {onOpenVoiceprintLibrary && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onClose();
+                      onOpenVoiceprintLibrary();
+                    }}
+                    className="px-2 py-0.5 rounded bg-indigo-600/25 hover:bg-indigo-600/40 border border-indigo-500/40 text-indigo-200 font-medium inline-flex items-center gap-1 cursor-pointer shrink-0 transition"
+                  >
+                    <Fingerprint className="w-3 h-3" />
+                    <span>管理声纹库</span>
+                  </button>
+                )}
+              </div>
             </div>
           )}
 
@@ -650,7 +692,7 @@ export const ImportTracksModal: React.FC<ImportTracksModalProps> = ({
             <select
               value={state.llmConfig.provider}
               onChange={(e) => {
-                const nextProvider = e.target.value as 'gemini' | 'openai' | 'deepseek';
+                const nextProvider = e.target.value as 'gemini' | 'openai' | 'deepseek' | 'anthropic';
                 onUpdateState((p) => {
                   const nextBaseUrl =
                     nextProvider === 'deepseek'

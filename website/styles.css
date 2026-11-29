@@ -1852,6 +1852,21 @@ code {
   background: rgba(15, 23, 42, 0.95);
 }
 
+.download-card.is-coming-soon {
+  cursor: default;
+  opacity: 0.88;
+}
+
+.download-card.is-coming-soon:hover {
+  transform: none;
+  border-color: rgba(148, 163, 184, 0.18);
+  background: rgba(15, 23, 42, 0.72);
+}
+
+.download-card.is-coming-soon .download-card-meta {
+  color: var(--accent-amber, #fbbf24);
+}
+
 .download-card-top {
   display: flex;
   align-items: center;
@@ -2118,6 +2133,12 @@ code {
   font-style: normal;
   color: var(--accent-emerald);
   font-weight: 700;
+  margin-left: 4px;
+}
+
+.pack-chip small {
+  color: var(--text-secondary);
+  font-size: 0.74rem;
   margin-left: 4px;
 }
 

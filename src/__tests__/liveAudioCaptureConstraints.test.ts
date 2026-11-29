@@ -1,10 +1,10 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { startLiveAudioCapture } from '../engine/liveAudioCapture';
+import { probeAudioInputDevice, startLiveAudioCapture } from '../engine/liveAudioCapture';
 
-function setupAudioContextMock() {
+function setupAudioContextMock(opts?: { settingsChannelCount?: number; sourceChannelCount?: number }) {
   const track = {
     stop: vi.fn(),
-    getSettings: () => ({ channelCount: 1, sampleRate: 48000 }),
+    getSettings: () => ({ channelCount: opts?.settingsChannelCount ?? 1, sampleRate: 48000 }),
   };
   const fakeStream = {
     getAudioTracks: () => [track],
@@ -17,7 +17,7 @@ function setupAudioContextMock() {
     onaudioprocess: null as unknown,
   };
   const fakeSource = {
-    channelCount: 1,
+    channelCount: opts?.sourceChannelCount ?? 1,
     connect: vi.fn(),
     disconnect: vi.fn(),
   };
@@ -100,5 +100,28 @@ describe('liveAudioCapture WebView constraints fallback', () => {
     expect(getUserMedia).toHaveBeenCalledTimes(2);
     expect(getUserMedia.mock.calls[1][0]).toEqual({ audio: true });
     await handle.stop();
+  });
+
+  it('prefers track settings channelCount=1 over AudioNode default source.channelCount=2', async () => {
+    const { fakeStream } = setupAudioContextMock({
+      settingsChannelCount: 1,
+      sourceChannelCount: 2,
+    });
+    const getUserMedia = vi.fn(async () => fakeStream);
+    const enumerateDevices = vi.fn(async () => [
+      {
+        kind: 'audioinput',
+        deviceId: 'built-in-mic',
+        label: 'MacBook Pro 麦克风',
+        groupId: 'g1',
+      },
+    ]);
+
+    vi.stubGlobal('navigator', {
+      mediaDevices: { getUserMedia, enumerateDevices },
+    });
+
+    const cap = await probeAudioInputDevice('built-in-mic');
+    expect(cap.channelCount).toBe(1);
   });
 });

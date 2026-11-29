@@ -386,11 +386,9 @@ export function analyzeQaInteractions(params: {
   const laughPct = Math.round((laughSec / total) * 100);
   const guestPct = Math.max(0, 100 - hostQPct - hostOpPct - laughPct);
   const badge =
-    guestPct >= 50
-      ? '嘉宾输出充足 · 黄金控场区间'
-      : speakerTracks.length === 1
+    speakerTracks.length === 1
       ? '单口/独白播客模式'
-      : '主持/主播主导对谈';
+      : '主持/主播对谈';
 
   return {
     hostQPct,

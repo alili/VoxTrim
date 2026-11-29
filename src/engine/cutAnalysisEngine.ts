@@ -32,6 +32,7 @@ export interface CutPointItem {
   speakerRole: SpeakerRole;
   speakerColor: string;
   editedSec: number;
+  editedEndSec?: number;
   timeFormatted: string;
   sourceStartMs: number;
   sourceEndMs: number;
@@ -215,28 +216,118 @@ export const CUT_CATEGORY_META: Record<CutCategory, CutCategoryMeta> = {
 
 /**
  * 计算剪辑项在编辑后时间轴上的区间（用于主时间轴着色高亮）。
+ * 若传入 bodyOffsetSec，则会扣除片头前缀时长以对齐正文时间轴坐标。
  */
-export function computeTimelineCutIntervalSec(cut: CutPointItem): {
+export function computeTimelineCutIntervalSec(
+  cut: CutPointItem,
+  bodyOffsetSec = 0
+): {
   startSec: number;
   endSec: number;
   isSpan: boolean;
 } {
-  const startSec = Math.max(0, cut.editedSec);
+  const offset = Math.max(0, bodyOffsetSec || 0);
+  const startSec = Math.max(0, Number((cut.editedSec - offset).toFixed(3)));
   if (cut.category === 'track_mute') {
+    const rawEndSec =
+      typeof cut.editedEndSec === 'number' && cut.editedEndSec > cut.editedSec
+        ? cut.editedEndSec
+        : cut.editedSec + Math.max(0.05, cut.removedDurationSec);
+    const endSec = Math.max(
+      startSec + 0.05,
+      Number((rawEndSec - offset).toFixed(3))
+    );
     return {
       startSec,
-      endSec: startSec + Math.max(0.05, cut.removedDurationSec),
+      endSec,
       isSpan: true,
     };
   }
   if (cut.category === 'pause_tighten') {
+    const rawEndSec =
+      typeof cut.editedEndSec === 'number' && cut.editedEndSec > cut.editedSec
+        ? cut.editedEndSec
+        : cut.editedSec + Math.max(0.05, cut.keptDurationSec ?? 0.2);
+    const endSec = Math.max(
+      startSec + 0.05,
+      Number((rawEndSec - offset).toFixed(3))
+    );
     return {
       startSec,
-      endSec: startSec + Math.max(0.05, cut.keptDurationSec ?? 0.2),
+      endSec,
       isSpan: true,
     };
   }
   return { startSec, endSec: startSec, isSpan: false };
+}
+
+/**
+ * 将已剪除或压缩的源码毫秒区间，结合 playbackSpans 精确映射为编辑态时间轴上的接缝秒数。
+ * 避免在存在 __gapkeep_ 或跨轨重叠时，因 mappedTokens 循环位置导致的标注偏移。
+ */
+function resolveSourceRangeToEditedSec(
+  sourceStartMs: number,
+  sourceEndMs: number,
+  fallbackEditedSec: number,
+  timeline: TimelineComputation
+): number {
+  const spans = timeline.playbackSpans;
+  const minSec = Math.max(0, timeline.prefixDurationSec || 0);
+  const maxSec = Math.max(minSec, timeline.totalEditedDurationSec || 0);
+  if (spans.length === 0) {
+    return Math.max(minSec, Math.min(maxSec, fallbackEditedSec));
+  }
+
+  const srcStartSec = Math.max(0, sourceStartMs / 1000);
+  const srcEndSec = Math.max(srcStartSec, sourceEndMs / 1000);
+  const srcMidSec = (srcStartSec + srcEndSec) / 2;
+
+  if (srcEndSec <= spans[0].sourceStartSec + 0.02) {
+    return Number(spans[0].editedStartSec.toFixed(3));
+  }
+
+  // 1. 优先匹配相邻 playbackSpan 之间的真实剪辑接缝
+  let bestSeamEditedSec: number | null = null;
+  let bestMidDist = Infinity;
+  let bestFallbackDist = Infinity;
+  for (let i = 1; i < spans.length; i++) {
+    const prev = spans[i - 1];
+    const curr = spans[i];
+    if (curr.sourceStartSec <= prev.sourceEndSec + 0.005) continue;
+
+    const gapStart = prev.sourceEndSec - 0.04;
+    const gapEnd = curr.sourceStartSec + 0.04;
+    if (srcEndSec >= gapStart && srcStartSec <= gapEnd) {
+      const gapMid = (prev.sourceEndSec + curr.sourceStartSec) / 2;
+      const midDist = Math.abs(srcMidSec - gapMid);
+      const fallbackDist = Math.abs(prev.editedEndSec - fallbackEditedSec);
+      if (
+        midDist < bestMidDist - 0.001 ||
+        (Math.abs(midDist - bestMidDist) <= 0.001 && fallbackDist < bestFallbackDist)
+      ) {
+        bestMidDist = midDist;
+        bestFallbackDist = fallbackDist;
+        bestSeamEditedSec = prev.editedEndSec;
+      }
+    }
+  }
+  if (bestSeamEditedSec !== null) {
+    return Number(bestSeamEditedSec.toFixed(3));
+  }
+
+  if (srcStartSec >= spans[spans.length - 1].sourceEndSec - 0.02) {
+    return Number(spans[spans.length - 1].editedEndSec.toFixed(3));
+  }
+
+  // 2. 若落在某条连续 span 内（例如副轨重叠删除词），线性投影到该 span 内
+  for (const span of spans) {
+    if (srcStartSec >= span.sourceStartSec - 0.02 && srcStartSec <= span.sourceEndSec + 0.02) {
+      const clampedSrc = Math.max(span.sourceStartSec, Math.min(span.sourceEndSec, srcStartSec));
+      return Number((span.editedStartSec + (clampedSrc - span.sourceStartSec)).toFixed(3));
+    }
+  }
+
+  return Number(Math.max(minSec, Math.min(maxSec, fallbackEditedSec)).toFixed(3));
 }
 
 function getRoleLabel(role?: SpeakerRole): string {
@@ -342,9 +433,15 @@ export function extractAllCutPoints(
         }
 
         const firstMapped = mappedByTokenId.get(group[0].id);
-        const editedSec = firstMapped
+        const fallbackEditedSec = firstMapped
           ? firstMapped.editedStartSec
           : Math.max(0, group[0].sourceStartMs / 1000);
+        const editedSec = resolveSourceRangeToEditedSec(
+          group[0].sourceStartMs,
+          group[group.length - 1].sourceEndMs,
+          fallbackEditedSec,
+          timeline
+        );
 
         cuts.push({
           id: `cut_grp_${group[0].id}`,
@@ -379,6 +476,9 @@ export function extractAllCutPoints(
         const editedSec = mapped
           ? mapped.editedStartSec
           : Math.max(0, tok.sourceStartMs / 1000);
+        const editedEndSec = mapped
+          ? mapped.editedEndSec
+          : Number((editedSec + Math.max(0.05, tok.durationSec)).toFixed(3));
 
         cuts.push({
           id: `cut_tight_${tok.id}`,
@@ -389,6 +489,7 @@ export function extractAllCutPoints(
           speakerRole,
           speakerColor,
           editedSec,
+          editedEndSec,
           timeFormatted: formatMmSs(editedSec),
           sourceStartMs: tok.sourceStartMs,
           sourceEndMs: tok.sourceEndMs,
@@ -408,25 +509,39 @@ export function extractAllCutPoints(
     }
   }
 
-  // Explicit single-track mute ranges
+  // Explicit single-track mute ranges (project each range individually to avoid cross-track merging or index drift)
   const muteRanges = state.trackMuteRanges ?? [];
   if (muteRanges.length > 0 && timeline.totalEditedDurationSec > 0) {
-    const projected = projectSourceRangesMsToEditedRatios(
-      timeline,
-      muteRanges.map((r) => ({
-        sourceStartMs: r.sourceStartMs,
-        sourceEndMs: r.sourceEndMs,
-      })),
-      timeline.totalEditedDurationSec
-    );
-    muteRanges.forEach((mr, idx) => {
+    muteRanges.forEach((mr) => {
       if (mr.sourceEndMs <= mr.sourceStartMs) return;
       const tr = trackMap.get(mr.trackId);
       const durSec = (mr.sourceEndMs - mr.sourceStartMs) / 1000;
-      const proj = projected[idx];
-      const editedSec = proj
-        ? proj.startRatio * timeline.totalEditedDurationSec
-        : mr.sourceStartMs / 1000;
+      const singleProj = projectSourceRangesMsToEditedRatios(
+        timeline,
+        [{ sourceStartMs: mr.sourceStartMs, sourceEndMs: mr.sourceEndMs }],
+        timeline.totalEditedDurationSec
+      );
+      let editedSec: number;
+      let editedEndSec: number;
+      if (singleProj.length > 0) {
+        editedSec = Number(
+          (singleProj[0].startRatio * timeline.totalEditedDurationSec).toFixed(3)
+        );
+        editedEndSec = Number(
+          (
+            singleProj[singleProj.length - 1].endRatio *
+            timeline.totalEditedDurationSec
+          ).toFixed(3)
+        );
+      } else {
+        editedSec = resolveSourceRangeToEditedSec(
+          mr.sourceStartMs,
+          mr.sourceEndMs,
+          timeline.prefixDurationSec,
+          timeline
+        );
+        editedEndSec = editedSec;
+      }
 
       cuts.push({
         id: `cut_mute_${mr.id}`,
@@ -437,6 +552,7 @@ export function extractAllCutPoints(
         speakerRole: tr?.role || 'guest',
         speakerColor: tr?.color || '#71717a',
         editedSec,
+        editedEndSec,
         timeFormatted: formatMmSs(editedSec),
         sourceStartMs: mr.sourceStartMs,
         sourceEndMs: mr.sourceEndMs,
@@ -1002,4 +1118,61 @@ export function resolveCutMarkerRenderMode(
   if (!showCutMarkers) return 'hidden';
   if (cutPointCount > 0) return 'overview';
   return 'standard';
+}
+
+export function isPanoramaCutView(zoom: number, visibleSec: number): boolean {
+  return zoom <= 2.2 || visibleSec > 120;
+}
+
+export interface EditedCoverageBand {
+  startRatio: number;
+  endRatio: number;
+  cutCount: number;
+}
+
+/**
+ * 将剪辑点聚合成连续的「已剪辑覆盖带」（归一化到 [0, 1]），
+ * 用于全景模式与进度条上轻量展示「哪些区域已剪辑、哪些区域仍未剪辑」。
+ */
+export function computeEditedCoverageBands(
+  cuts: CutPointItem[],
+  totalBodySec: number,
+  bodyOffsetSec = 0,
+  mergeGapSec = 30
+): EditedCoverageBand[] {
+  if (totalBodySec <= 0.01 || cuts.length === 0) return [];
+  const padSec = Math.min(4, Math.max(0.5, totalBodySec * 0.002));
+  const rawIntervals: Array<{ start: number; end: number }> = [];
+
+  for (const cut of cuts) {
+    const { startSec, endSec, isSpan } = computeTimelineCutIntervalSec(
+      cut,
+      bodyOffsetSec
+    );
+    const s = Math.max(0, isSpan ? startSec : startSec - padSec);
+    const e = Math.min(totalBodySec, isSpan ? Math.max(startSec + 0.05, endSec) : endSec + padSec);
+    if (e > s) {
+      rawIntervals.push({ start: s, end: e });
+    }
+  }
+
+  if (rawIntervals.length === 0) return [];
+  rawIntervals.sort((a, b) => a.start - b.start);
+
+  const merged: Array<{ start: number; end: number; cutCount: number }> = [];
+  for (const iv of rawIntervals) {
+    const prev = merged[merged.length - 1];
+    if (!prev || iv.start > prev.end + mergeGapSec) {
+      merged.push({ start: iv.start, end: iv.end, cutCount: 1 });
+    } else {
+      prev.end = Math.max(prev.end, iv.end);
+      prev.cutCount += 1;
+    }
+  }
+
+  return merged.map((m) => ({
+    startRatio: Math.max(0, Math.min(1, m.start / totalBodySec)),
+    endRatio: Math.max(0, Math.min(1, m.end / totalBodySec)),
+    cutCount: m.cutCount,
+  }));
 }

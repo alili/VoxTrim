@@ -145,7 +145,8 @@ export const ShownotesModal: React.FC<ShownotesModalProps> = ({
         try {
           const res = await runPythonSidecarShownotes(
             state,
-            srtTranscript
+            srtTranscript,
+            localDraft.guests
           );
           if (res?.shownotes && (res.shownotes.summary?.trim() || (res.shownotes.timeline?.length ?? 0) > 0)) {
             finalShownotes = mergeCloudShownotes(localDraft, res.shownotes);
@@ -173,14 +174,14 @@ export const ShownotesModal: React.FC<ShownotesModalProps> = ({
 
       if (usedCloud) {
         setLastEngineLabel(
-          `已由 ${cloudAvailability.provider} AI 根据 SRT 文字稿（${srtTranscript.length} 字符）生成`
+          `已由 ${cloudAvailability.provider} AI 根据 SRT 文字稿（${srtTranscript.length} 字符）生成并保存`
         );
         onNotify(
-          `✨ 已将 SRT 录音转文字稿发送给 AI（${cloudAvailability.provider}）并生成 Shownotes！`
+          `✨ 已将 SRT 录音转文字稿发送给 AI（${cloudAvailability.provider}）并生成 Shownotes，已经保存！`
         );
       } else {
-        setLastEngineLabel('本地智能生成（未配置云端 AI 密钥）');
-        onNotify('✨ 已根据当前精剪文稿与时间轴在本地生成完整 Shownotes！');
+        setLastEngineLabel('本地智能生成（未配置云端 AI 密钥），已经保存');
+        onNotify('✨ 已根据当前精剪文稿与时间轴在本地生成完整 Shownotes，已经保存！');
       }
     } finally {
       setGenerating(false);

@@ -14,27 +14,34 @@ import {
   Trash2,
 } from 'lucide-react';
 import {
+  AI_USAGE_UPDATED_EVENT,
   AiUsageFilter,
   AiUsageRecord,
   AiUsageTimeRange,
   aggregateAiUsage,
+  buildAiUsageByProject,
   clearAiUsageRecords,
   estimateRecordCostCny,
   exportAiUsageCsv,
   filterAiUsageRecords,
+  formatAiUsageDateKey,
   getFeatureLabel,
   getProviderLabel,
   loadAiUsageRecords,
+  resolveDisplayProjectName,
 } from '../engine/aiUsageStore';
-import { canAccessAiUsagePage } from '../engine/clientAdminAuth';
+import {
+  AiPlatformConfig,
+  fetchBackendAiProvidersStatus,
+  getCachedAiPlatformConfig,
+  getCachedAllowByok,
+  isOpenAiEnabledInConfig,
+} from '../engine/aiPlatformConfig';
 
 export interface AiUsagePageProps {
-  isClientAdmin: boolean;
-  adminName: string;
+  aiPlatformConfig?: AiPlatformConfig;
+  allowByok?: boolean;
   onBackToStudio: () => void;
-  onRequestAdminUnlock: () => void;
-  onOpenAdminManage: () => void;
-  onLockAdmin: () => void;
   onNotify?: (msg: string) => void;
 }
 
@@ -60,30 +67,31 @@ function formatTimestamp(ts: number): string {
 }
 
 export const AiUsagePage: React.FC<AiUsagePageProps> = ({
-  isClientAdmin,
-  adminName,
+  aiPlatformConfig,
+  allowByok,
   onBackToStudio,
-  onRequestAdminUnlock,
-  onOpenAdminManage,
-  onLockAdmin,
   onNotify,
 }) => {
-  const hasAccess = canAccessAiUsagePage(isClientAdmin);
-
   const [records, setRecords] = useState<AiUsageRecord[]>([]);
   const [loading, setLoading] = useState(false);
-  const [filter, setFilter] = useState<AiUsageFilter>({
-    timeRange: '7d',
-    provider: 'all',
-    feature: 'all',
-    status: 'all',
+  const [openAiBackendEnabled, setOpenAiBackendEnabled] = useState(false);
+  const [filter, setFilter] = useState<AiUsageFilter>(() => {
+    const today = formatAiUsageDateKey(Date.now());
+    return {
+      timeRange: '7d',
+      startDate: today,
+      endDate: today,
+      projectName: 'all',
+      provider: 'all',
+      feature: 'all',
+      status: 'all',
+    };
   });
   const [trendMetric, setTrendMetric] = useState<'tokens' | 'calls' | 'cost'>('tokens');
   const [visibleRows, setVisibleRows] = useState(50);
   const [confirmClear, setConfirmClear] = useState(false);
 
   const refreshRecords = useCallback(async () => {
-    if (!hasAccess) return;
     setLoading(true);
     try {
       const list = await loadAiUsageRecords(5000);
@@ -91,29 +99,63 @@ export const AiUsagePage: React.FC<AiUsagePageProps> = ({
     } finally {
       setLoading(false);
     }
-  }, [hasAccess]);
+  }, []);
 
   useEffect(() => {
-    if (hasAccess) {
+    void refreshRecords();
+  }, [refreshRecords]);
+
+  useEffect(() => {
+    const onUpdated = () => {
       void refreshRecords();
-    } else {
-      setRecords([]);
-    }
-  }, [hasAccess, refreshRecords]);
+    };
+    window.addEventListener(AI_USAGE_UPDATED_EVENT, onUpdated);
+    return () => window.removeEventListener(AI_USAGE_UPDATED_EVENT, onUpdated);
+  }, [refreshRecords]);
+
+  useEffect(() => {
+    let active = true;
+    void fetchBackendAiProvidersStatus()
+      .then((list) => {
+        if (!active || !list) return;
+        const openai = list.find((item) => item.provider === 'openai');
+        setOpenAiBackendEnabled(Boolean(openai && openai.enabled && openai.configured));
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const openAiEnabled =
+    isOpenAiEnabledInConfig(
+      aiPlatformConfig ?? getCachedAiPlatformConfig(),
+      allowByok ?? getCachedAllowByok()
+    ) || openAiBackendEnabled;
+
+  const visibleRecords = useMemo(
+    () => (openAiEnabled ? records : records.filter((r) => r.provider !== 'openai')),
+    [records, openAiEnabled]
+  );
 
   const availableProviders = useMemo(
-    () => Array.from(new Set(records.map((r) => r.provider))).sort(),
-    [records]
+    () => Array.from(new Set(visibleRecords.map((r) => r.provider))).sort(),
+    [visibleRecords]
   );
 
   const availableFeatures = useMemo(
-    () => Array.from(new Set(records.map((r) => r.feature))).sort(),
-    [records]
+    () => Array.from(new Set(visibleRecords.map((r) => r.feature))).sort(),
+    [visibleRecords]
+  );
+
+  const availableProjects = useMemo(
+    () => buildAiUsageByProject(visibleRecords).map((p) => p.projectName),
+    [visibleRecords]
   );
 
   const filteredRecords = useMemo(
-    () => filterAiUsageRecords(records, filter),
-    [records, filter]
+    () => filterAiUsageRecords(visibleRecords, filter),
+    [visibleRecords, filter]
   );
 
   const summary = useMemo(() => aggregateAiUsage(filteredRecords), [filteredRecords]);
@@ -136,42 +178,6 @@ export const AiUsagePage: React.FC<AiUsagePageProps> = ({
     setConfirmClear(false);
     onNotify?.('已清空本地 AI 用量日志');
   };
-
-  // 严格权限门禁：非管理员禁止查看任何 AI 用量数据
-  if (!hasAccess) {
-    return (
-      <div className="flex-1 h-full min-h-0 bg-zinc-950 flex items-center justify-center p-6">
-        <div className="max-w-md w-full rounded-2xl border border-zinc-800 bg-zinc-900/90 p-7 text-center space-y-5 shadow-2xl">
-          <div className="w-14 h-14 mx-auto rounded-2xl bg-amber-500/15 border border-amber-500/30 flex items-center justify-center">
-            <ShieldAlert className="w-7 h-7 text-amber-400" />
-          </div>
-          <div className="space-y-2">
-            <h2 className="text-lg font-semibold text-zinc-100">仅限客户端管理员访问</h2>
-            <p className="text-xs leading-relaxed text-zinc-400">
-              AI 用量中心包含各平台 Token 消耗、音频转写时长及成本估算明细，当前仅对客户端管理员开放。
-            </p>
-          </div>
-          <div className="flex items-center justify-center gap-3 pt-2">
-            <button
-              type="button"
-              onClick={onBackToStudio}
-              className="px-4 py-2 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-xs font-medium text-zinc-200 cursor-pointer"
-            >
-              返回工作台
-            </button>
-            <button
-              type="button"
-              onClick={onRequestAdminUnlock}
-              className="px-4 py-2 rounded-lg bg-amber-600 hover:bg-amber-500 text-xs font-semibold text-white flex items-center gap-1.5 cursor-pointer"
-            >
-              <Lock className="w-3.5 h-3.5" />
-              <span>验证管理员身份</span>
-            </button>
-          </div>
-        </div>
-      </div>
-    );
-  }
 
   const maxTrendValue = Math.max(
     1,
@@ -206,10 +212,6 @@ export const AiUsagePage: React.FC<AiUsagePageProps> = ({
             <Activity className="w-5 h-5 text-amber-400" />
             <h1 className="text-base font-bold text-zinc-100">AI 用量中心</h1>
           </div>
-          <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-amber-500/15 border border-amber-500/35 text-[11px] font-medium text-amber-300">
-            <ShieldCheck className="w-3.5 h-3.5" />
-            客户端管理员 · {adminName}
-          </span>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
@@ -230,14 +232,6 @@ export const AiUsagePage: React.FC<AiUsagePageProps> = ({
           >
             <Download className="w-3.5 h-3.5" />
             <span>导出 CSV</span>
-          </button>
-          <button
-            type="button"
-            onClick={onOpenAdminManage}
-            className="px-3 py-1.5 rounded-lg bg-zinc-800 hover:bg-zinc-700 border border-zinc-700 text-xs text-zinc-200 flex items-center gap-1.5 cursor-pointer"
-          >
-            <Settings className="w-3.5 h-3.5" />
-            <span>管理员设置</span>
           </button>
           {confirmClear ? (
             <div className="flex items-center gap-1.5 px-2 py-1 rounded-lg bg-rose-500/15 border border-rose-500/40">
@@ -268,87 +262,134 @@ export const AiUsagePage: React.FC<AiUsagePageProps> = ({
               <span>清空记录</span>
             </button>
           )}
-          <button
-            type="button"
-            onClick={onLockAdmin}
-            className="px-3 py-1.5 rounded-lg bg-amber-600/20 hover:bg-amber-600/35 border border-amber-500/40 text-xs font-medium text-amber-200 flex items-center gap-1.5 cursor-pointer"
-          >
-            <Lock className="w-3.5 h-3.5" />
-            <span>退出管理员模式</span>
-          </button>
         </div>
       </div>
 
       {/* 主体滚动区 */}
       <div className="flex-1 min-h-0 overflow-y-auto p-6 space-y-6">
         {/* 筛选条 */}
-        <div className="flex flex-wrap items-center justify-between gap-3 bg-zinc-900/60 border border-zinc-800/80 rounded-xl px-4 py-3">
-          <div className="flex items-center gap-1.5">
-            {(
-              [
-                { id: 'today', label: '今天' },
-                { id: '7d', label: '近 7 天' },
-                { id: '30d', label: '近 30 天' },
-                { id: 'all', label: '全部' },
-              ] as { id: AiUsageTimeRange; label: string }[]
-            ).map((opt) => (
-              <button
-                key={opt.id}
-                type="button"
-                onClick={() => setFilter((prev) => ({ ...prev, timeRange: opt.id }))}
-                className={`px-3 py-1 rounded-lg text-xs font-medium transition cursor-pointer ${
-                  filter.timeRange === opt.id
-                    ? 'bg-amber-600 text-white'
-                    : 'bg-zinc-800/70 text-zinc-400 hover:text-zinc-200'
-                }`}
+        <div className="bg-zinc-900/60 border border-zinc-800/80 rounded-xl px-4 py-3 space-y-2.5">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex flex-wrap items-center gap-1.5">
+              {(
+                [
+                  { id: 'today', label: '今天' },
+                  { id: '7d', label: '近 7 天' },
+                  { id: '30d', label: '近 30 天' },
+                  { id: 'all', label: '全部' },
+                  { id: 'custom', label: '自定义' },
+                ] as { id: AiUsageTimeRange; label: string }[]
+              ).map((opt) => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  onClick={() => setFilter((prev) => ({ ...prev, timeRange: opt.id }))}
+                  className={`px-3 py-1 rounded-lg text-xs font-medium transition cursor-pointer ${
+                    filter.timeRange === opt.id
+                      ? 'bg-amber-600 text-white'
+                      : 'bg-zinc-800/70 text-zinc-400 hover:text-zinc-200'
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2 text-xs">
+              <select
+                value={filter.projectName || 'all'}
+                onChange={(e) => setFilter((prev) => ({ ...prev, projectName: e.target.value }))}
+                className="max-w-[200px] px-2.5 py-1.5 rounded-lg bg-zinc-950 border border-zinc-700 text-zinc-200 focus:outline-none"
               >
-                {opt.label}
+                <option value="all">全部项目</option>
+                {availableProjects.map((proj) => (
+                  <option key={proj} value={proj}>
+                    {proj}
+                  </option>
+                ))}
+              </select>
+
+              <select
+                value={filter.provider}
+                onChange={(e) => setFilter((prev) => ({ ...prev, provider: e.target.value }))}
+                className="px-2.5 py-1.5 rounded-lg bg-zinc-950 border border-zinc-700 text-zinc-200 focus:outline-none"
+              >
+                <option value="all">全部平台</option>
+                {availableProviders.map((p) => (
+                  <option key={p} value={p}>
+                    {getProviderLabel(p)}
+                  </option>
+                ))}
+              </select>
+
+              <select
+                value={filter.feature}
+                onChange={(e) => setFilter((prev) => ({ ...prev, feature: e.target.value }))}
+                className="px-2.5 py-1.5 rounded-lg bg-zinc-950 border border-zinc-700 text-zinc-200 focus:outline-none"
+              >
+                <option value="all">全部功能</option>
+                {availableFeatures.map((f) => (
+                  <option key={f} value={f}>
+                    {getFeatureLabel(f)}
+                  </option>
+                ))}
+              </select>
+
+              <select
+                value={filter.status}
+                onChange={(e) =>
+                  setFilter((prev) => ({
+                    ...prev,
+                    status: e.target.value as AiUsageFilter['status'],
+                  }))
+                }
+                className="px-2.5 py-1.5 rounded-lg bg-zinc-950 border border-zinc-700 text-zinc-200 focus:outline-none"
+              >
+                <option value="all">全部状态</option>
+                <option value="success">仅成功</option>
+                <option value="error">仅失败</option>
+              </select>
+            </div>
+          </div>
+
+          {filter.timeRange === 'custom' && (
+            <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-zinc-800/70 text-xs">
+              <span className="text-zinc-400">选择日期范围：</span>
+              <input
+                type="date"
+                value={filter.startDate || ''}
+                onChange={(e) => {
+                  const nextStart = e.target.value;
+                  setFilter((prev) => ({
+                    ...prev,
+                    startDate: nextStart,
+                    endDate:
+                      prev.endDate && nextStart && nextStart > prev.endDate
+                        ? nextStart
+                        : prev.endDate,
+                  }));
+                }}
+                className="px-2.5 py-1 rounded-lg bg-zinc-950 border border-zinc-700 text-zinc-200 font-mono text-xs focus:outline-none focus:border-amber-500"
+              />
+              <span className="text-zinc-500">至</span>
+              <input
+                type="date"
+                value={filter.endDate || ''}
+                onChange={(e) => setFilter((prev) => ({ ...prev, endDate: e.target.value }))}
+                className="px-2.5 py-1 rounded-lg bg-zinc-950 border border-zinc-700 text-zinc-200 font-mono text-xs focus:outline-none focus:border-amber-500"
+              />
+              <button
+                type="button"
+                onClick={() => {
+                  const today = formatAiUsageDateKey(Date.now());
+                  setFilter((prev) => ({ ...prev, startDate: today, endDate: today }));
+                }}
+                className="px-2.5 py-1 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-zinc-300 cursor-pointer"
+              >
+                仅看今天
               </button>
-            ))}
-          </div>
-
-          <div className="flex flex-wrap items-center gap-2 text-xs">
-            <select
-              value={filter.provider}
-              onChange={(e) => setFilter((prev) => ({ ...prev, provider: e.target.value }))}
-              className="px-2.5 py-1.5 rounded-lg bg-zinc-950 border border-zinc-700 text-zinc-200 focus:outline-none"
-            >
-              <option value="all">全部平台</option>
-              {availableProviders.map((p) => (
-                <option key={p} value={p}>
-                  {getProviderLabel(p)}
-                </option>
-              ))}
-            </select>
-
-            <select
-              value={filter.feature}
-              onChange={(e) => setFilter((prev) => ({ ...prev, feature: e.target.value }))}
-              className="px-2.5 py-1.5 rounded-lg bg-zinc-950 border border-zinc-700 text-zinc-200 focus:outline-none"
-            >
-              <option value="all">全部功能</option>
-              {availableFeatures.map((f) => (
-                <option key={f} value={f}>
-                  {getFeatureLabel(f)}
-                </option>
-              ))}
-            </select>
-
-            <select
-              value={filter.status}
-              onChange={(e) =>
-                setFilter((prev) => ({
-                  ...prev,
-                  status: e.target.value as AiUsageFilter['status'],
-                }))
-              }
-              className="px-2.5 py-1.5 rounded-lg bg-zinc-950 border border-zinc-700 text-zinc-200 focus:outline-none"
-            >
-              <option value="all">全部状态</option>
-              <option value="success">仅成功</option>
-              <option value="error">仅失败</option>
-            </select>
-          </div>
+            </div>
+          )}
         </div>
 
         {/* 4 张 KPI 卡片 */}
@@ -452,11 +493,29 @@ export const AiUsagePage: React.FC<AiUsagePageProps> = ({
                   const pct = Math.max(4, Math.round((val / maxTrendValue) * 100));
                   const labelVal =
                     trendMetric === 'cost' ? `¥${val.toFixed(3)}` : formatNumber(val);
+                  const isSelectedDay =
+                    filter.timeRange === 'custom' &&
+                    filter.startDate === pt.dateKey &&
+                    filter.endDate === pt.dateKey;
                   return (
                     <div
                       key={pt.dateKey}
-                      className="flex-1 min-w-[20px] flex flex-col items-center gap-1.5 group"
-                      title={`${pt.dateKey}: ${labelVal}`}
+                      onClick={() =>
+                        setFilter((prev) =>
+                          prev.timeRange === 'custom' &&
+                          prev.startDate === pt.dateKey &&
+                          prev.endDate === pt.dateKey
+                            ? { ...prev, timeRange: '7d' }
+                            : {
+                                ...prev,
+                                timeRange: 'custom',
+                                startDate: pt.dateKey,
+                                endDate: pt.dateKey,
+                              }
+                        )
+                      }
+                      className="flex-1 min-w-[20px] flex flex-col items-center gap-1.5 group cursor-pointer"
+                      title={`${pt.dateKey}: ${labelVal}（点击筛选/取消该日）`}
                     >
                       <span className="text-[10px] font-mono text-zinc-400 opacity-0 group-hover:opacity-100 transition">
                         {labelVal}
@@ -464,10 +523,18 @@ export const AiUsagePage: React.FC<AiUsagePageProps> = ({
                       <div className="w-full h-28 flex items-end">
                         <div
                           style={{ height: `${pct}%` }}
-                          className="w-full rounded-t bg-amber-500/75 group-hover:bg-amber-400 transition-all"
+                          className={`w-full rounded-t transition-all ${
+                            isSelectedDay
+                              ? 'bg-cyan-400 ring-2 ring-cyan-300/60'
+                              : 'bg-amber-500/75 group-hover:bg-amber-400'
+                          }`}
                         />
                       </div>
-                      <span className="text-[10px] font-mono text-zinc-500 truncate max-w-full">
+                      <span
+                        className={`text-[10px] font-mono truncate max-w-full ${
+                          isSelectedDay ? 'text-cyan-300 font-semibold' : 'text-zinc-500'
+                        }`}
+                      >
                         {pt.dateKey.slice(5)}
                       </span>
                     </div>
@@ -545,6 +612,53 @@ export const AiUsagePage: React.FC<AiUsagePageProps> = ({
                 </div>
               )}
             </div>
+            <div className="space-y-2 pt-2 border-t border-zinc-800/80">
+              <h3 className="text-xs font-semibold text-zinc-200">按项目分布</h3>
+              {summary.byProject.length === 0 ? (
+                <div className="text-xs text-zinc-500">暂无数据</div>
+              ) : (
+                <div className="space-y-2">
+                  {summary.byProject.slice(0, 6).map((item) => {
+                    const ratio =
+                      summary.totalCalls > 0
+                        ? Math.round((item.calls / summary.totalCalls) * 100)
+                        : 0;
+                    const isSelectedProj = filter.projectName === item.key;
+                    return (
+                      <div
+                        key={item.key}
+                        onClick={() =>
+                          setFilter((prev) => ({
+                            ...prev,
+                            projectName: prev.projectName === item.key ? 'all' : item.key,
+                          }))
+                        }
+                        title="点击按此项目筛选 / 取消筛选"
+                        className={`space-y-1 rounded-md px-1.5 py-1 -mx-1.5 cursor-pointer transition ${
+                          isSelectedProj ? 'bg-cyan-500/15 ring-1 ring-cyan-500/40' : 'hover:bg-zinc-800/40'
+                        }`}
+                      >
+                        <div className="flex items-center justify-between text-[11px] gap-2">
+                          <span className="text-zinc-200 font-medium truncate">{item.label}</span>
+                          <span className="font-mono text-zinc-400 shrink-0">
+                            {item.calls} 次 ·{' '}
+                            {item.audioDurationSec > 0 && item.totalTokens === 0
+                              ? formatDurationSec(item.audioDurationSec)
+                              : `${formatNumber(item.totalTokens)} tok`}
+                          </span>
+                        </div>
+                        <div className="h-1.5 rounded-full bg-zinc-800 overflow-hidden">
+                          <div
+                            style={{ width: `${Math.max(3, ratio)}%` }}
+                            className="h-full bg-amber-500 rounded-full"
+                          />
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
           </div>
         </div>
 
@@ -565,6 +679,7 @@ export const AiUsagePage: React.FC<AiUsagePageProps> = ({
                 <thead>
                   <tr className="border-b border-zinc-800 text-[11px] text-zinc-400 bg-zinc-950/40">
                     <th className="py-2.5 px-3 font-medium">时间</th>
+                    <th className="py-2.5 px-3 font-medium">项目</th>
                     <th className="py-2.5 px-3 font-medium">功能</th>
                     <th className="py-2.5 px-3 font-medium">平台 / 模型</th>
                     <th className="py-2.5 px-3 font-medium">用量</th>
@@ -576,10 +691,14 @@ export const AiUsagePage: React.FC<AiUsagePageProps> = ({
                 <tbody className="divide-y divide-zinc-800/60">
                   {filteredRecords.slice(0, visibleRows).map((rec) => {
                     const cost = estimateRecordCostCny(rec);
+                    const projLabel = resolveDisplayProjectName(rec.projectName);
                     return (
                       <tr key={rec.id} className="hover:bg-zinc-800/30">
                         <td className="py-2 px-3 font-mono text-[11px] text-zinc-400 whitespace-nowrap">
                           {formatTimestamp(rec.timestampMs)}
+                        </td>
+                        <td className="py-2 px-3 text-zinc-300 whitespace-nowrap max-w-[160px] truncate" title={projLabel}>
+                          {projLabel}
                         </td>
                         <td className="py-2 px-3 text-zinc-200 whitespace-nowrap">
                           {getFeatureLabel(rec.feature)}

@@ -289,7 +289,8 @@ function buildMindMapHierarchy(logicMap: LogicConnectionMap): TreeData | null {
       reason: n.expandReason || n.relationLabel || '提问建议',
       why: n.questionWhy,
       questionType: n.questionType,
-      source: n.matchedQuestionId ? 'ai' : 'structural',
+      source:
+        n.matchedQuestionId || n.id.startsWith('qnode_ai_') ? 'ai' : 'structural',
       status: n.questionStatus,
       evidenceMs: n.evidenceMs,
     });
@@ -308,7 +309,8 @@ function buildMindMapHierarchy(logicMap: LogicConnectionMap): TreeData | null {
       reason: n.expandReason || '提问建议',
       why: n.questionWhy,
       questionType: n.questionType,
-      source: n.matchedQuestionId ? 'ai' : 'structural',
+      source:
+        n.matchedQuestionId || n.id.startsWith('qnode_ai_') ? 'ai' : 'structural',
       status: n.questionStatus,
       evidenceMs: n.evidenceMs,
     });
@@ -377,13 +379,60 @@ function buildMindMapHierarchy(logicMap: LogicConnectionMap): TreeData | null {
     }
   }
 
-  // 3a. viewpoint 与 outline 作为一级主分支
+  // 3.0 优先尊重 AI 显式指定的 parentNodeId 层级关系（按 L1 -> L2 -> L3 顺序分配，防环且最大深度 3）
+  const remainingNodes: LogicGraphNode[] = [];
+  const explicitQueue: LogicGraphNode[] = [];
+  for (const n of contentById.values()) {
+    if (n.id === rootId) continue;
+    if (n.parentNodeId && (n.parentNodeId === rootId || contentById.has(n.parentNodeId))) {
+      explicitQueue.push(n);
+    } else {
+      remainingNodes.push(n);
+    }
+  }
+
+  if (explicitQueue.length > 0) {
+    // Pass 1: root children
+    const unresolved: LogicGraphNode[] = [];
+    for (const n of explicitQueue) {
+      if (n.parentNodeId === rootId) {
+        assignParent(n.id, rootId);
+      } else {
+        unresolved.push(n);
+      }
+    }
+    // Pass 2+: multi-level children (resolve iteratively so deeper nodes follow already-placed parents)
+    let pending = unresolved;
+    for (let pass = 0; pass < 3 && pending.length > 0; pass += 1) {
+      const nextPending: LogicGraphNode[] = [];
+      for (const n of pending) {
+        const pid = n.parentNodeId!;
+        if (parentMap.has(pid)) {
+          let targetPid = pid;
+          // Cap depth <= 3
+          if (depthOf(pid) >= 3) {
+            const grandParent = parentMap.get(pid);
+            targetPid = grandParent && depthOf(grandParent) < 3 ? grandParent : rootId;
+          }
+          assignParent(n.id, targetPid);
+        } else {
+          nextPending.push(n);
+        }
+      }
+      pending = nextPending;
+    }
+    for (const n of pending) {
+      assignParent(n.id, rootId);
+    }
+  }
+
+  // 3a. viewpoint 与 outline 作为一级主分支（仅处理未显式指定 parentNodeId 的节点）
   const primaryBranches: LogicGraphNode[] = [];
   const stories: LogicGraphNode[] = [];
   const utterances: LogicGraphNode[] = [];
   const others: LogicGraphNode[] = [];
 
-  for (const n of contentById.values()) {
+  for (const n of remainingNodes) {
     if (n.id === rootId) continue;
     if (n.kind === 'viewpoint' || n.kind === 'outline') {
       primaryBranches.push(n);

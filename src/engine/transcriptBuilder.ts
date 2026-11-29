@@ -13,6 +13,10 @@ import {
   refineProjectBlocksWithWaveform,
 } from './waveformAligner';
 import { demoteSentenceFinalModalAFillers } from './fillerRules';
+import {
+  computeAutoGainDbFromLufs,
+  measureGatedIntegratedLufs,
+} from './trackLoudness';
 
 export interface SidecarRawToken {
   type?: 'word' | 'laughter';
@@ -738,11 +742,9 @@ export async function inspectBrowserAudioFilesWithProgress(
             peaks.push(Number(blended.toFixed(4)));
           }
 
-          // 2. Measure gated RMS -> LUFS & 100ms VAD windows
+          // 2. Measure ITU-R BS.1770-4 gated LUFS & 100ms VAD windows
           const winSamples = Math.max(1, Math.floor(sr * 0.1));
           const winDb: number[] = [];
-          let activeEnergySum = 0;
-          let activeWinCount = 0;
 
           for (let pos = 0; pos < ch0.length; pos += winSamples) {
             const end = Math.min(ch0.length, pos + winSamples);
@@ -756,21 +758,16 @@ export async function inspectBrowserAudioFilesWithProgress(
             const rms = cnt > 0 ? Math.sqrt(sq / cnt) : 0;
             const db = 20 * Math.log10(Math.max(1e-6, rms));
             winDb.push(db);
-            if (rms > 0.00316) {
-              activeEnergySum += sq / Math.max(1, cnt);
-              activeWinCount++;
-            }
           }
 
-          if (activeWinCount > 0) {
-            rawLufs = Number(
-              (-0.691 + 10 * Math.log10(activeEnergySum / activeWinCount)).toFixed(2)
-            );
-            rawLufs = Math.max(-45, Math.min(-5, rawLufs));
+          const measuredLufs = measureGatedIntegratedLufs(ch0, sr);
+          if (measuredLufs > -68.0) {
+            rawLufs = measuredLufs;
+            autoGainDb = computeAutoGainDbFromLufs(rawLufs, isRef);
+          } else {
+            rawLufs = -18.0;
+            autoGainDb = isRef ? 0 : 2.0;
           }
-          autoGainDb = isRef
-            ? 0
-            : Number(Math.max(-12, Math.min(18, -16.0 - rawLufs)).toFixed(2));
 
           // 3. Acoustic VAD speech & silence segments
           if (winDb.length > 0) {

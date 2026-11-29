@@ -256,11 +256,9 @@ export async function probeAudioInputDevice(deviceId?: string): Promise<AudioDev
     const settings = track?.getSettings?.() ?? {};
     ctx = new AudioContext();
     const source = ctx.createMediaStreamSource(stream);
-    const channelCount = Math.max(
-      1,
-      Number(settings.channelCount || 0),
-      Number(source.channelCount || 0)
-    );
+    const settingsCh = Number(settings.channelCount || 0);
+    const sourceCh = Number(source.channelCount || 0);
+    const channelCount = Math.max(1, settingsCh > 0 ? settingsCh : sourceCh);
     const sampleRate = Number(settings.sampleRate || ctx.sampleRate || 48000);
     try {
       source.disconnect();
@@ -573,11 +571,9 @@ export async function startLiveAudioCapture(opts: {
     const mediaSource = ctx.createMediaStreamSource(stream);
     const track = stream.getAudioTracks()[0];
     const settings = track?.getSettings?.() ?? {};
-    actualChannelCount = Math.max(
-      1,
-      Number(settings.channelCount || 0),
-      Number(mediaSource.channelCount || 0)
-    );
+    const settingsCh = Number(settings.channelCount || 0);
+    const sourceCh = Number(mediaSource.channelCount || 0);
+    actualChannelCount = Math.max(1, settingsCh > 0 ? settingsCh : sourceCh);
     sampleRate = Number(settings.sampleRate || ctx.sampleRate || 48000);
     source = mediaSource;
   }

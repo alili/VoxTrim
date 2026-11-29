@@ -1,4 +1,7 @@
 import {
+  BgmClipItem,
+  BgmTrackAsset,
+  BleepRange,
   HighlightClip,
   PodcastProjectState,
   RecordingMode,
@@ -7,8 +10,9 @@ import {
   TranscriptBlock,
   TranscriptToken,
   WaveformSelectionMode,
+  WorkspaceLayoutMode,
 } from '../types/podcast';
-import { sampleTrackEnvelopeAtMs } from './waveformAligner';
+import { sampleTrackEnvelopeAtMs, buildAcousticProfileMap, hasAudibleVoiceInInterval } from './waveformAligner';
 import { HiResWaveformEnvelope } from './waveformEnvelopeLoader';
 
 export interface MappedTokenTimeline {
@@ -139,6 +143,66 @@ export function computeColdOpenDurationSec(state: PodcastProjectState): number {
   return Number((2.0 + clipsSum + gaps + 2.0).toFixed(2));
 }
 
+export function computeBgmClipDurationSec(clip: BgmTrackAsset): number {
+  if (typeof clip.customDurationSec === 'number' && Number.isFinite(clip.customDurationSec) && clip.customDurationSec > 0) {
+    return Number(clip.customDurationSec.toFixed(2));
+  }
+  const srcStart = Math.max(0, clip.sourceStartSec ?? 0);
+  if (typeof clip.sourceEndSec === 'number' && Number.isFinite(clip.sourceEndSec) && clip.sourceEndSec > srcStart + 0.05) {
+    return Number((clip.sourceEndSec - srcStart).toFixed(2));
+  }
+  if (typeof clip.durationSec === 'number' && Number.isFinite(clip.durationSec) && clip.durationSec > 0) {
+    return Number(clip.durationSec.toFixed(2));
+  }
+  return 15;
+}
+
+export function hasBgmAssetAudio(asset?: BgmTrackAsset | null): boolean {
+  if (!asset) return false;
+  return Boolean(
+    (asset.filePath && asset.filePath.trim().length > 0) ||
+      (asset.audioUrl && asset.audioUrl.trim().length > 0)
+  );
+}
+
+/**
+ * Resolves the unified list of equivalent BGM clips for the project,
+ * falling back to legacy introBgm/outroBgm fields for backward compatibility.
+ */
+export function resolveEffectiveBgmClips(
+  state: PodcastProjectState,
+  fallbackBodyEndSec = 0
+): BgmClipItem[] {
+  if (Array.isArray(state.bgmClips)) {
+    return state.bgmClips;
+  }
+  const out: BgmClipItem[] = [];
+  if (hasBgmAssetAudio(state.introBgm)) {
+    out.push({
+      ...state.introBgm!,
+      id: 'legacy_intro_bgm',
+      startOffsetSec:
+        typeof state.introBgm!.startOffsetSec === 'number' && state.introBgm!.startOffsetSec >= 0
+          ? state.introBgm!.startOffsetSec
+          : 0,
+      customDurationSec: computeBgmClipDurationSec(state.introBgm!),
+    });
+  }
+  if (hasBgmAssetAudio(state.outroBgm)) {
+    const dur = computeBgmClipDurationSec(state.outroBgm!);
+    out.push({
+      ...state.outroBgm!,
+      id: 'legacy_outro_bgm',
+      startOffsetSec:
+        typeof state.outroBgm!.startOffsetSec === 'number' && state.outroBgm!.startOffsetSec >= 0
+          ? state.outroBgm!.startOffsetSec
+          : Math.max(0, fallbackBodyEndSec - dur),
+      customDurationSec: dur,
+    });
+  }
+  return out;
+}
+
 export function computeIntroBgmDurationSec(state: PodcastProjectState): number {
   if (!state.introBgm?.enabled) {
     return 0;
@@ -153,6 +217,12 @@ export function computeIntroBgmDurationSec(state: PodcastProjectState): number {
   }
   if (typeof state.introBgm.customDurationSec === 'number' && state.introBgm.customDurationSec > 0) {
     return Number(state.introBgm.customDurationSec.toFixed(2));
+  }
+  if (typeof state.introBgm.sourceEndSec === 'number') {
+    const srcStart = Math.max(0, state.introBgm.sourceStartSec ?? 0);
+    if (state.introBgm.sourceEndSec > srcStart + 0.05) {
+      return Number((state.introBgm.sourceEndSec - srcStart).toFixed(2));
+    }
   }
   if (typeof state.introBgm.durationSec === 'number' && state.introBgm.durationSec > 0) {
     return Number(state.introBgm.durationSec.toFixed(2));
@@ -188,12 +258,24 @@ export function computeEditedTimeline(state: PodcastProjectState): TimelineCompu
         : coldOpenDurationSec)
     : coldOpenDurationSec;
   const introBgmDurationSec = computeIntroBgmDurationSec(state);
+  const introBgmStartSec =
+    introBgmDurationSec > 0 &&
+    typeof state.introBgm?.startOffsetSec === 'number' &&
+    Number.isFinite(state.introBgm.startOffsetSec) &&
+    state.introBgm.startOffsetSec >= 0
+      ? Number(state.introBgm.startOffsetSec.toFixed(2))
+      : 0;
+  const introBgmEndSec = introBgmDurationSec > 0 ? introBgmStartSec + introBgmDurationSec : 0;
   const voicePrefixEndSec = state.introVoiceover?.enabled
     ? introVoiceoverStartSec + introVoiceoverDurationSec
     : coldOpenDurationSec;
-  const prefixDurationSec = Number(
-    Math.max(coldOpenDurationSec, voicePrefixEndSec, introBgmDurationSec).toFixed(2)
-  );
+  const minVoicePrefixSec = Math.max(coldOpenDurationSec, voicePrefixEndSec);
+  const prefixDurationSec =
+    typeof state.mainContentStartSec === 'number' &&
+    Number.isFinite(state.mainContentStartSec) &&
+    state.mainContentStartSec >= 0
+      ? Number(Math.max(minVoicePrefixSec, state.mainContentStartSec).toFixed(2))
+      : Number(Math.max(minVoicePrefixSec, introBgmEndSec).toFixed(2));
   let rawBodyDurationSec = 0;
   let editedBodyDurationSec = 0;
 
@@ -392,7 +474,30 @@ export function computeEditedTimeline(state: PodcastProjectState): TimelineCompu
   }
 
   const savedDurationSec = Math.max(0, Number((rawBodyDurationSec - editedBodyDurationSec).toFixed(2)));
-  const totalEditedDurationSec = Number((prefixDurationSec + editedBodyDurationSec).toFixed(2));
+  const bodyEndSec = prefixDurationSec + editedBodyDurationSec;
+  let maxBgmEndSec = bodyEndSec;
+  if (Array.isArray(state.bgmClips)) {
+    for (const clip of state.bgmClips) {
+      if (!clip.enabled || !hasBgmAssetAudio(clip)) continue;
+      const startS = Math.max(0, clip.startOffsetSec ?? 0);
+      const durS = computeBgmClipDurationSec(clip);
+      maxBgmEndSec = Math.max(maxBgmEndSec, startS + durS);
+    }
+  } else {
+    let outroEndSec = bodyEndSec;
+    if (
+      state.outroBgm?.enabled &&
+      hasBgmAssetAudio(state.outroBgm) &&
+      typeof state.outroBgm.startOffsetSec === 'number' &&
+      Number.isFinite(state.outroBgm.startOffsetSec) &&
+      state.outroBgm.startOffsetSec >= 0
+    ) {
+      const outroDur = computeBgmClipDurationSec(state.outroBgm);
+      outroEndSec = state.outroBgm.startOffsetSec + outroDur;
+    }
+    maxBgmEndSec = Math.max(bodyEndSec, introBgmEndSec, outroEndSec);
+  }
+  const totalEditedDurationSec = Number(Math.max(bodyEndSec, maxBgmEndSec).toFixed(2));
 
   const chapters: TimelineComputation['chapters'] = [];
   if (coldOpenDurationSec > 0) {
@@ -412,8 +517,8 @@ export function computeEditedTimeline(state: PodcastProjectState): TimelineCompu
   }
   if (introVoiceoverDurationSec > 0) {
     chapters.push({
-      timeFormatted: formatMmSs(coldOpenDurationSec),
-      timeSec: coldOpenDurationSec,
+      timeFormatted: formatMmSs(introVoiceoverStartSec),
+      timeSec: introVoiceoverStartSec,
       title: `🎙️ 片头固定口播 (${state.introVoiceover?.fileName ?? '片头口播'})`,
       isColdOpen: true,
     });
@@ -1238,6 +1343,51 @@ export function snapRangeToWordGaps(
 }
 
 /**
+ * 热区检测鼠标是否悬停在剪辑选区框的左/右抓手上。
+ */
+export function hitTestSelectionEdge(
+  localX: number,
+  sx0: number,
+  sx1: number,
+  hitRadius = 8
+): 'left' | 'right' | null {
+  const left = Math.min(sx0, sx1);
+  const right = Math.max(sx0, sx1);
+  const distL = Math.abs(localX - left);
+  const distR = Math.abs(localX - right);
+  const hitL = distL <= hitRadius;
+  const hitR = distR <= hitRadius;
+  if (!hitL && !hitR) return null;
+  if (hitL && hitR) {
+    if (Math.abs(distL - distR) < 1e-6) {
+      return localX <= (left + right) * 0.5 ? 'left' : 'right';
+    }
+    return distL < distR ? 'left' : 'right';
+  }
+  return hitL ? 'left' : 'right';
+}
+
+/**
+ * 根据正在拖拽的左/右抓手计算新的 [startRatio, endRatio]，保证不越界且不小于最小跨度。
+ */
+export function computeResizedSelectionRange(
+  edge: 'left' | 'right',
+  fixedRatio: number,
+  nextRatio: number,
+  minSpan: number
+): [number, number] {
+  const safeFixed = Math.max(0, Math.min(1, fixedRatio));
+  const safeNext = Math.max(0, Math.min(1, nextRatio));
+  const safeMin = Math.max(1e-6, Math.min(0.5, minSpan));
+  if (edge === 'left') {
+    const nextLeft = Math.max(0, Math.min(safeFixed - safeMin, safeNext));
+    return [nextLeft, safeFixed];
+  }
+  const nextRight = Math.min(1, Math.max(safeFixed + safeMin, safeNext));
+  return [safeFixed, nextRight];
+}
+
+/**
  * Applies a waveform drag selection [rangeStartSec, rangeEndSec] (in edited timeline coordinates)
  * bidirectionally onto transcript blocks/tokens.
  * - `mode === 'snap'` (default): Sub-Word Boundary Trim (<55% overlap) + waveform valley snapping.
@@ -1534,6 +1684,106 @@ export function applyWaveformSelectionToBlocks(
         return [tok];
       } else {
         if (tok.type !== 'silence') {
+          const isPartial =
+            ovStart > mapped.editedStartSec + 0.03 || ovEnd < mapped.editedEndSec - 0.03;
+          if (isPartial) {
+            const baseSrcStartMs = Math.round(mapped.effectiveSourceStartSec * 1000);
+            const tokSrcEndMs = baseSrcStartMs + Math.round(mappedDur * 1000);
+            const rawLeftDur = Math.max(0, ovStart - mapped.editedStartSec);
+            const rawRightDur = Math.max(0, mapped.editedEndSec - ovEnd);
+            const keepLeft = rawLeftDur >= 0.04;
+            const keepRight = rawRightDur >= 0.04;
+            const bleepStartMs = keepLeft
+              ? baseSrcStartMs + Math.round(rawLeftDur * 1000)
+              : baseSrcStartMs;
+            const bleepEndMs = keepRight
+              ? tokSrcEndMs - Math.round(rawRightDur * 1000)
+              : tokSrcEndMs;
+            const bleepDur = Number(((bleepEndMs - bleepStartMs) / 1000).toFixed(3));
+            if ((keepLeft || keepRight) && bleepDur >= 0.04) {
+              splitSeq++;
+              fullDeletedCount++;
+              const leftDur = keepLeft
+                ? Number(((bleepStartMs - baseSrcStartMs) / 1000).toFixed(3))
+                : 0;
+              const rightDur = keepRight
+                ? Number(((tokSrcEndMs - bleepEndMs) / 1000).toFixed(3))
+                : 0;
+              const totalSplitDur = Math.max(0.04, leftDur + bleepDur + rightDur);
+              const trimmedText = tok.text.trim();
+              let leftText = '';
+              let bleepText = tok.text;
+              let rightText = '';
+              if (tok.type === 'word' && trimmedText.length >= 2) {
+                const lChars = keepLeft
+                  ? Math.max(
+                      1,
+                      Math.min(
+                        trimmedText.length - 1,
+                        Math.round((trimmedText.length * leftDur) / totalSplitDur)
+                      )
+                    )
+                  : 0;
+                const rChars = keepRight
+                  ? Math.max(
+                      1,
+                      Math.min(
+                        trimmedText.length - lChars - 1,
+                        Math.round((trimmedText.length * rightDur) / totalSplitDur)
+                      )
+                    )
+                  : 0;
+                if (lChars + rChars < trimmedText.length) {
+                  leftText = trimmedText.slice(0, lChars);
+                  bleepText = trimmedText.slice(lChars, trimmedText.length - rChars);
+                  rightText = rChars > 0 ? trimmedText.slice(trimmedText.length - rChars) : '';
+                } else {
+                  leftText = keepLeft ? `${trimmedText}(前)` : '';
+                  bleepText = trimmedText;
+                  rightText = keepRight ? `${trimmedText}(续)` : '';
+                }
+              }
+              const parts: TranscriptToken[] = [];
+              if (keepLeft && leftDur >= 0.04) {
+                parts.push({
+                  ...tok,
+                  id: `${tok.id}__bleep_l_${splitSeq}`,
+                  text: leftText || tok.text,
+                  sourceStartMs: baseSrcStartMs,
+                  sourceEndMs: bleepStartMs,
+                  durationSec: leftDur,
+                  origDurationSec: leftDur,
+                  subwordTrimmed: true,
+                });
+              }
+              parts.push({
+                ...tok,
+                text: bleepText,
+                sourceStartMs: bleepStartMs,
+                sourceEndMs: bleepEndMs,
+                durationSec: bleepDur,
+                origDurationSec: bleepDur,
+                subwordTrimmed: true,
+                bleeped: true,
+                bleepStyle: 'sine_1khz_bleep',
+                gapBeforeSec: keepLeft ? 0 : tok.gapBeforeSec,
+              });
+              if (keepRight && rightDur >= 0.04) {
+                parts.push({
+                  ...tok,
+                  id: `${tok.id}__bleep_r_${splitSeq}`,
+                  text: rightText || `${tok.text}(续)`,
+                  sourceStartMs: bleepEndMs,
+                  sourceEndMs: tokSrcEndMs,
+                  durationSec: rightDur,
+                  origDurationSec: rightDur,
+                  subwordTrimmed: true,
+                  gapBeforeSec: 0,
+                });
+              }
+              return parts;
+            }
+          }
           fullDeletedCount++;
           return [{ ...tok, bleeped: true, bleepStyle: 'sine_1khz_bleep' }];
         }
@@ -2602,6 +2852,160 @@ export function applyTrackMuteSelectionToProject(
   };
 }
 
+export function computeStripSilenceDurationSec(
+  tokenId: string,
+  origDurationSec: number,
+  avgTargetSec: number,
+  jitterSec: number
+): number {
+  const safeOrig = Math.max(0.05, Number.isFinite(origDurationSec) ? origDurationSec : 0.45);
+  const safeAvg = Math.max(0.05, Math.min(3.0, Number.isFinite(avgTargetSec) ? avgTargetSec : 0.45));
+  const safeJitter = Math.max(0, Math.min(1.5, Number.isFinite(jitterSec) ? jitterSec : 0));
+  if (safeJitter <= 0.001) {
+    return Number(Math.min(safeAvg, safeOrig).toFixed(3));
+  }
+  let hash = 2166136261 >>> 0;
+  for (let i = 0; i < tokenId.length; i++) {
+    hash ^= tokenId.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  // 将无符号 32 位哈希映射到 [-1, 1]
+  const unit = ((hash >>> 0) / 4294967295) * 2 - 1;
+  const rawTarget = safeAvg + unit * safeJitter;
+  const clamped = Math.max(0.05, Math.min(safeOrig, rawTarget));
+  return Number(clamped.toFixed(3));
+}
+
+export function applyStripSilenceToBlocks(
+  blocks: TranscriptBlock[],
+  tracks: SpeakerTrack[],
+  recordingMode: RecordingMode | undefined,
+  enabled: boolean,
+  avgTargetSec: number,
+  jitterSec: number
+): TranscriptBlock[] {
+  const profiles = enabled ? buildAcousticProfileMap(tracks) : null;
+  return blocks.map((b) => ({
+    ...b,
+    tokens: b.tokens.map((t) => {
+      if (t.type !== 'silence') return t;
+      if (
+        enabled &&
+        profiles &&
+        !hasAudibleVoiceInInterval(tracks, profiles, t.sourceStartMs, t.sourceEndMs, recordingMode)
+      ) {
+        return {
+          ...t,
+          durationSec: computeStripSilenceDurationSec(t.id, t.origDurationSec, avgTargetSec, jitterSec),
+        };
+      }
+      return { ...t, durationSec: t.origDurationSec };
+    }),
+  }));
+}
+
+/**
+ * 判定剪辑后是否跳过自动回跳审听：
+ * - 吸附剪辑（'snap'）：默认均要回跳（返回 false）
+ * - 自由剪辑（'free'）：当剪辑对象为有效空白且未开启「自由剪辑空白回跳」时跳过（返回 true）
+ */
+export function shouldSkipCutPreroll(
+  state: Pick<PodcastProjectState, 'freeCutBlankPrerollEnabled'>,
+  isSilentCut: boolean,
+  selectionMode: WaveformSelectionMode
+): boolean {
+  if (selectionMode === 'snap') return false;
+  return isSilentCut && !(state.freeCutBlankPrerollEnabled ?? false);
+}
+
+export interface BleepSelectionOutcome {
+  nextState: PodcastProjectState;
+  addedRanges: BleepRange[];
+  bleepDurationSec: number;
+}
+
+/**
+ * 将波形框选的精确时间区间直接映射为源码毫秒消音区间写入 `state.bleepRanges`：
+ * 不吸附文字边界、不拆改 `blocks` 中的文字 token、不限制是否有文字，总时长保持不变。
+ */
+export function applyBleepSelectionToProject(
+  state: PodcastProjectState,
+  rangeStartSec: number,
+  rangeEndSec: number
+): BleepSelectionOutcome {
+  const timeline = computeEditedTimeline(state);
+  const start = Math.max(0, Math.min(rangeStartSec, rangeEndSec));
+  const end = Math.max(start, Math.max(rangeStartSec, rangeEndSec));
+  if (end - start <= 0.005) {
+    return { nextState: state, addedRanges: [], bleepDurationSec: 0 };
+  }
+
+  let maxDurationMs = 0;
+  for (const tr of state.tracks) {
+    if (!tr.isRef && typeof tr.durationMs === 'number' && tr.durationMs > 0) {
+      maxDurationMs = Math.max(maxDurationMs, Math.round(tr.durationMs));
+    }
+  }
+  const maxAllowedMs = maxDurationMs > 0 ? maxDurationMs : Number.MAX_SAFE_INTEGER;
+
+  const rawRanges: Array<{ sourceStartMs: number; sourceEndMs: number }> = [];
+  for (const span of timeline.playbackSpans) {
+    const ovStart = Math.max(start, span.editedStartSec);
+    const ovEnd = Math.min(end, span.editedEndSec);
+    if (ovEnd - ovStart <= 0.004) continue;
+    const srcStartMs = Math.max(
+      0,
+      Math.round((span.sourceStartSec + (ovStart - span.editedStartSec)) * 1000)
+    );
+    const srcEndMs = Math.min(
+      maxAllowedMs,
+      Math.round((span.sourceStartSec + (ovEnd - span.editedStartSec)) * 1000)
+    );
+    if (srcEndMs - srcStartMs >= 8) {
+      rawRanges.push({ sourceStartMs: srcStartMs, sourceEndMs: srcEndMs });
+    }
+  }
+
+  if (rawRanges.length === 0) {
+    return { nextState: state, addedRanges: [], bleepDurationSec: 0 };
+  }
+
+  const stamp = Date.now().toString(36);
+  const addedRanges: BleepRange[] = rawRanges.map((r, idx) => ({
+    id: `bleep_${r.sourceStartMs}_${r.sourceEndMs}_${stamp}_${idx}`,
+    sourceStartMs: r.sourceStartMs,
+    sourceEndMs: r.sourceEndMs,
+    style: 'sine_1khz_bleep',
+  }));
+
+  const combined = [...(state.bleepRanges ?? []), ...addedRanges]
+    .filter((r) => r.sourceEndMs > r.sourceStartMs)
+    .sort((a, b) => a.sourceStartMs - b.sourceStartMs);
+
+  const merged: BleepRange[] = [];
+  for (const item of combined) {
+    const prev = merged[merged.length - 1];
+    if (!prev || item.sourceStartMs > prev.sourceEndMs + 15) {
+      merged.push({ ...item });
+    } else {
+      prev.sourceEndMs = Math.max(prev.sourceEndMs, item.sourceEndMs);
+    }
+  }
+
+  const bleepDurationSec = Number(
+    (addedRanges.reduce((acc, r) => acc + (r.sourceEndMs - r.sourceStartMs), 0) / 1000).toFixed(3)
+  );
+
+  return {
+    nextState: {
+      ...state,
+      bleepRanges: merged,
+    },
+    addedRanges,
+    bleepDurationSec,
+  };
+}
+
 /**
  * Maps `prevPlayheadSec` from `prevTimeline` to `nextTimeline` by anchoring on the
  * underlying original source content (`sourceStartSec`..`sourceEndSec`) rather than
@@ -2967,4 +3371,105 @@ export function insertSilenceAtPlayhead(
   });
 
   return { ...state, blocks: nextBlocks };
+}
+
+export type WaveformZoomShortcutAction = 'zoom_in' | 'zoom_out';
+
+/**
+ * 识别波形/片头/片尾编辑器的时间轴缩放快捷键（支持 +/=/-/ _ 及小键盘加减号，兼容中文输入法下的 e.code）。
+ */
+export function resolveWaveformZoomShortcutAction(e: {
+  key: string;
+  code?: string;
+  metaKey?: boolean;
+  ctrlKey?: boolean;
+  altKey?: boolean;
+}): WaveformZoomShortcutAction | null {
+  if (e.metaKey || e.ctrlKey || e.altKey) {
+    return null;
+  }
+  if (
+    e.key === '=' ||
+    e.key === '+' ||
+    e.code === 'Equal' ||
+    e.code === 'NumpadAdd'
+  ) {
+    return 'zoom_in';
+  }
+  if (
+    e.key === '-' ||
+    e.key === '_' ||
+    e.code === 'Minus' ||
+    e.code === 'NumpadSubtract'
+  ) {
+    return 'zoom_out';
+  }
+  return null;
+}
+
+/**
+ * 判断切换工作区编辑模式时是否应自动暂停当前播放：
+ * 仅「多轨音轨 ↔ 文稿阅读」共享同一正片时间轴时保持连续播放；
+ * 离开或进入片头、片尾、录制、规划、发布等独立编辑模式时均自动暂停。
+ */
+export function shouldPausePlaybackOnLayoutChange(
+  prevLayout: WorkspaceLayoutMode,
+  nextLayout: WorkspaceLayoutMode
+): boolean {
+  if (prevLayout === nextLayout) return false;
+  const sharedTimelinePair =
+    (prevLayout === 'multitrack' && nextLayout === 'transcript') ||
+    (prevLayout === 'transcript' && nextLayout === 'multitrack');
+  return !sharedTimelinePair;
+}
+
+/**
+ * 将金句的源码毫秒区间精确映射为当前编辑态时间轴上的起止秒数（含片头前缀偏移），
+ * 以便点击左侧金句块时游标精准定位到金句开头并自动缩放聚焦波形。
+ */
+export function resolveHighlightEditedRangeSec(
+  timeline: TimelineComputation,
+  hl: Pick<HighlightClip, 'sourceStartMs' | 'sourceEndMs' | 'durationSec'>
+): { startSec: number; endSec: number } {
+  const totalSec = Math.max(0, timeline.totalEditedDurationSec || 0);
+  if (totalSec > 0.01 && hl.sourceEndMs > hl.sourceStartMs) {
+    const projected = projectSourceRangesMsToEditedRatios(
+      timeline,
+      [{ sourceStartMs: hl.sourceStartMs, sourceEndMs: hl.sourceEndMs }],
+      totalSec
+    );
+    if (projected.length > 0) {
+      const startSec = Number((projected[0].startRatio * totalSec).toFixed(3));
+      const endSec = Number(
+        Math.max(
+          startSec + 0.05,
+          projected[projected.length - 1].endRatio * totalSec
+        ).toFixed(3)
+      );
+      return { startSec, endSec };
+    }
+  }
+
+  const matched = timeline.mappedTokens.find(
+    (m) => !m.token.deleted && m.token.sourceEndMs > hl.sourceStartMs
+  );
+  const rawFallbackStart = Math.max(
+    timeline.prefixDurationSec || 0,
+    (timeline.prefixDurationSec || 0) + hl.sourceStartMs / 1000
+  );
+  const startSec = matched
+    ? matched.editedStartSec
+    : Math.min(rawFallbackStart, Math.max(0, totalSec - 0.1));
+  const fallbackDur = Math.max(
+    0.05,
+    hl.durationSec > 0 ? hl.durationSec : (hl.sourceEndMs - hl.sourceStartMs) / 1000
+  );
+  const endSec = Math.min(
+    Math.max(startSec + 0.05, totalSec),
+    startSec + fallbackDur
+  );
+  return {
+    startSec: Number(startSec.toFixed(3)),
+    endSec: Number(endSec.toFixed(3)),
+  };
 }

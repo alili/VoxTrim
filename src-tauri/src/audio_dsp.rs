@@ -12,6 +12,101 @@ use std::process::{Command, Stdio};
 
 pub const SAMPLE_RATE: u32 = 48_000;
 const INSPECT_RATE: u32 = 8_000;
+const TARGET_TRACK_LUFS: f64 = -16.0;
+const AUTO_GAIN_MIN_DB: f64 = -12.0;
+const AUTO_GAIN_MAX_DB: f64 = 18.0;
+
+#[derive(Clone, Copy)]
+struct KWeightBiquad {
+    b0: f64,
+    b1: f64,
+    b2: f64,
+    a1: f64,
+    a2: f64,
+}
+
+fn k_weighting_biquads(sample_rate: f64) -> (KWeightBiquad, KWeightBiquad) {
+    let fs = sample_rate.max(4000.0);
+    // Stage 1: ITU-R BS.1770-4 High-shelf (~+4dB @ >1.5kHz)
+    let f0_s1 = 1681.974450955533_f64;
+    let db_gain = 3.999843853973347_f64;
+    let q_s1 = 0.7071752369554196_f64;
+    let k1 = (std::f64::consts::PI * f0_s1 / fs).tan();
+    let vh = 10.0_f64.powf(db_gain / 20.0);
+    let vb = vh.powf(0.4996667741545416);
+    let a0_s1 = 1.0 + k1 / q_s1 + k1 * k1;
+    let s1 = KWeightBiquad {
+        b0: (vh + vb * k1 / q_s1 + k1 * k1) / a0_s1,
+        b1: 2.0 * (k1 * k1 - vh) / a0_s1,
+        b2: (vh - vb * k1 / q_s1 + k1 * k1) / a0_s1,
+        a1: 2.0 * (k1 * k1 - 1.0) / a0_s1,
+        a2: (1.0 - k1 / q_s1 + k1 * k1) / a0_s1,
+    };
+
+    // Stage 2: High-pass (RLB ~38Hz)
+    let f0_s2 = 38.13547087602444_f64;
+    let q_s2 = 0.5003270373238773_f64;
+    let k2 = (std::f64::consts::PI * f0_s2 / fs).tan();
+    let a0_s2 = 1.0 + k2 / q_s2 + k2 * k2;
+    let s2 = KWeightBiquad {
+        b0: 1.0 / a0_s2,
+        b1: -2.0 / a0_s2,
+        b2: 1.0 / a0_s2,
+        a1: 2.0 * (k2 * k2 - 1.0) / a0_s2,
+        a2: (1.0 - k2 / q_s2 + k2 * k2) / a0_s2,
+    };
+
+    (s1, s2)
+}
+
+fn compute_gated_lufs_from_100ms_energies(win_100ms_msq: &[f64]) -> f64 {
+    if win_100ms_msq.is_empty() {
+        return -70.0;
+    }
+    let mut blocks: Vec<(f64, f64)> = Vec::new();
+    if win_100ms_msq.len() >= 4 {
+        for i in 0..=win_100ms_msq.len() - 4 {
+            let msq = (win_100ms_msq[i]
+                + win_100ms_msq[i + 1]
+                + win_100ms_msq[i + 2]
+                + win_100ms_msq[i + 3])
+                * 0.25;
+            let lufs = -0.691 + 10.0 * msq.max(1e-12).log10();
+            blocks.push((msq, lufs));
+        }
+    } else {
+        let msq = win_100ms_msq.iter().sum::<f64>() / (win_100ms_msq.len() as f64);
+        let lufs = -0.691 + 10.0 * msq.max(1e-12).log10();
+        blocks.push((msq, lufs));
+    }
+
+    let abs_blocks: Vec<f64> = blocks
+        .iter()
+        .filter(|&&(_, lufs)| lufs > -70.0)
+        .map(|&(msq, _)| msq)
+        .collect();
+    if abs_blocks.is_empty() {
+        return -70.0;
+    }
+    let avg_abs = abs_blocks.iter().sum::<f64>() / (abs_blocks.len() as f64);
+    let initial_lufs = -0.691 + 10.0 * avg_abs.max(1e-12).log10();
+    if initial_lufs <= -68.0 {
+        return -70.0;
+    }
+
+    let rel_threshold = initial_lufs - 10.0;
+    let rel_blocks: Vec<f64> = blocks
+        .iter()
+        .filter(|&&(_, lufs)| lufs > -70.0 && lufs > rel_threshold)
+        .map(|&(msq, _)| msq)
+        .collect();
+    if rel_blocks.is_empty() {
+        initial_lufs
+    } else {
+        let avg_rel = rel_blocks.iter().sum::<f64>() / (rel_blocks.len() as f64);
+        -0.691 + 10.0 * avg_rel.max(1e-12).log10()
+    }
+}
 
 pub fn find_ffmpeg_bin() -> String {
     for candidate in ["/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg"] {
@@ -261,7 +356,16 @@ where
     let mut carry_samples: Vec<f32> = Vec::with_capacity(win_samples * 2);
     let mut sub_peaks_10ms: Vec<f32> = Vec::new();
     let mut window_rms_db: Vec<f64> = Vec::new();
-    let mut speech_msq_list: Vec<f64> = Vec::new();
+    let mut k_win_msq: Vec<f64> = Vec::new();
+    let (kw_s1, kw_s2) = k_weighting_biquads(INSPECT_RATE as f64);
+    let mut kw_x1_s1 = 0.0_f64;
+    let mut kw_x2_s1 = 0.0_f64;
+    let mut kw_y1_s1 = 0.0_f64;
+    let mut kw_y2_s1 = 0.0_f64;
+    let mut kw_x1_s2 = 0.0_f64;
+    let mut kw_x2_s2 = 0.0_f64;
+    let mut kw_y1_s2 = 0.0_f64;
+    let mut kw_y2_s2 = 0.0_f64;
 
     let mut quietest_msq = f64::MAX;
     let mut quietest_win_idx = 0usize;
@@ -325,15 +429,35 @@ where
             let mut sub_peaks = [0.0_f32; 10];
             let mut sub_sq = [0.0_f64; 10];
             let mut sum_sq = 0.0_f64;
+            let mut k_sum_sq = 0.0_f64;
             for (idx_s, &v) in win.iter().enumerate() {
                 let av = v.abs();
                 let s_idx = (idx_s / tenth_win).min(9);
                 if av > sub_peaks[s_idx] {
                     sub_peaks[s_idx] = av;
                 }
-                let vsq = (v as f64) * (v as f64);
+                let vf = v as f64;
+                let vsq = vf * vf;
                 sub_sq[s_idx] += vsq;
                 sum_sq += vsq;
+
+                let y_s1 = kw_s1.b0 * vf + kw_s1.b1 * kw_x1_s1 + kw_s1.b2 * kw_x2_s1
+                    - kw_s1.a1 * kw_y1_s1
+                    - kw_s1.a2 * kw_y2_s1;
+                kw_x2_s1 = kw_x1_s1;
+                kw_x1_s1 = vf;
+                kw_y2_s1 = kw_y1_s1;
+                kw_y1_s1 = y_s1;
+
+                let y_s2 = kw_s2.b0 * y_s1 + kw_s2.b1 * kw_x1_s2 + kw_s2.b2 * kw_x2_s2
+                    - kw_s2.a1 * kw_y1_s2
+                    - kw_s2.a2 * kw_y2_s2;
+                kw_x2_s2 = kw_x1_s2;
+                kw_x1_s2 = y_s1;
+                kw_y2_s2 = kw_y1_s2;
+                kw_y1_s2 = y_s2;
+
+                k_sum_sq += y_s2 * y_s2;
             }
             let msq = sum_sq / (win_samples as f64);
             let db = 10.0 * msq.max(1e-10).log10();
@@ -343,9 +467,7 @@ where
                 quietest_msq = msq;
                 quietest_win_idx = win_idx;
             }
-            if db > -42.0 {
-                speech_msq_list.push(msq);
-            }
+            k_win_msq.push(k_sum_sq / (win_samples as f64));
             for s_idx in 0..10 {
                 let rms = (sub_sq[s_idx] / (tenth_win as f64)).sqrt() as f32;
                 let blended = (0.62 * sub_peaks[s_idx] + 0.38 * (rms * 1.4142).min(1.0)).min(1.0);
@@ -374,11 +496,11 @@ where
 
     let duration_ms = (((total_samples * 1000) / (INSPECT_RATE as u64)) as i64).max(100);
 
-    let measured_lufs = if speech_msq_list.is_empty() {
+    let raw_lufs = compute_gated_lufs_from_100ms_energies(&k_win_msq);
+    let measured_lufs = if raw_lufs <= -68.0 {
         -24.0
     } else {
-        let avg = speech_msq_list.iter().sum::<f64>() / (speech_msq_list.len() as f64);
-        ((10.0 * avg.max(1e-9).log10() - 0.691).clamp(-38.0, -6.0) * 10.0).round() / 10.0
+        (raw_lufs.clamp(-45.0, -5.0) * 10.0).round() / 10.0
     };
 
     let rt_start = (quietest_win_idx as i64) * 100;
@@ -712,6 +834,7 @@ where
             stage: "decode_inspect".into(),
             completed: idx,
             total,
+            sub_percent: 0.0,
             message: format!("正在流式解析音轨 ({}/{}): {} ...", idx + 1, total, tr.name),
         });
 
@@ -721,6 +844,7 @@ where
                 stage: "decode_inspect".into(),
                 completed: idx,
                 total,
+                sub_percent: sub_pct.clamp(0.0, 100.0) as f32,
                 message: format!(
                     "正在解析波形与响度 ({}/{}): {} ({:.0}%)",
                     idx + 1,
@@ -748,6 +872,7 @@ where
         stage: "align".into(),
         completed: total,
         total,
+        sub_percent: 0.0,
         message: if req.recording_mode == "same_room_sync" {
             "同屋录制等长锁定完成".into()
         } else {
@@ -770,7 +895,9 @@ where
         let auto_gain_db = if tr.is_ref {
             0.0
         } else {
-            ((-16.0 - sum.measured_lufs).clamp(-12.0, 14.0) * 10.0).round() / 10.0
+            ((TARGET_TRACK_LUFS - sum.measured_lufs).clamp(AUTO_GAIN_MIN_DB, AUTO_GAIN_MAX_DB) * 10.0)
+                .round()
+                / 10.0
         };
 
         results.push(TrackInspectionResult {
@@ -844,8 +971,8 @@ fn render_cold_open_block(full_aligned_mix: &[f32], spec: &ColdOpenRenderSpec) -
             .unwrap_or_default();
 
         if !bgm_samples.is_empty() {
-            let _ = normalize_master_mix_loudness(&mut bgm_samples, -16.0, -1.0);
             bgm_samples = slice_bgm_samples(bgm_samples, spec.intro_bgm_source_start_ms, spec.intro_bgm_source_end_ms);
+            let _ = normalize_master_mix_loudness(&mut bgm_samples, -16.0, -1.0);
             let normal_g = db_to_linear(spec.normal_gain_db);
             let fade_in_len = ((spec.intro_bgm_fade_in_ms.unwrap_or(800).max(50) as usize) * (SAMPLE_RATE as usize)) / 1000;
             let fade_out_len = ((spec.intro_bgm_fade_out_ms.unwrap_or(800).max(50) as usize) * (SAMPLE_RATE as usize)) / 1000;
@@ -877,9 +1004,12 @@ fn render_cold_open_block(full_aligned_mix: &[f32], spec: &ColdOpenRenderSpec) -
         let e_idx = ((clip.source_end_ms.max(0) as usize) * (SAMPLE_RATE as usize)) / 1000;
         if s_idx < full_aligned_mix.len() && e_idx > s_idx {
             let clamped_e = e_idx.min(full_aligned_mix.len());
-            let slice = &full_aligned_mix[s_idx..clamped_e];
+            let mut clip_buf = full_aligned_mix[s_idx..clamped_e].to_vec();
+            if clip_buf.len() >= (SAMPLE_RATE as usize) / 10 {
+                let _ = normalize_master_mix_loudness(&mut clip_buf, -16.0, -1.0);
+            }
             let prev_len = voice_track.len();
-            append_with_equal_power_crossfade(&mut voice_track, slice, 960);
+            append_with_equal_power_crossfade(&mut voice_track, &clip_buf, 960);
             voice_active_mask.resize(voice_track.len(), true);
             for flag in &mut voice_active_mask[prev_len..] {
                 *flag = true;
@@ -941,8 +1071,8 @@ fn render_cold_open_block(full_aligned_mix: &[f32], spec: &ColdOpenRenderSpec) -
         .unwrap_or_default();
 
     if !bgm_samples.is_empty() {
-        let _ = normalize_master_mix_loudness(&mut bgm_samples, -16.0, -1.0);
         bgm_samples = slice_bgm_samples(bgm_samples, spec.intro_bgm_source_start_ms, spec.intro_bgm_source_end_ms);
+        let _ = normalize_master_mix_loudness(&mut bgm_samples, -16.0, -1.0);
         let normal_g = db_to_linear(spec.normal_gain_db);
         let ducked_g = db_to_linear(spec.ducked_gain_db);
         let fade_in_len = ((spec.intro_bgm_fade_in_ms.unwrap_or(800).max(50) as usize) * (SAMPLE_RATE as usize)) / 1000;
@@ -951,8 +1081,8 @@ fn render_cold_open_block(full_aligned_mix: &[f32], spec: &ColdOpenRenderSpec) -
         let lookahead = fade_out_len;
         let attack_tau = ((fade_out_len as f32) / (SAMPLE_RATE as f32) / 3.0).max(0.02);
         let release_tau = ((fade_in_len as f32) / (SAMPLE_RATE as f32) / 3.0).max(0.02);
-        let coeff_attack = 1.0 - (-1.0 / (attack_tau * SAMPLE_RATE as f32)).exp();
-        let coeff_release = 1.0 - (-1.0 / (release_tau * SAMPLE_RATE as f32)).exp();
+        let coeff_attack = 1.0_f32 - (-1.0_f32 / (attack_tau * SAMPLE_RATE as f32)).exp();
+        let coeff_release = 1.0_f32 - (-1.0_f32 / (release_tau * SAMPLE_RATE as f32)).exp();
         let mut current_g = normal_g;
 
         let active_bgm_start = spec
@@ -1585,98 +1715,111 @@ pub fn render_master_podcast_mix(req: &RenderMixRequest) -> Result<RenderMixResp
     // =========================================================================
     // 片尾 BGM 混音叠加（支持截取区间、起止位置、广播级 -16 LUFS 对齐与自动人声避让）
     // =========================================================================
-    if let Some(ref outro) = req.outro_bgm {
-        if outro.enabled && !final_mix.is_empty() {
-            if let Some(ref p) = outro.bgm_wav_path {
-                let tmp_outro = std::env::temp_dir().join(format!("podcraft_outro_bgm_{}.wav", std::process::id()));
-                let tmp_str = tmp_outro.to_string_lossy().to_string();
-                if normalize_to_wav48k(p, &tmp_str).is_ok() {
-                    if let Ok(mut outro_samples) = read_wav_f32(&tmp_str) {
-                        if !outro_samples.is_empty() {
-                            let _ = normalize_master_mix_loudness(&mut outro_samples, -16.0, -1.0);
-                            outro_samples = slice_bgm_samples(outro_samples, outro.source_start_ms, outro.source_end_ms);
-
-                            let default_win_ms = ((final_mix.len() as f64 / SAMPLE_RATE as f64) * 0.18)
-                                .clamp(6.0, 20.0) * 1000.0;
-                            let outro_dur_samples = ((outro.duration_ms.unwrap_or(default_win_ms as i64).max(500) as usize)
-                                * (SAMPLE_RATE as usize))
-                                / 1000;
-                            let speech_end_idx = final_mix.len();
-                            let start_idx = if let Some(from_end_ms) = outro.offset_from_end_ms {
-                                if from_end_ms >= 0 {
-                                    let back_samples = ((from_end_ms as usize) * (SAMPLE_RATE as usize)) / 1000;
-                                    speech_end_idx.saturating_sub(back_samples)
-                                } else {
-                                    let fwd_samples = (((-from_end_ms) as usize) * (SAMPLE_RATE as usize)) / 1000;
-                                    speech_end_idx + fwd_samples
-                                }
-                            } else {
-                                outro
-                                    .start_offset_ms
-                                    .map(|ms| ((ms.max(0) as usize) * (SAMPLE_RATE as usize)) / 1000)
-                                    .unwrap_or_else(|| speech_end_idx.saturating_sub(outro_dur_samples))
-                                    .min(speech_end_idx)
-                            };
-                            let end_idx = start_idx + outro_dur_samples;
-                            if end_idx > final_mix.len() {
-                                final_mix.resize(end_idx, 0.0);
-                            }
-                            let span = end_idx.saturating_sub(start_idx);
-
-                            if span > 0 {
-                                let normal_g = db_to_linear(outro.normal_gain_db);
-                                let ducked_g = db_to_linear(outro.ducked_gain_db);
-                                let fade_in_len = ((outro.fade_in_ms.unwrap_or(1000).max(50) as usize) * (SAMPLE_RATE as usize)) / 1000;
-                                let fade_out_len = ((outro.fade_out_ms.unwrap_or(2000).max(50) as usize) * (SAMPLE_RATE as usize)) / 1000;
-                                let win = (50usize * (SAMPLE_RATE as usize)) / 1000;
-                                let lookahead = fade_out_len.min(span);
-                                let attack_tau = ((fade_out_len as f32) / (SAMPLE_RATE as f32) / 3.0).max(0.02);
-                                let release_tau = ((fade_in_len as f32) / (SAMPLE_RATE as f32) / 3.0).max(0.02);
-                                let coeff_attack = 1.0 - (-1.0 / (attack_tau * SAMPLE_RATE as f32)).exp();
-                                let coeff_release = 1.0 - (-1.0 / (release_tau * SAMPLE_RATE as f32)).exp();
-
-                                // 检测片尾区间的人声能量活跃度
-                                let mut voice_mask = vec![false; span];
-                                let mut c = 0usize;
-                                while c < span {
-                                    let c_end = (c + win).min(span);
-                                    let mut sum_sq = 0.0_f64;
-                                    for s in &final_mix[start_idx + c..start_idx + c_end] {
-                                        sum_sq += (*s as f64) * (*s as f64);
-                                    }
-                                    let rms = (sum_sq / ((c_end - c).max(1) as f64)).sqrt();
-                                    let active = rms > 0.015;
-                                    for f in &mut voice_mask[c..c_end] {
-                                        *f = active;
-                                    }
-                                    c = c_end;
-                                }
-
-                                let mut current_g = normal_g;
-                                for rel_i in 0..span {
-                                    let upcoming = (rel_i + lookahead).min(span);
-                                    let voice_soon = voice_mask[rel_i..upcoming].iter().any(|&v| v);
-                                    let target_g = if voice_soon { ducked_g } else { normal_g };
-                                    let coeff = if target_g < current_g { coeff_attack } else { coeff_release };
-                                    current_g += coeff * (target_g - current_g);
-
-                                    let mut edge_fade = 1.0_f32;
-                                    if rel_i < fade_in_len {
-                                        edge_fade = (rel_i as f32) / (fade_in_len as f32);
-                                    } else if span > fade_out_len && rel_i >= span - fade_out_len {
-                                        edge_fade = ((span - rel_i) as f32) / (fade_out_len as f32);
-                                    }
-                                    if rel_i < outro_samples.len() {
-                                        let bgm_val = outro_samples[rel_i];
-                                        final_mix[start_idx + rel_i] += bgm_val * current_g * edge_fade;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+    // 统一等价 BGM 片段混音（支持多个 BGM 或同一 BGM 多次使用，独立位置与截取长度，超出片尾自动延长）
+    // =========================================================================
+    let speech_end_idx = final_mix.len();
+    let mix_bgm_clip_into_final = |final_mix: &mut Vec<f32>, clip: &crate::models::OutroBgmRenderSpec, idx: usize| {
+        if !clip.enabled || final_mix.is_empty() {
+            return;
         }
+        let Some(ref p) = clip.bgm_wav_path else {
+            return;
+        };
+        let tmp_bgm = std::env::temp_dir().join(format!("podcraft_bgm_clip_{}_{}.wav", std::process::id(), idx));
+        let tmp_str = tmp_bgm.to_string_lossy().to_string();
+        if normalize_to_wav48k(p, &tmp_str).is_err() {
+            return;
+        }
+        let Ok(mut bgm_samples) = read_wav_f32(&tmp_str) else {
+            return;
+        };
+        if bgm_samples.is_empty() {
+            return;
+        }
+        bgm_samples = slice_bgm_samples(bgm_samples, clip.source_start_ms, clip.source_end_ms);
+        if bgm_samples.is_empty() {
+            return;
+        }
+        let _ = normalize_master_mix_loudness(&mut bgm_samples, -16.0, -1.0);
+
+        let default_win_ms = ((speech_end_idx as f64 / SAMPLE_RATE as f64) * 0.18).clamp(6.0, 20.0) * 1000.0;
+        let clip_dur_samples = ((clip.duration_ms.unwrap_or(default_win_ms as i64).max(500) as usize)
+            * (SAMPLE_RATE as usize))
+            / 1000;
+        let start_idx = if let Some(from_end_ms) = clip.offset_from_end_ms {
+            if from_end_ms >= 0 {
+                let back_samples = ((from_end_ms as usize) * (SAMPLE_RATE as usize)) / 1000;
+                speech_end_idx.saturating_sub(back_samples)
+            } else {
+                let fwd_samples = (((-from_end_ms) as usize) * (SAMPLE_RATE as usize)) / 1000;
+                speech_end_idx + fwd_samples
+            }
+        } else {
+            clip.start_offset_ms
+                .map(|ms| ((ms.max(0) as usize) * (SAMPLE_RATE as usize)) / 1000)
+                .unwrap_or_else(|| speech_end_idx.saturating_sub(clip_dur_samples))
+        };
+        let end_idx = start_idx + clip_dur_samples;
+        if end_idx > final_mix.len() {
+            final_mix.resize(end_idx, 0.0);
+        }
+        let span = end_idx.saturating_sub(start_idx);
+        if span == 0 {
+            return;
+        }
+
+        let normal_g = db_to_linear(clip.normal_gain_db);
+        let ducked_g = db_to_linear(clip.ducked_gain_db);
+        let fade_in_len = ((clip.fade_in_ms.unwrap_or(800).max(50) as usize) * (SAMPLE_RATE as usize)) / 1000;
+        let fade_out_len = ((clip.fade_out_ms.unwrap_or(800).max(50) as usize) * (SAMPLE_RATE as usize)) / 1000;
+        let win = (50usize * (SAMPLE_RATE as usize)) / 1000;
+        let lookahead = fade_out_len.min(span);
+        let attack_tau = ((fade_out_len as f32) / (SAMPLE_RATE as f32) / 3.0).max(0.02);
+        let release_tau = ((fade_in_len as f32) / (SAMPLE_RATE as f32) / 3.0).max(0.02);
+        let coeff_attack = 1.0_f32 - (-1.0_f32 / (attack_tau * SAMPLE_RATE as f32)).exp();
+        let coeff_release = 1.0_f32 - (-1.0_f32 / (release_tau * SAMPLE_RATE as f32)).exp();
+
+        let mut voice_mask = vec![false; span];
+        let mut c = 0usize;
+        while c < span {
+            let c_end = (c + win).min(span);
+            let mut sum_sq = 0.0_f64;
+            for s in &final_mix[start_idx + c..start_idx + c_end] {
+                sum_sq += (*s as f64) * (*s as f64);
+            }
+            let rms = (sum_sq / ((c_end - c).max(1) as f64)).sqrt();
+            let active = rms > 0.015;
+            for f in &mut voice_mask[c..c_end] {
+                *f = active;
+            }
+            c = c_end;
+        }
+
+        let mut current_g = normal_g;
+        for rel_i in 0..span {
+            let upcoming = (rel_i + lookahead).min(span);
+            let voice_soon = voice_mask[rel_i..upcoming].iter().any(|&v| v);
+            let target_g = if voice_soon { ducked_g } else { normal_g };
+            let coeff = if target_g < current_g { coeff_attack } else { coeff_release };
+            current_g += coeff * (target_g - current_g);
+
+            let mut edge_fade = 1.0_f32;
+            if rel_i < fade_in_len {
+                edge_fade = (rel_i as f32) / (fade_in_len as f32);
+            } else if span > fade_out_len && rel_i >= span - fade_out_len {
+                edge_fade = ((span - rel_i) as f32) / (fade_out_len as f32);
+            }
+            let bgm_val = bgm_samples[rel_i % bgm_samples.len()];
+            final_mix[start_idx + rel_i] += bgm_val * current_g * edge_fade;
+        }
+    };
+
+    if !req.bgm_clips.is_empty() {
+        for (idx, clip) in req.bgm_clips.iter().enumerate() {
+            mix_bgm_clip_into_final(&mut final_mix, clip, idx);
+        }
+    } else if let Some(ref outro) = req.outro_bgm {
+        mix_bgm_clip_into_final(&mut final_mix, outro, 0);
     }
 
     // 若开启去口水音/高通降噪，先在响度标准化之前执行，避免滤波改变最终响度与真峰值
@@ -1938,5 +2081,70 @@ mod tests {
             "High crest-factor speech final LUFS ({}) must still reach -16.0 LUFS",
             final_lufs
         );
+    }
+
+    #[test]
+    fn test_streaming_8khz_gated_lufs_and_18db_headroom() {
+        let dir = std::env::temp_dir().join("podcraft_lufs_8k_test");
+        let _ = fs::create_dir_all(&dir);
+        let loud_wav = dir.join("loud.wav").to_string_lossy().to_string();
+        let quiet_wav = dir.join("quiet.wav").to_string_lossy().to_string();
+
+        let sr = SAMPLE_RATE as usize;
+        // 4 seconds total: 1.5s speech + 2.5s low room bleed (-40 dBFS)
+        let mut loud_pcm = vec![0.0_f32; sr * 4];
+        let mut quiet_pcm = vec![0.0_f32; sr * 4];
+        for i in 0..(sr * 4) {
+            let t = i as f32 / SAMPLE_RATE as f32;
+            if i < (sr * 3) / 2 {
+                loud_pcm[i] = (2.0 * PI * 400.0 * t).sin() * 0.25;
+                quiet_pcm[i] = (2.0 * PI * 400.0 * t).sin() * 0.04; // ~-15.9 dB quieter
+            } else {
+                loud_pcm[i] = (2.0 * PI * 150.0 * t).sin() * 0.002;
+                quiet_pcm[i] = (2.0 * PI * 150.0 * t).sin() * 0.002;
+            }
+        }
+        write_wav_f32(&loud_wav, &loud_pcm).expect("Write loud wav");
+        write_wav_f32(&quiet_wav, &quiet_pcm).expect("Write quiet wav");
+
+        let inspected = inspect_and_align_project(&InspectProjectRequest {
+            recording_mode: "same_room_sync".into(),
+            work_dir: dir.to_string_lossy().to_string(),
+            tracks: vec![
+                SpeakerTrackInput {
+                    id: "loud".into(),
+                    name: "Loud".into(),
+                    role: "host".into(),
+                    color: "#3b82f6".into(),
+                    file_path: loud_wav,
+                    is_ref: false,
+                },
+                SpeakerTrackInput {
+                    id: "quiet".into(),
+                    name: "Quiet".into(),
+                    role: "guest".into(),
+                    color: "#10b981".into(),
+                    file_path: quiet_wav,
+                    is_ref: false,
+                },
+            ],
+        })
+        .expect("Inspect should succeed");
+
+        let lufs_diff = inspected[0].measured_lufs - inspected[1].measured_lufs;
+        assert!(
+            (lufs_diff - 15.9).abs() <= 1.0,
+            "Expected ~15.9 dB LUFS diff, got {} (loud={}, quiet={})",
+            lufs_diff,
+            inspected[0].measured_lufs,
+            inspected[1].measured_lufs
+        );
+        assert!(
+            inspected[1].auto_gain_db > 14.0 && inspected[1].auto_gain_db <= 18.0,
+            "Expected quiet track auto_gain_db > 14 and <= 18, got {}",
+            inspected[1].auto_gain_db
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

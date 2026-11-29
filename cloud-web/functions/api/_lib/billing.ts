@@ -5,9 +5,12 @@ import {
   SubscriptionTier,
   UserEntitlements,
 } from '../../../src/types/cloud';
+import { normalizeLegacy10xAiLogPoints } from './legacyBillingNormalization';
 
-export const DEFAULT_MARGIN_MULTIPLIER = 2.5;
-export const POINTS_PER_CNY = 1000;
+export { normalizeLegacy10xAiLogPoints };
+
+export const DEFAULT_MARGIN_MULTIPLIER = 3.35;
+export const POINTS_PER_CNY = 100;
 
 export const ECONOMY_MODELS_BY_PROVIDER: Record<string, string[]> = {
   deepseek: ['deepseek-chat'],
@@ -20,122 +23,133 @@ export const DEFAULT_FEATURE_BILLING_RULES: AiFeatureBillingRule[] = [
     feature: 'episode_plan_generate',
     displayName: 'AI 选题与访谈策划',
     billingMode: 'tokens',
-    featureMultiplier: 1.0,
+    featureMultiplier: 1.15,
     asrPointsPerMin: 0,
-    minPoints: 1,
-    maxPointsCap: 3000,
+    minPoints: 3,
+    maxPointsCap: 120,
     enabled: true,
-    updatedAt: '2026-01-01T00:00:00Z',
+    updatedAt: '2026-11-27T00:00:00Z',
   },
   {
     feature: 'asr_transcribe',
     displayName: '离线云端语音转写',
     billingMode: 'audio_minute',
     featureMultiplier: 1.0,
-    asrPointsPerMin: 100,
-    minPoints: 10,
-    maxPointsCap: 50000,
+    asrPointsPerMin: 20,
+    minPoints: 20,
+    maxPointsCap: 6000,
     enabled: true,
-    updatedAt: '2026-01-01T00:00:00Z',
+    updatedAt: '2026-11-27T00:00:00Z',
   },
   {
     feature: 'speaker_separation',
     displayName: '单文件说话人分离',
     billingMode: 'audio_minute',
     featureMultiplier: 1.0,
-    asrPointsPerMin: 180,
-    minPoints: 20,
-    maxPointsCap: 80000,
+    asrPointsPerMin: 25,
+    minPoints: 25,
+    maxPointsCap: 9000,
     enabled: true,
-    updatedAt: '2026-01-01T00:00:00Z',
+    updatedAt: '2026-11-27T00:00:00Z',
   },
   {
     feature: 'live_asr',
     displayName: '实时录制流式转写',
     billingMode: 'audio_minute',
     featureMultiplier: 1.0,
-    asrPointsPerMin: 150,
-    minPoints: 10,
-    maxPointsCap: 60000,
+    asrPointsPerMin: 22,
+    minPoints: 22,
+    maxPointsCap: 7000,
     enabled: true,
-    updatedAt: '2026-01-01T00:00:00Z',
+    updatedAt: '2026-11-27T00:00:00Z',
   },
   {
     feature: 'live_correction',
     displayName: '录制流式纠错',
     billingMode: 'tokens',
-    featureMultiplier: 0.85,
+    featureMultiplier: 1.0,
     asrPointsPerMin: 0,
     minPoints: 1,
-    maxPointsCap: 50,
+    maxPointsCap: 5,
     enabled: true,
-    updatedAt: '2026-01-01T00:00:00Z',
+    updatedAt: '2026-11-27T00:00:00Z',
   },
   {
     feature: 'live_insight',
     displayName: '实时 AI 洞察',
     billingMode: 'tokens',
-    featureMultiplier: 1.0,
+    featureMultiplier: 1.05,
     asrPointsPerMin: 0,
     minPoints: 1,
-    maxPointsCap: 300,
+    maxPointsCap: 25,
     enabled: true,
-    updatedAt: '2026-01-01T00:00:00Z',
+    updatedAt: '2026-11-27T00:00:00Z',
   },
   {
     feature: 'live_summary',
     displayName: '实时全场总结',
     billingMode: 'tokens',
-    featureMultiplier: 1.0,
+    featureMultiplier: 1.1,
     asrPointsPerMin: 0,
-    minPoints: 1,
-    maxPointsCap: 2000,
+    minPoints: 2,
+    maxPointsCap: 80,
     enabled: true,
-    updatedAt: '2026-01-01T00:00:00Z',
+    updatedAt: '2026-11-27T00:00:00Z',
   },
   {
     feature: 'live_minutes',
     displayName: '录制纪要分析',
     billingMode: 'tokens',
-    featureMultiplier: 1.0,
+    featureMultiplier: 1.15,
     asrPointsPerMin: 0,
-    minPoints: 1,
-    maxPointsCap: 3000,
+    minPoints: 3,
+    maxPointsCap: 120,
     enabled: true,
-    updatedAt: '2026-01-01T00:00:00Z',
+    updatedAt: '2026-11-27T00:00:00Z',
   },
   {
     feature: 'transcript_analysis',
     displayName: '文稿摘要与控场诊断',
     billingMode: 'tokens',
-    featureMultiplier: 1.0,
+    featureMultiplier: 1.15,
     asrPointsPerMin: 0,
-    minPoints: 1,
-    maxPointsCap: 4000,
+    minPoints: 3,
+    maxPointsCap: 150,
     enabled: true,
-    updatedAt: '2026-01-01T00:00:00Z',
+    updatedAt: '2026-11-27T00:00:00Z',
   },
   {
     feature: 'shownotes_generate',
     displayName: 'Shownotes 智能生成',
     billingMode: 'tokens',
-    featureMultiplier: 1.0,
+    featureMultiplier: 1.2,
     asrPointsPerMin: 0,
-    minPoints: 1,
-    maxPointsCap: 5000,
+    minPoints: 4,
+    maxPointsCap: 180,
     enabled: true,
-    updatedAt: '2026-01-01T00:00:00Z',
+    updatedAt: '2026-11-27T00:00:00Z',
+  },
+  {
+    feature: 'wechat_article_generate',
+    displayName: '公众号长文生成与排版',
+    billingMode: 'tokens',
+    featureMultiplier: 1.25,
+    asrPointsPerMin: 0,
+    minPoints: 5,
+    maxPointsCap: 240,
+    enabled: true,
+    updatedAt: '2026-11-27T00:00:00Z',
   },
   {
     feature: 'live_speaker_analysis',
     displayName: '直播说话人分析',
     billingMode: 'tokens',
-    featureMultiplier: 1.0,
+    featureMultiplier: 1.05,
     asrPointsPerMin: 0,
     minPoints: 1,
-    maxPointsCap: 1000,
+    maxPointsCap: 50,
     enabled: true,
-    updatedAt: '2026-01-01T00:00:00Z',
+    updatedAt: '2026-11-27T00:00:00Z',
   },
 ];
 
@@ -162,9 +176,13 @@ export function buildEntitlementsForTier(
       maxGuests: 9999,
       maxPlans: 9999,
       allowCloudOutlineShare: true,
+      allowAiInterviewMap: true,
       maxRecordingDurationMin: 0,
       maxRecordingTracks: 9999,
       allowMultiScenarioRecord: true,
+      allowHybridLiveAsr: true,
+      allowMergedTrackAsr: true,
+      allowAiLogicMap: true,
       maxEditTracks: 9999,
       allowMultiDeviceAlign: true,
       maxActiveDocShares: 9999,
@@ -176,7 +194,10 @@ export function buildEntitlementsForTier(
       allowFlagshipModels: true,
       allowVolcengineAsr: true,
       allowByok: true,
-      monthlyGrantPoints: 100_000,
+      allowWechatArticle: true,
+      maxVoiceprints: 9999,
+      monthlyGrantAsrMinutes: 360,
+      monthlyGrantPoints: 1_800,
       pointsDiscount: 0.9,
     };
   }
@@ -188,21 +209,28 @@ export function buildEntitlementsForTier(
       maxGuests: 9999,
       maxPlans: 9999,
       allowCloudOutlineShare: true,
+      allowAiInterviewMap: true,
       maxRecordingDurationMin: 0,
       maxRecordingTracks: 9999,
-      allowMultiScenarioRecord: true,
+      allowMultiScenarioRecord: false,
+      allowHybridLiveAsr: true,
+      allowMergedTrackAsr: true,
+      allowAiLogicMap: true,
       maxEditTracks: 9999,
       allowMultiDeviceAlign: true,
-      maxActiveDocShares: 20,
+      maxActiveDocShares: 10,
       allowWatermarkFreeReport: true,
-      allowStyleProfileExport: true,
+      allowStyleProfileExport: false,
       allowBroadcastLoudnessMaster: true,
       allowReaperExport: true,
       allowWavpubPublish: true,
       allowFlagshipModels: true,
       allowVolcengineAsr: true,
       allowByok: false,
-      monthlyGrantPoints: 30_000,
+      allowWechatArticle: false,
+      maxVoiceprints: 5,
+      monthlyGrantAsrMinutes: 180,
+      monthlyGrantPoints: 600,
       pointsDiscount: 1.0,
     };
   }
@@ -213,9 +241,13 @@ export function buildEntitlementsForTier(
     maxGuests: 10,
     maxPlans: 3,
     allowCloudOutlineShare: false,
+    allowAiInterviewMap: false,
     maxRecordingDurationMin: 30,
     maxRecordingTracks: 2,
     allowMultiScenarioRecord: false,
+    allowHybridLiveAsr: false,
+    allowMergedTrackAsr: false,
+    allowAiLogicMap: false,
     maxEditTracks: 2,
     allowMultiDeviceAlign: false,
     maxActiveDocShares: 1,
@@ -227,6 +259,9 @@ export function buildEntitlementsForTier(
     allowFlagshipModels: false,
     allowVolcengineAsr: false,
     allowByok: false,
+    allowWechatArticle: false,
+    maxVoiceprints: 0,
+    monthlyGrantAsrMinutes: 0,
     monthlyGrantPoints: 0,
     pointsDiscount: 1.0,
   };
@@ -253,7 +288,7 @@ export function calculateLlmBillingPoints(params: {
   tierDiscount: number;
 }): number {
   const minPts = Math.max(1, params.featureRule?.minPoints ?? 1);
-  const maxCap = Math.max(minPts, params.featureRule?.maxPointsCap ?? 5000);
+  const maxCap = Math.max(minPts, params.featureRule?.maxPointsCap ?? 500);
   const featureMult = params.featureRule?.featureMultiplier ?? 1.0;
   const raw =
     Math.max(0, params.costCny) *
@@ -265,6 +300,10 @@ export function calculateLlmBillingPoints(params: {
   return Math.min(maxCap, Math.max(minPts, rounded));
 }
 
+export function calculateAsrBillingMinutes(durationSec: number): number {
+  return Math.max(1, Math.ceil(Math.max(0, durationSec) / 60));
+}
+
 export function calculateAsrBillingPoints(params: {
   provider: AiProviderId;
   feature: AiFeatureId;
@@ -274,30 +313,153 @@ export function calculateAsrBillingPoints(params: {
 }): number {
   if (params.provider === 'local_sensevoice') return 0;
   const billedSec = Math.max(10, Math.max(0, params.durationSec));
-  let ratePerMin = params.featureRule?.asrPointsPerMin ?? 100;
+  let ratePerMin = params.featureRule?.asrPointsPerMin ?? 10;
   if (params.provider === 'volcengine_doubao') {
     if (params.feature === 'speaker_separation') {
-      ratePerMin = Math.max(ratePerMin, 180);
+      ratePerMin = Math.max(ratePerMin, 18);
     } else if (params.feature === 'live_asr') {
-      ratePerMin = Math.max(ratePerMin, 150);
+      ratePerMin = Math.max(ratePerMin, 15);
     } else {
-      ratePerMin = Math.max(ratePerMin, 120);
+      ratePerMin = Math.max(ratePerMin, 12);
     }
   } else if (params.provider === 'xfyun') {
     if (params.feature === 'speaker_separation') {
-      ratePerMin = Math.max(ratePerMin, 140);
+      ratePerMin = Math.max(ratePerMin, 14);
     } else if (params.feature === 'live_asr') {
-      ratePerMin = Math.max(ratePerMin, 120);
+      ratePerMin = Math.max(ratePerMin, 12);
     } else {
-      ratePerMin = Math.max(ratePerMin, 100);
+      ratePerMin = Math.max(ratePerMin, 10);
     }
   } else if (params.provider === 'deepseek') {
-    ratePerMin = params.featureRule?.asrPointsPerMin || 100;
+    ratePerMin = params.featureRule?.asrPointsPerMin || 10;
   }
   const raw = (billedSec / 60) * ratePerMin * Math.max(0.1, params.tierDiscount);
-  const minPts = Math.max(1, params.featureRule?.minPoints ?? 10);
-  const maxCap = Math.max(minPts, params.featureRule?.maxPointsCap ?? 80000);
+  const minPts = Math.max(1, params.featureRule?.minPoints ?? 1);
+  const maxCap = Math.max(minPts, params.featureRule?.maxPointsCap ?? 8000);
   return Math.min(maxCap, Math.max(minPts, Math.ceil(raw)));
+}
+
+async function normalizeLegacy10xBillingData(db: D1Database): Promise<void> {
+  const doneRow = await db
+    .prepare(`SELECT value FROM cloud_settings WHERE key = 'billing_legacy_10x_normalized_v1'`)
+    .first<{ value: string }>()
+    .catch(() => null);
+  if (doneRow?.value === '1') return;
+
+  const { results: logRows } = await db
+    .prepare(
+      `SELECT id, feature, audio_duration_sec, estimated_cost_cny, points_spent, points_per_cny
+       FROM ai_request_logs
+       WHERE points_per_cny = 0 AND points_spent > 0`
+    )
+    .all<Record<string, unknown>>()
+    .catch(() => ({ results: [] as Record<string, unknown>[] }));
+
+  const legacyLogUpdates: D1PreparedStatement[] = [];
+  for (const row of logRows || []) {
+    const res = normalizeLegacy10xAiLogPoints({
+      pointsSpent: Number(row.points_spent || 0),
+      pointsPerCny: Number(row.points_per_cny || 0),
+      estimatedCostCny: Number(row.estimated_cost_cny || 0),
+      audioDurationSec: Number(row.audio_duration_sec || 0),
+      feature: String(row.feature || ''),
+    });
+    if (res.wasLegacy10x) {
+      legacyLogUpdates.push(
+        db
+          .prepare(`UPDATE ai_request_logs SET points_spent = ?, points_per_cny = ? WHERE id = ?`)
+          .bind(res.normalizedPoints, POINTS_PER_CNY, String(row.id))
+      );
+    }
+  }
+  if (legacyLogUpdates.length > 0) {
+    await db.batch(legacyLogUpdates).catch(() => {});
+  }
+  await db
+    .prepare(`UPDATE ai_request_logs SET points_per_cny = ? WHERE points_per_cny = 0`)
+    .bind(POINTS_PER_CNY)
+    .run()
+    .catch(() => {});
+
+  // 归并历史 10 倍充值流水（amount_fen > 0 且按分换算 >= 8 点/分，即旧版 10 点/分）
+  await db
+    .prepare(
+      `UPDATE point_transactions
+       SET points_delta = MAX(1, CAST(ROUND(points_delta / 10.0) AS INTEGER)),
+           balance_after = MAX(0, CAST(ROUND(balance_after / 10.0) AS INTEGER)),
+           points_per_cny = ?
+       WHERE points_per_cny = 0
+         AND tx_type = 'recharge'
+         AND amount_fen > 0
+         AND (CAST(points_delta AS REAL) / amount_fen) >= 8.0`
+    )
+    .bind(POINTS_PER_CNY)
+    .run()
+    .catch(() => {});
+
+  // 归并关联已折算 ai_request_logs 的历史 10 倍消费流水
+  await db
+    .prepare(
+      `UPDATE point_transactions
+       SET points_delta = -MAX(1, CAST(ROUND(ABS(points_delta) / 10.0) AS INTEGER)),
+           balance_after = MAX(0, CAST(ROUND(balance_after / 10.0) AS INTEGER)),
+           points_per_cny = ?
+       WHERE points_per_cny = 0
+         AND tx_type = 'spend'
+         AND related_id IN (
+           SELECT pt.related_id
+           FROM point_transactions pt
+           JOIN ai_request_logs l ON pt.related_id = l.id
+           WHERE pt.points_per_cny = 0
+             AND pt.tx_type = 'spend'
+             AND l.points_spent > 0
+             AND ABS(pt.points_delta) >= l.points_spent * 6
+         )`
+    )
+    .bind(POINTS_PER_CNY)
+    .run()
+    .catch(() => {});
+
+  await db
+    .prepare(`UPDATE point_transactions SET points_per_cny = ? WHERE points_per_cny = 0`)
+    .bind(POINTS_PER_CNY)
+    .run()
+    .catch(() => {});
+
+  // 同步校准 user_wallets 累计统计列
+  await db
+    .prepare(
+      `UPDATE user_wallets
+       SET total_recharged_points = MAX(1, CAST(ROUND(total_recharged_points / 10.0) AS INTEGER))
+       WHERE total_recharged_fen > 0
+         AND (CAST(total_recharged_points AS REAL) / total_recharged_fen) >= 8.0`
+    )
+    .run()
+    .catch(() => {});
+
+  await db
+    .prepare(
+      `UPDATE user_wallets
+       SET total_spent_points = COALESCE(
+         (SELECT SUM(ABS(points_delta)) FROM point_transactions WHERE user_id = user_wallets.user_id AND tx_type = 'spend'),
+         total_spent_points
+       )
+       WHERE EXISTS (
+         SELECT 1 FROM point_transactions WHERE user_id = user_wallets.user_id AND tx_type = 'spend'
+       )`
+    )
+    .run()
+    .catch(() => {});
+
+  await db
+    .prepare(
+      `INSERT INTO cloud_settings (key, value, updated_at)
+       VALUES ('billing_legacy_10x_normalized_v1', '1', ?)
+       ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`
+    )
+    .bind(new Date().toISOString())
+    .run()
+    .catch(() => {});
 }
 
 export async function ensureBillingTables(db: D1Database): Promise<void> {
@@ -322,7 +484,7 @@ export async function ensureBillingTables(db: D1Database): Promise<void> {
         feature_multiplier REAL NOT NULL DEFAULT 1.0,
         asr_points_per_min INTEGER NOT NULL DEFAULT 0,
         min_points INTEGER NOT NULL DEFAULT 1,
-        max_points_cap INTEGER NOT NULL DEFAULT 5000,
+        max_points_cap INTEGER NOT NULL DEFAULT 500,
         enabled INTEGER NOT NULL DEFAULT 1,
         updated_at TEXT NOT NULL
       )`
@@ -364,6 +526,16 @@ export async function ensureBillingTables(db: D1Database): Promise<void> {
     .prepare(`ALTER TABLE ai_request_logs ADD COLUMN tier_discount REAL NOT NULL DEFAULT 1.0`)
     .run()
     .catch(() => {});
+  for (const sql of [
+    `ALTER TABLE asr_billing_tickets ADD COLUMN billing_unit TEXT NOT NULL DEFAULT 'points'`,
+    `ALTER TABLE asr_billing_tickets ADD COLUMN estimated_minutes INTEGER NOT NULL DEFAULT 0`,
+    `ALTER TABLE asr_billing_tickets ADD COLUMN frozen_minutes INTEGER NOT NULL DEFAULT 0`,
+    `ALTER TABLE asr_billing_tickets ADD COLUMN settled_minutes INTEGER NOT NULL DEFAULT 0`,
+    `ALTER TABLE ai_request_logs ADD COLUMN points_per_cny INTEGER NOT NULL DEFAULT 0`,
+    `ALTER TABLE point_transactions ADD COLUMN points_per_cny INTEGER NOT NULL DEFAULT 0`,
+  ]) {
+    await db.prepare(sql).run().catch(() => {});
+  }
 
   const cntRow = await db
     .prepare(`SELECT COUNT(*) as cnt FROM ai_feature_billing_rules`)
@@ -389,7 +561,51 @@ export async function ensureBillingTables(db: D1Database): Promise<void> {
         )
       )
     );
+  } else {
+    // 仅对尚未被管理员手动改过的旧版初始化默认规则执行平滑升级（含 100声望=1元 等比例缩小10倍）
+    const migrateStmt = db.prepare(
+      `UPDATE ai_feature_billing_rules
+       SET feature_multiplier = ?, asr_points_per_min = ?, min_points = ?, max_points_cap = ?, updated_at = ?
+       WHERE feature = ? AND updated_at IN ('2026-01-01T00:00:00Z', '2026-02-01T00:00:00Z', '2026-11-26T00:00:00Z')`
+    );
+    const updatedDefaults = DEFAULT_FEATURE_BILLING_RULES.filter(
+      (r) => r.updatedAt === '2026-11-27T00:00:00Z'
+    );
+    if (updatedDefaults.length > 0) {
+      const insertMissingStmt = db.prepare(
+        `INSERT OR IGNORE INTO ai_feature_billing_rules
+         (feature, display_name, billing_mode, feature_multiplier, asr_points_per_min, min_points, max_points_cap, enabled, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      );
+      await db.batch([
+        ...updatedDefaults.map((r) =>
+          insertMissingStmt.bind(
+            r.feature,
+            r.displayName,
+            r.billingMode,
+            r.featureMultiplier,
+            r.asrPointsPerMin,
+            r.minPoints,
+            r.maxPointsCap,
+            r.enabled ? 1 : 0,
+            r.updatedAt
+          )
+        ),
+        ...updatedDefaults.map((r) =>
+          migrateStmt.bind(
+            r.featureMultiplier,
+            r.asrPointsPerMin,
+            r.minPoints,
+            r.maxPointsCap,
+            r.updatedAt,
+            r.feature
+          )
+        ),
+      ]);
+    }
   }
+
+  await normalizeLegacy10xBillingData(db);
 }
 
 export async function getBillingSettings(db: D1Database): Promise<{

@@ -18,6 +18,7 @@ import json
 import os
 import queue
 import re
+import struct
 import subprocess
 import sys
 import threading
@@ -51,6 +52,9 @@ VOLC_STREAM_RESOURCE_CANDIDATES = [
 ]
 LIVE_SAMPLE_RATE = 16000
 LIVE_VOICEPRINT_NEW_CLUSTER_DIST = 0.22
+LIVE_VOICEPRINT_PINNED_SPLIT_DIST = 0.38
+LIVE_VOICEPRINT_PINNED_CLOUD_SPLIT_DIST = 0.30
+LIVE_VOICEPRINT_PINNED_MIN_COS_SIM = 0.72
 AUDIO_RING_MAX_SEC = 180
 RECONNECT_BUFFER_MAX_BYTES = LIVE_SAMPLE_RATE * 2 * 30  # 30s of 16k Int16
 
@@ -630,6 +634,7 @@ class SpeakerResolver:
         scenario: str = "interview",
         prep: Optional[Dict[str, Any]] = None,
         analysis_mode: str = "hybrid",
+        pinned_speaker_id: Optional[str] = None,
     ) -> None:
         self.speakers = list(speakers) if speakers else [
             {"id": "spk_self", "name": "我", "role": "self"},
@@ -641,17 +646,25 @@ class SpeakerResolver:
         )
         self.auto_discover = bool(auto_discover)
         self.max_auto_speakers = max(2, int(max_auto_speakers))
+        self._explicit_max_speakers: Optional[int] = None
         self.max_clusters = max(1, len(self.speaker_ids))
         self.scenario = scenario
         self.prep = dict(prep or {})
         self.analysis_mode = (
             analysis_mode if analysis_mode in VALID_SPEAKER_ANALYSIS_MODES else "hybrid"
         )
+        pin_cand = str(pinned_speaker_id or "").strip()
+        self.pinned_speaker_id: Optional[str] = (
+            pin_cand if pin_cand and pin_cand in self.speaker_ids else None
+        )
         self._content_analyzer = ContentSpeakerAnalyzer()
         self._newly_added_speakers: List[Dict[str, Any]] = []
         self.ring = AudioRingBuffer()
         self.label_map: Dict[str, str] = {}
         self.centroids: Dict[str, Tuple[np.ndarray, int]] = {}
+        self._speaker_centroids: Dict[str, Tuple[np.ndarray, int]] = {}
+        self._speaker_cloud_labels: Dict[str, str] = {}
+        self._utterance_split_suggestions: Dict[str, Dict[str, Any]] = {}
         self._next_cluster_idx = 0
         self._last_speaker_id = self.first_speaker_id
         self._utterances: Dict[str, Dict[str, Any]] = {}
@@ -662,6 +675,118 @@ class SpeakerResolver:
         self._history: List[Dict[str, Any]] = []
         self._last_cluster_dist: float = 0.0
         self._lock = threading.Lock()
+
+    @staticmethod
+    def _cosine_similarity(a: np.ndarray, b: np.ndarray) -> float:
+        na = float(np.linalg.norm(a))
+        nb = float(np.linalg.norm(b))
+        if na <= 1e-6 or nb <= 1e-6:
+            return 0.0
+        return float(np.dot(a, b) / (na * nb))
+
+    def _update_speaker_centroid_locked(
+        self, spk_id: str, feat: np.ndarray, alpha: Optional[float] = None
+    ) -> None:
+        if not spk_id or feat is None:
+            return
+        entry = self._speaker_centroids.get(spk_id)
+        if entry is None:
+            self._speaker_centroids[spk_id] = (feat.copy(), 1)
+            return
+        centroid, cnt = entry
+        rate = float(alpha) if alpha is not None else 1.0 / float(min(cnt + 1, 12))
+        updated = (1.0 - rate) * centroid + rate * feat
+        self._speaker_centroids[spk_id] = (updated, cnt + 1)
+
+    def set_max_speakers(self, max_speakers: Optional[int]) -> Optional[int]:
+        with self._lock:
+            if max_speakers is None or int(max_speakers) <= 0:
+                self._explicit_max_speakers = None
+                self.max_auto_speakers = 12
+                self.max_clusters = max(1, len(self.speaker_ids))
+                return None
+            limit = max(1, min(20, int(max_speakers)))
+            self._explicit_max_speakers = limit
+            self.max_auto_speakers = limit
+            self.max_clusters = max(1, min(self.max_clusters, limit))
+            return limit
+
+    def set_pinned_speaker(self, speaker_id: Optional[str]) -> Optional[str]:
+        clean = str(speaker_id or "").strip()
+        with self._lock:
+            if not clean or clean not in self.speaker_ids:
+                self.pinned_speaker_id = None
+                return None
+            self.pinned_speaker_id = clean
+            if clean not in self._speaker_centroids:
+                feats = [
+                    self._utterance_features[uid]
+                    for uid, u in self._utterances.items()
+                    if u.get("speakerId") == clean and uid in self._utterance_features
+                ]
+                if feats:
+                    mean_feat = np.mean(np.stack(feats, axis=0), axis=0)
+                    self._speaker_centroids[clean] = (mean_feat.astype(np.float32), len(feats))
+            if clean not in self._speaker_cloud_labels:
+                for uid, u in self._utterances.items():
+                    if u.get("speakerId") == clean:
+                        lbl = str(self._utterance_labels.get(uid) or u.get("voiceprintCluster") or "")
+                        if lbl.startswith("c"):
+                            self._speaker_cloud_labels[clean] = lbl
+                            break
+            return self.pinned_speaker_id
+
+    def get_utterance_split_suggestion(self, utterance_id: str) -> Optional[Dict[str, Any]]:
+        with self._lock:
+            sug = self._utterance_split_suggestions.get(utterance_id)
+            return dict(sug) if sug else None
+
+    def _build_pinned_split_suggestion_locked(
+        self, feat: np.ndarray, pin_dist: float, pin_cos: float
+    ) -> Dict[str, Any]:
+        pinned_id = self.pinned_speaker_id or ""
+        best_other_id = ""
+        best_other_name = ""
+        best_other_dist = 999.0
+        best_other_cos = -1.0
+        spk_name_map = {str(s["id"]): str(s.get("name") or s["id"]) for s in self.speakers}
+
+        for other_id, (other_centroid, _cnt) in self._speaker_centroids.items():
+            if other_id == pinned_id or other_id not in spk_name_map:
+                continue
+            d = float(np.linalg.norm(feat - other_centroid))
+            c = self._cosine_similarity(feat, other_centroid)
+            if d < best_other_dist:
+                best_other_dist = d
+                best_other_cos = c
+                best_other_id = other_id
+                best_other_name = spk_name_map[other_id]
+
+        sim_pct = int(round(max(0.0, min(1.0, pin_cos)) * 100))
+        if best_other_id and best_other_dist < 0.26 and best_other_cos >= 0.85:
+            return {
+                "suggestedSpeakerId": best_other_id,
+                "suggestedSpeakerName": best_other_name,
+                "isNewSpeaker": False,
+                "voiceprintDistance": round(pin_dist, 3),
+                "voiceprintSimilarity": round(max(0.0, min(1.0, pin_cos)), 2),
+                "reason": f"与固定发言人声纹差异过大（相似度 {sim_pct}%），建议分离为「{best_other_name}」",
+            }
+
+        existing_names = {str(s.get("name") or "").strip() for s in self.speakers}
+        preset_names = [
+            str(n).strip()
+            for n in (self.prep.get("presetSpeakerNames") or [])
+            if str(n).strip() and str(n).strip() not in existing_names
+        ]
+        sug_name = preset_names[0] if preset_names else f"发言人 {len(self.speakers) + 1}"
+        return {
+            "suggestedSpeakerName": sug_name,
+            "isNewSpeaker": True,
+            "voiceprintDistance": round(pin_dist, 3),
+            "voiceprintSimilarity": round(max(0.0, min(1.0, pin_cos)), 2),
+            "reason": f"与固定发言人声纹差异过大（相似度 {sim_pct}%），建议分离为「{sug_name}」",
+        }
 
     def set_analysis_mode(self, mode: str) -> str:
         clean = mode if mode in VALID_SPEAKER_ANALYSIS_MODES else "hybrid"
@@ -788,10 +913,71 @@ class SpeakerResolver:
 
             vp_cluster = ""
             vp_conf: Optional[float] = None
+            pinned_reason = ""
             if feat is not None:
                 self._utterance_features[utterance_id] = feat.copy()
 
-            if cloud_speaker_id not in (None, ""):
+            is_pinned_mode = bool(self.pinned_speaker_id and self.pinned_speaker_id in self.speaker_ids)
+            if is_pinned_mode:
+                pinned_id = str(self.pinned_speaker_id)
+                spk_id = pinned_id
+                label = f"c{cloud_speaker_id}" if cloud_speaker_id not in (None, "") else ""
+                if feat is None:
+                    source = "fallback"
+                    pinned_reason = "固定发言人模式 · 保持当前发言人"
+                else:
+                    pinned_entry = self._speaker_centroids.get(pinned_id)
+                    pinned_cloud_lbl = self._speaker_cloud_labels.get(pinned_id)
+                    if pinned_entry is None:
+                        self._speaker_centroids[pinned_id] = (feat.copy(), 1)
+                        if cloud_speaker_id not in (None, ""):
+                            self._speaker_cloud_labels[pinned_id] = f"c{cloud_speaker_id}"
+                        if not label:
+                            label = f"v{self._next_cluster_idx}"
+                            self._next_cluster_idx += 1
+                            self.centroids[label] = (feat.copy(), 1)
+                        self.label_map[label] = pinned_id
+                        vp_cluster = label
+                        vp_conf = 0.95
+                        source = "voiceprint"
+                        pinned_reason = "固定发言人模式 · 已建立参考声纹"
+                    else:
+                        pinned_centroid, _cnt = pinned_entry
+                        pin_dist = float(np.linalg.norm(feat - pinned_centroid))
+                        pin_cos = self._cosine_similarity(feat, pinned_centroid)
+                        cloud_disagrees = bool(
+                            cloud_speaker_id not in (None, "")
+                            and pinned_cloud_lbl
+                            and f"c{cloud_speaker_id}" != pinned_cloud_lbl
+                        )
+                        is_strongly_divergent = (
+                            pin_dist >= LIVE_VOICEPRINT_PINNED_SPLIT_DIST
+                            or pin_cos < LIVE_VOICEPRINT_PINNED_MIN_COS_SIM
+                            or (cloud_disagrees and pin_dist >= LIVE_VOICEPRINT_PINNED_CLOUD_SPLIT_DIST)
+                        )
+                        sim_pct = int(round(max(0.0, min(1.0, pin_cos)) * 100))
+                        if not is_strongly_divergent:
+                            if not label:
+                                label = self._cluster_feature(feat)
+                            vp_cluster = label
+                            vp_conf = round(max(0.55, min(0.99, pin_cos)), 2)
+                            source = "voiceprint"
+                            pinned_reason = "固定发言人模式 · 声纹一致不切换"
+                            if pin_dist < LIVE_VOICEPRINT_NEW_CLUSTER_DIST:
+                                self._update_speaker_centroid_locked(pinned_id, feat, alpha=0.08)
+                        else:
+                            if not label:
+                                label = f"v{self._next_cluster_idx}"
+                                self._next_cluster_idx += 1
+                                self.centroids[label] = (feat.copy(), 1)
+                            vp_cluster = label
+                            vp_conf = round(max(0.1, min(0.65, pin_cos)), 2)
+                            source = "voiceprint"
+                            pinned_reason = f"固定发言人模式 · 声纹差异过大（相似度 {sim_pct}%），建议分离"
+                            self._utterance_split_suggestions[utterance_id] = (
+                                self._build_pinned_split_suggestion_locked(feat, pin_dist, pin_cos)
+                            )
+            elif cloud_speaker_id not in (None, ""):
                 label = f"c{cloud_speaker_id}"
                 spk_id = self._allocate_speaker_for_label(label)
                 source = "cloud"
@@ -800,6 +986,28 @@ class SpeakerResolver:
             else:
                 if feat is not None:
                     label = self._cluster_feature(feat)
+                    if label not in self.label_map and self._speaker_centroids:
+                        matched_known_sid = ""
+                        matched_known_cos = 0.0
+                        matched_known_dist = 999.0
+                        best_score = -999.0
+                        for cand_sid, (cand_cent, _cand_cnt) in self._speaker_centroids.items():
+                            if cand_sid not in self.speaker_ids:
+                                continue
+                            c_dist = float(np.linalg.norm(feat - cand_cent))
+                            c_cos = self._cosine_similarity(feat, cand_cent)
+                            c_score = c_cos - 0.35 * c_dist
+                            if c_score > best_score:
+                                best_score = c_score
+                                matched_known_sid = cand_sid
+                                matched_known_cos = c_cos
+                                matched_known_dist = c_dist
+                        if (
+                            matched_known_sid
+                            and matched_known_cos >= 0.87
+                            and matched_known_dist < LIVE_VOICEPRINT_NEW_CLUSTER_DIST
+                        ):
+                            self.label_map[label] = matched_known_sid
                     spk_id = self._allocate_speaker_for_label(label)
                     source = "voiceprint"
                     vp_cluster = label
@@ -823,7 +1031,9 @@ class SpeakerResolver:
             # Content-based speaker analysis fusion (when text provided & mode != 'voiceprint')
             clean_text = str(text or "").strip()
             content_meta: Dict[str, Any] = {}
-            if clean_text and self.analysis_mode != "voiceprint":
+            if pinned_reason:
+                content_meta["speakerReason"] = pinned_reason
+            if clean_text and self.analysis_mode != "voiceprint" and not is_pinned_mode:
                 hint = self._content_analyzer.analyze_realtime(
                     text=clean_text,
                     start_ms=start_ms,
@@ -879,10 +1089,12 @@ class SpeakerResolver:
                             if c_spk == spk_id and c_conf >= 0.65:
                                 source = "hybrid"
                             elif c_spk != spk_id and (
-                                ((vp_conf or 0.0) < 0.75 and c_conf >= 0.78) or c_conf >= 0.88
+                                ((vp_conf or 0.0) < 0.72 and c_conf >= 0.65)
+                                or ((vp_conf or 0.0) < 0.78 and c_conf >= 0.74)
+                                or c_conf >= 0.88
                             ):
                                 spk_id = str(c_spk)
-                                source = "content"
+                                source = "hybrid"
                         else:  # fallback
                             if c_conf >= 0.65:
                                 spk_id = str(c_spk)
@@ -892,9 +1104,39 @@ class SpeakerResolver:
                         content_meta["contentConfidence"] = round(c_conf, 2)
                         if c_reason:
                             content_meta["speakerReason"] = c_reason
+                elif (
+                    self.analysis_mode == "hybrid"
+                    and source == "voiceprint"
+                    and hint.get("switchFromPrev")
+                    and spk_id == self._last_speaker_id
+                    and (vp_conf or 0.0) < 0.72
+                    and len(self.speaker_ids) >= 2
+                ):
+                    alt_candidates = [sid for sid in self.speaker_ids if sid != self._last_speaker_id]
+                    if alt_candidates:
+                        best_alt = alt_candidates[0]
+                        if feat is not None and self._speaker_centroids:
+                            best_alt_cos = -1.0
+                            for cand_sid in alt_candidates:
+                                entry = self._speaker_centroids.get(cand_sid)
+                                if entry is not None:
+                                    cand_cos = self._cosine_similarity(feat, entry[0])
+                                    if cand_cos > best_alt_cos:
+                                        best_alt_cos = cand_cos
+                                        best_alt = cand_sid
+                        spk_id = best_alt
+                        source = "hybrid"
+                        content_meta["contentConfidence"] = round(max(c_conf, 0.72), 2)
+                        content_meta["speakerReason"] = c_reason or "声纹相近 · 结合问答/轮转切换发言人"
 
             if content_meta:
                 self._utterance_content_meta[utterance_id] = content_meta
+
+            if not is_pinned_mode:
+                if feat is not None:
+                    self._update_speaker_centroid_locked(spk_id, feat)
+                if cloud_speaker_id not in (None, ""):
+                    self._speaker_cloud_labels.setdefault(spk_id, f"c{cloud_speaker_id}")
 
             self._last_speaker_id = spk_id
             self._utterance_labels[utterance_id] = label or None
@@ -1041,10 +1283,14 @@ class SpeakerResolver:
                 return None
             utt["speakerId"] = speaker_id
             utt["speakerSource"] = "manual"
+            self._utterance_split_suggestions.pop(utterance_id, None)
             for h in self._history:
                 if h.get("id") == utterance_id:
                     h["speakerId"] = speaker_id
                     break
+            u_feat = self._utterance_features.get(utterance_id)
+            if u_feat is not None:
+                self._update_speaker_centroid_locked(speaker_id, u_feat, alpha=0.3)
             label = self._utterance_labels.get(utterance_id)
             if apply_to_label and label:
                 self.label_map[label] = speaker_id
@@ -1104,6 +1350,8 @@ class SpeakerResolver:
                 if utt is None or target_spk not in self.speaker_ids:
                     continue
                 if utt.get("speakerSource") in ("manual", "track"):
+                    continue
+                if self.pinned_speaker_id and utt.get("speakerId") == self.pinned_speaker_id:
                     continue
                 src_type = "hybrid" if item.get("speakerSource") == "hybrid" else "content"
                 conf = float(item.get("contentConfidence") or 0.75)
@@ -1861,6 +2109,12 @@ SCENARIO_SYSTEM_PROMPTS: Dict[str, str] = {
         "并站在听众视角给出有深度、适合在 Q&A 环节向主讲人请教的提问建议。"
         "必须严格输出合法 JSON。"
     ),
+    "diary": (
+        "你是一位温暖、敏锐的「声音日记」对话搭档与故事教练（Live Copilot），正在陪伴主播录制今天的个人声音日记。"
+        "你需要结合主播录入的「今天的事情概要」和已经说出的内容，提炼核心事件、情绪体验与精彩金句，实时跟踪记录完成度（outlineCoverage），"
+        "并给出能启发回忆细节、真实感受或升华感悟的口语化提问（<=40字），帮助主播轻松讲完今天的故事。"
+        "必须严格输出合法 JSON。"
+    ),
 }
 
 
@@ -1891,6 +2145,8 @@ def build_live_insight_prompt(ctx: Dict[str, Any]) -> str:
             return "主持人/我" if spk.get("role") == "self" else "对谈嘉宾"
         if scenario == "chat":
             return "参与者/我" if spk.get("role") == "self" else "参与者"
+        if scenario == "diary":
+            return "日记讲述人/我"
         return "主提问人/我" if spk.get("role") == "self" else "回答人/对方"
 
     # Build recent transcript window up to 3500 chars from the end
@@ -1948,9 +2204,10 @@ def build_live_insight_prompt(ctx: Dict[str, Any]) -> str:
     is_listen = scenario == "listen"
     is_dialogue = scenario == "dialogue"
     is_chat = scenario == "chat"
-    counterpart_title = "主讲人/嘉宾" if is_listen else "参与人" if is_chat else "回答人/对谈方"
-    background_title = "主讲人背景/我的关注点" if is_listen else "参与方背景/讨论上下文" if is_chat else "对方背景资料"
-    outline_title = "讲座议程 / 关注问题" if is_listen else "参考提纲 / 关注议题" if is_chat else "采访/沟通提纲"
+    is_diary = scenario == "diary"
+    counterpart_title = "主讲人/嘉宾" if is_listen else "参与人" if is_chat else "日记对象/事件" if is_diary else "回答人/对谈方"
+    background_title = "主讲人背景/我的关注点" if is_listen else "参与方背景/讨论上下文" if is_chat else "今日事情概要" if is_diary else "对方背景资料"
+    outline_title = "讲座议程 / 关注问题" if is_listen else "参考提纲 / 关注议题" if is_chat else "今日日记要点" if is_diary else "采访/沟通提纲"
     profile_heading = (
         "已有内容提炼（请在此基础上保留有效条目、去重合并并补充新发现，不要丢弃旧信息）"
         if is_listen
@@ -1978,11 +2235,20 @@ def build_live_insight_prompt(ctx: Dict[str, Any]) -> str:
     elif is_chat:
         participant_names = [str(s.get("name") or "发言人") for s in speakers]
         mode_rule = (
-            f"- 模式适配（聊天讨论模式·不限人数自由讨论·议题动态流转）："
+            f"- 模式适配（聊天讨论模式·不限人数自由讨论·议题动态流转·有用信息收集箱）："
             f"参与者（{', '.join(participant_names) or '自动识别发言人'}）可能多人自由穿插发言，议题会随对话自然流转。\n"
-            "  * 请重点识别当前正在讨论的议题（`currentTopic`），并维护完整的议题流转轨迹（`topicFlow`）；\n"
+            "  * 请重点从聊天中提炼「有用信息收集箱」三类核心内容：故事/案例（`profile.stories`）、核心观点（`profile.viewpoints`）、精彩金句（`profile.quotes`，保留原汁原味的金句表达与亮点语境）；\n"
+            "  * 同时识别当前正在讨论的议题（`currentTopic`），并维护完整的议题流转轨迹（`topicFlow`）；\n"
             "  * 当对话明显转向新话题时，将前一个议题标记为 `ended`，新增 `active` 议题并填写 `transitionFrom`（从哪个议题转入）；\n"
             "  * 评估每个议题与核心主题/参考提纲的相关性（`high` 高度相关 / `medium` 延伸相关 / `off_topic` 偏离主线），给出简短说明。\n"
+        )
+    elif is_diary:
+        diary_sum = str(prep.get("diarySummary") or "").strip()
+        mode_rule = (
+            "- 模式适配（声音日记模式·单人自述与 AI 对话陪伴）：主播正在对着麦克风记录今天的经历与感受。\n"
+            + (f"  * 主播录入的今日事情概要：{diary_sum}\n" if diary_sum else "")
+            + "  * 请结合今日事情概要准确更新每个日记要点的覆盖度（`outlineCoverage`），提炼经历故事（`profile.stories`）、感悟观点（`profile.viewpoints`）与金句（`profile.quotes`）；\n"
+            "  * 给出温暖、有画面感的引导提问（`questions`），引导主播补充细节、情绪转折或内心感悟。\n"
         )
     else:
         respondent_names = [
@@ -2022,10 +2288,10 @@ def build_live_insight_prompt(ctx: Dict[str, Any]) -> str:
             target_fields_schema = ',\n  "targetFieldUpdates": [{"id": "字段id", "status": "captured|partial|missing", "value": "提取到的信息<=60字(未获取留空)", "evidenceMs": 0}]'
 
     question_rule = (
-        f"2. `questions` 固定给出 3 条站在听众视角、适合在 Q&A 环节向主讲人请教的提问建议（type 从 {q_types} 中选择：follow_up=延伸追问, deepen=原理深挖, pivot=跨界/应用拓展）。\n"
+        f"2. `questions` 固定给出 3 条站在听众视角、适合在 Q&A 环节向主讲人请教的提问建议（type 从 {q_types} 中选择：follow_up=延伸追问, deepen=原理深挖, pivot=跨界/应用拓展），并为每条提问填写 `evidenceMs`（触发该提问的对话原文毫秒时间戳，例如 `[01:25]` 对应 `85000`）。\n"
         if is_listen
         else (
-            f"2. `questions` 固定给出 3 条最值得此刻发问的建议（type 从 {q_types} 中选择）。"
+            f"2. `questions` 固定给出 3 条最值得此刻发问的建议（type 从 {q_types} 中选择），并为每条提问填写 `evidenceMs`（触发该提问的对话原文毫秒时间戳，例如 `[01:25]` 对应 `85000`）。"
             + (
                 "若上述「希望获取的关键信息/字段清单」中仍有未获取（missing/partial）的字段，请优先围绕这些缺失字段设计可直接套出信息的提问，并在 `targetField` 中写明对应的字段名称（如无对应则留空）。\n"
                 if has_target_fields
@@ -2039,27 +2305,41 @@ def build_live_insight_prompt(ctx: Dict[str, Any]) -> str:
         else '  "keyPoints": ["全场关键要点<=80字"],\n'
     )
 
-    prev_topic_flow_section = ""
-    topic_flow_schema = ""
-    if is_chat:
-        prev_tf_json = json.dumps(prev_insight.get("topicFlow") or [], ensure_ascii=False)
-        prev_topic_flow_section = (
-            f"# 已有议题流转轨迹（请在此基础上保留历史已结束议题，如发生新转向则追加或更新当前 active 议题）\n"
-            f"- 当前议题: {prev_insight.get('currentTopic') or '尚未识别'}\n"
-            f"- 轨迹: {prev_tf_json}\n\n"
-        )
-        topic_flow_schema = (
-            ',\n  "currentTopic": "当前正在讨论的具体议题<=30字",'
-            '\n  "topicFlow": [{"id": "tf_topic_1", "topic": "议题名称<=30字", "status": "active|ended", '
-            '"relevance": "high|medium|off_topic", "relevanceNote": "相关性或转向说明<=50字", '
-            '"transitionFrom": "上一个议题名称(可选)", "startMs": 0, "speakers": ["发言人"]}],'
-            '\n  "chatDynamics": {'
-            '\n    "trust": {"score": 0, "reason": "信任度判断<=40字"},'
-            '\n    "relevance": {"score": 0, "reason": "与主题相关度判断<=40字"},'
-            '\n    "dominance": {"score": 0, "dominantSpeaker": "当前主导者姓名", "reason": "主导权判断<=40字"},'
-            '\n    "stress": {"score": 0, "reason": "压力/紧张度判断<=40字"},'
-            '\n    "summary": "一句话氛围总结<=50字"'
-            '\n  }'
+    prev_tf_json = json.dumps(prev_insight.get("topicFlow") or [], ensure_ascii=False)
+    prev_topic_flow_section = (
+        f"# 已有议题流转轨迹（请根据最新实际发言内容动态识别当前议题；若焦点转向新话题或进入新章节，请将上一议题置为 ended 并新增 active 议题）\n"
+        f"- 上次识别议题: {prev_insight.get('currentTopic') or '尚未识别'}\n"
+        f"- 轨迹: {prev_tf_json}\n\n"
+    )
+    topic_flow_schema = (
+        ',\n  "currentTopic": "根据最近发言内容动态提炼的当前议题(6~24字，切勿一直照搬宽泛总主题)",'
+        '\n  "topicFlow": [{"id": "tf_topic_1", "topic": "议题名称<=30字", "status": "active|ended", '
+        '"relevance": "high|medium|off_topic", "relevanceNote": "相关性或转向说明<=50字", '
+        '"transitionFrom": "上一个议题名称(可选)", "startMs": 0, "speakers": ["发言人"]}]'
+    )
+
+    prev_logic_map = prev_insight.get("logicMap")
+    prev_logic_map_section = ""
+    if isinstance(prev_logic_map, dict) and prev_logic_map.get("nodes"):
+        compact_prev_lm = {
+            "rootTopic": prev_logic_map.get("rootTopic") or "",
+            "nodes": [
+                {
+                    "id": n.get("id"),
+                    "parentId": n.get("parentId") or "root",
+                    "kind": n.get("kind"),
+                    "relation": n.get("relation"),
+                    "headline": n.get("headline"),
+                    "evidenceMs": n.get("evidenceMs", 0),
+                }
+                for n in (prev_logic_map.get("nodes") or [])[:12]
+                if isinstance(n, dict)
+            ],
+            "edges": (prev_logic_map.get("edges") or [])[:12],
+        }
+        prev_logic_map_section = (
+            "# 已有逻辑连接导图（请在此基础上保留有效主脉络并增量补充新论点/因果/转折/案例与跨支呼应，不要随意丢弃早期核心分支）\n"
+            f"{json.dumps(compact_prev_lm, ensure_ascii=False)}\n\n"
         )
 
     ref_materials = str(prep.get("referenceMaterials") or "").strip()
@@ -2105,6 +2385,7 @@ def build_live_insight_prompt(ctx: Dict[str, Any]) -> str:
         f"{target_fields_section}"
         f"# {outline_title}\n{outline_desc}\n\n"
         f"{prev_topic_flow_section}"
+        f"{prev_logic_map_section}"
         f"# {profile_heading}\n{prev_profile_json}\n\n"
         f"# 已有全场要点\n{prev_keypoints_json}\n\n"
         f"# 已问过或已忽略的问题（严禁重复推荐相同意思的问题）\n"
@@ -2116,18 +2397,25 @@ def build_live_insight_prompt(ctx: Dict[str, Any]) -> str:
         f"1. 基于原文事实提炼，严禁编造对话中未出现的信息；每条建议问题口语化、自然、不超过40字。\n"
         f"{question_rule}"
         f"3. `turnSummaries` 只针对上面列出的新发言，按语义聚合成 1~4 条简短小结（每条 <=50 字）。\n"
-        f"4. Output JSON Schema:\n"
+        f"4. `logicMap` 用于绘制「逻辑连接导图」：请直接从对话语义中提炼 3~12 个精炼逻辑节点（`headline` 8~18字概括结论，`summary` <=60字去口语化阐述，`parentId` 设为 `\"root\"` 或某个父节点 `id`，层级最多 3 层），并用 `edges` 标出节点间的真实语义逻辑连接（`causal`=因果, `contrast`=转折, `progression`=递进, `example`=举例佐证, `conclusion`=归纳总结, `echo`=跨支呼应），`evidenceMs` 与 `speakerId` 需对应原文。\n"
+        f"5. Output JSON Schema:\n"
         f"{{\n"
         f'  "profile": {{\n'
         f'    "background": [{{"text": "不超过80字", "evidenceMs": 0, "speakerId": "发言人speakerId"}}],\n'
         f'    "stories": [{{"title": "短标题", "gist": "不超过80字", "evidenceMs": 0, "speakerId": "发言人speakerId"}}],\n'
-        f'    "viewpoints": [{{"title": "核心短标题8~16字", "claim": "核心观点<=80字", "support": "论据<=80字", "evidenceMs": 0, "speakerId": "发言人speakerId"}}]'
+        f'    "viewpoints": [{{"title": "核心短标题8~16字", "claim": "核心观点<=80字", "support": "论据<=80字", "evidenceMs": 0, "speakerId": "发言人speakerId"}}],\n'
+        f'    "quotes": [{{"text": "原汁原味的精彩金句<=80字", "context": "金句亮点或语境<=40字(可选)", "evidenceMs": 0, "speakerId": "发言人speakerId"}}]'
         f"{sales_schema_hint}\n"
         f"  }},\n"
-        f'  "questions": [{{"type": "{q_types.split("|")[0]}", "text": "口语化问题<=40字", "why": "提问意图<=40字", "relatedTo": "关联要点", "targetField": "可获取的目标字段名(可选)"}}],\n'
+        f'  "questions": [{{"type": "{q_types.split("|")[0]}", "text": "口语化问题<=40字", "why": "提问意图<=40字", "relatedTo": "关联要点", "targetField": "可获取的目标字段名(可选)", "evidenceMs": 0}}],\n'
         f'  "turnSummaries": [{{"speakerId": "speakerId", "startMs": 0, "summary": "发言小结<=50字"}}],\n'
         f"{keypoints_rule}"
-        f'  "outlineCoverage": [{{"id": "提纲id", "status": "covered|partial|not_started", "note": "简要依据<=40字"}}]'
+        f'  "outlineCoverage": [{{"id": "提纲id", "status": "covered|partial|not_started", "note": "简要依据<=40字"}}],\n'
+        f'  "logicMap": {{\n'
+        f'    "rootTopic": "核心主题<=24字",\n'
+        f'    "nodes": [{{"id": "n1", "parentId": "root", "kind": "viewpoint|story|utterance|outline", "relation": "viewpoint|story|causal|contrast|progression|example|conclusion|outline", "relationLabel": "关系标签<=8字", "headline": "精炼短标题8~18字", "summary": "去口语完整摘要<=60字", "support": "论据或数据支撑(可选)", "evidenceMs": 0, "speakerId": "发言人speakerId", "isRecurring": false, "questionHint": "可追问方向(可选)", "questionReason": "追问理由<=12字(可选)"}}],\n'
+        f'    "edges": [{{"source": "n1", "target": "n2", "relation": "causal|contrast|progression|example|conclusion|echo", "label": "连接词<=8字", "dashed": false}}]\n'
+        f"  }}"
         f"{target_fields_schema}"
         f"{topic_flow_schema}\n"
         f"}}"
@@ -2137,6 +2425,340 @@ def build_live_insight_prompt(ctx: Dict[str, Any]) -> str:
 def _clip_str(val: Any, max_len: int = 80) -> str:
     s = str(val or "").strip()
     return s[:max_len]
+
+
+VALID_LOGIC_RELATIONS = {
+    "viewpoint",
+    "story",
+    "causal",
+    "contrast",
+    "progression",
+    "example",
+    "conclusion",
+    "outline",
+}
+VALID_LOGIC_NODE_KINDS = {"viewpoint", "story", "utterance", "support", "outline"}
+VALID_LOGIC_EDGE_RELATIONS = {
+    "causal",
+    "contrast",
+    "progression",
+    "example",
+    "conclusion",
+    "echo",
+    "support_of",
+}
+LOGIC_RELATION_DEFAULT_LABELS: Dict[str, str] = {
+    "viewpoint": "核心观点",
+    "story": "案例/经历",
+    "causal": "因果推导",
+    "contrast": "观点转折",
+    "progression": "递进延伸",
+    "example": "举例佐证",
+    "conclusion": "归纳总结",
+    "outline": "提纲议题",
+}
+LOGIC_EDGE_DEFAULT_LABELS: Dict[str, str] = {
+    "causal": "因果推导",
+    "contrast": "观点转折",
+    "progression": "递进延伸",
+    "example": "案例佐证",
+    "conclusion": "归纳总结",
+    "echo": "跨支呼应",
+    "support_of": "论据支撑",
+}
+
+
+def _safe_nonneg_int(val: Any, default: int = 0) -> int:
+    try:
+        if val is None or isinstance(val, bool):
+            return default
+        return max(0, int(round(float(val))))
+    except (TypeError, ValueError):
+        return default
+
+
+def _parse_evidence_ms(val: Any) -> Optional[int]:
+    if val is None or isinstance(val, bool):
+        return None
+    if isinstance(val, (int, float)):
+        return max(0, int(round(float(val))))
+    s = str(val).strip()
+    if not s:
+        return None
+    s = s.strip("[]()【】")
+    if re.fullmatch(r"\d+(?:\.\d+)?", s):
+        return max(0, int(round(float(s))))
+    m = re.fullmatch(r"(?:(\d{1,2}):)?(\d{1,2}):(\d{1,2})", s)
+    if m:
+        hh = int(m.group(1) or 0)
+        mm = int(m.group(2))
+        ss = int(m.group(3))
+        return max(0, (hh * 3600 + mm * 60 + ss) * 1000)
+    return None
+
+
+def _text_overlap_score(query: str, target: str) -> int:
+    q_clean = re.sub(r"[\s，。？！、；：,.?!;:「」『』“”\"'`（）()]+", "", query or "").lower()
+    t_clean = re.sub(r"[\s，。？！、；：,.?!;:「」『』“”\"'`（）()]+", "", target or "").lower()
+    if not q_clean or not t_clean:
+        return 0
+    if len(q_clean) >= 2 and q_clean in t_clean:
+        return len(q_clean) * 3
+    q_bigrams = {q_clean[i : i + 2] for i in range(len(q_clean) - 1)}
+    t_bigrams = {t_clean[i : i + 2] for i in range(len(t_clean) - 1)}
+    overlap = len(q_bigrams & t_bigrams)
+    if overlap >= 1:
+        return overlap * 2
+    return 0
+
+
+def _resolve_question_evidence_ms(
+    raw_val: Any,
+    related_to: str,
+    q_text: str,
+    profile: Dict[str, Any],
+    utterances: Optional[List[Dict[str, Any]]],
+) -> Optional[int]:
+    parsed = _parse_evidence_ms(raw_val)
+    if parsed is not None and parsed > 0:
+        return parsed
+    if parsed == 0 and utterances:
+        first_ms = max(0, int(utterances[0].get("startMs") or 0))
+        if first_ms <= 2000:
+            return 0
+
+    # 1. 优先在当前 profile 条目中查找与 relatedTo 或问题文本最匹配的条目
+    best_profile_score = 0
+    best_profile_ms: Optional[int] = None
+    for bucket in ("viewpoints", "stories", "quotes", "background"):
+        for item in profile.get(bucket) or []:
+            if not isinstance(item, dict):
+                continue
+            ev_ms = _safe_nonneg_int(item.get("evidenceMs"), 0)
+            if ev_ms <= 0:
+                continue
+            item_txt = " ".join(
+                str(item.get(k) or "")
+                for k in ("title", "claim", "support", "gist", "text", "context")
+            )
+            rel_score = _text_overlap_score(related_to, item_txt) * 2
+            q_score = _text_overlap_score(q_text, item_txt)
+            score = rel_score + q_score
+            if score >= 2 and score > best_profile_score:
+                best_profile_score = score
+                best_profile_ms = ev_ms
+    if best_profile_ms is not None:
+        return best_profile_ms
+
+    # 2. 其次在 utterances 中从最新往最早查找最匹配的语句
+    if utterances:
+        best_utt_score = 0
+        best_utt_ms: Optional[int] = None
+        for utt in reversed(utterances):
+            u_txt = str(utt.get("text") or "")
+            rel_score = _text_overlap_score(related_to, u_txt) * 2
+            q_score = _text_overlap_score(q_text, u_txt)
+            score = rel_score + q_score
+            if score >= 2 and score > best_utt_score:
+                best_utt_score = score
+                best_utt_ms = max(0, int(utt.get("startMs") or 0))
+        if best_utt_ms is not None:
+            return best_utt_ms
+        # 3. 仍未命中时回落到最近一句的时间戳
+        return max(0, int(utterances[-1].get("startMs") or 0))
+
+    return parsed
+
+
+def normalize_ai_logic_map(
+    raw_logic_map: Any,
+    prev_logic_map: Optional[Dict[str, Any]] = None,
+    root_topic_fallback: str = "",
+    valid_speaker_ids: Optional[List[str]] = None,
+    utterances: Optional[List[Dict[str, Any]]] = None,
+    engine: str = "llm",
+) -> Optional[Dict[str, Any]]:
+    if not isinstance(raw_logic_map, dict):
+        if isinstance(prev_logic_map, dict) and prev_logic_map.get("nodes"):
+            return dict(prev_logic_map)
+        return None
+
+    raw_nodes = raw_logic_map.get("nodes")
+    if not isinstance(raw_nodes, list) or len(raw_nodes) == 0:
+        if isinstance(prev_logic_map, dict) and prev_logic_map.get("nodes"):
+            return dict(prev_logic_map)
+        return None
+
+    nodes: List[Dict[str, Any]] = []
+    used_ids: set[str] = set()
+    id_remap: Dict[str, str] = {}
+
+    for idx, item in enumerate(raw_nodes[:16]):
+        if not isinstance(item, dict):
+            continue
+        headline = _clip_str(item.get("headline") or item.get("title") or "", 24)
+        summary = _clip_str(item.get("summary") or item.get("detail") or headline, 80)
+        if not headline and not summary:
+            continue
+        if not headline:
+            headline = _clip_str(summary, 24)
+
+        raw_id = _clip_str(item.get("id") or f"n{idx + 1}", 32)
+        if raw_id in ("root", "node-topic", ""):
+            cand_id = f"n_{idx + 1}"
+        else:
+            cand_id = raw_id
+        nid = cand_id
+        suffix = 2
+        while nid in used_ids:
+            nid = f"{cand_id}_{suffix}"
+            suffix += 1
+        used_ids.add(nid)
+        if raw_id and raw_id not in id_remap:
+            id_remap[raw_id] = nid
+
+        raw_parent = _clip_str(item.get("parentId") or "root", 32) or "root"
+        raw_relation = str(item.get("relation") or "").strip().lower()
+        if raw_relation not in VALID_LOGIC_RELATIONS:
+            raw_relation = "viewpoint" if raw_parent in ("root", "node-topic") else "progression"
+
+        raw_kind = str(item.get("kind") or "").strip().lower()
+        if raw_kind not in VALID_LOGIC_NODE_KINDS:
+            if raw_relation == "story":
+                raw_kind = "story"
+            elif raw_relation == "outline":
+                raw_kind = "outline"
+            elif raw_parent in ("root", "node-topic"):
+                raw_kind = "viewpoint"
+            else:
+                raw_kind = "utterance"
+
+        rel_label = _clip_str(
+            item.get("relationLabel") or LOGIC_RELATION_DEFAULT_LABELS.get(raw_relation, "逻辑节点"),
+            14,
+        )
+        ev_ms = _safe_nonneg_int(item.get("evidenceMs"), 0)
+        spk_id = _resolve_item_speaker_id(
+            item.get("speakerId"), ev_ms, valid_speaker_ids, utterances
+        )
+
+        node_obj: Dict[str, Any] = {
+            "id": nid,
+            "parentId": raw_parent,
+            "kind": raw_kind,
+            "relation": raw_relation,
+            "relationLabel": rel_label,
+            "headline": headline,
+            "summary": summary,
+            "evidenceMs": ev_ms,
+        }
+        support_txt = _clip_str(item.get("support"), 80)
+        if support_txt:
+            node_obj["support"] = support_txt
+        if spk_id:
+            node_obj["speakerId"] = spk_id
+        if bool(item.get("isRecurring")):
+            node_obj["isRecurring"] = True
+        q_hint = _clip_str(item.get("questionHint"), 50)
+        if q_hint:
+            node_obj["questionHint"] = q_hint
+            q_reason = _clip_str(item.get("questionReason"), 16)
+            if q_reason:
+                node_obj["questionReason"] = q_reason
+
+        nodes.append(node_obj)
+
+    if not nodes:
+        if isinstance(prev_logic_map, dict) and prev_logic_map.get("nodes"):
+            return dict(prev_logic_map)
+        return None
+
+    node_by_id = {n["id"]: n for n in nodes}
+
+    # Sanitize parentId: valid reference, no self-loop
+    for n in nodes:
+        raw_p = n.get("parentId") or "root"
+        if raw_p in ("root", "node-topic", ""):
+            n["parentId"] = "root"
+            continue
+        mapped_p = id_remap.get(raw_p, raw_p)
+        if mapped_p == n["id"] or mapped_p not in node_by_id:
+            n["parentId"] = "root"
+        else:
+            n["parentId"] = mapped_p
+
+    # Break cycles and cap max depth <= 3 (root=0, L1=1, L2=2, L3=3)
+    for n in nodes:
+        chain: List[str] = []
+        seen_chain: set[str] = set()
+        cur_id = n["id"]
+        while cur_id != "root" and cur_id in node_by_id:
+            if cur_id in seen_chain:
+                # Cycle detected: detach current node back to root
+                n["parentId"] = "root"
+                chain = [n["id"]]
+                break
+            seen_chain.add(cur_id)
+            chain.append(cur_id)
+            cur_id = node_by_id[cur_id].get("parentId") or "root"
+
+        # chain is [n, parent, ..., L1] (length = depth)
+        if len(chain) > 3:
+            # Ancestor at depth 2 is chain[-2]
+            n["parentId"] = chain[-2]
+
+    # Normalize edges
+    edges: List[Dict[str, Any]] = []
+    seen_edges: set[Tuple[str, str, str]] = set()
+    for e in (raw_logic_map.get("edges") or [])[:24]:
+        if not isinstance(e, dict):
+            continue
+        src_raw = _clip_str(e.get("source"), 32)
+        dst_raw = _clip_str(e.get("target"), 32)
+        src = id_remap.get(src_raw, src_raw)
+        dst = id_remap.get(dst_raw, dst_raw)
+        if not src or not dst or src == dst:
+            continue
+        if src not in node_by_id or dst not in node_by_id:
+            continue
+        rel = str(e.get("relation") or "echo").strip().lower()
+        if rel not in VALID_LOGIC_EDGE_RELATIONS:
+            rel = "echo"
+        ekey = (src, dst, rel)
+        if ekey in seen_edges:
+            continue
+        seen_edges.add(ekey)
+        label = _clip_str(
+            e.get("label") or LOGIC_EDGE_DEFAULT_LABELS.get(rel, "关联"),
+            12,
+        )
+        dashed = bool(e.get("dashed")) if "dashed" in e else (rel in ("contrast", "echo"))
+        edges.append(
+            {
+                "source": src,
+                "target": dst,
+                "relation": rel,
+                "label": label,
+                "dashed": dashed,
+            }
+        )
+
+    root_topic = _clip_str(
+        raw_logic_map.get("rootTopic")
+        or (prev_logic_map.get("rootTopic") if isinstance(prev_logic_map, dict) else "")
+        or root_topic_fallback
+        or "实时对话主题",
+        36,
+    )
+
+    return {
+        "rootTopic": root_topic,
+        "nodes": nodes,
+        "edges": edges,
+        "generatedAt": int(time.time() * 1000),
+        "engine": engine,
+        "basedOnUtteranceCount": len(utterances) if utterances is not None else 0,
+    }
 
 
 def _resolve_item_speaker_id(
@@ -2230,10 +2852,33 @@ def normalize_live_insight(
                 vp_item["speakerId"] = spk_id
             viewpoints_list.append(vp_item)
 
+    quotes_list = []
+    seen_quotes: set = set()
+    for item in (raw_profile.get("quotes") or [])[:10]:
+        if isinstance(item, dict) and str(item.get("text") or "").strip():
+            q_text = _clip_str(item.get("text"), 100)
+            norm_key = "".join(q_text.split())
+            if not norm_key or norm_key in seen_quotes:
+                continue
+            seen_quotes.add(norm_key)
+            ev_ms = max(0, int(item.get("evidenceMs") or 0))
+            q_obj: Dict[str, Any] = {
+                "text": q_text,
+                "evidenceMs": ev_ms,
+            }
+            q_ctx = _clip_str(item.get("context"), 50)
+            if q_ctx:
+                q_obj["context"] = q_ctx
+            spk_id = _resolve_item_speaker_id(item.get("speakerId"), ev_ms, valid_speaker_ids, utterances)
+            if spk_id:
+                q_obj["speakerId"] = spk_id
+            quotes_list.append(q_obj)
+
     profile: Dict[str, Any] = {
         "background": bg_list,
         "stories": stories_list,
         "viewpoints": viewpoints_list,
+        "quotes": quotes_list,
     }
 
     if scenario == "sales":
@@ -2285,16 +2930,27 @@ def normalize_live_insight(
         if q_type not in allowed_q_types:
             q_type = "follow_up"
         qid = "q_" + hashlib.sha1(q_text.encode("utf-8")).hexdigest()[:10]
+        q_why = _clip_str(q.get("why"), 60)
+        q_related = _clip_str(q.get("relatedTo"), 40)
         q_item: Dict[str, Any] = {
             "id": qid,
             "type": q_type,
             "text": q_text,
-            "why": _clip_str(q.get("why"), 60),
-            "relatedTo": _clip_str(q.get("relatedTo"), 40),
+            "why": q_why,
+            "relatedTo": q_related,
         }
         tf_name = _clip_str(q.get("targetField"), 30)
         if tf_name:
             q_item["targetField"] = tf_name
+        resolved_ev_ms = _resolve_question_evidence_ms(
+            q.get("evidenceMs"),
+            q_related,
+            q_text,
+            profile,
+            utterances,
+        )
+        if resolved_ev_ms is not None:
+            q_item["evidenceMs"] = resolved_ev_ms
         questions.append(q_item)
         if len(questions) >= 4:
             break
@@ -2371,75 +3027,97 @@ def normalize_live_insight(
         "outlineCoverage": outline_coverage,
         "targetFieldUpdates": target_field_updates,
     }
-    if scenario == "chat":
-        raw_flow = raw.get("topicFlow") or []
-        norm_flow: List[Dict[str, Any]] = []
-        seen_topics: set = set()
-        for idx, tf in enumerate(raw_flow[:16]):
-            if not isinstance(tf, dict):
-                continue
-            t_name = _clip_str(tf.get("topic"), 30)
-            if not t_name or t_name in seen_topics:
-                continue
-            seen_topics.add(t_name)
-            rel = str(tf.get("relevance") or "high")
-            if rel not in ("high", "medium", "off_topic"):
-                rel = "medium"
-            st = "active" if tf.get("status") == "active" else "ended"
-            item: Dict[str, Any] = {
-                "id": str(tf.get("id") or f"topic_{idx + 1}"),
-                "topic": t_name,
-                "status": st,
-                "relevance": rel,
-                "relevanceNote": _clip_str(tf.get("relevanceNote"), 50),
-                "transitionFrom": _clip_str(tf.get("transitionFrom"), 30),
-                "startMs": max(0, int(tf.get("startMs") or 0)),
-            }
-            spks = [_clip_str(s, 20) for s in (tf.get("speakers") or [])[:6] if str(s or "").strip()]
-            if spks:
-                item["speakers"] = spks
-            norm_flow.append(item)
+    raw_flow = raw.get("topicFlow") or []
+    norm_flow: List[Dict[str, Any]] = []
+    seen_topics: set = set()
+    latest_utt_start_ms = (
+        max(0, int(utterances[-1].get("startMs") or 0))
+        if utterances
+        else max(0, last_summarized_ms)
+    )
+    for idx, tf in enumerate(raw_flow[:16]):
+        if not isinstance(tf, dict):
+            continue
+        t_name = _clip_str(tf.get("topic"), 30)
+        if not t_name or t_name in seen_topics:
+            continue
+        seen_topics.add(t_name)
+        rel = str(tf.get("relevance") or "high")
+        if rel not in ("high", "medium", "off_topic"):
+            rel = "medium"
+        st = "active" if tf.get("status") == "active" else "ended"
+        tf_start_ms = max(0, int(tf.get("startMs") or 0))
+        if tf_start_ms == 0 and norm_flow:
+            prev_st_ms = int(norm_flow[-1].get("startMs") or 0)
+            tf_start_ms = max(prev_st_ms, latest_utt_start_ms)
+        item: Dict[str, Any] = {
+            "id": str(tf.get("id") or f"topic_{idx + 1}"),
+            "topic": t_name,
+            "status": st,
+            "relevance": rel,
+            "relevanceNote": _clip_str(tf.get("relevanceNote"), 50),
+            "transitionFrom": _clip_str(tf.get("transitionFrom"), 30),
+            "startMs": tf_start_ms,
+        }
+        spks = [_clip_str(s, 20) for s in (tf.get("speakers") or [])[:6] if str(s or "").strip()]
+        if spks:
+            item["speakers"] = spks
+        norm_flow.append(item)
 
-        if not norm_flow and isinstance(prev, dict) and prev.get("topicFlow"):
-            norm_flow = list(prev["topicFlow"])
+    if not norm_flow and isinstance(prev, dict) and prev.get("topicFlow"):
+        norm_flow = list(prev["topicFlow"])
 
-        cur_topic = _clip_str(raw.get("currentTopic"), 30)
-        if not cur_topic:
-            active_items = [x for x in norm_flow if x.get("status") == "active"]
-            if active_items:
-                cur_topic = active_items[-1]["topic"]
-            elif norm_flow:
-                cur_topic = norm_flow[-1]["topic"]
-                norm_flow[-1]["status"] = "active"
-            elif isinstance(prev, dict):
-                cur_topic = _clip_str(prev.get("currentTopic"), 30)
+    cur_topic = _clip_str(raw.get("currentTopic"), 30)
+    if not cur_topic:
+        active_items = [x for x in norm_flow if x.get("status") == "active"]
+        if active_items:
+            cur_topic = active_items[-1]["topic"]
         elif norm_flow:
-            # Ensure only the latest matching or last topic is active
-            matched = False
+            cur_topic = norm_flow[-1]["topic"]
+            norm_flow[-1]["status"] = "active"
+        elif isinstance(prev, dict):
+            cur_topic = _clip_str(prev.get("currentTopic"), 30)
+    elif norm_flow:
+        # Ensure only the latest matching or last topic is active
+        matched = False
+        for item in norm_flow:
+            if item["topic"] == cur_topic:
+                item["status"] = "active"
+                matched = True
+            else:
+                item["status"] = "ended"
+        if not matched:
             for item in norm_flow:
-                if item["topic"] == cur_topic:
-                    item["status"] = "active"
-                    matched = True
-                else:
-                    item["status"] = "ended"
-            if not matched:
-                for item in norm_flow:
-                    item["status"] = "ended"
-                norm_flow.append(
-                    {
-                        "id": f"topic_{len(norm_flow) + 1}",
-                        "topic": cur_topic,
-                        "status": "active",
-                        "relevance": "high",
-                        "relevanceNote": "",
-                        "transitionFrom": norm_flow[-1]["topic"] if norm_flow else "",
-                        "startMs": max(0, last_summarized_ms),
-                    }
-                )
+                item["status"] = "ended"
+            prev_st_ms = int(norm_flow[-1].get("startMs") or 0) if norm_flow else 0
+            norm_flow.append(
+                {
+                    "id": f"topic_{len(norm_flow) + 1}",
+                    "topic": cur_topic,
+                    "status": "active",
+                    "relevance": "high",
+                    "relevanceNote": "",
+                    "transitionFrom": norm_flow[-1]["topic"] if norm_flow else "",
+                    "startMs": max(prev_st_ms, latest_utt_start_ms, last_summarized_ms),
+                }
+            )
+    else:
+        norm_flow.append(
+            {
+                "id": "topic_1",
+                "topic": cur_topic,
+                "status": "active",
+                "relevance": "high",
+                "relevanceNote": "",
+                "transitionFrom": "",
+                "startMs": max(0, int(utterances[0].get("startMs") or 0)) if utterances else 0,
+            }
+        )
 
-        result["currentTopic"] = cur_topic
-        result["topicFlow"] = norm_flow
+    result["currentTopic"] = cur_topic
+    result["topicFlow"] = norm_flow
 
+    if scenario == "chat":
         raw_dyn = raw.get("chatDynamics")
         if isinstance(raw_dyn, dict):
             def _norm_dim(dim_raw: Any, extra_dom: bool = False) -> Optional[Dict[str, Any]]:
@@ -2471,7 +3149,276 @@ def normalize_live_insight(
             if norm_dyn:
                 result["chatDynamics"] = norm_dyn
 
+    prev_logic_map = prev.get("logicMap") if isinstance(prev, dict) else None
+    norm_logic_map = normalize_ai_logic_map(
+        raw.get("logicMap"),
+        prev_logic_map=prev_logic_map if isinstance(prev_logic_map, dict) else None,
+        root_topic_fallback="",
+        valid_speaker_ids=valid_speaker_ids,
+        utterances=utterances,
+        engine="live_insight",
+    )
+    if norm_logic_map is not None:
+        result["logicMap"] = norm_logic_map
+
     return result
+
+
+def build_logic_map_prompt(ctx: Dict[str, Any]) -> str:
+    scenario = str(ctx.get("scenario") or "interview")
+    prep = ctx.get("prep") or {}
+    title = str(ctx.get("title") or prep.get("topic") or "实时对话主题").strip()
+    speakers = ctx.get("speakers") or []
+    speaker_by_id = {str(s.get("id") or ""): s for s in speakers if isinstance(s, dict)}
+    utterances = list(ctx.get("utterances") or [])
+    profile = ctx.get("profile") or {}
+    outline_items = ctx.get("outline") or []
+    key_points = ctx.get("keyPoints") or []
+    prev_logic_map = ctx.get("prevLogicMap")
+
+    # Evenly sample up to 140 utterances if recording is very long, keeping chronological order
+    if len(utterances) > 140:
+        step = (len(utterances) - 1) / 139.0
+        sampled_indices = sorted({int(round(i * step)) for i in range(140)})
+        sampled = [utterances[i] for i in sampled_indices]
+    else:
+        sampled = utterances
+
+    lines: List[str] = []
+    total_chars = 0
+    for utt in sampled:
+        spk_id = str(utt.get("speakerId") or "")
+        spk = speaker_by_id.get(spk_id, {})
+        name = spk.get("name") or "发言人"
+        ev_ms = _safe_nonneg_int(utt.get("startMs"), 0)
+        line = f"[{_format_mm_ss(ev_ms)} | ms={ev_ms}][{name} | speakerId={spk_id}]: {utt.get('text', '')}"
+        if total_chars + len(line) > 14000 and lines:
+            break
+        lines.append(line)
+        total_chars += len(line) + 1
+    transcript_block = "\n".join(lines) or "无"
+
+    outline_block = "\n".join(
+        f"- {o.get('text', '')} ({o.get('status', 'not_started')})"
+        for o in outline_items
+        if isinstance(o, dict) and o.get("text")
+    ) or "无"
+
+    prev_lm_block = (
+        json.dumps(prev_logic_map, ensure_ascii=False)[:2400]
+        if isinstance(prev_logic_map, dict) and prev_logic_map.get("nodes")
+        else "无"
+    )
+
+    return (
+        "你是一位资深内容结构化分析师与思维导图架构师。请基于以下完整对话/演讲逐字稿与提炼信息，生成一张高可读、逻辑脉络清晰的「逻辑连接导图」JSON。\n\n"
+        f"# 会话信息\n"
+        f"- 场景: {scenario}\n"
+        f"- 主题: {title}\n"
+        f"- 目标: {prep.get('goals') or '未填写'}\n"
+        f"- 提纲:\n{outline_block}\n\n"
+        f"# 已有要点与画像参考\n"
+        f"- 核心要点: {json.dumps(key_points[:8], ensure_ascii=False)}\n"
+        f"- 画像观点/案例: {json.dumps({'viewpoints': (profile.get('viewpoints') or [])[:6], 'stories': (profile.get('stories') or [])[:4]}, ensure_ascii=False)[:2000]}\n\n"
+        f"# 上一版逻辑连接导图（可在此基础上深化、合并冗余或修正层级）\n{prev_lm_block}\n\n"
+        f"# 对话/演讲逐字稿（含毫秒时间戳 ms 与 speakerId）\n{transcript_block}\n\n"
+        f"# 生成要求（严格输出合法 JSON，不要包含 Markdown 代码块之外的多余解释）\n"
+        f"1. 提炼 4~14 个核心逻辑节点（`nodes`），覆盖核心论点（viewpoint）、支撑案例（story）、因果/转折/递进/结论节点（causal/contrast/progression/conclusion），去口语化、直击本质。\n"
+        f"2. 使用 `parentId` 组织成最多 3 层的树状脉络：一级主分支 `parentId` 设为 `\"root\"`，子论点/案例/延伸的 `parentId` 指向所属父节点的 `id`。\n"
+        f"3. `headline` 为 8~18 字精炼短标题；`summary` 为 <=60 字完整概括；若有数据/事实支撑可填 `support`；若某节点存在信息缺口或值得追问，可填写 `questionHint` 与 `questionReason`。\n"
+        f"4. 用 `edges` 补充跨分支或相邻节点间的语义逻辑连接（`causal`=因果, `contrast`=转折, `progression`=递进, `example`=案例佐证, `conclusion`=归纳总结, `echo`=跨支呼应）。\n"
+        f"5. `evidenceMs` 与 `speakerId` 必须来自上方原文。\n"
+        f"6. Output JSON Schema:\n"
+        f"{{\n"
+        f'  "rootTopic": "{title[:24]}",\n'
+        f'  "nodes": [{{"id": "n1", "parentId": "root", "kind": "viewpoint|story|utterance|outline", "relation": "viewpoint|story|causal|contrast|progression|example|conclusion|outline", "relationLabel": "关系标签<=8字", "headline": "精炼短标题8~18字", "summary": "去口语完整摘要<=60字", "support": "论据或数据支撑(可选)", "evidenceMs": 0, "speakerId": "发言人speakerId", "isRecurring": false, "questionHint": "可追问方向(可选)", "questionReason": "追问理由<=12字(可选)"}}],\n'
+        f'  "edges": [{{"source": "n1", "target": "n2", "relation": "causal|contrast|progression|example|conclusion|echo", "label": "连接词<=8字", "dashed": false}}]\n'
+        f"}}"
+    )
+
+
+def generate_logic_map_with_ai(payload: Dict[str, Any]) -> Dict[str, Any]:
+    llm_cfg = payload.get("llmConfig") or {}
+    if not _has_cloud_llm_backend(llm_cfg):
+        return {
+            "ok": False,
+            "error": "当前 AI 路由已设为「仅本地离线」或未配置大模型，请在右上角「AI 配置」中启用 DeepSeek / Gemini / OpenAI 等模型后重试",
+        }
+
+    utterances = list(payload.get("utterances") or [])
+    if not utterances:
+        return {"ok": False, "error": "暂无足够发言内容可生成逻辑连接导图"}
+
+    speakers = list(payload.get("speakers") or [])
+    valid_speaker_ids = [str(s.get("id")) for s in speakers if isinstance(s, dict) and s.get("id")]
+    prep = payload.get("prep") or {}
+    title = str(payload.get("title") or prep.get("topic") or "实时对话主题").strip()
+    provider = str(llm_cfg.get("provider") or "llm").strip()
+    model = str(llm_cfg.get("model") or "").strip()
+    engine_label = f"{provider}:{model}".rstrip(":") if model else provider
+
+    try:
+        prompt = build_logic_map_prompt(payload)
+        raw_text = podcraft_ai.call_cloud_llm(
+            prompt,
+            llm_cfg,
+            system_prompt="你是一位精通逻辑分析与信息架构的 AI 助手，擅长将播客/访谈/演讲逐字稿提炼为结构化的逻辑连接导图。严格输出合法 JSON。",
+            timeout=45,
+            temperature=0.2,
+            feature="live_insight",
+        )
+        parsed = _extract_json_obj(raw_text)
+        raw_lm = parsed.get("logicMap") if isinstance(parsed.get("logicMap"), dict) else parsed
+        norm = normalize_ai_logic_map(
+            raw_lm,
+            prev_logic_map=payload.get("prevLogicMap") if isinstance(payload.get("prevLogicMap"), dict) else None,
+            root_topic_fallback=title,
+            valid_speaker_ids=valid_speaker_ids,
+            utterances=utterances,
+            engine=engine_label,
+        )
+        if not norm or not norm.get("nodes"):
+            return {"ok": False, "error": "AI 未能提炼出有效的逻辑节点，请稍后重试"}
+        return {"ok": True, "logicMap": norm, "engine": engine_label}
+    except Exception as exc:
+        return {"ok": False, "error": f"AI 生成逻辑连接导图失败: {exc}"}
+
+
+def chat_diary_with_ai(payload: Dict[str, Any]) -> Dict[str, Any]:
+    """Conversational AI companion for Voice Diary mode or AI participant in Discussion mode."""
+    llm_cfg = payload.get("llmConfig") or {}
+    prep = payload.get("prep") or {}
+    scenario = str(prep.get("scenario") or "").strip()
+    is_discussion = scenario == "chat" or payload.get("mode") == "discussion_role"
+    diary_summary = str(prep.get("diarySummary") or payload.get("diarySummary") or "").strip()
+    title = str(payload.get("title") or prep.get("topic") or ("主题讨论" if is_discussion else "今日声音日记")).strip()
+    utterances = list(payload.get("utterances") or [])
+    chat_history = list(payload.get("chatHistory") or [])
+    user_message = str(payload.get("userMessage") or "").strip()
+    outline = list(payload.get("outline") or [])
+    elapsed_ms = int(payload.get("elapsedMs") or 0)
+
+    if not user_message:
+        return {"ok": False, "error": "请输入想对 AI 角色说的话或引导词"}
+
+    transcript_tail = "\n".join(
+        f"[{_format_mm_ss(int(u.get('startMs') or 0))}] {str(u.get('text') or '').strip()}"
+        for u in utterances[-24:]
+        if str(u.get("text") or "").strip()
+    )
+    outline_lines = "\n".join(
+        f"- [{o.get('status', 'not_started')}] {o.get('text', '')}"
+        for o in outline
+        if isinstance(o, dict) and o.get("text")
+    )
+
+    if is_discussion:
+        role_name = str(prep.get("aiParticipantRoleName") or "头脑风暴伙伴").strip()
+        role_persona = str(
+            prep.get("aiParticipantPersona")
+            or "围绕主题提供发散创意、补充反方视角并帮助沉淀关键结论与待收集信息。"
+        ).strip()
+        topic = str(prep.get("topic") or title).strip()
+        history_lines = "\n".join(
+            f"{'参与者' if m.get('role') == 'user' else role_name}: {str(m.get('text') or '').strip()}"
+            for m in chat_history[-8:]
+            if isinstance(m, dict) and m.get("text")
+        )
+        if not _has_cloud_llm_backend(llm_cfg):
+            reply = (
+                f"【{role_name}】围绕「{topic}」，我建议从两个角度延展："
+                f"1) 先明确当前最核心的瓶颈或假设；2) 针对「{user_message[:30]}」列出 1 个可立即验证的切入点。"
+            )
+            return {
+                "ok": True,
+                "reply": reply,
+                "storyAdvice": ["可进一步追问具体案例或量化指标以沉淀到信息收集箱"],
+                "engine": "local_discussion_role",
+            }
+        prompt = (
+            f"# 讨论主题\n{topic}\n\n"
+            f"# 你的参会角色\n角色名称：{role_name}\n角色定位：{role_persona}\n\n"
+            f"# 讨论提纲/目标\n{outline_lines or '（自由头脑风暴）'}\n\n"
+            f"# 近期讨论发言（节选）\n{transcript_tail or '（刚刚开始讨论）'}\n\n"
+            f"# 近期 AI 角色互动记录\n{history_lines or '（首次发言）'}\n\n"
+            f"# 现场参与者提问/引导\n{user_message}\n\n"
+            f"# 输出要求（严格输出合法 JSON）\n"
+            f"请完全以「{role_name}」的身份口语化参与讨论：先直接回应现场讨论或引导，再提出 1 个具体新观点/反例/发散建议，最后给出 1 条可记录到信息收集箱的要点。\n"
+            f'{{"reply": "角色化讨论发言<=160字", "storyAdvice": ["建议沉淀的关键信息<=40字"]}}'
+        )
+        provider = str(llm_cfg.get("provider") or "llm").strip()
+        model = str(llm_cfg.get("model") or "").strip()
+        engine_label = f"{provider}:{model}".rstrip(":") if model else provider
+        try:
+            raw_text = podcraft_ai.call_cloud_llm(
+                prompt,
+                llm_cfg,
+                system_prompt=f"你正在作为「{role_name}」参与一场主题头脑风暴与信息收集讨论。人设：{role_persona}。严格输出合法 JSON。",
+                timeout=30,
+                temperature=0.7,
+                feature="live_insight",
+            )
+            parsed = _extract_json_obj(raw_text)
+            reply = str(parsed.get("reply") or "").strip() or raw_text.strip()
+            raw_adv = parsed.get("storyAdvice")
+            advice = [str(x).strip() for x in raw_adv if str(x).strip()][:3] if isinstance(raw_adv, list) else []
+            return {"ok": True, "reply": reply, "storyAdvice": advice, "engine": engine_label}
+        except Exception as exc:
+            return {"ok": False, "error": f"AI 角色发言失败: {exc}"}
+    history_lines = "\n".join(
+        f"{'主播' if m.get('role') == 'user' else 'AI搭档'}: {str(m.get('text') or '').strip()}"
+        for m in chat_history[-8:]
+        if isinstance(m, dict) and m.get("text")
+    )
+
+    if not _has_cloud_llm_backend(llm_cfg):
+        pending = [
+            o.get("text", "")
+            for o in outline
+            if isinstance(o, dict) and o.get("status") != "covered" and o.get("text")
+        ]
+        next_hint = f"接下来可以聊聊「{pending[0]}」。" if pending else "今天概要里的要点已经基本聊到了。"
+        advice = [
+            "多用具体时间、地点或一两句当时的对话，画面感会更强。",
+            "讲完经过后，停顿半秒补充一下你当时真实的心情变化。",
+        ]
+        if len(utterances) == 0:
+            reply = f"我已记住你今天的概要。{next_hint}试着像和朋友聊天一样，先说说今天最让你印象深刻的那一瞬间吧！"
+        else:
+            reply = f"收到！你已经记录了 {len(utterances)} 段内容（{_format_mm_ss(elapsed_ms)}）。{next_hint}如果刚才那件事还有后续或你的感受变化，可以接着展开说说。"
+        return {"ok": True, "reply": reply, "storyAdvice": advice, "engine": "local_diary_coach"}
+
+    prompt = (
+        f"# 声音日记主题\n{title}\n\n"
+        f"# 主播录入的今日事情概要\n{diary_summary or '（未录入概要）'}\n\n"
+        f"# 记录要点与完成状态\n{outline_lines or '（暂无拆解要点）'}\n\n"
+        f"# 已录制时长\n{_format_mm_ss(elapsed_ms)}（共 {len(utterances)} 段已定稿发言）\n\n"
+        f"# 主播刚刚讲过的内容（节选）\n{transcript_tail or '（尚未开口录制）'}\n\n"
+        f"# 近期对话上下文\n{history_lines or '（首次对话）'}\n\n"
+        f"# 主播当前对你说\n{user_message}\n\n"
+        f"# 输出要求（严格输出合法 JSON）\n"
+        f"请作为温暖、懂倾听的声音日记搭档回复主播：先共情或回应主播的问题，再结合今日事情概要与已讲内容给出1个具体的引导追问或展开方向，并给出1~2条简短的故事讲述建议。\n"
+        f'{{"reply": "温暖口语化的回复与引导<=140字", "storyAdvice": ["具体讲述建议<=36字"]}}'
+    )
+    provider = str(llm_cfg.get("provider") or "llm").strip()
+    model = str(llm_cfg.get("model") or "").strip()
+    engine_label = f"{provider}:{model}".rstrip(":") if model else provider
+    try:
+        raw_text = podcraft_ai.call_cloud_llm(
+            prompt,
+            llm_cfg,
+            system_prompt="你是一位温暖、共情力强的声音日记 AI 搭档与故事教练。严格输出合法 JSON。",
+            timeout=30,
+            temperature=0.6,
+            feature="live_insight",
+        )
+        parsed = _extract_json_obj(raw_text)
+        reply = str(parsed.get("reply") or "").strip() or raw_text.strip()
+        raw_adv = parsed.get("storyAdvice")
+        advice = [str(x).strip() for x in raw_adv if str(x).strip()][:3] if isinstance(raw_adv, list) else []
+        return {"ok": True, "reply": reply, "storyAdvice": advice, "engine": engine_label}
+    except Exception as exc:
+        return {"ok": False, "error": f"AI 对话失败: {exc}"}
 
 
 class VolcStreamingAsr:
@@ -3273,6 +4220,8 @@ class MultitrackLocalStreamingAsr:
                 s_ms = int(start_samp * 1000 // LIVE_SAMPLE_RATE)
                 e_ms = int(end_samp * 1000 // LIVE_SAMPLE_RATE)
                 text, words = _decode_samples_with_words(rec, punct, seg_samples, s_ms, e_ms)
+                had_partial = bool(last_partial_text.get(ch))
+                last_partial_text[ch] = ""
                 if text:
                     fin_ev: Dict[str, Any] = {
                         "text": text,
@@ -3284,6 +4233,16 @@ class MultitrackLocalStreamingAsr:
                     if words:
                         fin_ev["words"] = words
                     self.on_final(fin_ev)
+                elif had_partial:
+                    self.on_partial(
+                        {
+                            "text": "",
+                            "startMs": s_ms,
+                            "endMs": e_ms,
+                            "channelIndex": ch,
+                            "cloudSpeakerId": None,
+                        }
+                    )
 
         while True:
             item = self._q.get()
@@ -3342,6 +4301,18 @@ class MultitrackLocalStreamingAsr:
                                         }
                                     )
                                 last_partial_at[ch] = now
+                        elif last_partial_text.get(ch) and (now - last_partial_at.get(ch, 0.0)) >= 1.5:
+                            last_partial_text[ch] = ""
+                            last_partial_at[ch] = now
+                            self.on_partial(
+                                {
+                                    "text": "",
+                                    "startMs": frame_start_ms,
+                                    "endMs": frame_start_ms,
+                                    "channelIndex": ch,
+                                    "cloudSpeakerId": None,
+                                }
+                            )
             elif kind == "channels":
                 new_chs = list(val)
                 for ch in new_chs:
@@ -3520,6 +4491,14 @@ class MultitrackVolcStreamingAsr:
                     ):
                         self._streams.pop(ch, None)
                         to_stop.append(eng)
+                        self.on_partial(
+                            {
+                                "text": "",
+                                "startMs": start_ms,
+                                "endMs": start_ms,
+                                "channelIndex": ch,
+                            }
+                        )
                 else:
                     if ch != primary_ch and self._active_streak.get(ch, 0) >= 2:
                         if len(self._streams) >= MAX_CONCURRENT_VOLC_TRACKS:
@@ -3644,6 +4623,16 @@ class XfyunStreamingAsr:
             self._audio_q.put_nowait((int(start_ms), pcm16_bytes))
         except queue.Full:
             pass
+
+    def push_audio(self, pcm_bytes: bytes, start_ms: Optional[int] = None) -> None:
+        if self._stopping or self._closed or self._paused or not pcm_bytes:
+            return
+        if start_ms is None:
+            dur_ms = int(len(pcm_bytes) * 1000 // (LIVE_SAMPLE_RATE * 2))
+            chunk_start_ms = max(0, int(self.get_session_ms()) - dur_ms)
+        else:
+            chunk_start_ms = max(0, int(start_ms))
+        self.push_pcm16(pcm_bytes, chunk_start_ms)
 
     def pause(self) -> None:
         self._paused = True
@@ -3907,6 +4896,25 @@ class MultitrackXfyunStreamingAsr:
         if w is not None:
             w.push_pcm16(pcm16_bytes, start_ms)
 
+    def push_multitrack(self, frame_res: Dict[str, Any]) -> None:
+        gated = frame_res.get("gatedChannels") or {}
+        if not gated:
+            return
+        start_ms = int(frame_res.get("startMs") or 0)
+        for ch, arr in gated.items():
+            if arr is None or len(arr) == 0:
+                continue
+            self.push_channel_pcm16(int(ch), arr.tobytes(), start_ms)
+
+    def push_audio(self, pcm_bytes: bytes, start_ms: Optional[int] = None) -> None:
+        if not pcm_bytes or not self._workers:
+            return
+        primary_worker = next(iter(self._workers.values()))
+        primary_worker.push_audio(pcm_bytes, start_ms=start_ms)
+
+    def update_active_channels(self, channels: List[int]) -> None:
+        _ = sorted(set(int(c) for c in (channels or [])))
+
     def pause(self) -> None:
         for w in self._workers.values():
             w.pause()
@@ -3936,7 +4944,7 @@ class AsrRouter:
         on_engine_switch: Callable[[str, str], None],
         track_channels: Optional[List[int]] = None,
     ) -> None:
-        self.mode = mode if mode in ("auto", "volcengine", "xfyun", "local") else "auto"
+        self.mode = mode if mode in ("auto", "hybrid", "volcengine", "xfyun", "local") else "auto"
         self.asr_config = dict(asr_config or {})
         self.hotwords = list(hotwords or [])
         self.ring = ring
@@ -3950,29 +4958,39 @@ class AsrRouter:
 
         self._lock = threading.Lock()
         self._switched = False
+        self.initial_engine_name, self._active = self._build_engine(self.mode, self.asr_config)
 
-        cfg_provider = str(self.asr_config.get("provider") or "").strip()
+    def _build_engine(
+        self,
+        mode: str,
+        asr_config: Dict[str, Any],
+        is_switch: bool = False,
+    ) -> Tuple[str, Any]:
+        cfg_provider = str(asr_config.get("provider") or "").strip()
         has_xfyun_proxy = bool(
-            str(self.asr_config.get("cloudProxyUrl") or os.environ.get("VOXTRIM_CLOUD_URL") or "").strip()
-            or str(self.asr_config.get("xfyunIatWsUrl") or "").strip()
+            str(asr_config.get("cloudProxyUrl") or os.environ.get("VOXTRIM_CLOUD_URL") or "").strip()
+            or str(asr_config.get("xfyunIatWsUrl") or "").strip()
         )
-        self._use_xfyun = False
-        if self.mode == "local":
-            self._use_local = True
-        elif self.mode == "xfyun" or (self.mode == "auto" and cfg_provider == "xfyun" and has_xfyun_proxy):
-            self._use_local = False
-            self._use_xfyun = True
-        elif self.mode == "volcengine":
-            self._use_local = False
+        use_xfyun = False
+        if mode in ("local", "hybrid"):
+            use_local = True
+        elif mode == "xfyun" or (mode == "auto" and cfg_provider == "xfyun" and has_xfyun_proxy):
+            use_local = False
+            use_xfyun = True
+        elif mode == "volcengine":
+            use_local = False
         else:
-            self._use_local = not _has_volcengine_credentials(self.asr_config)
+            use_local = not _has_volcengine_credentials(asr_config)
 
-        if self._use_local:
-            self.initial_engine_name = "local_sensevoice"
+        self._use_local = use_local
+        self._use_xfyun = use_xfyun
+
+        if use_local:
+            engine_name = "local_hybrid" if mode == "hybrid" else "local_sensevoice"
             if self.is_multitrack:
-                self._active: Any = MultitrackLocalStreamingAsr(
+                eng: Any = MultitrackLocalStreamingAsr(
                     channels=self.track_channels,
-                    asr_config=self.asr_config,
+                    asr_config=asr_config,
                     hotwords=self.hotwords,
                     on_status=self.on_status,
                     on_partial=self.on_partial,
@@ -3981,21 +4999,25 @@ class AsrRouter:
                     get_session_ms=lambda: self.ring.total_ms,
                 )
             else:
-                self._active = LocalStreamingAsr(
-                    asr_config=self.asr_config,
+                total_ms = self.ring.total_ms if is_switch else 0
+                eng = LocalStreamingAsr(
+                    asr_config=asr_config,
                     hotwords=self.hotwords,
                     on_status=self.on_status,
                     on_partial=self.on_partial,
                     on_final=self.on_final,
                     on_error=self.on_error,
                     get_session_ms=lambda: self.ring.total_ms,
+                    base_ms=total_ms,
                 )
-        elif self._use_xfyun:
-            self.initial_engine_name = "xfyun_iat"
+            return engine_name, eng
+
+        if use_xfyun:
+            engine_name = "xfyun_iat"
             if self.is_multitrack:
-                self._active = MultitrackXfyunStreamingAsr(
+                eng = MultitrackXfyunStreamingAsr(
                     channels=self.track_channels,
-                    asr_config=self.asr_config,
+                    asr_config=asr_config,
                     hotwords=self.hotwords,
                     on_status=self._wrap_volc_status,
                     on_partial=self.on_partial,
@@ -4004,8 +5026,8 @@ class AsrRouter:
                     get_session_ms=lambda: self.ring.total_ms,
                 )
             else:
-                self._active = XfyunStreamingAsr(
-                    asr_config=self.asr_config,
+                eng = XfyunStreamingAsr(
+                    asr_config=asr_config,
                     hotwords=self.hotwords,
                     on_status=self._wrap_volc_status,
                     on_partial=self.on_partial,
@@ -4013,29 +5035,60 @@ class AsrRouter:
                     on_error=self._wrap_volc_error,
                     get_session_ms=lambda: self.ring.total_ms,
                 )
+            return engine_name, eng
+
+        engine_name = "volcengine_sauc_bigmodel"
+        if self.is_multitrack:
+            eng = MultitrackVolcStreamingAsr(
+                channels=self.track_channels,
+                asr_config=asr_config,
+                hotwords=self.hotwords,
+                on_status=self._wrap_volc_status,
+                on_partial=self.on_partial,
+                on_final=self.on_final,
+                on_error=self._wrap_volc_error,
+                get_session_ms=lambda: self.ring.total_ms,
+            )
         else:
-            self.initial_engine_name = "volcengine_sauc_bigmodel"
-            if self.is_multitrack:
-                self._active = MultitrackVolcStreamingAsr(
-                    channels=self.track_channels,
-                    asr_config=self.asr_config,
-                    hotwords=self.hotwords,
-                    on_status=self._wrap_volc_status,
-                    on_partial=self.on_partial,
-                    on_final=self.on_final,
-                    on_error=self._wrap_volc_error,
-                    get_session_ms=lambda: self.ring.total_ms,
-                )
-            else:
-                self._active = VolcStreamingAsr(
-                    asr_config=self.asr_config,
-                    hotwords=self.hotwords,
-                    on_status=self._wrap_volc_status,
-                    on_partial=self.on_partial,
-                    on_final=self.on_final,
-                    on_error=self._wrap_volc_error,
-                    get_session_ms=lambda: self.ring.total_ms,
-                )
+            eng = VolcStreamingAsr(
+                asr_config=asr_config,
+                hotwords=self.hotwords,
+                on_status=self._wrap_volc_status,
+                on_partial=self.on_partial,
+                on_final=self.on_final,
+                on_error=self._wrap_volc_error,
+                get_session_ms=lambda: self.ring.total_ms,
+            )
+        return engine_name, eng
+
+    def switch_mode(
+        self,
+        mode: str,
+        asr_config: Optional[Dict[str, Any]] = None,
+        paused: bool = False,
+    ) -> str:
+        next_mode = mode if mode in ("auto", "hybrid", "volcengine", "xfyun", "local") else "auto"
+        next_cfg = dict(asr_config) if asr_config is not None else dict(self.asr_config)
+        engine_name, new_eng = self._build_engine(next_mode, next_cfg, is_switch=True)
+        with self._lock:
+            old_eng = self._active
+            self.mode = next_mode
+            self.asr_config = next_cfg
+            self._switched = False
+            self._active = new_eng
+
+        try:
+            old_eng.stop(timeout_sec=1.5)
+        except Exception:
+            pass
+        new_eng.start()
+        if paused:
+            try:
+                new_eng.pause()
+            except Exception:
+                pass
+        self.on_engine_switch(engine_name, f"已切换识别引擎为 {engine_name}")
+        return engine_name
 
     def _wrap_volc_status(self, st: str, msg: Optional[str]) -> None:
         if self.mode == "auto" and st == "error":
@@ -4179,7 +5232,7 @@ class LiveCopilot:
         self._summarized_ids: set[str] = set()
         self._utterances: List[Dict[str, Any]] = []
         self._prev_insight: Dict[str, Any] = {
-            "profile": {"background": [], "stories": [], "viewpoints": []},
+            "profile": {"background": [], "stories": [], "viewpoints": [], "quotes": []},
             "questions": [],
             "turnSummaries": [],
             "keyPoints": [],
@@ -4187,7 +5240,9 @@ class LiveCopilot:
         }
         self._adopted_questions: List[str] = []
         self._dismissed_questions: List[str] = []
+        self._question_text_by_id: Dict[str, str] = {}
         self._outline_overrides: Dict[str, str] = {}
+        self._thread_started = False
         self._thread = threading.Thread(target=self._worker_loop, name="LiveCopilot", daemon=True)
 
     def start(self) -> None:
@@ -4195,7 +5250,26 @@ class LiveCopilot:
             self.on_status("disabled", "未配置大模型 API Key，仅执行实时转写")
             return
         self.on_status("idle", None)
-        self._thread.start()
+        with self._cond:
+            if not self._thread_started and not self._stopping:
+                self._thread_started = True
+                self._thread.start()
+
+    def update_llm_config(self, llm_config: Dict[str, Any]) -> bool:
+        with self._cond:
+            self.llm_config = dict(llm_config or {})
+            self.enabled = _has_cloud_llm_backend(self.llm_config)
+            if self.enabled and not self._thread_started and not self._stopping:
+                self._thread_started = True
+                self._thread.start()
+            elif not self.enabled:
+                self._pending = False
+            self._cond.notify_all()
+        if self.enabled:
+            self.on_status("idle", None)
+        else:
+            self.on_status("disabled", "已切换为纯本地模式，仅执行实时转写")
+        return self.enabled
 
     def on_final_utterance(self, utt: Dict[str, Any]) -> None:
         speaker_map = {str(s["id"]): s for s in self.speakers}
@@ -4254,18 +5328,39 @@ class LiveCopilot:
         if not sid or not sname:
             return
         with self._lock:
+            old_name = ""
             for s in self.speakers:
                 if str(s.get("id")) == sid:
+                    old_name = str(s.get("name") or "").strip()
                     s["name"] = sname
                     break
+            prev_insight = getattr(self, "_prev_insight", None)
+            if old_name and old_name != sname and isinstance(prev_insight, dict):
+                pattern = re.compile(rf"(?<![A-Za-z0-9_]){re.escape(old_name)}(?![A-Za-z0-9_])")
+                prev_kps = prev_insight.get("keyPoints")
+                if isinstance(prev_kps, list):
+                    prev_insight["keyPoints"] = [
+                        pattern.sub(sname, kp) if isinstance(kp, str) else kp
+                        for kp in prev_kps
+                    ]
+                prev_flow = prev_insight.get("topicFlow")
+                if isinstance(prev_flow, list):
+                    for tf in prev_flow:
+                        if isinstance(tf, dict) and isinstance(tf.get("speakers"), list):
+                            tf["speakers"] = [
+                                sname if n == old_name else n for n in tf["speakers"]
+                            ]
 
     def trigger_manual(self) -> None:
         if not self.enabled:
+            self.on_status("disabled", "当前未启用云端 AI 大模型，无法生成提问建议")
             return
         with self._cond:
-            if self._utterances:
-                self._pending = True
-                self._cond.notify()
+            if not self._utterances:
+                self.on_status("idle", "暂无已定稿的对话内容，请先说话后再生成建议")
+                return
+            self._pending = True
+            self._cond.notify()
 
     def record_question_feedback(self, question_id: str, action: str) -> None:
         with self._lock:
@@ -4274,6 +5369,8 @@ class LiveCopilot:
                 if q.get("id") == question_id:
                     q_text = str(q.get("text") or "")
                     break
+            if not q_text:
+                q_text = str(self._question_text_by_id.get(question_id) or "")
             if not q_text:
                 return
             if action == "adopted" and q_text not in self._adopted_questions:
@@ -4330,11 +5427,13 @@ class LiveCopilot:
                 prompt,
                 self.llm_config,
                 system_prompt=sys_prompt,
-                timeout=25,
+                timeout=35,
                 temperature=0.2,
                 feature="live_insight",
             )
             parsed = _extract_json_obj(raw_text)
+            if not parsed:
+                raise RuntimeError("AI 返回格式异常（非合法 JSON），请重试")
             norm = normalize_live_insight(
                 parsed,
                 scenario=self.scenario,
@@ -4349,6 +5448,11 @@ class LiveCopilot:
             with self._lock:
                 self._seq += 1
                 seq = self._seq
+                for q in norm.get("questions") or []:
+                    qid = str(q.get("id") or "")
+                    qtxt = str(q.get("text") or "")
+                    if qid and qtxt:
+                        self._question_text_by_id[qid] = qtxt
                 for u_snap in utterances_snap:
                     uid = str(u_snap.get("id") or "")
                     if uid:
@@ -4478,6 +5582,16 @@ def build_speaker_content_analysis_prompt(ctx: Dict[str, Any]) -> str:
     utterances = ctx.get("utterances") or []
     mode = str(ctx.get("mode") or "hybrid")
     allow_new = bool(ctx.get("allowNewSpeakers", False))
+    raw_max_spk = ctx.get("maxSpeakers")
+    try:
+        max_speakers = int(raw_max_spk) if raw_max_spk is not None else 0
+    except (TypeError, ValueError):
+        max_speakers = 0
+    if max_speakers <= 0 and scenario == "chat" and prep.get("chatParticipantMode") == "fixed":
+        try:
+            max_speakers = int(prep.get("speakerCount") or 0)
+        except (TypeError, ValueError):
+            max_speakers = 0
     speaker_by_id = {str(s.get("id")): s for s in speakers}
 
     speaker_lines = [
@@ -4523,6 +5637,13 @@ def build_speaker_content_analysis_prompt(ctx: Dict[str, Any]) -> str:
         if allow_new
         else "严禁新增发言人，reassignments 中的 speakerId 必须严格来自上方现有席位列表。"
     )
+    chat_fixed_rule = (
+        f"7. 【讨论模式给定人数={max_speakers}人·内容聚合与身份猜测】：本次讨论明确给定参与人数为 {max_speakers} 人，"
+        f"请积极通过 reassignments 与 duplicateHints 将零散或立场/声纹相近的发言聚合归并到这 {max_speakers} 个席位中（避免碎片发言人）；"
+        f"同时务必结合各成员的专业术语、立场视角与自述，在 speakerProfiles 中积极为每位发言人猜测最贴近的身份/职能（inferredIdentity）与姓名（inferredName，若有称呼/自述）。\n"
+        if (scenario == "chat" and max_speakers > 0)
+        else ""
+    )
 
     return (
         f"# 发言人内容分析任务\n"
@@ -4531,13 +5652,14 @@ def build_speaker_content_analysis_prompt(ctx: Dict[str, Any]) -> str:
         f"- 背景: {prep.get('counterpartBackground') or '无'}\n"
         f"- 分析模式: {mode_desc}\n\n"
         f"# 现有发言人席位\n" + ("\n".join(speaker_lines) if speaker_lines else "无") + "\n\n"
-        f"# 请综合以下 5 个维度分析每句真实发言人：\n"
+        f"# 请综合以下维度分析每句真实发言人：\n"
         f"1. 问答交替与对话承接（提问句后紧跟回答、回应“你刚才/谢谢提问”通常发生发言人切换）。\n"
         f"2. 称呼与点名交接（如“接下来请张总说说…”后一句通常归属张总）。\n"
         f"3. 语义连贯与断句粘连（如“另外/而且/所以说”开头的连续阐述不应中途跳变发言人）。\n"
         f"4. 角色身份、第一人称自述与立场视角一致性（从中提取发言人真实姓名 inferredName 与身份定位 inferredIdentity）。\n"
         f"5. 绝对保护规则：任何标注为「已人工确认锚点」或「独立硬件音轨锚点」的句子严禁出现在 reassignments 中，也严禁将不同独立硬件音轨席位列为 duplicateHints，请将它们作为判断上下文的基准锚点。\n"
-        f"6. {new_spk_rule}\n\n"
+        f"6. {new_spk_rule}\n"
+        f"{chat_fixed_rule}\n"
         f"# 对话逐句列表\n" + "\n".join(utt_lines) + "\n\n"
         f"# 严格输出合法 JSON（仅包含确实需要修正或提取出的信息，无把握不要硬改）：\n"
         f"{{\n"
@@ -4860,6 +5982,8 @@ class LiveSpeakerContentAnalyzer:
         mode: str = "hybrid",
         on_result: Optional[Callable[[Dict[str, Any], str], None]] = None,
         allow_new_speakers: Optional[bool] = None,
+        pinned_speaker_id: Optional[str] = None,
+        max_speakers: Optional[int] = None,
     ) -> None:
         self.scenario = scenario
         self.prep = dict(prep or {})
@@ -4867,9 +5991,15 @@ class LiveSpeakerContentAnalyzer:
         self.llm_config = dict(llm_config or {})
         self.mode = mode if mode in VALID_SPEAKER_ANALYSIS_MODES else "hybrid"
         self.on_result = on_result
-        self.allow_new_speakers = (
-            bool(allow_new_speakers) if allow_new_speakers is not None else (scenario == "chat")
+        self.max_speakers: Optional[int] = (
+            int(max_speakers) if max_speakers is not None and int(max_speakers) > 0 else None
         )
+        self.allow_new_speakers = (
+            bool(allow_new_speakers)
+            if allow_new_speakers is not None
+            else (scenario == "chat" and self.max_speakers is None)
+        )
+        self.pinned_speaker_id = str(pinned_speaker_id or "").strip() or None
 
         self._lock = threading.Lock()
         self._cond = threading.Condition(self._lock)
@@ -4888,11 +6018,20 @@ class LiveSpeakerContentAnalyzer:
     def start(self) -> None:
         self._thread.start()
 
+    def update_llm_config(self, llm_config: Dict[str, Any]) -> None:
+        with self._lock:
+            self.llm_config = dict(llm_config or {})
+
     def set_mode(self, mode: str) -> None:
         if mode not in VALID_SPEAKER_ANALYSIS_MODES:
             return
         with self._lock:
             self.mode = mode
+
+    def set_pinned_speaker(self, speaker_id: Optional[str]) -> None:
+        clean = str(speaker_id or "").strip() or None
+        with self._lock:
+            self.pinned_speaker_id = clean
 
     def add_speaker(self, speaker: Dict[str, Any]) -> None:
         sid = str(speaker.get("id") or "")
@@ -4909,10 +6048,28 @@ class LiveSpeakerContentAnalyzer:
         if not sid or not sname:
             return
         with self._lock:
+            old_name = ""
             for s in self.speakers:
                 if str(s.get("id")) == sid:
+                    old_name = str(s.get("name") or "").strip()
                     s["name"] = sname
                     break
+            prev_insight = getattr(self, "_prev_insight", None)
+            if old_name and old_name != sname and isinstance(prev_insight, dict):
+                pattern = re.compile(rf"(?<![A-Za-z0-9_]){re.escape(old_name)}(?![A-Za-z0-9_])")
+                prev_kps = prev_insight.get("keyPoints")
+                if isinstance(prev_kps, list):
+                    prev_insight["keyPoints"] = [
+                        pattern.sub(sname, kp) if isinstance(kp, str) else kp
+                        for kp in prev_kps
+                    ]
+                prev_flow = prev_insight.get("topicFlow")
+                if isinstance(prev_flow, list):
+                    for tf in prev_flow:
+                        if isinstance(tf, dict) and isinstance(tf.get("speakers"), list):
+                            tf["speakers"] = [
+                                sname if n == old_name else n for n in tf["speakers"]
+                            ]
 
     def update_utterance_speaker(self, utterance_id: str, speaker_id: str, source: str = "manual") -> None:
         with self._lock:
@@ -4968,6 +6125,7 @@ class LiveSpeakerContentAnalyzer:
         with self._lock:
             utts_snap = [dict(u) for u in self._utterances]
             spks_snap = [dict(s) for s in self.speakers]
+            pinned_id = self.pinned_speaker_id
             self._new_utts_since_last = 0
             self._new_chars_since_last = 0
             self._last_run_sec = time.monotonic()
@@ -4980,10 +6138,21 @@ class LiveSpeakerContentAnalyzer:
                 "speakers": spks_snap,
                 "utterances": utts_snap,
                 "mode": mode_to_use,
-                "allowNewSpeakers": self.allow_new_speakers,
+                "allowNewSpeakers": self.allow_new_speakers and not bool(pinned_id),
+                "maxSpeakers": self.max_speakers,
                 "llmConfig": self.llm_config,
             }
         )
+        if pinned_id and isinstance(res, dict) and res.get("reassignments"):
+            pinned_uids = {
+                str(u.get("id") or "")
+                for u in utts_snap
+                if str(u.get("speakerId") or "") == pinned_id
+            }
+            res["reassignments"] = [
+                r for r in res["reassignments"]
+                if str(r.get("utteranceId") or "") not in pinned_uids
+            ]
         if self.on_result is not None:
             self.on_result(res, trigger_kind)
 
@@ -5049,8 +6218,15 @@ def stream_cloud_llm(
         if provider == "gemini":
             model = str(llm_config.get("model") or "gemini-2.5-flash").strip()
             resolved_model = model
+            raw_gemini_base = str(
+                llm_config.get("baseUrl") or "https://generativelanguage.googleapis.com/v1beta"
+            ).strip().rstrip("/")
+            if not raw_gemini_base:
+                raw_gemini_base = "https://generativelanguage.googleapis.com/v1beta"
+            elif not (raw_gemini_base.endswith("/v1beta") or raw_gemini_base.endswith("/v1")):
+                raw_gemini_base = f"{raw_gemini_base}/v1beta"
             url = (
-                f"https://generativelanguage.googleapis.com/v1beta/models/"
+                f"{raw_gemini_base}/models/"
                 f"{model}:streamGenerateContent?alt=sse&key={api_key}"
             )
             full_prompt = f"{system_prompt}\n\n{prompt}" if system_prompt else prompt
@@ -5092,6 +6268,20 @@ def stream_cloud_llm(
                                     yield s_txt
                     except Exception:
                         continue
+            return
+
+        if provider == "anthropic":
+            out = podcraft_ai.call_cloud_llm(
+                prompt=prompt,
+                llm_config=llm_config,
+                system_prompt=system_prompt or None,
+                timeout=int(timeout),
+                temperature=0.1,
+                feature=feature,
+                response_format="text",
+            )
+            if out:
+                yield out
             return
 
         default_base = (
@@ -5172,6 +6362,8 @@ def stream_cloud_llm(
                 status="error" if err_msg else "success",
                 error_message=err_msg,
                 estimated=not has_real_usage,
+                points_spent=0,
+                project_name=str(llm_config.get("projectName") or "").strip(),
             )
 
 
@@ -5193,20 +6385,38 @@ class LiveTranscriptCorrector:
         self.llm_config = dict(llm_config or {})
         self.topic = str(topic or "").strip()
         self.hotwords = [str(w).strip() for w in (hotwords or []) if str(w).strip()]
+        self._base_enabled = bool(enabled)
         self.has_key = _has_cloud_llm_backend(self.llm_config)
-        self.enabled = bool(enabled and self.has_key)
+        self.enabled = bool(self._base_enabled and self.has_key)
         self.on_correction = on_correction
         self.on_billing_downgrade = on_billing_downgrade
         self._queue: "queue.Queue[Optional[Dict[str, Any]]]" = queue.Queue()
         self._context_history: Deque[str] = collections.deque(maxlen=4)
         self._stopping = False
+        self._thread_started = False
         self._thread = threading.Thread(
             target=self._worker_loop, name="LiveTranscriptCorrector", daemon=True
         )
 
     def start(self) -> None:
-        if self.enabled:
+        if self.enabled and not self._thread_started and not self._stopping:
+            self._thread_started = True
             self._thread.start()
+
+    def update_llm_config(
+        self,
+        llm_config: Dict[str, Any],
+        enable_stream_correction: Optional[bool] = None,
+    ) -> bool:
+        self.llm_config = dict(llm_config or {})
+        if enable_stream_correction is not None:
+            self._base_enabled = bool(enable_stream_correction)
+        self.has_key = _has_cloud_llm_backend(self.llm_config)
+        self.enabled = bool(self._base_enabled and self.has_key)
+        if self.enabled and not self._thread_started and not self._stopping:
+            self._thread_started = True
+            self._thread.start()
+        return self.enabled
 
     def enqueue(self, utt: Dict[str, Any]) -> None:
         if not self.enabled or self._stopping:
@@ -5218,11 +6428,11 @@ class LiveTranscriptCorrector:
 
     def signal_stop(self) -> None:
         self._stopping = True
-        if self.enabled:
+        if self._thread_started:
             self._queue.put(None)
 
     def join_stop(self, timeout_sec: float = 2.5) -> None:
-        if self.enabled and self._thread.is_alive():
+        if self._thread_started and self._thread.is_alive():
             self._thread.join(timeout=timeout_sec)
 
     def stop(self, timeout_sec: float = 4.0) -> None:
@@ -5383,7 +6593,7 @@ class StreamingAudioWriter:
         )
         self._bytes_written = 0
         self._bytes_since_flush = 0
-        self._wave_writer: Optional[wave.Wave_write] = None
+        self._wav_fp: Optional[Any] = None
         self._proc: Optional[subprocess.Popen[bytes]] = None
         self._broken_pipe = False
 
@@ -5416,7 +6626,7 @@ class StreamingAudioWriter:
                         "-b:a",
                         br,
                         "-movflags",
-                        "+faststart",
+                        "+frag_keyframe+empty_moov+default_base_moof",
                         "-f",
                         "mp4",
                         self.actual_path,
@@ -5448,18 +6658,56 @@ class StreamingAudioWriter:
                 self.actual_path = _replace_ext(file_path, "wav")
                 self.bitrate_kbps = None
 
-        wf = wave.open(self.actual_path, "wb")
-        wf.setnchannels(1)
-        wf.setsampwidth(2)
-        wf.setframerate(self.sample_rate)
-        self._wave_writer = wf
+        fp = open(self.actual_path, "wb")
+        # Write standard 44-byte 16-bit mono PCM WAV header; updated incrementally on flush
+        byte_rate = self.sample_rate * 2
+        header = struct.pack(
+            "<4sI4s4sIHHIIHH4sI",
+            b"RIFF",
+            36,
+            b"WAVE",
+            b"fmt ",
+            16,
+            1,
+            1,
+            self.sample_rate,
+            byte_rate,
+            2,
+            16,
+            b"data",
+            0,
+        )
+        fp.write(header)
+        fp.flush()
+        self._wav_fp = fp
+
+    def _patch_wav_header_and_flush(self) -> None:
+        if self._wav_fp is None:
+            return
+        try:
+            data_size = min(0xFFFFFFFF - 36, max(0, int(self._bytes_written)))
+            riff_size = 36 + data_size
+            self._wav_fp.flush()
+            self._wav_fp.seek(4)
+            self._wav_fp.write(struct.pack("<I", riff_size))
+            self._wav_fp.seek(40)
+            self._wav_fp.write(struct.pack("<I", data_size))
+            self._wav_fp.seek(0, os.SEEK_END)
+            self._wav_fp.flush()
+        except Exception:
+            pass
 
     def write_pcm(self, pcm_bytes: bytes) -> None:
         if not pcm_bytes:
             return
-        if self._wave_writer is not None:
-            self._wave_writer.writeframes(pcm_bytes)
-            self._bytes_written += len(pcm_bytes)
+        if self._wav_fp is not None:
+            self._wav_fp.write(pcm_bytes)
+            n = len(pcm_bytes)
+            self._bytes_written += n
+            self._bytes_since_flush += n
+            if self._bytes_since_flush >= self.sample_rate * 2 * 2:
+                self._patch_wav_header_and_flush()
+                self._bytes_since_flush = 0
             return
         if self._proc is not None and self._proc.stdin is not None and not self._broken_pipe:
             try:
@@ -5478,12 +6726,13 @@ class StreamingAudioWriter:
                     pass
 
     def close_input(self) -> None:
-        if self._wave_writer is not None:
+        if self._wav_fp is not None:
             try:
-                self._wave_writer.close()
+                self._patch_wav_header_and_flush()
+                self._wav_fp.close()
             except Exception:
                 pass
-            self._wave_writer = None
+            self._wav_fp = None
             return
         if self._proc is not None and self._proc.stdin is not None:
             try:
@@ -6097,6 +7346,8 @@ def run_live_session() -> None:
     if auth_token and not llm_cfg.get("authToken"):
         llm_cfg["authToken"] = auth_token
     llm_cfg["allowByok"] = allow_byok
+    if title and not llm_cfg.get("projectName"):
+        llm_cfg["projectName"] = title
     correction_llm_cfg = podcraft_ai.resolve_effective_llm_config(
         {
             "llmConfig": start_cmd.get("correctionLlmConfig")
@@ -6108,6 +7359,8 @@ def run_live_session() -> None:
     if auth_token and not correction_llm_cfg.get("authToken"):
         correction_llm_cfg["authToken"] = auth_token
     correction_llm_cfg["allowByok"] = allow_byok
+    if title and not correction_llm_cfg.get("projectName"):
+        correction_llm_cfg["projectName"] = title
     enable_stream_correction = bool(start_cmd.get("enableStreamCorrection", True))
     speaker_analysis_mode = str(
         start_cmd.get("speakerAnalysisMode")
@@ -6223,15 +7476,42 @@ def run_live_session() -> None:
 
     is_multitrack_mode = track_tracker.enabled
     ghost_filter = MultitrackGhostFilter()
+    initial_pinned_speaker_id = (
+        None
+        if is_multitrack_mode
+        else (
+            str(start_cmd.get("pinnedSpeakerId") or "").strip()
+            or (str(first_speaker_id or "").strip() if (scenario == "chat" and prep.get("pinFirstSpeaker")) else "")
+            or None
+        )
+    )
+
+    raw_init_max = start_cmd.get("maxSpeakers")
+    try:
+        initial_max_speakers: Optional[int] = int(raw_init_max) if raw_init_max is not None else None
+    except (TypeError, ValueError):
+        initial_max_speakers = None
+    if initial_max_speakers is not None and initial_max_speakers <= 0:
+        initial_max_speakers = None
+    if initial_max_speakers is None and scenario == "chat" and prep.get("chatParticipantMode") == "fixed":
+        try:
+            sc_cnt = int(prep.get("speakerCount") or 0)
+            if sc_cnt > 0:
+                initial_max_speakers = max(1, min(20, sc_cnt))
+        except (TypeError, ValueError):
+            pass
 
     resolver = SpeakerResolver(
         speakers=speakers,
         first_speaker_id=first_speaker_id,
-        auto_discover=(scenario == "chat" and not is_multitrack_mode),
+        auto_discover=(scenario == "chat" and not is_multitrack_mode and initial_max_speakers is None),
         scenario=scenario,
         prep=prep,
         analysis_mode=speaker_analysis_mode,
+        pinned_speaker_id=initial_pinned_speaker_id,
     )
+    if initial_max_speakers is not None:
+        resolver.set_max_speakers(initial_max_speakers)
 
     def _build_session_doc() -> Dict[str, Any]:
         with state_lock:
@@ -6276,6 +7556,7 @@ def run_live_session() -> None:
         with state_lock:
             latest_insight = insight_obj
         emit({"type": "insight", **insight_obj})
+        _mark_autosave_dirty()
 
     billing_downgraded = False
 
@@ -6333,6 +7614,10 @@ def run_live_session() -> None:
                 }
             )
 
+    is_single_speaker_session = (scenario == "diary") or (
+        scenario == "listen" and not prep.get("captureAudience", True)
+    )
+
     content_analyzer = LiveSpeakerContentAnalyzer(
         scenario=scenario,
         prep=prep,
@@ -6340,7 +7625,9 @@ def run_live_session() -> None:
         llm_config=llm_cfg,
         mode=speaker_analysis_mode,
         on_result=_on_speaker_analysis_result,
-        allow_new_speakers=(scenario == "chat" and not is_multitrack_mode),
+        allow_new_speakers=(scenario == "chat" and not is_multitrack_mode and initial_max_speakers is None),
+        pinned_speaker_id=initial_pinned_speaker_id,
+        max_speakers=initial_max_speakers,
     )
 
     def _on_correction(uid: str, status: str, corrected_text: str, raw_text: str) -> None:
@@ -6386,6 +7673,8 @@ def run_live_session() -> None:
             )
             if resolved:
                 spk_id = resolved[0]
+        if not spk_id and not track_tracker.enabled and resolver.pinned_speaker_id:
+            spk_id = resolver.pinned_speaker_id
         if not spk_id:
             spk_id = resolver.preview_speaker_for_cloud(p.get("cloudSpeakerId"))
         ev: Dict[str, Any] = {
@@ -6394,6 +7683,8 @@ def run_live_session() -> None:
             "startMs": p["startMs"],
             "endMs": p["endMs"],
         }
+        if ch_idx is not None:
+            ev["trackChannelIndex"] = int(ch_idx)
         if spk_id:
             ev["speakerId"] = spk_id
         emit(ev)
@@ -6445,8 +7736,11 @@ def run_live_session() -> None:
             if len(utterances) >= 2 and start_ms < int(utterances[-2].get("startMs") or 0):
                 utterances.sort(key=lambda x: (int(x.get("startMs") or 0), int(x.get("endMs") or 0)))
         emit({"type": "final", "utterance": utt_obj})
+        _mark_autosave_dirty()
+        _maybe_schedule_cloud_refine(utt_obj)
         copilot.on_final_utterance(utt_obj)
-        content_analyzer.on_final_utterance(utt_obj)
+        if not is_single_speaker_session:
+            content_analyzer.on_final_utterance(utt_obj)
         corrector.enqueue(utt_obj)
 
     def _on_final(f: Dict[str, Any]) -> None:
@@ -6460,9 +7754,19 @@ def run_live_session() -> None:
         ch_idx = f.get("channelIndex")
         if ch_idx is not None and track_tracker.enabled:
             ch_int = int(ch_idx)
-            if ghost_filter.should_drop(ch_int, start_ms, end_ms, text, track_tracker):
-                return
             ch_hit = track_tracker.resolve_channel_speaker(ch_int)
+            if ghost_filter.should_drop(ch_int, start_ms, end_ms, text, track_tracker):
+                clear_ev: Dict[str, Any] = {
+                    "type": "partial",
+                    "text": "",
+                    "startMs": start_ms,
+                    "endMs": end_ms,
+                    "trackChannelIndex": ch_int,
+                }
+                if ch_hit:
+                    clear_ev["speakerId"] = ch_hit[0]
+                emit(clear_ev)
+                return
             if ch_hit:
                 spk_id, label = ch_hit
                 _, dom_ch, score_ratio = track_tracker.check_channel_bleed_ratio(ch_int, start_ms, end_ms)
@@ -6515,6 +7819,7 @@ def run_live_session() -> None:
             emit({"type": "speaker_added", "speaker": added_spk})
         vp_meta = resolver.get_utterance_voiceprint(uid)
         content_meta = resolver.get_utterance_content_meta(uid)
+        split_sug = resolver.get_utterance_split_suggestion(uid)
         utt_obj = {
             "id": uid,
             "text": text,
@@ -6526,13 +7831,19 @@ def run_live_session() -> None:
             **vp_meta,
             **content_meta,
         }
+        if split_sug:
+            utt_obj["splitSuggestion"] = split_sug
         if f.get("words"):
             utt_obj["words"] = f.get("words")
         with state_lock:
             utterances.append(utt_obj)
         emit({"type": "final", "utterance": utt_obj})
+        _mark_autosave_dirty()
+        _maybe_schedule_cloud_refine(utt_obj)
+        _maybe_schedule_live_vp_match(utt_obj)
         copilot.on_final_utterance(utt_obj)
-        content_analyzer.on_final_utterance(utt_obj)
+        if not is_single_speaker_session:
+            content_analyzer.on_final_utterance(utt_obj)
         corrector.enqueue(utt_obj)
 
     def _on_asr_error(msg: str, fatal: bool) -> None:
@@ -6553,6 +7864,260 @@ def run_live_session() -> None:
         asr_mode == "auto" and str(asr_config.get("provider") or "") == "xfyun"
     )
     want_volc_live = asr_mode == "volcengine" or str(asr_config.get("provider") or "") == "volcengine_doubao"
+    use_saved_xfyun_vp = bool(
+        start_cmd.get("useSavedXfyunVoiceprints", asr_config.get("useSavedXfyunVoiceprints", True))
+    )
+    saved_vp_profiles: List[Dict[str, Any]] = []
+    vp_matched_clusters: set[str] = set()
+    vp_match_queue: "queue.Queue[Optional[Dict[str, Any]]]" = queue.Queue(maxsize=32)
+
+    # Hybrid mode: local streaming ASR for fast partial/final, plus async online API accurate refinement
+    use_hybrid_cloud_refine = asr_mode == "hybrid"
+
+    def _resolve_hybrid_refine_provider(
+        cfg_obj: Dict[str, Any], requested_provider: str = ""
+    ) -> str:
+        req = str(requested_provider or "").strip()
+        if req == "xfyun" and live_cloud_proxy and auth_token:
+            return "xfyun"
+        if req in ("volcengine", "volcengine_doubao") and (
+            _has_volcengine_credentials(cfg_obj) or (live_cloud_proxy and auth_token)
+        ):
+            return "volcengine_doubao"
+        cfg_asr_provider = str(cfg_obj.get("provider") or "").strip()
+        if cfg_asr_provider in ("volcengine_doubao", "xfyun", "deepseek"):
+            return cfg_asr_provider
+        if _has_volcengine_credentials(cfg_obj):
+            return "volcengine_doubao"
+        if live_cloud_proxy and auth_token:
+            return "xfyun"
+        return ""
+
+    hybrid_refine_provider = _resolve_hybrid_refine_provider(
+        asr_config, str(start_cmd.get("hybridRefineProvider") or "")
+    )
+    cloud_refine_queue: "queue.Queue[Optional[Dict[str, Any]]]" = queue.Queue(maxsize=64)
+    cloud_refine_worker_started = False
+    cloud_refine_worker_lock = threading.Lock()
+
+    def _maybe_schedule_cloud_refine(utt_item: Dict[str, Any]) -> None:
+        if not (use_hybrid_cloud_refine and hybrid_refine_provider):
+            return
+        dur_ms = int(utt_item.get("endMs") or 0) - int(utt_item.get("startMs") or 0)
+        if dur_ms < 450:
+            return
+        try:
+            cloud_refine_queue.put_nowait(dict(utt_item))
+        except queue.Full:
+            pass
+
+    def _ensure_cloud_refine_worker() -> None:
+        nonlocal cloud_refine_worker_started
+        if not (use_hybrid_cloud_refine and hybrid_refine_provider):
+            return
+        with cloud_refine_worker_lock:
+            if cloud_refine_worker_started:
+                return
+            cloud_refine_worker_started = True
+
+        def _run_cloud_refine_worker() -> None:
+            while True:
+                item = cloud_refine_queue.get()
+                if item is None:
+                    break
+                try:
+                    uid = str(item.get("id") or "")
+                    s_ms = int(item.get("startMs") or 0)
+                    e_ms = int(item.get("endMs") or 0)
+                    local_text = str(item.get("text") or "").strip()
+                    if not uid or e_ms <= s_ms:
+                        continue
+                    pcm_i16 = resolver.ring.slice_int16(s_ms, e_ms)
+                    if pcm_i16 is None or int(pcm_i16.size) < 4000:
+                        continue
+                    pcm_f32 = pcm_i16.astype(np.float32) / 32768.0
+                    refined_tokens: List[Dict[str, Any]] = []
+                    if hybrid_refine_provider == "volcengine_doubao":
+                        import podcraft_ai
+                        sp_order, _, sp_tokens_map = podcraft_ai.transcribe_with_volcengine_auc(
+                            pcm_f32,
+                            asr_config=asr_config,
+                            hotwords=hotwords,
+                            pct_base=0,
+                            pct_span=1,
+                        )
+                        for sp_id in sp_order:
+                            refined_tokens.extend(sp_tokens_map.get(sp_id, []))
+                    elif hybrid_refine_provider == "xfyun" and live_cloud_proxy and auth_token:
+                        import xfyun_client
+                        accent_val = str(asr_config.get("xfyunAccent") or "mandarin").strip() or "mandarin"
+                        app_id, ws_url = xfyun_client.request_xfyun_iat_auth(
+                            live_cloud_proxy, auth_token
+                        )
+                        refined_tokens = xfyun_client.transcribe_audio_with_xfyun_iat(
+                            pcm_f32,
+                            cloud_proxy_url=live_cloud_proxy,
+                            auth_token=auth_token,
+                            accent=accent_val,
+                            initial_app_id=app_id,
+                            initial_ws_url=ws_url,
+                        )
+                    elif hybrid_refine_provider == "deepseek":
+                        import podcraft_ai
+                        refined_tokens = podcraft_ai.transcribe_with_deepseek_asr(
+                            pcm_f32,
+                            api_key=str(asr_config.get("apiKey") or ""),
+                            base_url=str(asr_config.get("baseUrl") or ""),
+                            model=str(asr_config.get("model") or ""),
+                            cloud_proxy_url=live_cloud_proxy,
+                            auth_token=auth_token,
+                            project_name=str(start_cmd.get("title") or "实时听写"),
+                            hotwords=hotwords,
+                        )
+
+                    if not refined_tokens:
+                        continue
+                    refined_text = "".join(
+                        str(t.get("text") or "") for t in refined_tokens if t.get("type") != "silence"
+                    ).strip()
+                    if not refined_text or refined_text == local_text:
+                        continue
+                    shifted_words: List[Dict[str, Any]] = []
+                    for tok in refined_tokens:
+                        if tok.get("type") == "silence":
+                            continue
+                        w_s = max(s_ms, s_ms + int(tok.get("startMs") or 0))
+                        w_e = max(w_s + 20, s_ms + int(tok.get("endMs") or 0))
+                        shifted_words.append(
+                            {
+                                "text": str(tok.get("text") or ""),
+                                "startMs": w_s,
+                                "endMs": w_e,
+                            }
+                        )
+                    with state_lock:
+                        for u in utterances:
+                            if u.get("id") == uid:
+                                u["rawText"] = local_text
+                                u["text"] = refined_text
+                                if shifted_words:
+                                    u["words"] = shifted_words
+                                u["refinedByCloud"] = True
+                                u["refineEngine"] = hybrid_refine_provider
+                                break
+                    emit(
+                        {
+                            "type": "utterance_update",
+                            "utteranceId": uid,
+                            "text": refined_text,
+                            "rawText": local_text,
+                            "words": shifted_words if shifted_words else None,
+                            "refinedByCloud": True,
+                            "refineEngine": hybrid_refine_provider,
+                        }
+                    )
+                except Exception:
+                    pass
+
+        threading.Thread(target=_run_cloud_refine_worker, name="LiveCloudRefine", daemon=True).start()
+
+    _ensure_cloud_refine_worker()
+
+    def _maybe_schedule_live_vp_match(utt_item: Dict[str, Any]) -> None:
+        if not (use_saved_xfyun_vp and want_xfyun_live and saved_vp_profiles and live_cloud_proxy and auth_token):
+            return
+        if utt_item.get("speakerSource") in ("manual", "track"):
+            return
+        dur_ms = int(utt_item.get("endMs") or 0) - int(utt_item.get("startMs") or 0)
+        if dur_ms < 2000:
+            return
+        cluster_key = str(utt_item.get("speakerLabel") or utt_item.get("voiceprintCluster") or utt_item.get("id") or "")
+        if cluster_key in vp_matched_clusters:
+            return
+        vp_matched_clusters.add(cluster_key)
+        try:
+            vp_match_queue.put_nowait(dict(utt_item))
+        except queue.Full:
+            pass
+
+    if use_saved_xfyun_vp and want_xfyun_live and live_cloud_proxy and auth_token:
+        def _init_and_run_vp_matcher() -> None:
+            nonlocal saved_vp_profiles
+            try:
+                import xfyun_client
+                saved_vp_profiles = xfyun_client.fetch_saved_xfyun_voiceprints(
+                    live_cloud_proxy, auth_token
+                )
+                if not saved_vp_profiles:
+                    return
+                while True:
+                    item = vp_match_queue.get()
+                    if item is None:
+                        break
+                    try:
+                        s_ms = int(item.get("startMs") or 0)
+                        e_ms = int(item.get("endMs") or 0)
+                        with resolver._lock:
+                            seg = resolver.ring.slice_float32(s_ms, e_ms)
+                        if seg.size < 16000:
+                            continue
+                        audio_b64, _ = xfyun_client.extract_best_speaker_sample_pcm16_b64(seg)
+                        matches = xfyun_client.match_xfyun_voiceprint_profiles(
+                            live_cloud_proxy,
+                            auth_token,
+                            audio_b64=audio_b64,
+                            top_k=1,
+                            project_name=title,
+                        )
+                        if not matches:
+                            continue
+                        top = matches[0]
+                        score = float(top.get("score") or 0.0)
+                        matched_name = str(top.get("speakerName") or "").strip()
+                        if score < 0.65 or not matched_name:
+                            continue
+                        uid = str(item.get("id") or "")
+                        cur_sid = str(item.get("speakerId") or "")
+                        existing_spk = next(
+                            (s for s in resolver.speakers if str(s.get("name") or "").strip() == matched_name),
+                            None,
+                        )
+                        if existing_spk:
+                            target_sid = str(existing_spk["id"])
+                        else:
+                            new_sid = f"vp_{str(top.get('featureId') or len(resolver.speakers) + 1)[:12]}"
+                            added = resolver.add_speaker(new_sid, matched_name, "counterpart")
+                            copilot.add_speaker(added)
+                            content_analyzer.add_speaker(added)
+                            emit({"type": "speaker_added", "speaker": added})
+                            target_sid = str(added["id"])
+                        if target_sid and target_sid != cur_sid:
+                            upd = resolver.assign(uid, target_sid, apply_to_label=True)
+                            if upd is not None:
+                                with state_lock:
+                                    for u in utterances:
+                                        if u.get("id") == uid:
+                                            u["speakerId"] = target_sid
+                                            u["speakerSource"] = "voiceprint"
+                                            u["speakerReason"] = f"讯飞声纹库匹配「{matched_name}」({int(round(score * 100))}%)"
+                                            break
+                                copilot.update_utterance_speaker(uid, target_sid)
+                                content_analyzer.update_utterance_speaker(uid, target_sid, "voiceprint")
+                                emit(
+                                    {
+                                        "type": "utterance_update",
+                                        "utteranceId": uid,
+                                        "speakerId": target_sid,
+                                        "speakerSource": "voiceprint",
+                                        "speakerReason": f"讯飞声纹库匹配「{matched_name}」({int(round(score * 100))}%)",
+                                    }
+                                )
+                    except Exception:
+                        continue
+            except Exception:
+                return
+
+        threading.Thread(target=_init_and_run_vp_matcher, name="LiveXfyunVpMatcher", daemon=True).start()
     if (want_xfyun_live or (want_volc_live and not allow_byok)) and live_cloud_proxy:
         try:
             live_ticket = podcraft_ai._request_asr_billing_ticket(
@@ -6573,7 +8138,16 @@ def run_live_session() -> None:
         except Exception as ticket_exc:
             asr_mode = "local"
             asr_config["provider"] = "local_sensevoice"
-            _on_billing_downgrade(f"实时云端转写已自动切换为本地 SenseVoice：{ticket_exc}")
+            if llm_cfg.get("preferCloudProxy") or not str(llm_cfg.get("apiKey") or "").strip():
+                _on_billing_downgrade(f"实时云端转写已自动切换为本地 SenseVoice：{ticket_exc}")
+            else:
+                emit(
+                    {
+                        "type": "status",
+                        "asr": "connecting",
+                        "message": f"实时云端转写已自动切换为本地 SenseVoice：{ticket_exc}",
+                    }
+                )
 
     active_track_chs = track_tracker.active_channels()
     asr = AsrRouter(
@@ -6590,13 +8164,36 @@ def run_live_session() -> None:
     )
 
     stop_autosave = threading.Event()
+    autosave_wake = threading.Event()
+    autosave_dirty = False
+
+    def _mark_autosave_dirty() -> None:
+        nonlocal autosave_dirty
+        autosave_dirty = True
+        autosave_wake.set()
 
     def _autosave_loop() -> None:
-        while not stop_autosave.wait(timeout=30.0):
+        nonlocal autosave_dirty
+        last_saved_at = 0.0
+        while not stop_autosave.is_set():
+            triggered = autosave_wake.wait(timeout=5.0)
+            if stop_autosave.is_set():
+                break
+            autosave_wake.clear()
+            now_mono = time.monotonic()
+            if triggered and (now_mono - last_saved_at) < 1.5:
+                # Coalesce rapid bursts (e.g. multiple utterances / speaker updates)
+                if stop_autosave.wait(timeout=1.5 - (now_mono - last_saved_at)):
+                    break
+                autosave_wake.clear()
+            if not autosave_dirty and (now_mono - last_saved_at) < 15.0:
+                continue
             try:
+                autosave_dirty = False
                 _atomic_write_json(session_json_path, _build_session_doc())
+                last_saved_at = time.monotonic()
             except Exception:
-                pass
+                autosave_dirty = True
 
     autosave_thread = threading.Thread(target=_autosave_loop, name="LiveAutosave", daemon=True)
     autosave_thread.start()
@@ -6753,6 +8350,17 @@ def run_live_session() -> None:
         elif ctype == "resume":
             paused = False
             asr.resume()
+        elif ctype == "set_max_speakers":
+            raw_max = cmd.get("maxSpeakers")
+            try:
+                parsed_max = int(raw_max) if raw_max is not None else 0
+            except (TypeError, ValueError):
+                parsed_max = 0
+            next_limit = parsed_max if parsed_max > 0 else None
+            resolver.set_max_speakers(next_limit)
+            content_analyzer.max_speakers = next_limit
+            if scenario == "chat" and not is_multitrack_mode:
+                content_analyzer.allow_new_speakers = next_limit is None
         elif ctype == "add_speaker":
             spk = cmd.get("speaker") or {}
             sid = str(spk.get("id") or "").strip()
@@ -6788,11 +8396,103 @@ def run_live_session() -> None:
             next_mode = str(cmd.get("mode") or "hybrid").strip()
             cleaned = resolver.set_analysis_mode(next_mode)
             content_analyzer.set_mode(cleaned)
-        elif ctype == "analyze_speakers":
-            mode_ovr = cmd.get("mode")
-            content_analyzer.trigger_manual(
-                str(mode_ovr).strip() if mode_ovr in VALID_SPEAKER_ANALYSIS_MODES else None
+        elif ctype == "set_pinned_speaker":
+            raw_pin = cmd.get("speakerId")
+            applied_pin = resolver.set_pinned_speaker(str(raw_pin).strip() if raw_pin else None)
+            content_analyzer.set_pinned_speaker(applied_pin)
+        elif ctype == "update_llm_config":
+            raw_llm_cfg = cmd.get("llmConfig") or {}
+            raw_corr_cfg = cmd.get("correctionLlmConfig") or raw_llm_cfg
+            cmd_auth_token = str(cmd.get("authToken") or auth_token or "").strip()
+            cmd_allow_byok = (
+                bool(cmd.get("allowByok"))
+                if "allowByok" in cmd
+                else allow_byok
             )
+            next_llm_cfg = podcraft_ai.resolve_effective_llm_config(
+                {"llmConfig": raw_llm_cfg, "asrConfig": asr_config}
+            )
+            if cmd_auth_token and not next_llm_cfg.get("authToken"):
+                next_llm_cfg["authToken"] = cmd_auth_token
+            next_llm_cfg["allowByok"] = cmd_allow_byok
+            if title and not next_llm_cfg.get("projectName"):
+                next_llm_cfg["projectName"] = title
+
+            next_corr_cfg = podcraft_ai.resolve_effective_llm_config(
+                {"llmConfig": raw_corr_cfg, "asrConfig": asr_config}
+            )
+            if cmd_auth_token and not next_corr_cfg.get("authToken"):
+                next_corr_cfg["authToken"] = cmd_auth_token
+            next_corr_cfg["allowByok"] = cmd_allow_byok
+            if title and not next_corr_cfg.get("projectName"):
+                next_corr_cfg["projectName"] = title
+
+            if "enableStreamCorrection" in cmd:
+                enable_stream_correction = bool(cmd.get("enableStreamCorrection"))
+
+            llm_cfg = next_llm_cfg
+            correction_llm_cfg = next_corr_cfg
+            billing_downgraded = False
+            copilot.update_llm_config(llm_cfg)
+            content_analyzer.update_llm_config(llm_cfg)
+            corrector.update_llm_config(
+                correction_llm_cfg,
+                enable_stream_correction=enable_stream_correction,
+            )
+        elif ctype == "switch_asr_engine":
+            next_asr_mode = str(cmd.get("asrEngine") or "auto").strip()
+            next_asr_cfg = dict(cmd.get("asrConfig") or asr_config)
+            if auth_token and not next_asr_cfg.get("authToken"):
+                next_asr_cfg["authToken"] = auth_token
+            if live_cloud_proxy and not next_asr_cfg.get("cloudProxyUrl"):
+                next_asr_cfg["cloudProxyUrl"] = live_cloud_proxy
+
+            next_want_xfyun = next_asr_mode == "xfyun" or (
+                next_asr_mode == "auto" and str(next_asr_cfg.get("provider") or "") == "xfyun"
+            )
+            next_want_volc = next_asr_mode == "volcengine" or str(next_asr_cfg.get("provider") or "") == "volcengine_doubao"
+            if (next_want_xfyun or next_want_volc) and next_asr_mode not in ("local", "hybrid"):
+                if live_cloud_proxy and auth_token and not _has_volcengine_credentials(next_asr_cfg):
+                    try:
+                        sw_ticket = podcraft_ai._request_asr_billing_ticket(
+                            cloud_proxy_url=live_cloud_proxy,
+                            auth_token=auth_token,
+                            provider="xfyun" if next_want_xfyun else "volcengine_doubao",
+                            model="iat-v2" if next_want_xfyun else "live_asr",
+                            feature="live_asr",
+                            estimated_duration_sec=1800.0,
+                            project_name=title,
+                        )
+                        creds = sw_ticket.get("managedCredentials")
+                        if isinstance(creds, dict):
+                            for k, v in creds.items():
+                                if v:
+                                    next_asr_cfg[k] = v
+                    except Exception as sw_exc:
+                        next_asr_mode = "local"
+                        next_asr_cfg["provider"] = "local_sensevoice"
+                        emit(
+                            {
+                                "type": "status",
+                                "asr": "connecting",
+                                "message": f"云端识别凭证获取失败，已切换为本地 SenseVoice：{sw_exc}",
+                            }
+                        )
+
+            asr_mode = next_asr_mode
+            asr_config = next_asr_cfg
+            use_hybrid_cloud_refine = asr_mode == "hybrid"
+            hybrid_refine_provider = _resolve_hybrid_refine_provider(
+                asr_config, str(cmd.get("hybridRefineProvider") or "")
+            )
+            _ensure_cloud_refine_worker()
+            asr.switch_mode(asr_mode, asr_config=asr_config, paused=paused)
+        elif ctype == "analyze_speakers":
+            if not is_single_speaker_session:
+                mode_ovr = cmd.get("mode")
+                content_analyzer.trigger_manual(
+                    str(mode_ovr).strip() if mode_ovr in VALID_SPEAKER_ANALYSIS_MODES else None
+                )
         elif ctype == "request_insight":
             copilot.trigger_manual()
         elif ctype == "question_feedback":
@@ -6805,11 +8505,94 @@ def run_live_session() -> None:
                 str(cmd.get("id") or ""),
                 str(cmd.get("status") or "not_started"),
             )
+        elif ctype == "enroll_speaker_voiceprint":
+            req_sid = str(cmd.get("speakerId") or "").strip()
+            req_name = str(cmd.get("speakerName") or "").strip()
+            req_role = str(cmd.get("role") or "guest").strip()
+            req_pid = str(cmd.get("profileId") or "").strip()
+            req_fid = str(cmd.get("featureId") or "").strip()
+            req_segs = cmd.get("segmentsMs")
+
+            def _do_live_vp_enroll() -> None:
+                try:
+                    import xfyun_client
+                    if not live_cloud_proxy or not auth_token:
+                        raise RuntimeError("请先登录声裁账号后再保存讯飞声纹特征")
+                    if not req_name:
+                        raise RuntimeError("请先确认发言人姓名后再提取声纹")
+                    segs_list: List[Tuple[int, int]] = []
+                    if isinstance(req_segs, list) and req_segs:
+                        for s in req_segs:
+                            if isinstance(s, (list, tuple)) and len(s) >= 2:
+                                segs_list.append((int(s[0]), int(s[1])))
+                    if not segs_list:
+                        with state_lock:
+                            segs_list = [
+                                (int(u.get("startMs") or 0), int(u.get("endMs") or 0))
+                                for u in utterances
+                                if str(u.get("speakerId") or "") == req_sid
+                            ]
+                    chunks: List[np.ndarray] = []
+                    with resolver._lock:
+                        for s_ms, e_ms in segs_list:
+                            seg = resolver.ring.slice_float32(s_ms, e_ms)
+                            if seg.size > 0:
+                                chunks.append(seg)
+                    if chunks:
+                        joined = np.concatenate(chunks)
+                    elif wav_path and os.path.exists(wav_path):
+                        joined = podcraft_ai.decode_audio_16khz_mono_f32(wav_path)
+                        audio_b64, dur_ms = xfyun_client.extract_best_speaker_sample_pcm16_b64(
+                            joined, segments_ms=segs_list or None
+                        )
+                        res = xfyun_client.enroll_xfyun_voiceprint_profile(
+                            cloud_proxy_url=live_cloud_proxy,
+                            auth_token=auth_token,
+                            speaker_name=req_name,
+                            audio_b64=audio_b64,
+                            role=req_role,
+                            sample_duration_ms=dur_ms,
+                            source_label=title,
+                            profile_id=req_pid,
+                            feature_id=req_fid,
+                            project_name=title,
+                        )
+                        emit({"type": "voiceprint_enrolled", "ok": True, "speakerId": req_sid, "profile": res.get("profile")})
+                        return
+                    else:
+                        raise RuntimeError("当前缓冲中尚无足够语音片段，无法提取声纹")
+                    audio_b64, dur_ms = xfyun_client.extract_best_speaker_sample_pcm16_b64(joined)
+                    res = xfyun_client.enroll_xfyun_voiceprint_profile(
+                        cloud_proxy_url=live_cloud_proxy,
+                        auth_token=auth_token,
+                        speaker_name=req_name,
+                        audio_b64=audio_b64,
+                        role=req_role,
+                        sample_duration_ms=dur_ms,
+                        source_label=title,
+                        profile_id=req_pid,
+                        feature_id=req_fid,
+                        project_name=title,
+                    )
+                    emit({"type": "voiceprint_enrolled", "ok": True, "speakerId": req_sid, "profile": res.get("profile")})
+                except Exception as exc:
+                    emit({"type": "voiceprint_enrolled", "ok": False, "speakerId": req_sid, "error": str(exc)})
+
+            threading.Thread(target=_do_live_vp_enroll, name="LiveVpEnroll", daemon=True).start()
         elif ctype == "stop":
+            try:
+                vp_match_queue.put_nowait(None)
+            except queue.Full:
+                pass
+            try:
+                cloud_refine_queue.put_nowait(None)
+            except queue.Full:
+                pass
             break
 
     # Ordered fast shutdown: save audio files FIRST before ASR/LLM teardown
     stop_autosave.set()
+    autosave_wake.set()
     emit(
         {
             "type": "stopping_progress",
@@ -6857,14 +8640,19 @@ def run_live_session() -> None:
 
     try:
         live_dur_sec = max(0.0, float(resolver.ring.total_ms) / 1000.0)
+        live_asr_pts: Optional[int] = None
         if live_asr_ticket_id and live_cloud_proxy:
-            podcraft_ai._settle_asr_billing_ticket(
+            live_settle_res = podcraft_ai._settle_asr_billing_ticket(
                 cloud_proxy_url=live_cloud_proxy,
                 auth_token=auth_token,
                 ticket_id=live_asr_ticket_id,
                 status="success" if live_dur_sec > 0 else "error",
                 billed_duration_sec=live_dur_sec,
             )
+            if isinstance(live_settle_res, dict) and isinstance(
+                live_settle_res.get("settledPoints"), (int, float)
+            ):
+                live_asr_pts = max(0, int(live_settle_res["settledPoints"]))
         if live_dur_sec > 0.0:
             asr_eng = str(getattr(asr, "initial_engine_name", "sense_voice_int8") or "sense_voice_int8")
             asr_prov = (
@@ -6874,6 +8662,8 @@ def run_live_session() -> None:
                 if "xfyun" in asr_eng
                 else "local_sensevoice"
             )
+            if asr_prov == "local_sensevoice":
+                live_asr_pts = 0
             podcraft_ai.record_ai_usage(
                 category="asr",
                 feature="live_asr",
@@ -6882,6 +8672,8 @@ def run_live_session() -> None:
                 audio_duration_sec=live_dur_sec,
                 latency_ms=int(live_dur_sec * 1000),
                 status="success",
+                points_spent=live_asr_pts,
+                project_name=title,
             )
     except Exception:
         pass

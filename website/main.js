@@ -339,7 +339,8 @@
     if (e.key === 'Escape') closeLightbox();
   });
 
-  // --- 7. Sync Latest GitHub Release Assets ---
+  // --- 7. Sync Latest GitHub Release Assets (Temporarily disabled: Coming Soon) ---
+  /*
   (async function syncLatestRelease() {
     const badge = document.getElementById('releaseVersionBadge');
     const links = [
@@ -373,6 +374,7 @@
       // Fall back silently to static latest release URLs
     }
   })();
+  */
 
   // --- 8. Pricing Billing Cycle Switcher (Month / Year) ---
   const billingBtns = document.querySelectorAll('.billing-btn');
@@ -388,19 +390,19 @@
       const cycle = btn.dataset.cycle === 'month' ? 'month' : 'year';
       billingBtns.forEach((b) => b.classList.toggle('active', b === btn));
       if (cycle === 'year') {
-        if (proAmountEl) proAmountEl.textContent = '¥328';
+        if (proAmountEl) proAmountEl.textContent = '¥499';
         if (proPeriodEl) proPeriodEl.textContent = '/ 年';
-        if (proSubEl) proSubEl.textContent = '折合 ¥27.3 / 月 · 每月赠送 30,000 声点';
-        if (studioAmountEl) studioAmountEl.textContent = '¥888';
+        if (proSubEl) proSubEl.textContent = '折合 ¥41.6 / 月（省 15%）· 每月 3 小时云端转录 + 600 AI 声望';
+        if (studioAmountEl) studioAmountEl.textContent = '¥1,288';
         if (studioPeriodEl) studioPeriodEl.textContent = '/ 年';
-        if (studioSubEl) studioSubEl.textContent = '折合 ¥74.0 / 月 · 每月赠送 100,000 声点';
+        if (studioSubEl) studioSubEl.textContent = '折合 ¥107.3 / 月（省 16%）· 每月 6 小时云端转录 + 1,800 AI 声望';
       } else {
-        if (proAmountEl) proAmountEl.textContent = '¥39';
+        if (proAmountEl) proAmountEl.textContent = '¥49';
         if (proPeriodEl) proPeriodEl.textContent = '/ 月';
-        if (proSubEl) proSubEl.textContent = '按月灵活订阅 · 每月赠送 30,000 声点';
-        if (studioAmountEl) studioAmountEl.textContent = '¥99';
+        if (proSubEl) proSubEl.textContent = '按月灵活订阅 · 每月 3 小时云端转录 + 600 AI 声望';
+        if (studioAmountEl) studioAmountEl.textContent = '¥128';
         if (studioPeriodEl) studioPeriodEl.textContent = '/ 月';
-        if (studioSubEl) studioSubEl.textContent = '按月灵活订阅 · 每月赠送 100,000 声点';
+        if (studioSubEl) studioSubEl.textContent = '按月灵活订阅 · 每月 6 小时云端转录 + 1,800 AI 声望';
       }
     });
   });

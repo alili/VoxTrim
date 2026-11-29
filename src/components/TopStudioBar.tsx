@@ -67,6 +67,7 @@ function formatClockTime(timestampMs: number): string {
 interface TopStudioBarProps {
   state: PodcastProjectState;
   isHomeScreen?: boolean;
+  isNewProjectLanding?: boolean;
   isDirty: boolean;
   savedDurationSec: number;
   isPlaying: boolean;
@@ -89,8 +90,10 @@ interface TopStudioBarProps {
   onToggleLoudness: () => void;
   onCycleDeClick: () => void;
   onToggleStripSilence: () => void;
+  onChangeStripSilenceParams?: (avgTargetSec: number, jitterSec: number) => void;
   onToggleCutPrerollEnabled?: () => void;
   onTogglePauseCutJumpEnabled?: () => void;
+  onToggleFreeCutBlankPrerollEnabled?: () => void;
   onChangeCutPrerollSec?: (sec: number) => void;
   onTogglePlay: () => void;
   onChangePlaybackRate?: (rate: number) => void;
@@ -136,6 +139,7 @@ interface TopStudioBarProps {
 export const TopStudioBar: React.FC<TopStudioBarProps> = React.memo(({
   state,
   isHomeScreen = false,
+  isNewProjectLanding = false,
   isDirty,
   savedDurationSec,
   isPlaying,
@@ -158,8 +162,10 @@ export const TopStudioBar: React.FC<TopStudioBarProps> = React.memo(({
   onToggleLoudness,
   onCycleDeClick,
   onToggleStripSilence,
+  onChangeStripSilenceParams,
   onToggleCutPrerollEnabled,
   onTogglePauseCutJumpEnabled,
+  onToggleFreeCutBlankPrerollEnabled,
   onChangeCutPrerollSec,
   onTogglePlay,
   onOpenImportModal,
@@ -558,37 +564,91 @@ export const TopStudioBar: React.FC<TopStudioBarProps> = React.memo(({
                       <span>智能剪辑与审听</span>
                     </div>
 
-                    <button
-                      type="button"
-                      onClick={onToggleStripSilence}
-                      disabled={!hasContent}
-                      className="w-full px-2 py-1.5 rounded-lg hover:bg-zinc-800/90 disabled:opacity-40 disabled:cursor-not-allowed flex items-center justify-between gap-2 text-xs text-zinc-200 cursor-pointer transition"
-                    >
-                      <span className="flex items-center gap-2">
-                        <Sparkles className="w-3.5 h-3.5 text-purple-400" />
-                        <span>智能缩短空白</span>
-                      </span>
-                      <span
-                        className={`px-1.5 py-0.5 rounded border text-[11px] ${
-                          state.stripSilenceEnabled
-                            ? 'border-purple-500/45 bg-purple-500/15 text-purple-300'
-                            : 'border-zinc-700 bg-zinc-800 text-zinc-400'
-                        }`}
+                    <div className="w-full px-2 py-1.5 rounded-lg bg-zinc-950/40 border border-zinc-800/80 text-xs text-zinc-200 space-y-1.5">
+                      <button
+                        type="button"
+                        onClick={onToggleStripSilence}
+                        disabled={!hasContent}
+                        className="w-full hover:bg-zinc-800/70 rounded px-1 py-0.5 disabled:opacity-40 disabled:cursor-not-allowed flex items-center justify-between gap-2 cursor-pointer transition"
                       >
-                        {state.stripSilenceEnabled ? '开' : '关'}
-                      </span>
-                    </button>
+                        <span className="flex items-center gap-2">
+                          <Sparkles className="w-3.5 h-3.5 text-purple-400" />
+                          <span>智能缩短空白</span>
+                        </span>
+                        <span
+                          className={`px-1.5 py-0.5 rounded border text-[11px] ${
+                            state.stripSilenceEnabled
+                              ? 'border-purple-500/45 bg-purple-500/15 text-purple-300'
+                              : 'border-zinc-700 bg-zinc-800 text-zinc-400'
+                          }`}
+                        >
+                          {state.stripSilenceEnabled ? '开' : '关'}
+                        </span>
+                      </button>
+                      {onChangeStripSilenceParams && (() => {
+                        const avgSec = state.stripSilenceTargetSec ?? 0.45;
+                        const jitterSec = state.stripSilenceJitterSec ?? 0.15;
+                        const minBound = Math.max(0.05, avgSec - jitterSec).toFixed(2);
+                        const maxBound = (avgSec + jitterSec).toFixed(2);
+                        return (
+                          <div className="pt-1 border-t border-zinc-800/60 space-y-1 text-[10px] text-zinc-400">
+                            <div className="flex items-center justify-between gap-2">
+                              <span>平均间隔 (s)</span>
+                              <input
+                                type="number"
+                                min={0.05}
+                                max={3.0}
+                                step={0.05}
+                                value={avgSec}
+                                onChange={(e) => {
+                                  const next = parseFloat(e.target.value);
+                                  if (Number.isFinite(next)) {
+                                    onChangeStripSilenceParams(next, jitterSec);
+                                  }
+                                }}
+                                className="w-16 px-1.5 py-0.5 rounded bg-zinc-900 border border-zinc-700 text-zinc-100 font-mono text-right focus:outline-none focus:border-purple-400"
+                              />
+                            </div>
+                            <div className="flex items-center justify-between gap-2">
+                              <span title={`实际保留停顿在 ${minBound}s ~ ${maxBound}s 之间随机波动`}>
+                                上下波动 (±s)
+                              </span>
+                              <div className="flex items-center gap-1.5">
+                                <span className="text-[9px] text-zinc-500 font-mono">
+                                  {minBound}~{maxBound}s
+                                </span>
+                                <input
+                                  type="number"
+                                  min={0}
+                                  max={1.5}
+                                  step={0.05}
+                                  value={jitterSec}
+                                  onChange={(e) => {
+                                    const next = parseFloat(e.target.value);
+                                    if (Number.isFinite(next)) {
+                                      onChangeStripSilenceParams(avgSec, next);
+                                    }
+                                  }}
+                                  className="w-16 px-1.5 py-0.5 rounded bg-zinc-900 border border-zinc-700 text-zinc-100 font-mono text-right focus:outline-none focus:border-purple-400"
+                                />
+                              </div>
+                            </div>
+                          </div>
+                        );
+                      })()}
+                    </div>
 
                     {onToggleCutPrerollEnabled && (() => {
-                      const autoListenEnabled =
-                        (state.cutPrerollEnabled ?? true) && (state.pauseCutJumpEnabled ?? true);
+                      const autoListenEnabled = state.cutPrerollEnabled ?? true;
+                      const pauseJumpEnabled = state.pauseCutJumpEnabled ?? true;
+                      const freeBlankJumpEnabled = state.freeCutBlankPrerollEnabled ?? false;
                       return (
                         <div className="w-full px-2 py-1.5 rounded-lg bg-zinc-950/40 border border-zinc-800/80 text-xs text-zinc-200 space-y-1.5">
                           <div className="flex items-center justify-between gap-2">
                             <button
                               type="button"
                               onClick={onToggleCutPrerollEnabled}
-                              title="剪辑/删除后自动向前倒退指定秒数并播放接缝；关闭后删除保持游标原位（快捷键: R）"
+                              title="剪辑/删除后自动向前倒退指定秒数并播放接缝；吸附剪辑默认均回跳（快捷键: R）"
                               className="flex items-center gap-2 cursor-pointer flex-1 text-left"
                             >
                               <RotateCcw
@@ -632,6 +692,42 @@ export const TopStudioBar: React.FC<TopStudioBarProps> = React.memo(({
                                   </button>
                                 ))}
                               </div>
+                            </div>
+                          )}
+                          {onTogglePauseCutJumpEnabled && (
+                            <div className="flex items-center justify-between text-[10px] text-zinc-400 pt-1 border-t border-zinc-800/60">
+                              <span title="暂停状态下执行剪辑后，是否向前倒退回跳并自动播放">
+                                暂停时回跳
+                              </span>
+                              <button
+                                type="button"
+                                onClick={onTogglePauseCutJumpEnabled}
+                                className={`px-1.5 py-0.5 rounded border cursor-pointer transition ${
+                                  pauseJumpEnabled
+                                    ? 'border-amber-500/45 bg-amber-500/15 text-amber-300'
+                                    : 'border-zinc-700 bg-zinc-800 text-zinc-400'
+                                }`}
+                              >
+                                {pauseJumpEnabled ? '开' : '关'}
+                              </button>
+                            </div>
+                          )}
+                          {onToggleFreeCutBlankPrerollEnabled && (
+                            <div className="flex items-center justify-between text-[10px] text-zinc-400 pt-1 border-t border-zinc-800/60">
+                              <span title="自由模式下切除纯空白是否回跳；吸附剪辑默认都要回跳">
+                                自由剪辑空白回跳
+                              </span>
+                              <button
+                                type="button"
+                                onClick={onToggleFreeCutBlankPrerollEnabled}
+                                className={`px-1.5 py-0.5 rounded border cursor-pointer transition ${
+                                  freeBlankJumpEnabled
+                                    ? 'border-amber-500/45 bg-amber-500/15 text-amber-300'
+                                    : 'border-zinc-700 bg-zinc-800 text-zinc-400'
+                                }`}
+                              >
+                                {freeBlankJumpEnabled ? '开' : '关（吸附必回跳）'}
+                              </button>
                             </div>
                           )}
                         </div>
@@ -1342,7 +1438,7 @@ export const TopStudioBar: React.FC<TopStudioBarProps> = React.memo(({
             </div>
           </nav>
 
-          {!isHomeScreen && (
+          {!isHomeScreen && !isNewProjectLanding && (
             <>
               <div className="h-3.5 w-px bg-zinc-800 mx-1 shrink-0" />
 
@@ -1428,7 +1524,7 @@ export const TopStudioBar: React.FC<TopStudioBarProps> = React.memo(({
         </div>
 
         {/* 顶部展开的视图控制工具组：规划 / 录制 / 文稿 / 音轨 / 发布主视图直接切换与侧边栏开关 */}
-        {!isHomeScreen && (
+        {!isHomeScreen && !isNewProjectLanding && (
           <div className="flex items-center gap-1.5 bg-zinc-950/80 p-0.5 rounded-lg border border-zinc-800 shadow-xs">
           <div className="flex items-center p-0.5 rounded-md bg-zinc-900 border border-zinc-700/60 shadow-inner">
             <button
@@ -1559,6 +1655,7 @@ export const TopStudioBar: React.FC<TopStudioBarProps> = React.memo(({
             walletBalancePoints={walletBalancePoints}
             pointsDiscount={pointsDiscount}
             cloudTransactions={walletTransactions}
+            currentProjectName={!isHomeScreen ? state.projectTitle : undefined}
             onOpenAiUsagePage={onOpenAiUsagePage}
             onOpenAccountLogin={onOpenAccountLogin}
           />

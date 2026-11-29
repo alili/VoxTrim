@@ -28,6 +28,8 @@ import {
   Users,
   X,
 } from 'lucide-react';
+import { useContextMenu, type ContextMenuItem } from './contextMenu';
+import { copyTextToClipboard } from '../engine/tauriBridge';
 import { PodcastProjectState } from '../types/podcast';
 import {
   EpisodePlan,
@@ -150,6 +152,7 @@ export const PlanningWorkspace: React.FC<PlanningWorkspaceProps> = ({
   onSyncPlanToPublish,
   onNotify,
 }) => {
+  const { openContextMenuFromEvent } = useContextMenu();
   const [studio, setStudio] = useState<PlanningStudioState>(() => {
     let loaded = loadPlanningStudioState();
     const shows = loaded.shows || [];
@@ -539,6 +542,16 @@ export const PlanningWorkspace: React.FC<PlanningWorkspaceProps> = ({
     };
     setStudio((prev) => {
       const exists = prev.people.some((p) => p.id === saved.id);
+      if (
+        !exists &&
+        entitlements.maxGuests > 0 &&
+        prev.people.length >= entitlements.maxGuests
+      ) {
+        const msg = `Free 免费版嘉宾库最多保存 ${entitlements.maxGuests} 位人物，升级 Pro 创作版可解锁无限嘉宾档案`;
+        onNotify(`🔒 ${msg}`);
+        onRequestUpgrade?.(msg, 'plans');
+        return prev;
+      }
       return {
         ...prev,
         people: exists
@@ -578,6 +591,12 @@ export const PlanningWorkspace: React.FC<PlanningWorkspaceProps> = ({
   };
 
   const handleCreateNewPlan = () => {
+    if (entitlements.maxPlans > 0 && studio.plans.length >= entitlements.maxPlans) {
+      const msg = `Free 免费版最多创建 ${entitlements.maxPlans} 个单集策划，升级 Pro 创作版可解锁无限单集策划`;
+      onNotify(`🔒 ${msg}`);
+      onRequestUpgrade?.(msg, 'plans');
+      return;
+    }
     const defaultHostIds =
       activeShow && activeShow.hostIds.length > 0
         ? activeShow.hostIds
@@ -600,6 +619,12 @@ export const PlanningWorkspace: React.FC<PlanningWorkspaceProps> = ({
 
   const handleQuickAddPerson = () => {
     if (!quickAddRole || !activePlan) return;
+    if (entitlements.maxGuests > 0 && studio.people.length >= entitlements.maxGuests) {
+      const msg = `Free 免费版嘉宾库最多保存 ${entitlements.maxGuests} 位人物，升级 Pro 创作版可解锁无限嘉宾档案`;
+      onNotify(`🔒 ${msg}`);
+      onRequestUpgrade?.(msg, 'plans');
+      return;
+    }
     const cleanName = quickAddName.trim();
     if (!cleanName) {
       onNotify(`请输入${quickAddRole === 'host' ? '主持人' : '嘉宾'}姓名`);
@@ -689,6 +714,12 @@ export const PlanningWorkspace: React.FC<PlanningWorkspaceProps> = ({
 
   const handleGenerateInterviewMapOnly = () => {
     if (!activePlan) return;
+    if (!canUseModuleFeature(entitlements, 'ai_interview_map')) {
+      const msg = '「AI 多主线采访地图」为 Pro 创作版及以上专属功能，升级后可自动生成多主线与支线采访路线图';
+      onNotify(`🔒 ${msg}`);
+      onRequestUpgrade?.(msg, 'plans');
+      return;
+    }
     const generated = buildLocalInterviewMap({
       plan: activePlan,
       hosts: selectedHosts,
@@ -765,7 +796,9 @@ export const PlanningWorkspace: React.FC<PlanningWorkspaceProps> = ({
             status: prev.status === 'draft' ? 'outlined' : prev.status,
             topicSuggestions: topics.length > 0 ? topics : prev.topicSuggestions,
             questions: questions.length > 0 ? questions : prev.questions,
-            interviewMap: generatedMap,
+            interviewMap: canUseModuleFeature(entitlements, 'ai_interview_map')
+              ? generatedMap
+              : prev.interviewMap,
             tips: {
               guestHighlights: a.guestHighlights || prev.tips.guestHighlights,
               pastEpisodeOverlapNotes:
@@ -798,7 +831,9 @@ export const PlanningWorkspace: React.FC<PlanningWorkspaceProps> = ({
           status: prev.status === 'draft' ? 'outlined' : prev.status,
           topicSuggestions: local.topicSuggestions,
           questions: local.questions,
-          interviewMap: local.interviewMap,
+          interviewMap: canUseModuleFeature(entitlements, 'ai_interview_map')
+            ? local.interviewMap
+            : prev.interviewMap,
           tips: local.tips,
         }));
         onNotify('✨ 已根据嘉宾背景与过往单集生成切入方向、问题列表与采访地图');
@@ -1348,6 +1383,54 @@ export const PlanningWorkspace: React.FC<PlanningWorkspaceProps> = ({
                   {filteredPeople.map((person) => (
                     <div
                       key={person.id}
+                      onContextMenu={(e) => {
+                        const items: ContextMenuItem[] = [
+                          {
+                            type: 'header',
+                            id: `hdr-person-${person.id}`,
+                            label: `${person.name} · ${PERSON_ROLE_LABELS[person.role]}`,
+                          },
+                          {
+                            type: 'action',
+                            id: 'person-edit',
+                            label: '编辑资料…',
+                            icon: FileText,
+                            tone: 'primary',
+                            onSelect: () => {
+                              setEditingPerson(person);
+                              setPersonTagsDraft(person.expertiseTags.join('、'));
+                            },
+                          },
+                          {
+                            type: 'action',
+                            id: 'person-copy-bio',
+                            label: '复制人物简介',
+                            icon: Copy,
+                            onSelect: () => {
+                              const text = [
+                                `${person.name}（${PERSON_ROLE_LABELS[person.role]}）`,
+                                [person.title, person.organization].filter(Boolean).join(' @ '),
+                                person.bio,
+                              ]
+                                .filter(Boolean)
+                                .join('\n');
+                              void copyTextToClipboard(text).then((ok) => {
+                                if (ok) onNotify(`已复制「${person.name}」的简介`);
+                              });
+                            },
+                          },
+                          { type: 'separator', id: 'sep-person-1' },
+                          {
+                            type: 'action',
+                            id: 'person-del',
+                            label: '删除人物',
+                            icon: Trash2,
+                            tone: 'danger',
+                            onSelect: () => handleDeletePerson(person.id),
+                          },
+                        ];
+                        openContextMenuFromEvent(e, items);
+                      }}
                       className="p-4 rounded-2xl border border-zinc-800 bg-zinc-900/60 flex flex-col justify-between gap-3"
                     >
                       <div className="space-y-2">
@@ -1534,6 +1617,104 @@ export const PlanningWorkspace: React.FC<PlanningWorkspaceProps> = ({
                       onClick={() => {
                         setStudio((prev) => ({ ...prev, activePlanId: pl.id }));
                         setWorkspaceSubView('plan');
+                      }}
+                      onContextMenu={(e) => {
+                        const planGuests = studio.people.filter((p) =>
+                          pl.guestIds.includes(p.id)
+                        );
+                        const planHosts = studio.people.filter((p) =>
+                          pl.hostIds.includes(p.id)
+                        );
+                        const items: ContextMenuItem[] = [
+                          {
+                            type: 'header',
+                            id: `hdr-plan-${pl.id}`,
+                            label: `策划 · ${pl.selectedTopicTitle || pl.title}`,
+                          },
+                          {
+                            type: 'action',
+                            id: 'plan-open',
+                            label: '打开此策划',
+                            icon: FileText,
+                            tone: 'primary',
+                            onSelect: () => {
+                              setStudio((prev) => ({ ...prev, activePlanId: pl.id }));
+                              setWorkspaceSubView('plan');
+                            },
+                          },
+                          {
+                            type: 'submenu',
+                            id: 'plan-copy-outline',
+                            label: '复制嘉宾大纲',
+                            icon: Copy,
+                            items: [
+                              {
+                                type: 'action',
+                                id: 'plan-copy-md',
+                                label: '复制 Markdown 大纲',
+                                onSelect: () => {
+                                  const md = formatGuestOutlineMarkdown(pl, planHosts, planGuests);
+                                  void copyTextToClipboard(md).then((ok) => {
+                                    if (ok) onNotify('已复制 Markdown 格式嘉宾大纲');
+                                  });
+                                },
+                              },
+                              {
+                                type: 'action',
+                                id: 'plan-copy-txt',
+                                label: '复制纯文本大纲',
+                                onSelect: () => {
+                                  const txt = formatGuestOutlinePlainText(pl, planHosts, planGuests);
+                                  void copyTextToClipboard(txt).then((ok) => {
+                                    if (ok) onNotify('已复制纯文本嘉宾大纲');
+                                  });
+                                },
+                              },
+                            ],
+                          },
+                        ];
+                        if (onSyncPlanToPublish) {
+                          items.push({
+                            type: 'action',
+                            id: 'plan-sync-pub',
+                            label: '同步嘉宾与资料到发布台',
+                            icon: Send,
+                            tone: 'emerald',
+                            onSelect: () =>
+                              onSyncPlanToPublish({
+                                plan: pl,
+                                hosts: planHosts,
+                                guests: planGuests,
+                              }),
+                          });
+                        }
+                        if (showPlans.length > 1) {
+                          items.push({ type: 'separator', id: 'sep-plan-1' });
+                          items.push({
+                            type: 'action',
+                            id: 'plan-del',
+                            label: '删除此策划',
+                            icon: Trash2,
+                            tone: 'danger',
+                            onSelect: () => {
+                              setStudio((prev) => {
+                                const restAll = prev.plans.filter((x) => x.id !== pl.id);
+                                const restForShow = restAll.filter(
+                                  (x) => !x.showId || x.showId === activeShow.id
+                                );
+                                return {
+                                  ...prev,
+                                  plans: restAll,
+                                  activePlanId:
+                                    prev.activePlanId === pl.id
+                                      ? restForShow[0]?.id || null
+                                      : prev.activePlanId,
+                                };
+                              });
+                            },
+                          });
+                        }
+                        openContextMenuFromEvent(e, items);
                       }}
                       className={`group p-2.5 rounded-xl border transition cursor-pointer ${
                         isActive
@@ -2324,6 +2505,75 @@ export const PlanningWorkspace: React.FC<PlanningWorkspaceProps> = ({
                           {activePlan.questions.map((q, idx) => (
                             <div
                               key={q.id}
+                              onContextMenu={(e) => {
+                                const items: ContextMenuItem[] = [
+                                  {
+                                    type: 'header',
+                                    id: `hdr-q-${q.id}`,
+                                    label: `问题 Q${idx + 1} · ${QUESTION_STAGE_LABELS[q.stage]}`,
+                                  },
+                                  {
+                                    type: 'action',
+                                    id: 'q-up',
+                                    label: '上移问题',
+                                    icon: ArrowUp,
+                                    disabled: idx === 0,
+                                    onSelect: () => handleMoveQuestion(q.id, -1),
+                                  },
+                                  {
+                                    type: 'action',
+                                    id: 'q-down',
+                                    label: '下移问题',
+                                    icon: ArrowDown,
+                                    disabled: idx >= activePlan.questions.length - 1,
+                                    onSelect: () => handleMoveQuestion(q.id, 1),
+                                  },
+                                  {
+                                    type: 'submenu',
+                                    id: 'q-stage',
+                                    label: '切换提问阶段',
+                                    icon: GitBranch,
+                                    items: STAGE_ORDER.map((st) => ({
+                                      type: 'action',
+                                      id: `q-stage-${st}`,
+                                      label: QUESTION_STAGE_LABELS[st],
+                                      checked: q.stage === st,
+                                      onSelect: () =>
+                                        updateActivePlan((prev) => ({
+                                          ...prev,
+                                          questions: prev.questions.map((item) =>
+                                            item.id === q.id ? { ...item, stage: st } : item
+                                          ),
+                                        })),
+                                    })),
+                                  },
+                                  {
+                                    type: 'action',
+                                    id: 'q-copy',
+                                    label: '复制问题文本',
+                                    icon: Copy,
+                                    onSelect: () => {
+                                      void copyTextToClipboard(q.question).then((ok) => {
+                                        if (ok) onNotify('已复制问题文本');
+                                      });
+                                    },
+                                  },
+                                  { type: 'separator', id: 'sep-q-1' },
+                                  {
+                                    type: 'action',
+                                    id: 'q-del',
+                                    label: '删除问题',
+                                    icon: Trash2,
+                                    tone: 'danger',
+                                    onSelect: () =>
+                                      updateActivePlan((prev) => ({
+                                        ...prev,
+                                        questions: prev.questions.filter((item) => item.id !== q.id),
+                                      })),
+                                  },
+                                ];
+                                openContextMenuFromEvent(e, items);
+                              }}
                               className="p-3.5 rounded-xl border border-zinc-800 bg-zinc-900/60 space-y-2.5"
                             >
                               <div className="flex items-center justify-between gap-2 flex-wrap">
@@ -3202,6 +3452,59 @@ export const PlanningWorkspace: React.FC<PlanningWorkspaceProps> = ({
                           {activePlan.materials.map((m) => (
                             <div
                               key={m.id}
+                              onContextMenu={(e) => {
+                                const items: ContextMenuItem[] = [
+                                  {
+                                    type: 'header',
+                                    id: `hdr-mat-${m.id}`,
+                                    label: `资料 · ${m.title}`,
+                                    meta: MATERIAL_TYPE_LABELS[m.type],
+                                  },
+                                ];
+                                if (m.url) {
+                                  items.push({
+                                    type: 'action',
+                                    id: 'mat-copy-url',
+                                    label: '复制资料链接',
+                                    icon: Link2,
+                                    onSelect: () => {
+                                      void copyTextToClipboard(m.url!).then((ok) => {
+                                        if (ok) onNotify('已复制资料链接');
+                                      });
+                                    },
+                                  });
+                                }
+                                items.push(
+                                  {
+                                    type: 'action',
+                                    id: 'mat-copy-summary',
+                                    label: '复制标题与摘要',
+                                    icon: Copy,
+                                    onSelect: () => {
+                                      const text = [m.title, m.url, m.summary]
+                                        .filter(Boolean)
+                                        .join('\n');
+                                      void copyTextToClipboard(text).then((ok) => {
+                                        if (ok) onNotify('已复制资料内容');
+                                      });
+                                    },
+                                  },
+                                  { type: 'separator', id: 'sep-mat-1' },
+                                  {
+                                    type: 'action',
+                                    id: 'mat-del',
+                                    label: '移除参考资料',
+                                    icon: Trash2,
+                                    tone: 'danger',
+                                    onSelect: () =>
+                                      updateActivePlan((prev) => ({
+                                        ...prev,
+                                        materials: prev.materials.filter((x) => x.id !== m.id),
+                                      })),
+                                  }
+                                );
+                                openContextMenuFromEvent(e, items);
+                              }}
                               className="p-3.5 rounded-xl border border-zinc-800 bg-zinc-900/50 flex items-start justify-between gap-3"
                             >
                               <div className="space-y-1 min-w-0 flex-1">

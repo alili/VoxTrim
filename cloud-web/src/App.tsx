@@ -2,11 +2,18 @@ import React, { useEffect, useState } from 'react';
 import { ArrowRight, FileText, ShieldCheck, Waves } from 'lucide-react';
 import { ShareReviewPage } from './components/ShareReviewPage';
 import { AdminConsolePage } from './components/AdminConsolePage';
+import { AdminUserDetailPage } from './components/AdminUserDetailPage';
 
-function parseRoute(pathname: string): { page: 'home' | 'share' | 'admin'; shareId?: string } {
+function parseRoute(
+  pathname: string
+): { page: 'home' | 'share' | 'admin' | 'adminUserDetail'; shareId?: string; userId?: string } {
   const clean = pathname.replace(/\/+$/, '') || '/';
   if (clean === '/admin') {
     return { page: 'admin' };
+  }
+  const adminUserMatch = clean.match(/^\/admin\/users\/([^/]+)$/);
+  if (adminUserMatch) {
+    return { page: 'adminUserDetail', userId: decodeURIComponent(adminUserMatch[1]) };
   }
   const shareMatch = clean.match(/^\/s\/([a-zA-Z0-9_-]+)$/);
   if (shareMatch) {
@@ -41,6 +48,15 @@ export function App() {
 
   if (route.page === 'admin') {
     return <AdminConsolePage onNavigateHome={() => navigate('/cloud')} />;
+  }
+
+  if (route.page === 'adminUserDetail' && route.userId) {
+    return (
+      <AdminUserDetailPage
+        userId={route.userId}
+        onNavigateAdmin={() => navigate('/admin')}
+      />
+    );
   }
 
   const handleOpenShare = (e: React.FormEvent) => {

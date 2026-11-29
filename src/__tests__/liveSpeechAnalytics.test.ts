@@ -1,6 +1,9 @@
 import { describe, expect, it } from 'vitest';
 import {
+  CHAT_DYNAMICS_MIN_X_AXIS_MS,
+  classifyExpressionStyle,
   computeChatDynamics,
+  computeChatDynamicsXAxis,
   computeCurrentSpeakerTiming,
   computeInsightUpdateStatus,
   computeLiveSpeechAnalytics,
@@ -8,6 +11,7 @@ import {
   computeSpeechCoachReport,
   countSpokenUnits,
   detectLogicRelation,
+  inferDynamicCurrentTopic,
   summarizeLogicCardText,
 } from '../engine/liveSpeechAnalytics';
 import { createInitialLiveSnapshot } from '../engine/liveSessionStore';
@@ -113,7 +117,8 @@ describe('liveSpeechAnalytics', () => {
 
     expect(res.density.score).toBeGreaterThan(50);
     expect(res.density.factMarkerCount).toBeGreaterThanOrEqual(4);
-    expect(res.habits.dimensions).toHaveLength(5);
+    expect(res.habits.dimensions).toHaveLength(4);
+    expect(res.habits.dimensions.some((d) => (d.key as string) === 'infoDensity')).toBe(false);
     expect(res.habits.turnSwitchCount).toBe(1);
 
     // Logic map should combine viewpoint, story, and real-time logic turns
@@ -473,5 +478,296 @@ describe('liveSpeechAnalytics', () => {
     expect(blended.source).toBe('ai_blended');
     expect(blended.summary).toBe('整体互信且高效推进');
     expect(blended.trust.reason).toBe('双方坦诚交流');
+  });
+
+  it('四维折线图 X 轴保底 5 分钟，超出 5 分钟后按整分钟步长平滑扩展', () => {
+    // 1. 不足 5 分钟（0s、45s、4m50s）时始终保底 5 分钟（300_000 ms）与 00:00~05:00 刻度
+    const emptyAxis = computeChatDynamicsXAxis([], 0);
+    expect(emptyAxis.axisMaxMs).toBe(CHAT_DYNAMICS_MIN_X_AXIS_MS);
+    expect(emptyAxis.ticksMs).toEqual([0, 60_000, 120_000, 180_000, 240_000, 300_000]);
+
+    const shortAxis = computeChatDynamicsXAxis(
+      [
+        { timeMs: 12_000, trust: 60, relevance: 70, dominance: 55, stress: 25 },
+        { timeMs: 45_000, trust: 68, relevance: 75, dominance: 52, stress: 30 },
+      ],
+      45_000
+    );
+    expect(shortAxis.axisMaxMs).toBe(300_000);
+    expect(shortAxis.ticksMs).toHaveLength(6);
+
+    const nearFiveAxis = computeChatDynamicsXAxis(
+      [{ timeMs: 290_000, trust: 70, relevance: 80, dominance: 50, stress: 20 }],
+      290_000
+    );
+    expect(nearFiveAxis.axisMaxMs).toBe(300_000);
+
+    // 2. 超过 5 分钟（7.5 分钟）时按 2 分钟步长向上取整到 8 分钟
+    const midAxis = computeChatDynamicsXAxis(
+      [{ timeMs: 450_000, trust: 72, relevance: 78, dominance: 58, stress: 32 }],
+      450_000
+    );
+    expect(midAxis.axisMaxMs).toBe(8 * 60_000);
+    expect(midAxis.ticksMs).toEqual([0, 120_000, 240_000, 360_000, 480_000]);
+
+    // 3. 18 分钟时按 5 分钟步长向上取整到 20 分钟
+    const longAxis = computeChatDynamicsXAxis(
+      [{ timeMs: 18 * 60_000, trust: 75, relevance: 82, dominance: 50, stress: 28 }],
+      18 * 60_000
+    );
+    expect(longAxis.axisMaxMs).toBe(20 * 60_000);
+    expect(longAxis.ticksMs).toEqual([0, 300_000, 600_000, 900_000, 1_200_000]);
+  });
+
+  it('prefers aiLogicMap when present, attaches rawQuote/support/questions, and supports speaker filter', () => {
+    const base = buildSampleSnapshot();
+    const withAiMap: LiveSessionSnapshot = {
+      ...base,
+      questions: [
+        {
+          id: 'q_ai_1',
+          type: 'deepen',
+          text: 'INT8 量化后长音频漂移如何校准？',
+          why: '深入工程细节',
+          relatedTo: '端侧量化',
+          status: 'new',
+        },
+      ],
+      aiLogicMap: {
+        rootTopic: 'AI 音频端侧落地',
+        engine: 'deepseek:deepseek-chat',
+        generatedAt: 1700000000000,
+        nodes: [
+          {
+            id: 'n1',
+            parentId: 'root',
+            kind: 'viewpoint',
+            relation: 'viewpoint',
+            relationLabel: '核心观点',
+            headline: '端侧必须做 INT8 量化',
+            summary: '2GB 内存限制下通过量化实现稳定推理',
+            support: '内存稳控 2GB 内，延迟降 40%',
+            evidenceMs: 12_800,
+            speakerId: 'spk_guest',
+            questionHint: 'INT8 量化后长音频漂移如何校准？',
+            questionReason: '边界追问',
+          },
+          {
+            id: 'n2',
+            parentId: 'n1',
+            kind: 'utterance',
+            relation: 'contrast',
+            relationLabel: '工程挑战',
+            headline: '长音频存在漂移',
+            summary: '长音频测试中出现漂移需分段处理',
+            evidenceMs: 33_500,
+            speakerId: 'spk_guest',
+          },
+          {
+            id: 'n3',
+            parentId: 'root',
+            kind: 'outline',
+            relation: 'outline',
+            relationLabel: '开场议题',
+            headline: '本地语音识别工程落地',
+            summary: '主持人引入端侧语音识别主题',
+            evidenceMs: 500,
+            speakerId: 'spk_self',
+          },
+        ],
+        edges: [
+          {
+            source: 'n3',
+            target: 'n1',
+            relation: 'progression',
+            label: '展开讨论',
+            dashed: false,
+          },
+        ],
+      },
+    };
+
+    const res = computeLiveSpeechAnalytics(withAiMap);
+    expect(res.logicMap.source).toBe('ai');
+    expect(res.logicMap.engine).toBe('deepseek:deepseek-chat');
+    expect(res.logicMap.rootTopic).toBe('AI 音频端侧落地');
+    expect(res.logicMap.connectorCounts.contrast).toBeGreaterThanOrEqual(1);
+    expect(res.logicMap.connectorCounts.progression).toBeGreaterThanOrEqual(1);
+    const n1Node = res.logicMap.nodes.find((n) => n.id === 'ai_n1');
+    expect(n1Node?.rawQuote).toContain('INT8量化模型');
+    expect(res.logicMap.nodes.some((n) => n.id === 'ai_sup_n1' && n.kind === 'support')).toBe(true);
+    // Dedupes identical questionHint and snap.questions item
+    const matchingQuestions = res.logicMap.nodes.filter(
+      (n) => n.kind === 'question' && (n.questionHint ?? '').includes('长音频漂移')
+    );
+    expect(matchingQuestions).toHaveLength(1);
+
+    const guestOnly = computeLiveSpeechAnalytics(withAiMap, 'spk_guest');
+    expect(guestOnly.logicMap.source).toBe('ai');
+    expect(guestOnly.logicMap.nodes.some((n) => n.id === 'ai_n3')).toBe(false);
+    expect(guestOnly.logicMap.nodes.some((n) => n.id === 'ai_n1')).toBe(true);
+  });
+
+  it('produces diverse expression style conclusions and segments single-speaker turns properly', () => {
+    const emptyStyle = classifyExpressionStyle({
+      utteranceCount: 0,
+      totalChars: 0,
+      overallCpm: 0,
+      paceStatus: 'idle',
+      paceStdCpm: 0,
+      avgUtteranceChars: 0,
+      avgTurnDurationSec: 0,
+      turnSwitchCount: 0,
+      fillerPerMin: 0,
+      fillerCharRatioPct: 0,
+      hedgingCount: 0,
+      factMarkerCount: 0,
+      questionRatio: 0,
+      connectorCounts: { causal: 0, contrast: 0, progression: 0, example: 0, conclusion: 0 },
+      viewpointCount: 0,
+      storyCount: 0,
+    });
+    expect(emptyStyle).toBe('等待发言');
+
+    const questionStyle = classifyExpressionStyle({
+      utteranceCount: 4,
+      totalChars: 80,
+      overallCpm: 210,
+      paceStatus: 'moderate',
+      paceStdCpm: 15,
+      avgUtteranceChars: 20,
+      avgTurnDurationSec: 5,
+      turnSwitchCount: 2,
+      fillerPerMin: 1,
+      fillerCharRatioPct: 2,
+      hedgingCount: 0,
+      factMarkerCount: 0,
+      questionRatio: 0.5,
+      connectorCounts: { causal: 0, contrast: 0, progression: 0, example: 0, conclusion: 0 },
+      viewpointCount: 0,
+      storyCount: 0,
+    });
+    expect(questionStyle).toBe('提问引导互动型');
+
+    const contrastStyle = classifyExpressionStyle({
+      utteranceCount: 4,
+      totalChars: 120,
+      overallCpm: 220,
+      paceStatus: 'moderate',
+      paceStdCpm: 18,
+      avgUtteranceChars: 30,
+      avgTurnDurationSec: 9,
+      turnSwitchCount: 2,
+      fillerPerMin: 1.2,
+      fillerCharRatioPct: 2,
+      hedgingCount: 0,
+      factMarkerCount: 0,
+      questionRatio: 0,
+      connectorCounts: { causal: 0, contrast: 3, progression: 0, example: 0, conclusion: 0 },
+      viewpointCount: 1,
+      storyCount: 0,
+    });
+    expect(contrastStyle).toBe('思辨转折剖析型');
+
+    const fastCleanStyle = classifyExpressionStyle({
+      utteranceCount: 3,
+      totalChars: 110,
+      overallCpm: 310,
+      paceStatus: 'fast',
+      paceStdCpm: 20,
+      avgUtteranceChars: 36,
+      avgTurnDurationSec: 10,
+      turnSwitchCount: 1,
+      fillerPerMin: 1.0,
+      fillerCharRatioPct: 1,
+      hedgingCount: 0,
+      factMarkerCount: 0,
+      questionRatio: 0,
+      connectorCounts: { causal: 0, contrast: 0, progression: 0, example: 0, conclusion: 0 },
+      viewpointCount: 0,
+      storyCount: 0,
+    });
+    expect(fastCleanStyle).toBe('犀利快语干练派');
+
+    // 单发言人筛选应按对话切换切分轮次，而不是把跨发言人中断合并成一个巨型轮次
+    const base = buildSampleSnapshot();
+    const interleaved: LiveSessionSnapshot = {
+      ...base,
+      utterances: [
+        { id: 'a1', text: '你觉得这个方案怎么样？', startMs: 0, endMs: 4000, speakerId: 'spk_self', speakerSource: 'manual' },
+        { id: 'b1', text: '我觉得可行，但要看成本。', startMs: 4500, endMs: 9000, speakerId: 'spk_guest', speakerSource: 'manual' },
+        { id: 'a2', text: '那具体预算大概多少呢？', startMs: 9500, endMs: 14_000, speakerId: 'spk_self', speakerSource: 'manual' },
+        { id: 'b2', text: '大约十万左右。', startMs: 14_500, endMs: 18_000, speakerId: 'spk_guest', speakerSource: 'manual' },
+      ],
+    };
+    const selfAnalytics = computeLiveSpeechAnalytics(interleaved, 'spk_self');
+    expect(selfAnalytics.habits.avgTurnDurationSec).toBeLessThan(6);
+    expect(selfAnalytics.habits.dominantPattern).toBe('提问引导互动型');
+  });
+
+  it('dynamically infers current topic from live speech content, outline, and AI updates', () => {
+    const base = buildSampleSnapshot();
+    const liveSnap: LiveSessionSnapshot = {
+      ...base,
+      llmStatus: 'disabled',
+      currentTopic: '',
+      topicFlow: [],
+      outline: [
+        { id: 'ol_1', text: '端侧模型量化与内存优化', status: 'not_started' },
+        { id: 'ol_2', text: '商业化定价策略', status: 'not_started' },
+      ],
+      utterances: [
+        {
+          id: 'u_10',
+          text: '接下来我们聊聊商业化定价策略，尤其是个人版和团队版的区分。',
+          startMs: 1000,
+          endMs: 6000,
+          speakerId: 'spk_self',
+          speakerSource: 'manual',
+        },
+      ],
+    };
+    const res1 = inferDynamicCurrentTopic(liveSnap);
+    expect(res1.isDynamic).toBe(true);
+    expect(res1.source).toBe('live_content');
+    expect(res1.topic).toContain('商业化定价策略');
+
+    const shiftSnap: LiveSessionSnapshot = {
+      ...base,
+      llmStatus: 'idle',
+      currentTopic: '端侧模型量化',
+      analyzedUpToUtteranceId: 'u_1',
+      outline: [],
+      utterances: [
+        {
+          id: 'u_1',
+          text: '刚才我们聊了端侧模型量化。',
+          startMs: 0,
+          endMs: 4000,
+          speakerId: 'spk_self',
+          speakerSource: 'manual',
+        },
+        {
+          id: 'u_2',
+          text: '换个话题，下面聊聊多轨麦克风串音消除的工程实现',
+          startMs: 5000,
+          endMs: 11_000,
+          speakerId: 'spk_guest',
+          speakerSource: 'manual',
+        },
+      ],
+    };
+    const res2 = inferDynamicCurrentTopic(shiftSnap);
+    expect(res2.source).toBe('live_content');
+    expect(res2.topic).toContain('多轨麦克风串音消除');
+
+    const aiSnap: LiveSessionSnapshot = {
+      ...shiftSnap,
+      analyzedUpToUtteranceId: 'u_2',
+      currentTopic: '多轨麦克风串音消除',
+    };
+    const res3 = inferDynamicCurrentTopic(aiSnap);
+    expect(res3.source).toBe('ai');
+    expect(res3.topic).toBe('多轨麦克风串音消除');
   });
 });

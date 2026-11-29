@@ -15,6 +15,7 @@ export type XfyunVoiceprintFunc =
   | 'deleteGroup'
   | 'createFeature'
   | 'updateFeature'
+  | 'deleteFeature'
   | 'queryFeatureList'
   | 'searchFea'
   | 'searchScoreFea';
@@ -257,4 +258,72 @@ export async function callXfyunVoiceprint(
     rawHeader,
     result: parsedResult,
   };
+}
+
+export async function buildUserVoiceprintGroupId(userId: string): Promise<string> {
+  const digest = await crypto.subtle.digest('SHA-256', encoder.encode(userId.trim()));
+  const bytes = new Uint8Array(digest);
+  let hex = '';
+  for (let i = 0; i < 8; i += 1) {
+    hex += bytes[i].toString(16).padStart(2, '0');
+  }
+  return `vt_u_${hex}`;
+}
+
+export function generateVoiceprintFeatureId(): string {
+  const bytes = new Uint8Array(6);
+  crypto.getRandomValues(bytes);
+  let hex = '';
+  for (let i = 0; i < bytes.length; i += 1) {
+    hex += bytes[i].toString(16).padStart(2, '0');
+  }
+  return `vp_${hex}`;
+}
+
+export async function ensureXfyunVoiceprintGroup(
+  creds: XfyunCredentials,
+  groupId: string,
+  groupName = 'VoxTrim Speakers',
+  groupInfo = 'Persistent speaker voiceprints'
+): Promise<void> {
+  try {
+    await callXfyunVoiceprint(creds, {
+      func: 'createGroup',
+      groupId,
+      groupName: groupName.slice(0, 64),
+      groupInfo: groupInfo.slice(0, 128),
+    });
+  } catch (createErr) {
+    try {
+      await callXfyunVoiceprint(creds, {
+        func: 'queryFeatureList',
+        groupId,
+      });
+    } catch {
+      throw createErr;
+    }
+  }
+}
+
+export function extractVoiceprintScoreList(
+  result: unknown
+): Array<{ featureId: string; featureInfo: string; score: number }> {
+  if (!result || typeof result !== 'object') return [];
+  const rawList = (result as { scoreList?: unknown }).scoreList;
+  if (!Array.isArray(rawList)) return [];
+  const items: Array<{ featureId: string; featureInfo: string; score: number }> = [];
+  for (const item of rawList) {
+    if (!item || typeof item !== 'object') continue;
+    const obj = item as Record<string, unknown>;
+    const featureId = String(obj.featureId || '').trim();
+    if (!featureId) continue;
+    const scoreNum = Number(obj.score);
+    items.push({
+      featureId,
+      featureInfo: String(obj.featureInfo || '').trim(),
+      score: Number.isFinite(scoreNum) ? scoreNum : 0,
+    });
+  }
+  items.sort((a, b) => b.score - a.score);
+  return items;
 }

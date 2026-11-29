@@ -1,11 +1,18 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
   CheckCircle2,
   Clock,
+  Copy,
+  Eye,
+  EyeOff,
   Filter,
   ListTree,
+  Lock,
+  LogIn,
+  LogOut,
   MessageSquarePlus,
+  Quote,
   RefreshCw,
   Scissors,
   Search,
@@ -15,9 +22,18 @@ import {
   X,
 } from 'lucide-react';
 import {
+  LightContextMenuProvider,
+  useLightContextMenu,
+  type LightContextMenuItem,
+} from './LightContextMenu';
+import {
+  ApiRequestError,
   createShareComment,
   fetchSharedDocument,
+  setStoredUserToken,
   toggleShareCommentResolved,
+  userLogin,
+  verifySharePassword,
 } from '../api/client';
 import {
   ShareCommentItem,
@@ -65,7 +81,15 @@ function formatSec(sec: number): string {
   return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
 }
 
-export const ShareReviewPage: React.FC<ShareReviewPageProps> = ({ shareId, onNavigateHome }) => {
+export const ShareReviewPage: React.FC<ShareReviewPageProps> = (props) => (
+  <LightContextMenuProvider>
+    <ShareReviewPageInner {...props} />
+  </LightContextMenuProvider>
+);
+
+const ShareReviewPageInner: React.FC<ShareReviewPageProps> = ({ shareId, onNavigateHome }) => {
+  const { openContextMenuFromEvent } = useLightContextMenu();
+  const draftTextareaRef = useRef<HTMLTextAreaElement | null>(null);
   const [doc, setDoc] = useState<SharedDocumentPayload | null>(null);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
@@ -74,6 +98,25 @@ export const ShareReviewPage: React.FC<ShareReviewPageProps> = ({ shareId, onNav
   const [searchQuery, setSearchQuery] = useState('');
   const [speakerFilter, setSpeakerFilter] = useState<string>('all');
   const [commentFilter, setCommentFilter] = useState<'all' | 'open' | 'resolved'>('all');
+  // 默认隐藏口水词，并默认同步显示已有剪辑状态
+  const [hideFillerWords, setHideFillerWords] = useState(true);
+  const [showEditedMarks, setShowEditedMarks] = useState(true);
+
+  // 登录模式 / 密码模式访问控制状态
+  const [authGate, setAuthGate] = useState<{ mode: 'login' | 'password'; title: string } | null>(null);
+  const [loginEmail, setLoginEmail] = useState('');
+  const [loginPassword, setLoginPassword] = useState('');
+  const [sharePassword, setSharePassword] = useState('');
+  const [gateError, setGateError] = useState<string | null>(null);
+  const [gateSubmitting, setGateSubmitting] = useState(false);
+
+  // 划词浮动标注条状态
+  const [selectionToolbar, setSelectionToolbar] = useState<{
+    paragraph: SharedParagraph;
+    quote: string;
+    x: number;
+    y: number;
+  } | null>(null);
 
   const [authorName, setAuthorName] = useState<string>(() => {
     try {
@@ -99,20 +142,77 @@ export const ShareReviewPage: React.FC<ShareReviewPageProps> = ({ shareId, onNav
     if (silent) setRefreshing(true);
     else setLoading(true);
     setError(null);
+    setGateError(null);
     try {
       const data = await fetchSharedDocument(shareId);
       setDoc(data);
+      setAuthGate(null);
     } catch (err) {
-      setError(err instanceof Error ? err.message : '加载文稿失败');
+      if (
+        err instanceof ApiRequestError &&
+        (err.code === 'SHARE_AUTH_REQUIRED' || err.code === 'SHARE_PASSWORD_REQUIRED')
+      ) {
+        setAuthGate({
+          mode: err.code === 'SHARE_AUTH_REQUIRED' ? 'login' : 'password',
+          title: err.title || '受保护的播客文稿',
+        });
+        setDoc(null);
+      } else {
+        setError(err instanceof Error ? err.message : '加载文稿失败');
+      }
     } finally {
       setLoading(false);
       setRefreshing(false);
     }
   };
 
+  const handleLoginSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!loginEmail.trim() || !loginPassword) return;
+    setGateSubmitting(true);
+    setGateError(null);
+    try {
+      const res = await userLogin(loginEmail.trim(), loginPassword);
+      if (res.user?.nickname && !authorName) {
+        setAuthorName(res.user.nickname);
+      }
+      await loadDoc(false);
+    } catch (err) {
+      setGateError(err instanceof Error ? err.message : '登录失败，请检查邮箱与密码');
+    } finally {
+      setGateSubmitting(false);
+    }
+  };
+
+  const handlePasswordSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!sharePassword.trim()) return;
+    setGateSubmitting(true);
+    setGateError(null);
+    try {
+      await verifySharePassword(shareId, sharePassword.trim());
+      await loadDoc(false);
+    } catch (err) {
+      setGateError(err instanceof Error ? err.message : '访问密码错误');
+    } finally {
+      setGateSubmitting(false);
+    }
+  };
+
   useEffect(() => {
     void loadDoc(false);
   }, [shareId]);
+
+  useEffect(() => {
+    const clearToolbarOnOutside = () => {
+      const sel = window.getSelection();
+      if (!sel || !sel.toString().trim()) {
+        setSelectionToolbar(null);
+      }
+    };
+    document.addEventListener('selectionchange', clearToolbarOnOutside);
+    return () => document.removeEventListener('selectionchange', clearToolbarOnOutside);
+  }, []);
 
   const commentsByParagraph = useMemo(() => {
     const map = new Map<string, ShareCommentItem[]>();
@@ -134,16 +234,65 @@ export const ShareReviewPage: React.FC<ShareReviewPageProps> = ({ shareId, onNav
     });
   }, [doc, commentFilter]);
 
-  const handleOpenDraft = (paragraph: SharedParagraph) => {
+  const copyText = (text: string) => {
+    if (!text) return;
+    if (navigator.clipboard?.writeText) {
+      void navigator.clipboard.writeText(text).catch(() => {});
+      return;
+    }
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.style.position = 'fixed';
+    ta.style.left = '-9999px';
+    document.body.appendChild(ta);
+    ta.select();
+    document.execCommand('copy');
+    document.body.removeChild(ta);
+  };
+
+  const handleParagraphMouseUp = (paragraph: SharedParagraph) => {
     const sel = window.getSelection();
     const selectedText = sel ? sel.toString().trim() : '';
-    const fallbackQuote = paragraph.spans.map((s) => s.text).join('').slice(0, 60);
+    if (!selectedText || !sel || sel.rangeCount === 0) {
+      setSelectionToolbar(null);
+      return;
+    }
+    const range = sel.getRangeAt(0);
+    const rect = range.getBoundingClientRect();
+    if (rect.width === 0 && rect.height === 0) {
+      setSelectionToolbar(null);
+      return;
+    }
+    setSelectionToolbar({
+      paragraph,
+      quote: selectedText.slice(0, 200),
+      x: Math.min(window.innerWidth - 180, Math.max(180, rect.left + rect.width / 2)),
+      y: Math.max(64, rect.top - 10),
+    });
+  };
+
+  const handleOpenDraft = (
+    paragraph: SharedParagraph,
+    presetType: ShareNoteType = 'comment',
+    presetQuote?: string
+  ) => {
+    const sel = window.getSelection();
+    const selectedText = sel ? sel.toString().trim() : '';
+    const fallbackQuote = paragraph.spans
+      .filter((s) => !(hideFillerWords && s.isFiller))
+      .map((s) => s.text)
+      .join('')
+      .slice(0, 60);
     setDraftTarget({
       paragraph,
-      quote: selectedText || fallbackQuote,
+      quote: presetQuote ?? (selectedText || fallbackQuote),
     });
-    setDraftNoteType('comment');
+    setDraftNoteType(presetType);
     setDraftContent('');
+    setSelectionToolbar(null);
+    setTimeout(() => {
+      draftTextareaRef.current?.focus();
+    }, 30);
   };
 
   const handleSubmitComment = async (e: React.FormEvent) => {
@@ -214,6 +363,108 @@ export const ShareReviewPage: React.FC<ShareReviewPageProps> = ({ shareId, onNav
         <div className="text-center space-y-3">
           <RefreshCw className="w-7 h-7 animate-spin text-indigo-600 mx-auto" />
           <p className="text-sm text-slate-500">正在加载云端播客文稿...</p>
+        </div>
+      </div>
+    );
+  }
+
+  if (authGate) {
+    return (
+      <div className="min-h-screen flex items-center justify-center bg-slate-50 px-4">
+        <div className="max-w-md w-full bg-white rounded-2xl border border-slate-200 p-6 shadow-sm space-y-4">
+          <div className="flex items-center gap-3">
+            <div className="w-10 h-10 rounded-xl bg-indigo-50 text-indigo-600 flex items-center justify-center shrink-0">
+              {authGate.mode === 'login' ? <LogIn className="w-5 h-5" /> : <Lock className="w-5 h-5" />}
+            </div>
+            <div className="min-w-0">
+              <p className="text-base font-bold text-slate-900 truncate">{authGate.title}</p>
+              <p className="text-xs text-slate-500">
+                {authGate.mode === 'login'
+                  ? '该文稿已启用登录模式，请使用声裁账号登录后查看'
+                  : '该文稿已启用密码保护，请输入访问密码解锁'}
+              </p>
+            </div>
+          </div>
+
+          {gateError && (
+            <div className="px-3 py-2 rounded-lg bg-rose-50 border border-rose-200 text-xs text-rose-700">
+              {gateError}
+            </div>
+          )}
+
+          {authGate.mode === 'login' ? (
+            <form onSubmit={handleLoginSubmit} className="space-y-3">
+              <div>
+                <label className="block text-xs font-medium text-slate-600 mb-1">账号邮箱</label>
+                <input
+                  type="email"
+                  required
+                  value={loginEmail}
+                  onChange={(e) => setLoginEmail(e.target.value)}
+                  placeholder="请输入注册邮箱"
+                  className="w-full px-3 py-2 text-sm bg-slate-50 border border-slate-200 rounded-lg outline-none focus:border-indigo-500 focus:bg-white"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-600 mb-1">登录密码</label>
+                <input
+                  type="password"
+                  required
+                  value={loginPassword}
+                  onChange={(e) => setLoginPassword(e.target.value)}
+                  placeholder="请输入密码"
+                  className="w-full px-3 py-2 text-sm bg-slate-50 border border-slate-200 rounded-lg outline-none focus:border-indigo-500 focus:bg-white"
+                />
+              </div>
+              <div className="flex items-center justify-between gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={onNavigateHome}
+                  className="px-3 py-2 rounded-lg text-xs text-slate-500 hover:bg-slate-100"
+                >
+                  返回首页
+                </button>
+                <button
+                  type="submit"
+                  disabled={gateSubmitting}
+                  className="px-5 py-2 rounded-lg bg-indigo-600 text-white text-sm font-semibold hover:bg-indigo-700 disabled:opacity-50"
+                >
+                  {gateSubmitting ? '登录中...' : '登录并打开文稿'}
+                </button>
+              </div>
+            </form>
+          ) : (
+            <form onSubmit={handlePasswordSubmit} className="space-y-3">
+              <div>
+                <label className="block text-xs font-medium text-slate-600 mb-1">访问密码</label>
+                <input
+                  type="password"
+                  required
+                  autoFocus
+                  value={sharePassword}
+                  onChange={(e) => setSharePassword(e.target.value)}
+                  placeholder="请输入分享者提供的访问密码"
+                  className="w-full px-3 py-2 text-sm bg-slate-50 border border-slate-200 rounded-lg outline-none focus:border-indigo-500 focus:bg-white"
+                />
+              </div>
+              <div className="flex items-center justify-between gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={onNavigateHome}
+                  className="px-3 py-2 rounded-lg text-xs text-slate-500 hover:bg-slate-100"
+                >
+                  返回首页
+                </button>
+                <button
+                  type="submit"
+                  disabled={gateSubmitting}
+                  className="px-5 py-2 rounded-lg bg-indigo-600 text-white text-sm font-semibold hover:bg-indigo-700 disabled:opacity-50"
+                >
+                  {gateSubmitting ? '验证中...' : '解锁文稿'}
+                </button>
+              </div>
+            </form>
+          )}
         </div>
       </div>
     );
@@ -295,6 +546,49 @@ export const ShareReviewPage: React.FC<ShareReviewPageProps> = ({ shareId, onNav
             </div>
 
             <button
+              type="button"
+              onClick={() => setHideFillerWords((v) => !v)}
+              className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs font-medium transition ${
+                hideFillerWords
+                  ? 'border-amber-200 bg-amber-50 text-amber-700'
+                  : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50'
+              }`}
+              title={hideFillerWords ? '当前已隐藏口水词，点击显示' : '点击隐藏口水词'}
+            >
+              {hideFillerWords ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+              <span>{hideFillerWords ? '已隐藏口水词' : '显示口水词'}</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setShowEditedMarks((v) => !v)}
+              className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs font-medium transition ${
+                showEditedMarks
+                  ? 'border-indigo-200 bg-indigo-50 text-indigo-700'
+                  : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50'
+              }`}
+              title={showEditedMarks ? '当前同步显示已有剪辑标记，点击隐藏已剪除内容' : '点击对照显示已有剪辑标记'}
+            >
+              <Scissors className="w-3.5 h-3.5" />
+              <span>{showEditedMarks ? '同步已有剪辑' : '隐藏已剪除'}</span>
+            </button>
+
+            {doc.accessMode === 'login' && (
+              <button
+                type="button"
+                onClick={() => {
+                  setStoredUserToken(null);
+                  void loadDoc(false);
+                }}
+                className="flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-xs text-slate-600 hover:bg-slate-50"
+                title="退出当前声裁账号"
+              >
+                <LogOut className="w-3.5 h-3.5" />
+                <span>退出登录</span>
+              </button>
+            )}
+
+            <button
               onClick={() => void loadDoc(true)}
               disabled={refreshing}
               className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 bg-white text-xs font-medium text-slate-700 hover:bg-slate-50"
@@ -320,6 +614,32 @@ export const ShareReviewPage: React.FC<ShareReviewPageProps> = ({ shareId, onNav
                 <button
                   key={sec.id}
                   onClick={() => scrollToElement(`sec-${sec.id}`)}
+                  onContextMenu={(e) => {
+                    const items: LightContextMenuItem[] = [
+                      {
+                        type: 'header',
+                        id: `hdr-csec-${sec.id}`,
+                        label: `第 ${idx + 1} 节 · ${sec.title}`,
+                        meta: formatSec(sec.startSec),
+                      },
+                      {
+                        type: 'action',
+                        id: 'csec-jump',
+                        label: '跳转到该章节',
+                        icon: ListTree,
+                        tone: 'primary',
+                        onSelect: () => scrollToElement(`sec-${sec.id}`),
+                      },
+                      {
+                        type: 'action',
+                        id: 'csec-copy',
+                        label: '复制章节标题与时间码',
+                        icon: Copy,
+                        onSelect: () => copyText(`${formatSec(sec.startSec)} ${sec.title}`),
+                      },
+                    ];
+                    openContextMenuFromEvent(e, items);
+                  }}
                   className="w-full text-left px-3 py-2 rounded-xl hover:bg-slate-50 transition group"
                 >
                   <div className="flex items-center justify-between text-xs text-slate-400 mb-0.5">
@@ -338,7 +658,7 @@ export const ShareReviewPage: React.FC<ShareReviewPageProps> = ({ shareId, onNav
         {/* 中间文稿正文 */}
         <main className="lg:col-span-6 space-y-6">
           <div className="bg-indigo-50/70 border border-indigo-100 rounded-xl px-4 py-2.5 text-xs text-indigo-800 flex items-center justify-between">
-            <span>提示：划选文稿文字或点击段落右侧「添加备注」，提交后剪辑师可在桌面端一键同步。</span>
+            <span>提示：划选文稿文字、点击段落右侧「添加备注」，或在段落/章节/备注上点击右键，提交后剪辑师可在桌面端一键同步。</span>
           </div>
 
           {doc.sections.map((sec) => (
@@ -382,6 +702,85 @@ export const ShareReviewPage: React.FC<ShareReviewPageProps> = ({ shareId, onNav
                     <div
                       key={para.id}
                       id={`para-${para.id}`}
+                      data-custom-context-menu="true"
+                      onContextMenu={(e) => {
+                        const selText = window.getSelection()?.toString().trim() || '';
+                        const targetText = selText || fullText;
+                        const speakerName = primarySpeaker?.speakerName || '发言人';
+                        const speakerId = primarySpeaker?.speakerId;
+                        const items: LightContextMenuItem[] = [
+                          {
+                            type: 'header',
+                            id: `hdr-cpara-${para.id}`,
+                            label: `${selText ? '选中文本' : '当前段落'} · ${speakerName}`,
+                            meta: formatSec(para.startSec),
+                          },
+                          {
+                            type: 'action',
+                            id: 'cpara-comment',
+                            label: '添加一般备注…',
+                            icon: MessageSquarePlus,
+                            tone: 'primary',
+                            onSelect: () => handleOpenDraft(para, 'comment', targetText.slice(0, 120)),
+                          },
+                          {
+                            type: 'action',
+                            id: 'cpara-cut',
+                            label: '标记「建议删减」…',
+                            icon: Scissors,
+                            tone: 'rose',
+                            onSelect: () => handleOpenDraft(para, 'cut', targetText.slice(0, 120)),
+                          },
+                          {
+                            type: 'action',
+                            id: 'cpara-typo',
+                            label: '标记「错字修正」…',
+                            icon: Type,
+                            tone: 'amber',
+                            onSelect: () => handleOpenDraft(para, 'typo', targetText.slice(0, 120)),
+                          },
+                          {
+                            type: 'action',
+                            id: 'cpara-hl',
+                            label: '标记「保留金句」…',
+                            icon: Sparkles,
+                            tone: 'emerald',
+                            onSelect: () => handleOpenDraft(para, 'highlight', targetText.slice(0, 120)),
+                          },
+                          { type: 'separator', id: 'sep-cpara-1' },
+                          {
+                            type: 'action',
+                            id: 'cpara-copy',
+                            label: selText ? '复制选中文本' : '复制本段内容',
+                            icon: Copy,
+                            onSelect: () => copyText(targetText),
+                          },
+                          {
+                            type: 'action',
+                            id: 'cpara-copy-quote',
+                            label: '复制带时间码引文',
+                            icon: Quote,
+                            onSelect: () =>
+                              copyText(`[${formatSec(para.startSec)}] ${speakerName}：${targetText}`),
+                          },
+                        ];
+                        if (speakerId) {
+                          items.push({ type: 'separator', id: 'sep-cpara-2' });
+                          items.push({
+                            type: 'action',
+                            id: 'cpara-filter-spk',
+                            label:
+                              speakerFilter === speakerId
+                                ? '显示全部说话人'
+                                : `仅看「${speakerName}」的发言`,
+                            icon: Filter,
+                            checked: speakerFilter === speakerId,
+                            onSelect: () =>
+                              setSpeakerFilter((cur) => (cur === speakerId ? 'all' : speakerId)),
+                          });
+                        }
+                        openContextMenuFromEvent(e, items);
+                      }}
                       className="group relative rounded-xl p-3 -mx-3 hover:bg-slate-50/90 transition"
                     >
                       <div className="flex items-center justify-between gap-2 mb-1.5">
@@ -420,15 +819,66 @@ export const ShareReviewPage: React.FC<ShareReviewPageProps> = ({ shareId, onNav
                         </button>
                       </div>
 
-                      <p className="text-[15px] leading-7 text-slate-800 select-text">
-                        {para.spans.map((span) => (
-                          <span
-                            key={span.id}
-                            className={span.isFiller ? 'text-slate-400 underline decoration-dotted' : ''}
-                          >
-                            {span.text}
-                          </span>
-                        ))}
+                      <p
+                        onMouseUp={() => handleParagraphMouseUp(para)}
+                        className="text-[15px] leading-7 text-slate-800 select-text"
+                      >
+                        {para.spans.map((span) => {
+                          if (hideFillerWords && span.isFiller) {
+                            return null;
+                          }
+                          const isConfirmedDeleted =
+                            Boolean(span.deleted) ||
+                            (span.proofreadStatus === 'confirmed' && span.proofreadKind === 'delete');
+                          if (isConfirmedDeleted && !showEditedMarks) {
+                            return null;
+                          }
+
+                          let spanClass = '';
+                          let spanStyle: React.CSSProperties | undefined;
+                          let spanTitle: string | undefined;
+
+                          if (isConfirmedDeleted) {
+                            spanClass =
+                              'line-through decoration-rose-500 bg-slate-100 text-slate-400 px-0.5 rounded';
+                            spanTitle = `${span.proofreadAuthor || '剪辑台'}已剪除`;
+                          } else if (span.bleeped) {
+                            spanClass =
+                              'bg-violet-50 text-violet-700 underline decoration-violet-400 decoration-dashed px-0.5 rounded';
+                            spanTitle = '剪辑台已消音';
+                          } else if (span.proofreadKind === 'delete' && span.proofreadStatus === 'pending') {
+                            spanClass =
+                              'bg-rose-50 text-rose-700 line-through decoration-rose-400 decoration-dashed px-0.5 rounded';
+                            spanTitle = `${span.proofreadAuthor || '校对'}建议删减`;
+                          } else if (span.proofreadKind === 'highlight') {
+                            spanClass =
+                              'bg-amber-50 text-amber-900 underline decoration-amber-400 underline-offset-4 px-0.5 rounded';
+                            spanTitle = span.proofreadAuthor
+                              ? `${span.proofreadAuthor}标注金句`
+                              : '金句高光';
+                          } else if (span.proofreadKind === 'mark') {
+                            spanClass = 'underline underline-offset-4 px-0.5 rounded';
+                            spanStyle = {
+                              textDecorationColor: span.proofreadColor || '#6366f1',
+                              backgroundColor: `${span.proofreadColor || '#6366f1'}18`,
+                            };
+                            spanTitle = span.proofreadAuthor ? `${span.proofreadAuthor}划线标注` : '划线标注';
+                          } else if (span.isFiller) {
+                            spanClass = 'text-slate-400 underline decoration-dotted';
+                            spanTitle = '口水词';
+                          }
+
+                          return (
+                            <span
+                              key={span.id}
+                              className={spanClass}
+                              style={spanStyle}
+                              title={spanTitle}
+                            >
+                              {span.text}
+                            </span>
+                          );
+                        })}
                       </p>
                     </div>
                   );
@@ -514,6 +964,7 @@ export const ShareReviewPage: React.FC<ShareReviewPageProps> = ({ shareId, onNav
                 />
 
                 <textarea
+                  ref={draftTextareaRef}
                   rows={3}
                   value={draftContent}
                   onChange={(e) => setDraftContent(e.target.value)}
@@ -545,6 +996,40 @@ export const ShareReviewPage: React.FC<ShareReviewPageProps> = ({ shareId, onNav
                     <div
                       key={cmt.id}
                       onClick={() => scrollToElement(`para-${cmt.targetParagraphId}`)}
+                      onContextMenu={(e) => {
+                        const items: LightContextMenuItem[] = [
+                          {
+                            type: 'header',
+                            id: `hdr-cmt-${cmt.id}`,
+                            label: `备注 · ${cmt.authorName}`,
+                            meta: formatSec(cmt.startSec),
+                          },
+                          {
+                            type: 'action',
+                            id: 'cmt-jump',
+                            label: '定位到关联段落',
+                            icon: ListTree,
+                            tone: 'primary',
+                            onSelect: () => scrollToElement(`para-${cmt.targetParagraphId}`),
+                          },
+                          {
+                            type: 'action',
+                            id: 'cmt-resolve',
+                            label: cmt.resolved ? '重新打开为待处理' : '标记为已解决',
+                            icon: CheckCircle2,
+                            tone: 'emerald',
+                            onSelect: () => void handleToggleResolve(cmt),
+                          },
+                          {
+                            type: 'action',
+                            id: 'cmt-copy',
+                            label: '复制备注内容',
+                            icon: Copy,
+                            onSelect: () => copyText(cmt.content),
+                          },
+                        ];
+                        openContextMenuFromEvent(e, items);
+                      }}
                       className={`p-3 rounded-xl border cursor-pointer transition ${
                         cmt.resolved
                           ? 'bg-slate-50 border-slate-200 opacity-70'
@@ -620,6 +1105,48 @@ export const ShareReviewPage: React.FC<ShareReviewPageProps> = ({ shareId, onNav
           </div>
         </aside>
       </div>
+
+      {/* 划词浮动标注条 */}
+      {selectionToolbar && (
+        <div
+          style={{ left: selectionToolbar.x, top: selectionToolbar.y }}
+          onMouseDown={(e) => e.preventDefault()}
+          className="fixed z-50 -translate-x-1/2 -translate-y-full bg-white border border-slate-200 rounded-xl shadow-xl p-1 flex items-center gap-0.5"
+        >
+          {(
+            [
+              { type: 'comment', label: '备注', tone: 'text-sky-700 hover:bg-sky-50' },
+              { type: 'cut', label: '建议删减', tone: 'text-rose-700 hover:bg-rose-50' },
+              { type: 'typo', label: '错字修正', tone: 'text-amber-700 hover:bg-amber-50' },
+              { type: 'highlight', label: '保留金句', tone: 'text-emerald-700 hover:bg-emerald-50' },
+            ] as const
+          ).map((btn) => (
+            <button
+              key={btn.type}
+              type="button"
+              onClick={() =>
+                handleOpenDraft(selectionToolbar.paragraph, btn.type, selectionToolbar.quote)
+              }
+              className={`px-2.5 py-1 rounded-lg text-xs font-medium flex items-center gap-1 transition cursor-pointer ${btn.tone}`}
+            >
+              {NOTE_TYPE_META[btn.type].icon}
+              <span>{btn.label}</span>
+            </button>
+          ))}
+          <div className="w-px h-4 bg-slate-200 mx-0.5" />
+          <button
+            type="button"
+            onClick={() => {
+              copyText(selectionToolbar.quote);
+              setSelectionToolbar(null);
+            }}
+            className="px-2 py-1 rounded-lg text-xs font-medium text-slate-600 hover:bg-slate-100 flex items-center gap-1 transition cursor-pointer"
+          >
+            <Copy className="w-3 h-3" />
+            <span>复制</span>
+          </button>
+        </div>
+      )}
     </div>
   );
 };

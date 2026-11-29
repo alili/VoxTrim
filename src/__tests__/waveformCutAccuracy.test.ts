@@ -1,9 +1,17 @@
 import { describe, expect, it } from 'vitest';
-import { createEmptyProjectState } from '../data/emptyProject';
 import {
+  parsePodcraftProjectJson,
+  serializeProjectToPodcraftJson,
+  createEmptyProjectState,
+} from '../data/emptyProject';
+import {
+  applyBleepSelectionToProject,
   applyWaveformSelectionToBlocks,
   computeEditedTimeline,
+  computeResizedSelectionRange,
+  hitTestSelectionEdge,
 } from '../engine/timelineEngine';
+import { resolveEditedPlayheadToSource } from '../engine/audioPreviewEngine';
 import type { PodcastProjectState } from '../types/podcast';
 
 type Interval = [number, number];
@@ -165,4 +173,99 @@ describe('waveformCutAccuracy (free-mode source audio fidelity)', () => {
       assertPlaysExactlyComplement(nextState, tc.s, tc.e);
     });
   }
+
+  it('bleep_range 部分框选长词中段时精确拆分为左正常 + 中消音 + 右正常且总时长不变', () => {
+    const state = buildLinearGapTestProject();
+    // 词 B 位于 [2.0, 3.0]（1000ms），框选其中段 [2.25, 2.65] 进行消音
+    const outcome = applyWaveformSelectionToBlocks(
+      state,
+      2.25,
+      2.65,
+      'bleep_range',
+      undefined,
+      { mode: 'free' }
+    );
+    const nextState: PodcastProjectState = { ...state, blocks: outcome.nextBlocks };
+    const tl = computeEditedTimeline(nextState);
+    expect(tl.totalEditedDurationSec).toBeCloseTo(4.0, 3);
+
+    const bleepedTokens = outcome.nextBlocks
+      .flatMap((b) => b.tokens)
+      .filter((t) => t.bleeped);
+    expect(bleepedTokens).toHaveLength(1);
+    expect(bleepedTokens[0].sourceStartMs).toBe(2250);
+    expect(bleepedTokens[0].sourceEndMs).toBe(2650);
+    expect(bleepedTokens[0].durationSec).toBeCloseTo(0.4, 3);
+
+    const wordTokensAroundB = outcome.nextBlocks[0].tokens.filter(
+      (t) => t.sourceStartMs >= 2000 && t.sourceEndMs <= 3000
+    );
+    expect(wordTokensAroundB).toHaveLength(3);
+    expect(Boolean(wordTokensAroundB[0].bleeped)).toBe(false);
+    expect(Boolean(wordTokensAroundB[1].bleeped)).toBe(true);
+    expect(Boolean(wordTokensAroundB[2].bleeped)).toBe(false);
+  });
+
+  it('applyBleepSelectionToProject 精确框选词中段时不拆改文字 token 且仅在精确区间触发消音', () => {
+    const state = buildLinearGapTestProject();
+    const outcome = applyBleepSelectionToProject(state, 2.25, 2.65);
+
+    // 不修改 blocks 中的任何文字 token，也不改变总时长
+    expect(outcome.nextState.blocks).toBe(state.blocks);
+    expect(outcome.addedRanges).toHaveLength(1);
+    expect(outcome.addedRanges[0].sourceStartMs).toBe(2250);
+    expect(outcome.addedRanges[0].sourceEndMs).toBe(2650);
+    expect(outcome.bleepDurationSec).toBeCloseTo(0.4, 3);
+
+    const tl = computeEditedTimeline(outcome.nextState);
+    expect(tl.totalEditedDurationSec).toBeCloseTo(4.0, 3);
+
+    expect(resolveEditedPlayheadToSource(outcome.nextState, tl, 2.15).isBleeped).toBe(false);
+    expect(resolveEditedPlayheadToSource(outcome.nextState, tl, 2.45).isBleeped).toBe(true);
+    expect(resolveEditedPlayheadToSource(outcome.nextState, tl, 2.75).isBleeped).toBe(false);
+  });
+
+  it('applyBleepSelectionToProject 支持无文字纯空白区间与擦边选区且不吸附整词', () => {
+    const state = buildLinearGapTestProject();
+    // 1. 纯空白间隙 [1.05, 1.25]
+    const gapRes = applyBleepSelectionToProject(state, 1.05, 1.25);
+    expect(gapRes.addedRanges).toHaveLength(1);
+    expect(gapRes.addedRanges[0].sourceStartMs).toBe(1050);
+    expect(gapRes.addedRanges[0].sourceEndMs).toBe(1250);
+    const gapTl = computeEditedTimeline(gapRes.nextState);
+    expect(resolveEditedPlayheadToSource(gapRes.nextState, gapTl, 1.15).isBleeped).toBe(true);
+
+    // 2. 仅擦边词 B 末尾 20ms [2.98, 3.15]：不会把词 B [2.0, 3.0] 整词吸附成消音
+    const edgeRes = applyBleepSelectionToProject(gapRes.nextState, 2.98, 3.15);
+    const edgeTl = computeEditedTimeline(edgeRes.nextState);
+    expect(resolveEditedPlayheadToSource(edgeRes.nextState, edgeTl, 2.5).isBleeped).toBe(false);
+    expect(resolveEditedPlayheadToSource(edgeRes.nextState, edgeTl, 3.05).isBleeped).toBe(true);
+
+    // 3. .podcraft 序列化与解析往返保留 bleepRanges
+    const json = serializeProjectToPodcraftJson(edgeRes.nextState);
+    const reloaded = parsePodcraftProjectJson(json);
+    expect(reloaded.bleepRanges).toEqual(edgeRes.nextState.bleepRanges);
+  });
+
+  it('hitTestSelectionEdge 与 computeResizedSelectionRange 支持左右抓手精确命中与不反转缩放', () => {
+    expect(hitTestSelectionEdge(100, 100, 220, 8)).toBe('left');
+    expect(hitTestSelectionEdge(106, 100, 220, 8)).toBe('left');
+    expect(hitTestSelectionEdge(218, 100, 220, 8)).toBe('right');
+    expect(hitTestSelectionEdge(160, 100, 220, 8)).toBeNull();
+
+    // 窄选区（左右热区重叠）按更近一侧命中
+    expect(hitTestSelectionEdge(101, 100, 110, 8)).toBe('left');
+    expect(hitTestSelectionEdge(109, 100, 110, 8)).toBe('right');
+
+    // 拖动左抓手收紧/拉宽
+    expect(computeResizedSelectionRange('left', 0.6, 0.35, 0.01)).toEqual([0.35, 0.6]);
+    // 拖过右固定端时保持最小跨度不反转
+    expect(computeResizedSelectionRange('left', 0.6, 0.85, 0.02)).toEqual([0.58, 0.6]);
+
+    // 拖动右抓手收紧/拉宽及越界钳位
+    expect(computeResizedSelectionRange('right', 0.2, 0.75, 0.01)).toEqual([0.2, 0.75]);
+    expect(computeResizedSelectionRange('right', 0.2, 0.1, 0.02)).toEqual([0.2, 0.22]);
+    expect(computeResizedSelectionRange('right', 0.2, 1.2, 0.02)).toEqual([0.2, 1]);
+    expect(computeResizedSelectionRange('left', 0.6, -0.3, 0.02)).toEqual([0, 0.6]);
+  });
 });

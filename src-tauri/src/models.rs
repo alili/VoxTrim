@@ -60,6 +60,8 @@ pub struct ImportProgressPayload {
     pub stage: String,
     pub completed: usize,
     pub total: usize,
+    #[serde(default)]
+    pub sub_percent: f32,
     pub message: String,
 }
 
@@ -179,6 +181,8 @@ pub struct RenderMixRequest {
     pub cold_open: ColdOpenRenderSpec,
     #[serde(default)]
     pub outro_bgm: Option<OutroBgmRenderSpec>,
+    #[serde(default)]
+    pub bgm_clips: Vec<OutroBgmRenderSpec>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -2211,36 +2211,121 @@ def diarize_single_track_locally(
 
     valid = [(idx, f) for idx, f in enumerate(feats) if f is not None]
     labels = ["1"] * len(turns)
+    centroids: List[Any] = []
 
     if len(valid) >= 2:
-        mat = np.stack([f for _, f in valid], axis=0)
-        # Pick 2 farthest points as initial speaker centroids
-        dists_to_first = np.linalg.norm(mat - mat[0], axis=1)
-        idx_a = int(np.argmax(dists_to_first))
-        dists_to_a = np.linalg.norm(mat - mat[idx_a], axis=1)
-        idx_b = int(np.argmax(dists_to_a))
-        c_a = mat[idx_a].copy()
-        c_b = mat[idx_b].copy()
+        # 1) Adaptive multi-speaker greedy voiceprint clustering (supports 2..6 speakers)
+        for turn_idx, f in valid:
+            dur_ms = int(turns[turn_idx][-1]["endMs"]) - int(turns[turn_idx][0]["startMs"])
+            if not centroids:
+                centroids.append([f.copy(), 1])
+                continue
+            dists = [float(np.linalg.norm(f - c)) for c, _ in centroids]
+            best_k = int(np.argmin(dists))
+            best_dist = dists[best_k]
+            c_best = centroids[best_k][0]
+            denom = float(np.linalg.norm(f) * np.linalg.norm(c_best)) + 1e-6
+            best_cos = float(np.dot(f, c_best) / denom)
+            if best_dist >= 0.34 and best_cos < 0.87 and dur_ms >= 1000 and len(centroids) < 6:
+                centroids.append([f.copy(), 1])
+            else:
+                cnt = centroids[best_k][1]
+                alpha = 1.0 / float(min(cnt + 1, 10))
+                centroids[best_k][0] = (1.0 - alpha) * c_best + alpha * f
+                centroids[best_k][1] = cnt + 1
 
-        # Check if there is meaningful acoustic separation between two voices
-        sep_dist = float(np.linalg.norm(c_a - c_b))
-        if sep_dist >= 0.22:
+        # Fallback to 2-speaker farthest-point initialization when greedy clustering yields 1 cluster
+        if len(centroids) < 2:
+            mat = np.stack([f for _, f in valid], axis=0)
+            dists_to_first = np.linalg.norm(mat - mat[0], axis=1)
+            idx_a = int(np.argmax(dists_to_first))
+            dists_to_a = np.linalg.norm(mat - mat[idx_a], axis=1)
+            idx_b = int(np.argmax(dists_to_a))
+            if float(np.linalg.norm(mat[idx_a] - mat[idx_b])) >= 0.22:
+                centroids = [[mat[idx_a].copy(), 1], [mat[idx_b].copy(), 1]]
+
+        if len(centroids) >= 2:
+            mat = np.stack([f for _, f in valid], axis=0)
+            c_mat = np.stack([c for c, _ in centroids], axis=0)
             assign = np.zeros(len(valid), dtype=int)
-            for _ in range(8):
-                da = np.linalg.norm(mat - c_a, axis=1)
-                db = np.linalg.norm(mat - c_b, axis=1)
-                assign = np.where(db < da, 1, 0)
-                if np.any(assign == 0):
-                    c_a = np.mean(mat[assign == 0], axis=0)
-                if np.any(assign == 1):
-                    c_b = np.mean(mat[assign == 1], axis=0)
-            for pos_idx, (turn_idx, _) in enumerate(valid):
-                labels[turn_idx] = "1" if assign[pos_idx] == 0 else "2"
+            for _ in range(6):
+                # Distance matrix: (n_valid, k)
+                d_mat = np.linalg.norm(mat[:, None, :] - c_mat[None, :, :], axis=2)
+                assign = np.argmin(d_mat, axis=1)
+                for k_idx in range(len(c_mat)):
+                    mask = assign == k_idx
+                    if np.any(mask):
+                        c_mat[k_idx] = np.mean(mat[mask], axis=0)
 
-        # Fill unlabeled turns from nearest labeled neighbor
-        for idx in range(len(turns)):
-            if feats[idx] is None and idx > 0:
-                labels[idx] = labels[idx - 1]
+            # Merge tiny spurious 1-turn noise clusters (<2.5s) when >=3 clusters exist
+            if len(c_mat) >= 3:
+                keep_ids = []
+                for k_idx in range(len(c_mat)):
+                    t_indices = [valid[pos][0] for pos, a in enumerate(assign) if a == k_idx]
+                    tot_ms = sum(
+                        int(turns[ti][-1]["endMs"]) - int(turns[ti][0]["startMs"])
+                        for ti in t_indices
+                    )
+                    if len(t_indices) >= 2 or tot_ms >= 2500:
+                        keep_ids.append(k_idx)
+                if 2 <= len(keep_ids) < len(c_mat):
+                    c_mat = c_mat[keep_ids]
+                    d_mat = np.linalg.norm(mat[:, None, :] - c_mat[None, :, :], axis=2)
+                    assign = np.argmin(d_mat, axis=1)
+
+            for pos_idx, (turn_idx, _) in enumerate(valid):
+                labels[turn_idx] = str(int(assign[pos_idx]) + 1)
+
+            # Fill unlabeled turns from nearest labeled neighbor
+            for idx in range(len(turns)):
+                if feats[idx] is None and idx > 0:
+                    labels[idx] = labels[idx - 1]
+
+            # 2) Voiceprint + Content joint smoothing for borderline acoustic turns
+            turn_texts = ["".join(str(t.get("text") or "") for t in trn).strip() for trn in turns]
+            switch_lead_re = re.compile(
+                r"^(?:谢谢邀请|感谢邀请|你刚才|您刚才|你刚刚|您刚刚|回答一下|关于你|我同意|我赞同|其实我|对[，, ]*我|没错[，, ]*我|请问|想请教|老师请问)"
+            )
+            cont_lead_re = re.compile(r"^(?:而且|另外|因为|所以|但是|不过|然后|也就是说|还有|同时)")
+            intro_call_re = re.compile(r"(?:我叫|我叫做|本人叫|我是)\s*([\u4e00-\u9fa5A-Za-z0-9_-]{2,12})")
+            last_intro_name: Optional[str] = None
+            for idx in range(1, len(turns)):
+                f_cur = feats[idx]
+                if f_cur is None:
+                    continue
+                prev_lbl = labels[idx - 1]
+                cur_lbl = labels[idx]
+                prev_txt = turn_texts[idx - 1]
+                cur_txt = turn_texts[idx]
+                gap_ms = int(turns[idx][0]["startMs"]) - int(turns[idx - 1][-1]["endMs"])
+
+                m_intro = intro_call_re.search(cur_txt)
+                intro_switched = False
+                if m_intro:
+                    nm = m_intro.group(1)
+                    if last_intro_name and nm != last_intro_name:
+                        intro_switched = True
+                    last_intro_name = nm
+
+                prev_is_q = prev_txt.endswith("?") or prev_txt.endswith("？")
+                strong_switch = bool(
+                    (prev_is_q and len(cur_txt) >= 5 and not (cur_txt.endswith("?") or cur_txt.endswith("？")))
+                    or switch_lead_re.search(cur_txt)
+                    or intro_switched
+                )
+                strong_cont = bool(not prev_is_q and gap_ms < 500 and cont_lead_re.search(cur_txt))
+
+                dists_k = [float(np.linalg.norm(f_cur - ck)) for ck in c_mat]
+                cur_k = max(0, min(len(dists_k) - 1, int(cur_lbl) - 1))
+                prev_k = max(0, min(len(dists_k) - 1, int(prev_lbl) - 1))
+                if strong_cont and cur_lbl != prev_lbl:
+                    if dists_k[prev_k] - dists_k[cur_k] < 0.12:
+                        labels[idx] = prev_lbl
+                elif strong_switch and cur_lbl == prev_lbl and len(dists_k) >= 2:
+                    alt_ks = [k for k in range(len(dists_k)) if k != prev_k]
+                    best_alt_k = min(alt_ks, key=lambda k: dists_k[k])
+                    if dists_k[best_alt_k] - dists_k[cur_k] < 0.14:
+                        labels[idx] = str(best_alt_k + 1)
 
     # Content-based diarization fallback when acoustic separation could not distinguish 2 speakers
     if len(set(labels)) < 2 and len(turns) >= 2:
@@ -2353,6 +2438,7 @@ def _compute_peaks_and_segments_from_48k(pcm_48k) -> Dict[str, Any]:
             "peaks": [0.0] * 1200,
             "detectedSegments": [],
             "rawLufs": -60.0,
+            "autoGainDb": 0.0,
             "roomToneStartMs": 0,
             "roomToneEndMs": 500,
         }
@@ -2366,14 +2452,25 @@ def _compute_peaks_and_segments_from_48k(pcm_48k) -> Dict[str, Any]:
         pk = float(np.max(np.abs(f32[s_i:e_i])))
         peaks.append(round(pk, 4))
 
-    rms_total = float(np.sqrt(np.mean(f32 * f32) + 1e-12))
-    raw_lufs = round(max(-60.0, 20.0 * math.log10(max(1e-5, rms_total)) - 0.7), 1)
-
     win = 4800  # 100ms @ 48kHz
     n_wins = n_samples // win
     detected_segments: List[Dict[str, Any]] = []
     room_start = 0
     room_end = min(500, duration_ms)
+    raw_lufs = -60.0
+    auto_gain_db = 0.0
+
+    # ITU-R BS.1770-4 K-weighting + gated 400ms block LUFS @ 48kHz
+    kw_samples = f32
+    try:
+        from scipy.signal import lfilter  # type: ignore
+        kw_s1_b = np.array([1.53512485958697, -2.69169618940638, 1.19839281085285], dtype=np.float64)
+        kw_s1_a = np.array([1.0, -1.69065929318241, 0.73248077421585], dtype=np.float64)
+        kw_s2_b = np.array([1.0, -2.0, 1.0], dtype=np.float64)
+        kw_s2_a = np.array([1.0, -1.99004745483398, 0.99007225036621], dtype=np.float64)
+        kw_samples = lfilter(kw_s2_b, kw_s2_a, lfilter(kw_s1_b, kw_s1_a, f32.astype(np.float64)))
+    except Exception:
+        kw_samples = f32.astype(np.float64)
 
     if n_wins > 0:
         reshaped = f32[: n_wins * win].reshape(n_wins, win)
@@ -2381,6 +2478,26 @@ def _compute_peaks_and_segments_from_48k(pcm_48k) -> Dict[str, Any]:
         min_idx = int(np.argmin(win_rms))
         room_start = min_idx * 100
         room_end = min(duration_ms, room_start + 500)
+
+        kw_reshaped = kw_samples[: n_wins * win].reshape(n_wins, win)
+        win_100ms_msq = np.mean(kw_reshaped * kw_reshaped, axis=1)
+        if n_wins >= 4:
+            block_msq = (
+                win_100ms_msq[:-3] + win_100ms_msq[1:-2] + win_100ms_msq[2:-1] + win_100ms_msq[3:]
+            ) * 0.25
+        else:
+            block_msq = np.array([float(np.mean(win_100ms_msq))], dtype=np.float64)
+        block_lufs = -0.691 + 10.0 * np.log10(np.maximum(block_msq, 1e-12))
+        abs_mask = block_lufs > -70.0
+        if np.any(abs_mask):
+            abs_msq = float(np.mean(block_msq[abs_mask]))
+            init_lufs = -0.691 + 10.0 * math.log10(max(1e-12, abs_msq))
+            if init_lufs > -68.0:
+                rel_mask = abs_mask & (block_lufs > (init_lufs - 10.0))
+                final_msq = float(np.mean(block_msq[rel_mask])) if np.any(rel_mask) else abs_msq
+                meas = -0.691 + 10.0 * math.log10(max(1e-12, final_msq))
+                raw_lufs = round(max(-45.0, min(-5.0, meas)), 1)
+                auto_gain_db = round(max(-12.0, min(18.0, -16.0 - raw_lufs)), 1)
 
         speech_thresh = 0.012
         cur_is_sil = bool(win_rms[0] < speech_thresh)
@@ -2410,9 +2527,125 @@ def _compute_peaks_and_segments_from_48k(pcm_48k) -> Dict[str, Any]:
         "peaks": peaks,
         "detectedSegments": detected_segments,
         "rawLufs": raw_lufs,
+        "autoGainDb": auto_gain_db,
         "roomToneStartMs": room_start,
         "roomToneEndMs": room_end,
     }
+
+
+def consolidate_speakers_to_limit(
+    speaker_order: List[str],
+    segments: List[Tuple[int, int, str]],
+    tokens_by_speaker: Dict[str, List[Dict[str, Any]]],
+    max_speakers: int,
+    samples_16k=None,
+    speaker_meta_map: Optional[Dict[str, Dict[str, Any]]] = None,
+) -> Tuple[List[str], List[Tuple[int, int, str]], Dict[str, List[Dict[str, Any]]]]:
+    """
+    When detected speakers exceed `max_speakers`, keep the top-priority speakers
+    (matched voiceprint / longest speech duration / most tokens) and merge overflow
+    speakers into the acoustically closest (or most frequent) priority speaker.
+    """
+    if max_speakers <= 0 or len(speaker_order) <= max_speakers:
+        return speaker_order, segments, tokens_by_speaker
+
+    import numpy as np  # type: ignore
+
+    dur_by_sp: Dict[str, int] = {sp: 0 for sp in speaker_order}
+    segs_by_sp: Dict[str, List[Tuple[int, int]]] = {sp: [] for sp in speaker_order}
+    for s_ms, e_ms, sp in segments:
+        if sp in dur_by_sp:
+            d = max(0, int(e_ms) - int(s_ms))
+            dur_by_sp[sp] += d
+            segs_by_sp[sp].append((int(s_ms), int(e_ms)))
+
+    orig_idx = {sp: i for i, sp in enumerate(speaker_order)}
+    ranked = sorted(
+        speaker_order,
+        key=lambda sp: (
+            1 if (speaker_meta_map and sp in speaker_meta_map) else 0,
+            dur_by_sp.get(sp, 0),
+            len(tokens_by_speaker.get(sp, [])),
+            -orig_idx.get(sp, 0),
+        ),
+        reverse=True,
+    )
+    kept_set = set(ranked[:max_speakers])
+    kept_order = [sp for sp in speaker_order if sp in kept_set]
+    top_priority_sp = ranked[0] if ranked else kept_order[0]
+
+    # Compute mean acoustic signature per speaker when 16kHz audio is available
+    centroids: Dict[str, Any] = {}
+    if samples_16k is not None and len(samples_16k) > 0:
+        n_total = len(samples_16k)
+        for sp in speaker_order:
+            vecs = []
+            # Sort speaker's own segments by duration descending and sample up to 8
+            sp_segs = sorted(segs_by_sp.get(sp, []), key=lambda x: x[1] - x[0], reverse=True)
+            for s_ms, e_ms in sp_segs[:8]:
+                if e_ms - s_ms < 250:
+                    continue
+                i0 = max(0, int(round(s_ms * 16.0)))
+                i1 = min(n_total, int(round(e_ms * 16.0)))
+                if i1 - i0 < 1600:
+                    continue
+                v = _extract_speaker_feature_vector(samples_16k[i0:i1])
+                if v is not None:
+                    vecs.append(v)
+            if vecs:
+                mean_v = np.mean(np.stack(vecs, axis=0), axis=0)
+                norm = float(np.linalg.norm(mean_v))
+                if norm > 1e-6:
+                    mean_v = mean_v / norm
+                centroids[sp] = mean_v
+
+    # Map each overflow speaker to the closest kept speaker
+    remap: Dict[str, str] = {sp: sp for sp in kept_order}
+    for sp in speaker_order:
+        if sp in kept_set:
+            continue
+        target_sp = top_priority_sp
+        if sp in centroids:
+            best_dist = float("inf")
+            for k_sp in kept_order:
+                if k_sp in centroids:
+                    dist = float(np.linalg.norm(centroids[sp] - centroids[k_sp]))
+                    if dist < best_dist:
+                        best_dist = dist
+                        target_sp = k_sp
+        remap[sp] = target_sp
+
+    # Remap segments and merge consecutive same-speaker intervals
+    remapped_segs = sorted(
+        [
+            (int(s), int(e), remap.get(sp, top_priority_sp))
+            for s, e, sp in segments
+            if sp in remap
+        ],
+        key=lambda x: (x[0], x[1]),
+    )
+    new_segments: List[Tuple[int, int, str]] = []
+    for s_ms, e_ms, sp in remapped_segs:
+        if new_segments and new_segments[-1][2] == sp and s_ms - new_segments[-1][1] <= 120:
+            new_segments[-1] = (new_segments[-1][0], max(new_segments[-1][1], e_ms), sp)
+        else:
+            new_segments.append((s_ms, e_ms, sp))
+
+    # Remap tokens
+    new_tokens_by_speaker: Dict[str, List[Dict[str, Any]]] = {sp: [] for sp in kept_order}
+    for sp, toks in tokens_by_speaker.items():
+        target = remap.get(sp, top_priority_sp)
+        for tok in toks:
+            nt = dict(tok)
+            if "speakerId" in nt:
+                nt["speakerId"] = target
+            if "speaker" in nt:
+                nt["speaker"] = target
+            new_tokens_by_speaker.setdefault(target, []).append(nt)
+    for sp in kept_order:
+        new_tokens_by_speaker[sp].sort(key=lambda t: (int(t.get("startMs", 0)), int(t.get("endMs", 0))))
+
+    return kept_order, new_segments, new_tokens_by_speaker
 
 
 def build_separated_speaker_tracks(
@@ -2537,7 +2770,7 @@ def build_separated_speaker_tracks(
             "filePath": out_wav,
             "durationMs": metrics["durationMs"],
             "rawLufs": metrics["rawLufs"],
-            "autoGainDb": 0.0,
+            "autoGainDb": metrics["autoGainDb"],
             "syncOffsetMs": 0,
             "roomToneStartMs": metrics["roomToneStartMs"],
             "roomToneEndMs": metrics["roomToneEndMs"],
@@ -2654,6 +2887,100 @@ def assign_tokens_to_tracks_by_energy(
     return assigned
 
 
+def detect_overlap_windows_16k(
+    buffers: Dict[str, Any],
+    offsets_ms: Dict[str, int],
+    track_ids: List[str],
+    base_offset_ms: int = 0,
+    max_windows: int = 30,
+) -> List[Tuple[int, int, List[str]]]:
+    """Detect contiguous overlapping speech windows (ms in merged timeline) with >=2 active tracks."""
+    import numpy as np
+
+    if len(track_ids) < 2:
+        return []
+
+    frame_ms = 50
+    frame_samples = int(16 * frame_ms)
+    max_ms = 0
+    for tid in track_ids:
+        buf = buffers.get(tid)
+        if buf is None or len(buf) == 0:
+            continue
+        rel_ms = int(offsets_ms.get(tid, 0)) - base_offset_ms
+        end_ms = rel_ms + int(round(len(buf) / 16.0))
+        if end_ms > max_ms:
+            max_ms = end_ms
+    n_frames = max(0, max_ms // frame_ms)
+    if n_frames <= 0:
+        return []
+
+    rms_matrix: Dict[str, Any] = {}
+    thresh_map: Dict[str, float] = {}
+    for tid in track_ids:
+        buf = buffers.get(tid)
+        arr = np.zeros(n_frames, dtype=np.float32)
+        if buf is not None and len(buf) > 0:
+            rel_ms = int(offsets_ms.get(tid, 0)) - base_offset_ms
+            for f_idx in range(n_frames):
+                t_ms = f_idx * frame_ms
+                idx_s = max(0, int(round((t_ms - rel_ms) * 16.0)))
+                idx_e = min(len(buf), idx_s + frame_samples)
+                if idx_e > idx_s:
+                    seg = buf[idx_s:idx_e]
+                    arr[f_idx] = float(np.sqrt(np.mean(seg * seg)))
+        rms_matrix[tid] = arr
+        non_zero = arr[arr > 1e-4]
+        p90 = float(np.percentile(non_zero, 90)) if len(non_zero) > 0 else 0.0
+        thresh_map[tid] = max(0.01, p90 * 0.20)
+
+    overlap_frames: List[Tuple[int, List[str]]] = []
+    for f_idx in range(n_frames):
+        frame_vals = {tid: float(rms_matrix[tid][f_idx]) for tid in track_ids}
+        max_rms = max(frame_vals.values(), default=0.0)
+        if max_rms <= 0.01:
+            continue
+        active = [
+            tid
+            for tid in track_ids
+            if frame_vals[tid] >= thresh_map[tid] and frame_vals[tid] >= max_rms * 0.20
+        ]
+        if len(active) >= 2:
+            overlap_frames.append((f_idx * frame_ms, active))
+
+    if not overlap_frames:
+        return []
+
+    merged_windows: List[Tuple[int, int, set]] = []
+    for t_ms, active in overlap_frames:
+        if merged_windows and t_ms - merged_windows[-1][1] <= 300:
+            prev_s, _, prev_set = merged_windows[-1]
+            prev_set.update(active)
+            merged_windows[-1] = (prev_s, t_ms + frame_ms, prev_set)
+        else:
+            merged_windows.append((t_ms, t_ms + frame_ms, set(active)))
+
+    final_windows: List[Tuple[int, int, List[str]]] = []
+    for s_ms, e_ms, active_set in merged_windows:
+        if e_ms - s_ms < 200:
+            continue
+        pad_s = max(0, s_ms - 150)
+        pad_e = min(max_ms, e_ms + 150)
+        if pad_e - pad_s < 350:
+            continue
+        ordered_active = [tid for tid in track_ids if tid in active_set]
+        cur = pad_s
+        while cur < pad_e:
+            nxt = min(pad_e, cur + 15000)
+            if nxt - cur >= 350:
+                final_windows.append((cur, nxt, ordered_active))
+            cur = nxt
+
+    if len(final_windows) > max_windows:
+        final_windows = final_windows[:max_windows]
+    return final_windows
+
+
 def handle_transcribe_stems(payload: Dict[str, Any]) -> Dict[str, Any]:
     all_input_tracks = payload.get("tracks", [])
     recording_mode = payload.get("recordingMode", "same_room_sync")
@@ -2674,6 +3001,7 @@ def handle_transcribe_stems(payload: Dict[str, Any]) -> Dict[str, Any]:
     use_xfyun = requested_provider == "xfyun"
     xfyun_accent = str(asr_config.get("xfyunAccent") or "mandarin").strip() or "mandarin"
     enable_single_sep = bool(asr_config.get("enableSingleFileSpeakerSep", True))
+    max_speakers = int(asr_config.get("maxSpeakers") or 0)
     fallback_to_local = bool(asr_config.get("fallbackToLocal", True))
     explicit_forbid_byok = "allowByok" in asr_config and not bool(asr_config.get("allowByok"))
     allow_byok = not explicit_forbid_byok
@@ -2719,6 +3047,7 @@ def handle_transcribe_stems(payload: Dict[str, Any]) -> Dict[str, Any]:
     else:
         clean_buffers = decoded_buffers
 
+    ref_tracks = [t for t in all_input_tracks if t.get("isRef")]
     merged_track_asr = bool(asr_config.get("mergedTrackAsr", False)) and len(tracks_to_transcribe) >= 2
     orig_tracks_to_transcribe = tracks_to_transcribe
     orig_clean_buffers = clean_buffers
@@ -2728,13 +3057,19 @@ def handle_transcribe_stems(payload: Dict[str, Any]) -> Dict[str, Any]:
     ]
     merged_base_offset_ms = 0
     if merged_track_asr:
-        emit_progress(61, f"正在合轨混音 {len(orig_tracks_to_transcribe)} 条音轨以节约识别算力...")
-        mixed_buf, merged_base_offset_ms = mix_aligned_buffers_16k(orig_clean_buffers, offsets_map)
+        designated_ref_path = str(ref_tracks[0].get("filePath") or "").strip() if ref_tracks else ""
+        if designated_ref_path:
+            emit_progress(61, f"正在使用指定合并轨 ({ref_tracks[0].get('name', 'Mix')}) 进行合轨识别...")
+            mixed_buf = decode_audio_16khz_mono_f32(designated_ref_path)
+            merged_base_offset_ms = 0
+        else:
+            emit_progress(61, f"正在合轨混音 {len(orig_tracks_to_transcribe)} 条音轨以节约识别算力...")
+            mixed_buf, merged_base_offset_ms = mix_aligned_buffers_16k(orig_clean_buffers, offsets_map)
         tracks_to_transcribe = [
             {
                 "id": "__merged__",
                 "name": "合轨语音",
-                "filePath": orig_tracks_to_transcribe[0].get("filePath", ""),
+                "filePath": designated_ref_path or orig_tracks_to_transcribe[0].get("filePath", ""),
             }
         ]
         clean_buffers = {"__merged__": mixed_buf}
@@ -2761,6 +3096,7 @@ def handle_transcribe_stems(payload: Dict[str, Any]) -> Dict[str, Any]:
     asr_t0 = time.monotonic()
     total_audio_sec = sum(len(buf) / 16000.0 for buf in clean_buffers.values())
     asr_feature = "speaker_separation" if (total == 1 and enable_single_sep) else "asr_transcribe"
+    asr_project_name = str(payload.get("projectName") or "").strip()
     settled_asr_points: Optional[int] = None
 
     if use_volcengine:
@@ -2809,6 +3145,20 @@ def handle_transcribe_stems(payload: Dict[str, Any]) -> Dict[str, Any]:
                 )
                 for sp_id in speaker_order:
                     apply_hotword_fuzzy_correction(tokens_by_speaker.get(sp_id, []), hotwords)
+
+                if max_speakers > 0 and len(speaker_order) > max_speakers:
+                    orig_cnt = len(speaker_order)
+                    speaker_order, segments, tokens_by_speaker = consolidate_speakers_to_limit(
+                        speaker_order=speaker_order,
+                        segments=segments,
+                        tokens_by_speaker=tokens_by_speaker,
+                        max_speakers=max_speakers,
+                        samples_16k=clean_buffers[tid0],
+                    )
+                    emit_progress(
+                        86,
+                        f"已将 {orig_cnt} 位发言人按声学特征归并至 {len(speaker_order)} 位优先角色...",
+                    )
 
                 if len(speaker_order) >= 2:
                     emit_progress(87, f"已识别 {len(speaker_order)} 位说话人，正在拆分为独立声道 WAV 音轨...")
@@ -2886,6 +3236,7 @@ def handle_transcribe_stems(payload: Dict[str, Any]) -> Dict[str, Any]:
                 status="error",
                 error_message=reason,
                 points_spent=0,
+                project_name=asr_project_name,
             )
             if not fallback_to_local:
                 return {"ok": False, "error": reason}
@@ -2981,6 +3332,7 @@ def handle_transcribe_stems(payload: Dict[str, Any]) -> Dict[str, Any]:
                 status="error",
                 error_message=reason,
                 points_spent=0,
+                project_name=asr_project_name,
             )
             if not fallback_to_local:
                 return {"ok": False, "error": reason}
@@ -3068,6 +3420,20 @@ def handle_transcribe_stems(payload: Dict[str, Any]) -> Dict[str, Any]:
                     sp_order, segments, tokens_by_speaker = diarize_single_track_locally(
                         clean_buffers[tid0], raw_toks
                     )
+                if max_speakers > 0 and len(sp_order) > max_speakers:
+                    orig_cnt = len(sp_order)
+                    sp_order, segments, tokens_by_speaker = consolidate_speakers_to_limit(
+                        speaker_order=sp_order,
+                        segments=segments,
+                        tokens_by_speaker=tokens_by_speaker,
+                        max_speakers=max_speakers,
+                        samples_16k=clean_buffers[tid0],
+                        speaker_meta_map=xf_speaker_meta,
+                    )
+                    emit_progress(
+                        87,
+                        f"已将 {orig_cnt} 位发言人归并至 {len(sp_order)} 位优先角色...",
+                    )
                 if len(sp_order) >= 2:
                     separated_tracks_meta, sep_results = build_separated_speaker_tracks(
                         file_path=fpath0,
@@ -3135,6 +3501,7 @@ def handle_transcribe_stems(payload: Dict[str, Any]) -> Dict[str, Any]:
                 status="error",
                 error_message=reason,
                 points_spent=0,
+                project_name=asr_project_name,
             )
             if not fallback_to_local:
                 return {"ok": False, "error": reason}
@@ -3184,6 +3551,14 @@ def handle_transcribe_stems(payload: Dict[str, Any]) -> Dict[str, Any]:
             sp_order, segments, tokens_by_speaker = diarize_single_track_locally(
                 clean_buffers[tid0], raw_toks
             )
+            if max_speakers > 0 and len(sp_order) > max_speakers:
+                sp_order, segments, tokens_by_speaker = consolidate_speakers_to_limit(
+                    speaker_order=sp_order,
+                    segments=segments,
+                    tokens_by_speaker=tokens_by_speaker,
+                    max_speakers=max_speakers,
+                    samples_16k=clean_buffers[tid0],
+                )
             if len(sp_order) >= 2:
                 emit_progress(
                     88,
@@ -3204,13 +3579,109 @@ def handle_transcribe_stems(payload: Dict[str, Any]) -> Dict[str, Any]:
         merged_entry = results_by_track["__merged__"]
         merged_tokens = merged_entry.get("tokens") or []
         merged_engine = str(merged_entry.get("engine") or engine_name)
-        assigned_map = assign_tokens_to_tracks_by_energy(
-            merged_tokens,
+        overlap_windows = detect_overlap_windows_16k(
             orig_clean_buffers,
             offsets_map,
             orig_track_ids,
             base_offset_ms=merged_base_offset_ms,
         )
+
+        def _in_overlap(tok: Dict[str, Any]) -> bool:
+            mid = (int(tok.get("startMs", 0)) + int(tok.get("endMs", 0))) // 2
+            return any(ov_s <= mid <= ov_e for ov_s, ov_e, _ in overlap_windows)
+
+        non_overlap_tokens = (
+            [tok for tok in merged_tokens if not _in_overlap(tok)]
+            if overlap_windows
+            else merged_tokens
+        )
+        assigned_map = assign_tokens_to_tracks_by_energy(
+            non_overlap_tokens,
+            orig_clean_buffers,
+            offsets_map,
+            orig_track_ids,
+            base_offset_ms=merged_base_offset_ms,
+        )
+
+        if overlap_windows:
+            emit_progress(89, f"正在对 {len(overlap_windows)} 处重叠发言切片上传/分轨精确识别...")
+            for ov_s, ov_e, active_tids in overlap_windows:
+                for tid in active_tids:
+                    buf = orig_clean_buffers.get(tid)
+                    if buf is None or len(buf) == 0:
+                        continue
+                    rel_ms = int(offsets_map.get(tid, 0)) - merged_base_offset_ms
+                    idx_s = max(0, int(round((ov_s - rel_ms) * 16.0)))
+                    idx_e = min(len(buf), int(round((ov_e - rel_ms) * 16.0)))
+                    if idx_e - idx_s < 3200:
+                        continue
+                    slice_buf = buf[idx_s:idx_e]
+                    slice_base_ms = max(0, int(round(idx_s / 16.0)))
+                    slice_tokens: List[Dict[str, Any]] = []
+                    try:
+                        if use_volcengine:
+                            sp_order, _, sp_tokens_map = transcribe_with_volcengine_auc(
+                                slice_buf,
+                                asr_config=asr_config,
+                                hotwords=hotwords,
+                                pct_base=89,
+                                pct_span=1,
+                            )
+                            for sp_id in sp_order:
+                                slice_tokens.extend(sp_tokens_map.get(sp_id, []))
+                        elif use_xfyun:
+                            import xfyun_client
+
+                            app_id, ws_url = xfyun_client.request_xfyun_iat_auth(
+                                deepseek_proxy_url, auth_token
+                            )
+                            slice_tokens = xfyun_client.transcribe_audio_with_xfyun_iat(
+                                slice_buf,
+                                cloud_proxy_url=deepseek_proxy_url,
+                                auth_token=auth_token,
+                                accent=xfyun_accent,
+                                initial_app_id=app_id,
+                                initial_ws_url=ws_url,
+                            )
+                        elif use_deepseek:
+                            slice_tokens = transcribe_with_deepseek_asr(
+                                slice_buf,
+                                api_key=deepseek_key,
+                                base_url=deepseek_base_url,
+                                model=deepseek_model,
+                                cloud_proxy_url=deepseek_proxy_url,
+                                auth_token=auth_token,
+                                project_name=str(payload.get("projectName") or "桌面端工程"),
+                                hotwords=hotwords,
+                            )
+                    except Exception:
+                        slice_tokens = []
+
+                    if not slice_tokens:
+                        if recognizer is None:
+                            recognizer, punct_model, _ = build_local_sherpa_recognizer()
+                        slice_tokens = transcribe_buffer_with_sherpa(
+                            slice_buf,
+                            recognizer,
+                            punct_model,
+                            hotwords=hotwords,
+                            speaker_label=tid,
+                            pct_base=89,
+                            pct_span=1,
+                        )
+
+                    for stok in slice_tokens:
+                        shifted = dict(stok)
+                        shifted["startMs"] = max(0, int(stok.get("startMs", 0)) + slice_base_ms)
+                        shifted["endMs"] = max(
+                            shifted["startMs"] + 20,
+                            int(stok.get("endMs", 0)) + slice_base_ms,
+                        )
+                        assigned_map[tid].append(shifted)
+
+            for tid in orig_track_ids:
+                assigned_map[tid].sort(key=lambda t: (int(t.get("startMs", 0)), int(t.get("endMs", 0))))
+
         results_by_track = {
             tid: {
                 "engine": merged_engine,
@@ -3249,6 +3720,7 @@ def handle_transcribe_stems(payload: Dict[str, Any]) -> Dict[str, Any]:
         latency_ms=int((time.monotonic() - asr_t0) * 1000),
         status="success",
         points_spent=settled_asr_points,
+        project_name=asr_project_name,
     )
 
     emit_progress(91, "语音文字与逐字时间戳识别完成，正在组装多轨精剪文稿...")
@@ -3306,6 +3778,7 @@ def record_ai_usage(
     error_message: str = "",
     estimated: bool = False,
     points_spent: Optional[int] = None,
+    project_name: str = "",
 ) -> None:
     try:
         env_usage_path = (os.environ.get("TAPWAVE_AI_USAGE_PATH") or "").strip()
@@ -3316,6 +3789,7 @@ def record_ai_usage(
         t_tok = max(0, int(total_tokens or (p_tok + c_tok)))
         if t_tok == 0 and (p_tok > 0 or c_tok > 0):
             t_tok = p_tok + c_tok
+        clean_project = str(project_name or "").strip()[:120]
         entry: Dict[str, Any] = {
             "id": f"u_{int(time.time() * 1000)}_{uuid.uuid4().hex[:6]}",
             "timestampMs": int(time.time() * 1000),
@@ -3332,6 +3806,8 @@ def record_ai_usage(
             "errorMessage": str(error_message or "")[:240],
             "estimated": bool(estimated),
         }
+        if clean_project:
+            entry["projectName"] = clean_project
         if points_spent is not None:
             entry["pointsSpent"] = max(0, int(points_spent))
         usage_path = _resolve_ai_usage_path()
@@ -3374,6 +3850,7 @@ def call_cloud_llm(
 
     t0 = time.monotonic()
     resolved_model = str(llm_config.get("model") or "")
+    proj_name = str(llm_config.get("projectName") or "").strip()
     if use_cloud_proxy:
         try:
             proxy_payload: Dict[str, Any] = {
@@ -3423,6 +3900,7 @@ def call_cloud_llm(
                     status="success",
                     estimated=False,
                     points_spent=pts_val,
+                    project_name=proj_name,
                 )
                 return out_text
         except urllib.error.HTTPError as http_err:
@@ -3440,6 +3918,7 @@ def call_cloud_llm(
                 error_message=str(parsed_err),
                 estimated=True,
                 points_spent=0,
+                project_name=proj_name,
             )
             raise parsed_err from http_err
         except Exception as exc:
@@ -3456,6 +3935,7 @@ def call_cloud_llm(
                 error_message=f"Cloudflare Proxy Error: {exc}",
                 estimated=True,
                 points_spent=0,
+                project_name=proj_name,
             )
             if not api_key:
                 raise
@@ -3514,6 +3994,7 @@ def call_cloud_llm(
                     status="success",
                     estimated=is_est,
                     points_spent=0,
+                    project_name=proj_name,
                 )
                 return out_text
         elif provider == "anthropic":
@@ -3577,6 +4058,7 @@ def call_cloud_llm(
                     status="success",
                     estimated=is_est,
                     points_spent=0,
+                    project_name=proj_name,
                 )
                 return out_text
         else:
@@ -3642,6 +4124,7 @@ def call_cloud_llm(
                     status="success",
                     estimated=is_est,
                     points_spent=0,
+                    project_name=proj_name,
                 )
                 return out_text
     except Exception as exc:
@@ -3658,6 +4141,7 @@ def call_cloud_llm(
             error_message=str(exc),
             estimated=True,
             points_spent=0,
+            project_name=proj_name,
         )
         raise
 
@@ -4119,13 +4603,44 @@ def handle_generate_shownotes(payload: Dict[str, Any]) -> Dict[str, Any]:
 
     try:
         effective_srt = _compact_srt_transcript(srt_transcript, max_chars=80000)
+        raw_guests = payload.get("guests") or []
+        guest_lines = []
+        seen_guest_names = set()
+        for g in raw_guests:
+            if not isinstance(g, dict):
+                continue
+            g_name = str(g.get("name") or "").strip()
+            if not g_name or g_name in seen_guest_names:
+                continue
+            if re.match(r"^(说话人|发言人|主播|嘉宾|Track|Speaker)\s*\d*$", g_name, re.I):
+                continue
+            seen_guest_names.add(g_name)
+            g_role = str(g.get("roleLabel") or "").strip()
+            g_bio = str(g.get("bio") or "").strip()
+            desc = f"- {g_name}"
+            if g_role:
+                desc += f"（{g_role}）"
+            if g_bio and g_bio not in ("播客主理人 / 本期主持", "特邀嘉宾 / 深度分享"):
+                desc += f"：{g_bio}"
+            guest_lines.append(desc)
+
+        guest_section = ""
+        if guest_lines:
+            guest_section = (
+                "# 已知主播与嘉宾姓名（仅用于修正语音识别人名错别字）\n"
+                + "\n".join(guest_lines)
+                + "\n- **姓名修正规则**：若下方 SRT 文字稿中出现与上述姓名同音、近音或语音识别错误的人名（含常见谐音错字），请统一修正为上述标准姓名；\n"
+                + "- **严禁编造**：仅用于纠正文字稿中实际提到或参与对话的人名，切勿将文字稿中未讨论的嘉宾背景强行写入简介或时间轴。\n\n"
+            )
+
         prompt = (
             f"# Role\n"
             f"你是一位资深的播客制作人与内容运营专家，擅长从长篇录音转文字稿中提炼核心价值，撰写兼具吸引力与信息密度的 Shownotes（单集介绍）。\n\n"
             f"# Task\n"
             f"请仔细阅读下方《{project_title}》的 SRT 格式录音转文字稿，**仅依据该文字稿的实际内容**，生成结构化 Shownotes，严格输出合法 JSON。\n\n"
+            f"{guest_section}"
             f"# 最高铁律（严禁幻想与编造，违者视作完全失败）：\n"
-            f"1. **100% 忠于下方 SRT 文字稿原意**：所有标题、简介、时间轴、书影音中出现的人名、地名、产品名、数字、事件与观点，**必须全部真实出自下方 SRT 文字稿**！\n"
+            f"1. **100% 忠于下方 SRT 文字稿原意**：所有标题、简介、时间轴、书影音中出现的人名、地名、产品名、数字、事件与观点，**必须全部真实出自下方 SRT 文字稿**（其中主播/嘉宾姓名可按上方已知标准姓名修正同音错字）！\n"
             f"2. **严禁脑补或套用空话**：绝对禁止编造文稿中未提及的嘉宾背景、行业大词（如“一线实践”“商业闭环”“方法论体系”等文稿没聊过的内容）、虚构案例或不存在的互动福利。\n"
             f"3. **时间戳必须真实对齐**：每条 timeline 的 `timeSec` 必须严格对应下方 SRT 中该话题实际开始的时间点（将 `HH:MM:SS,mmm` 换算为整数秒）。\n"
             f"4. **禁止原话整句照搬**：用简洁准确的书面语概括段落内容，严禁在 summary 或 timeline 中大段摘抄口语原句。\n\n"
@@ -4234,6 +4749,26 @@ def handle_analyze_live_speakers(payload: Dict[str, Any]) -> Dict[str, Any]:
         }
     )
     return {"ok": True, **res}
+
+
+def handle_diary_chat(payload: Dict[str, Any]) -> Dict[str, Any]:
+    load_dotenv_local()
+    llm_cfg = resolve_effective_llm_config(payload)
+    from live_session import chat_diary_with_ai
+
+    return chat_diary_with_ai(
+        {
+            "title": payload.get("title") or "",
+            "prep": payload.get("prep") or {},
+            "diarySummary": payload.get("diarySummary") or "",
+            "utterances": payload.get("utterances") or [],
+            "outline": payload.get("outline") or [],
+            "chatHistory": payload.get("chatHistory") or [],
+            "userMessage": payload.get("userMessage") or "",
+            "elapsedMs": payload.get("elapsedMs") or 0,
+            "llmConfig": llm_cfg,
+        }
+    )
 
 
 def handle_generate_live_logic_map(payload: Dict[str, Any]) -> Dict[str, Any]:
@@ -4829,6 +5364,8 @@ def main() -> None:
             out = handle_analyze_live_speakers(req)
         elif command == "generate_live_logic_map":
             out = handle_generate_live_logic_map(req)
+        elif command == "diary_chat":
+            out = handle_diary_chat(req)
         elif command == "fetch_rss":
             out = handle_fetch_rss(req)
         elif command == "fetch_url_meta":

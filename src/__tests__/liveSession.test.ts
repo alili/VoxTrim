@@ -4,19 +4,31 @@ import { buildLiveSessionMarkdown } from '../engine/liveMinutesExporter';
 import {
   applyInferredSpeakerName,
   applyLiveEvent,
+  applySplitSpeakerSuggestion,
   batchAddAndAssignLiveSpeaker,
   buildLiveAnalysisReportDoc,
   computeUtteranceUploadStates,
   createInitialLiveSnapshot,
   dismissInferredSpeakerName,
+  dismissSplitSpeakerSuggestion,
   findSpeakerReassignSuggestions,
   findSuspectedDuplicateSpeakers,
   getLiveSnapshot,
+  isLiveSpeakerNamed,
   mergeLiveSpeakers,
   openLiveSessionFromJsonText,
   parseAndRestoreLiveSession,
+  removeLiveSpeaker,
+  renameLiveSpeaker,
   resetLiveSession,
+  setLivePinnedSpeaker,
+  switchLiveAsrEngine,
+  updateLiveLlmService,
+  updateLiveSpeaker,
+  updateLiveTrackMappings,
 } from '../engine/liveSessionStore';
+import { aggregateLiveUtterances } from '../engine/liveTranscriptAggregator';
+import { getLiveScenarioCapabilities } from '../engine/liveScenarioCapabilities';
 import { LiveSessionSnapshot } from '../types/liveSession';
 
 describe('liveSessionStore applyLiveEvent', () => {
@@ -1157,5 +1169,712 @@ describe('liveSession report persistence, reopen & speaker merge', () => {
     );
     expect(restoredReport.prep?.presetSpeakerNames).toEqual(['产品小张', '研发老王', '设计小李']);
     await resetLiveSession();
+  });
+
+  it('applies insight logicMap, restores aiLogicMap from report/session, and remaps speakerId on merge', async () => {
+    const sampleLogicMap = {
+      rootTopic: 'AI 协同播客',
+      engine: 'live_insight',
+      nodes: [
+        {
+          id: 'n1',
+          parentId: 'root',
+          kind: 'viewpoint' as const,
+          relation: 'viewpoint' as const,
+          headline: '实时逻辑导图提升控场',
+          summary: '边录边画逻辑脉络帮助主持人及时追问',
+          evidenceMs: 2000,
+          speakerId: 'spk_dup',
+        },
+      ],
+      edges: [],
+    };
+
+    const initial = createInitialLiveSnapshot();
+    const afterInsight = applyLiveEvent(initial, {
+      type: 'insight',
+      seq: 1,
+      profile: { background: [], stories: [], viewpoints: [] },
+      questions: [],
+      turnSummaries: [],
+      keyPoints: [],
+      outlineCoverage: [],
+      logicMap: sampleLogicMap,
+    });
+    expect(afterInsight.aiLogicMap?.rootTopic).toBe('AI 协同播客');
+    expect(afterInsight.aiLogicMap?.nodes).toHaveLength(1);
+
+    const reportDoc = buildLiveAnalysisReportDoc(afterInsight);
+    const restoredFromReport = parseAndRestoreLiveSession(
+      JSON.stringify(reportDoc),
+      '/tmp/ai/analysis-report.json'
+    );
+    expect(restoredFromReport.aiLogicMap?.nodes[0]?.headline).toBe('实时逻辑导图提升控场');
+
+    const sessionDoc = {
+      sessionId: 'sess_ai_lm',
+      scenario: 'interview',
+      title: 'AI 协同播客',
+      durationMs: 6000,
+      speakers: [
+        { id: 'spk_main', name: '嘉宾A', role: 'counterpart' },
+        { id: 'spk_dup', name: '嘉宾B', role: 'counterpart' },
+      ],
+      utterances: [
+        {
+          id: 'u1',
+          text: '实时导图很有帮助',
+          startMs: 2000,
+          endMs: 4000,
+          speakerId: 'spk_dup',
+          speakerSource: 'voiceprint',
+        },
+      ],
+      latestInsight: {
+        logicMap: sampleLogicMap,
+      },
+    };
+    const restoredSession = await openLiveSessionFromJsonText(
+      JSON.stringify(sessionDoc),
+      '/tmp/ai/session.json'
+    );
+    expect(restoredSession.aiLogicMap?.nodes[0]?.speakerId).toBe('spk_dup');
+
+    mergeLiveSpeakers('spk_dup', 'spk_main');
+    const merged = getLiveSnapshot();
+    expect(merged.aiLogicMap?.nodes[0]?.speakerId).toBe('spk_main');
+    await resetLiveSession();
+  });
+
+  it('stores chat profile quotes via insight event, updates speakerId on merge, and exports markdown', async () => {
+    const sessionDoc = {
+      sessionId: 'sess_chat_quotes',
+      scenario: 'chat',
+      title: '产品闲聊收集箱',
+      durationMs: 12000,
+      speakers: [
+        { id: 'spk_a', name: '小王', role: 'counterpart' },
+        { id: 'spk_b', name: '老李', role: 'counterpart' },
+      ],
+      utterances: [
+        {
+          id: 'u1',
+          text: '好产品不是堆功能，而是帮用户少做决定。',
+          startMs: 2000,
+          endMs: 5000,
+          speakerId: 'spk_b',
+          speakerSource: 'manual',
+        },
+      ],
+      latestInsight: {
+        profile: {
+          background: [],
+          stories: [{ title: '重构经历', gist: '砍掉一半设置项后留存提升', evidenceMs: 1500, speakerId: 'spk_b' }],
+          viewpoints: [{ claim: '克制比堆砌更重要', support: '降低认知负担', evidenceMs: 2500, speakerId: 'spk_b' }],
+          quotes: [
+            {
+              text: '好产品不是堆功能，而是帮用户少做决定。',
+              context: '产品设计原则',
+              evidenceMs: 2000,
+              speakerId: 'spk_b',
+            },
+          ],
+        },
+      },
+    };
+
+    const restored = await openLiveSessionFromJsonText(
+      JSON.stringify(sessionDoc),
+      '/tmp/chat/quotes-session.json'
+    );
+    expect(restored.profile.quotes).toHaveLength(1);
+    expect(restored.profile.quotes?.[0]?.text).toBe('好产品不是堆功能，而是帮用户少做决定。');
+
+    const updated = applyLiveEvent(restored, {
+      type: 'insight',
+      seq: 2,
+      profile: {
+        background: [],
+        stories: restored.profile.stories,
+        viewpoints: restored.profile.viewpoints,
+        quotes: [
+          ...(restored.profile.quotes ?? []),
+          {
+            text: '先把一条路走通，再谈生态。',
+            evidenceMs: 6000,
+            speakerId: 'spk_b',
+          },
+        ],
+      },
+      questions: [],
+      turnSummaries: [],
+      keyPoints: [],
+      outlineCoverage: [],
+    });
+    expect(updated.profile.quotes).toHaveLength(2);
+
+    const md = buildLiveSessionMarkdown(updated);
+    expect(md).toContain('### 精彩金句');
+    expect(md).toContain('「好产品不是堆功能，而是帮用户少做决定。」（产品设计原则）');
+
+    mergeLiveSpeakers('spk_b', 'spk_a');
+    const merged = getLiveSnapshot();
+    expect(merged.profile.quotes?.[0]?.speakerId).toBe('spk_a');
+    await resetLiveSession();
+  });
+
+  it('supports pinning speaker in chat mode, isolating splitSuggestion blocks, and applying/dismissing split suggestions', async () => {
+    const chatSession = {
+      sessionId: 'sess_chat_pin',
+      scenario: 'chat',
+      title: '固定发言人测试',
+      speakers: [{ id: 'spk_1', name: '小王', role: 'self' }],
+      utterances: [
+        {
+          id: 'u1',
+          text: '我们先对齐一下进度',
+          startMs: 1000,
+          endMs: 3000,
+          speakerId: 'spk_1',
+          speakerSource: 'voiceprint',
+        },
+        {
+          id: 'u2',
+          text: '我这边补充一个风险点',
+          startMs: 3200,
+          endMs: 6000,
+          speakerId: 'spk_1',
+          speakerSource: 'voiceprint',
+          splitSuggestion: {
+            suggestedSpeakerName: '小李',
+            isNewSpeaker: true,
+            voiceprintDistance: 0.48,
+            voiceprintSimilarity: 0.58,
+            reason: '与固定发言人声纹差异过大（相似度 58%），建议分离为「小李」',
+          },
+        },
+        {
+          id: 'u3',
+          text: '还有另一个问题也要看',
+          startMs: 6200,
+          endMs: 8500,
+          speakerId: 'spk_1',
+          speakerSource: 'voiceprint',
+          splitSuggestion: {
+            suggestedSpeakerName: '发言人 2',
+            isNewSpeaker: true,
+            voiceprintDistance: 0.45,
+            voiceprintSimilarity: 0.61,
+            reason: '与固定发言人声纹差异过大（相似度 61%），建议分离为「发言人 2」',
+          },
+        },
+      ],
+    };
+
+    await openLiveSessionFromJsonText(JSON.stringify(chatSession), '/tmp/chat-pin/session.json');
+    setLivePinnedSpeaker('spk_1');
+    expect(getLiveSnapshot().pinnedSpeakerId).toBe('spk_1');
+
+    const blocks = aggregateLiveUtterances(getLiveSnapshot().utterances);
+    expect(blocks).toHaveLength(3);
+    expect(blocks[1].splitSuggestion?.suggestedSpeakerName).toBe('小李');
+
+    const applied = applySplitSpeakerSuggestion('u2');
+    expect(applied?.speakerName).toBe('小李');
+    const afterApply = getLiveSnapshot();
+    const u2After = afterApply.utterances.find((u) => u.id === 'u2');
+    expect(u2After?.speakerId).toBe(applied?.speakerId);
+    expect(u2After?.splitSuggestion).toBeUndefined();
+
+    dismissSplitSpeakerSuggestion('u3');
+    const u3After = getLiveSnapshot().utterances.find((u) => u.id === 'u3');
+    expect(u3After?.speakerId).toBe('spk_1');
+    expect(u3After?.speakerSource).toBe('manual');
+    expect(u3After?.splitSuggestion).toBeUndefined();
+
+    setLivePinnedSpeaker(null);
+    expect(getLiveSnapshot().pinnedSpeakerId).toBeNull();
+    await resetLiveSession();
+  });
+
+  it('supports adding, updating, and removing speakers while reassigning utterances', async () => {
+    const {
+      openLiveSessionFromJsonText,
+      addLiveSpeaker,
+      setLiveMaxSpeakers,
+      updateLiveSpeaker,
+      removeLiveSpeaker,
+      getLiveSnapshot,
+      resetLiveSession,
+    } = await import('../engine/liveSessionStore');
+
+    const sessionData = {
+      id: 'live_spk_crud',
+      phase: 'stopped',
+      scenario: 'chat',
+      title: '发言人管理测试',
+      elapsedMs: 10000,
+      speakers: [
+        { id: 'spk_1', name: '主持人', role: 'self' },
+        { id: 'spk_2', name: '嘉宾A', role: 'counterpart' },
+      ],
+      utterances: [
+        {
+          id: 'u1',
+          text: '欢迎来到节目',
+          startMs: 0,
+          endMs: 2000,
+          speakerId: 'spk_1',
+          speakerSource: 'manual',
+        },
+        {
+          id: 'u2',
+          text: '谢谢邀请',
+          startMs: 2500,
+          endMs: 4000,
+          speakerId: 'spk_2',
+          speakerSource: 'manual',
+        },
+      ],
+    };
+
+    await openLiveSessionFromJsonText(JSON.stringify(sessionData), '/tmp/spk-crud/session.json');
+
+    const added = addLiveSpeaker('嘉宾B', 'counterpart');
+    expect(added).not.toBeNull();
+    expect(getLiveSnapshot().speakers).toHaveLength(3);
+    expect(added!.name).toBe('嘉宾B');
+
+    setLiveMaxSpeakers(3);
+    expect(getLiveSnapshot().maxSpeakers).toBe(3);
+    expect(addLiveSpeaker('嘉宾C', 'counterpart')).toBeNull();
+    setLiveMaxSpeakers(null);
+
+    const updated = updateLiveSpeaker(added!.id, { name: '张总', role: 'self' });
+    expect(updated).toBe(true);
+    const foundUpdated = getLiveSnapshot().speakers.find((s) => s.id === added!.id);
+    expect(foundUpdated?.name).toBe('张总');
+    expect(foundUpdated?.role).toBe('self');
+
+    expect(removeLiveSpeaker('spk_2', 'spk_1')).toBe(true);
+    expect(getLiveSnapshot().speakers.map((s) => s.id)).toEqual(['spk_1', added!.id]);
+    expect(getLiveSnapshot().utterances.find((u) => u.id === 'u2')?.speakerId).toBe('spk_1');
+
+    expect(removeLiveSpeaker(added!.id, 'spk_1')).toBe(true);
+    expect(getLiveSnapshot().speakers).toHaveLength(1);
+    expect(removeLiveSpeaker('spk_1')).toBe(false);
+
+    await resetLiveSession();
+  });
+
+  it('syncs speaker names in keyPoints across global speaker rename, update, merge, remove, and track mapping changes', async () => {
+    const sessionData = {
+      snapshot: {
+        ...createInitialLiveSnapshot(),
+        sessionId: 'sess_keypoints_sync',
+        scenario: 'interview',
+        title: '全场要点发言人同步测试',
+        speakers: [
+          { id: 'spk_1', name: '发言人 1', role: 'self' },
+          { id: 'spk_2', name: '嘉宾A', role: 'counterpart' },
+          { id: 'spk_10', name: '发言人 10', role: 'counterpart' },
+        ],
+        utterances: [
+          {
+            id: 'u1',
+            text: '我们先讨论架构。',
+            startMs: 0,
+            endMs: 1000,
+            speakerId: 'spk_1',
+            speakerSource: 'manual',
+          },
+        ],
+        keyPoints: [
+          '发言人 1 提出先做核心模块拆分',
+          '嘉宾A认为需要补充自动化测试',
+          '发言人 10 补充了上线时间节点',
+        ],
+      },
+    };
+
+    await openLiveSessionFromJsonText(
+      JSON.stringify(sessionData),
+      '/tmp/keypoints-sync/session.json'
+    );
+
+    // 1. renameLiveSpeaker：发言人 1 -> 李明（不应误伤 发言人 10）
+    renameLiveSpeaker('spk_1', '李明');
+    expect(getLiveSnapshot().keyPoints).toEqual([
+      '李明 提出先做核心模块拆分',
+      '嘉宾A认为需要补充自动化测试',
+      '发言人 10 补充了上线时间节点',
+    ]);
+
+    // 2. updateLiveSpeaker：嘉宾A -> 王总
+    updateLiveSpeaker('spk_2', { name: '王总' });
+    expect(getLiveSnapshot().keyPoints).toEqual([
+      '李明 提出先做核心模块拆分',
+      '王总认为需要补充自动化测试',
+      '发言人 10 补充了上线时间节点',
+    ]);
+
+    // 3. mergeLiveSpeakers：发言人 10 合并到 王总
+    mergeLiveSpeakers('spk_10', 'spk_2');
+    expect(getLiveSnapshot().keyPoints).toEqual([
+      '李明 提出先做核心模块拆分',
+      '王总认为需要补充自动化测试',
+      '王总 补充了上线时间节点',
+    ]);
+
+    // 4. updateLiveTrackMappings：李明 -> 陈默
+    updateLiveTrackMappings([
+      {
+        channelIndex: 0,
+        channelLabel: '轨道 1',
+        speakerId: 'spk_1',
+        speakerName: '陈默',
+        role: 'self',
+        enabled: true,
+      },
+    ]);
+    expect(getLiveSnapshot().keyPoints).toEqual([
+      '陈默 提出先做核心模块拆分',
+      '王总认为需要补充自动化测试',
+      '王总 补充了上线时间节点',
+    ]);
+
+    // 5. removeLiveSpeaker：移除 王总 并重分配给 陈默
+    removeLiveSpeaker('spk_2', 'spk_1');
+    expect(getLiveSnapshot().keyPoints).toEqual([
+      '陈默 提出先做核心模块拆分',
+      '陈默认为需要补充自动化测试',
+      '陈默 补充了上线时间节点',
+    ]);
+
+    await resetLiveSession();
+  });
+
+  it('protects named speakers from being suggested or merged into other speakers', () => {
+    expect(isLiveSpeakerNamed({ name: '发言人 1' })).toBe(false);
+    expect(isLiveSpeakerNamed({ name: '嘉宾2' })).toBe(false);
+    expect(isLiveSpeakerNamed({ name: '主持人' })).toBe(false);
+    expect(isLiveSpeakerNamed({ name: '我' })).toBe(false);
+    expect(isLiveSpeakerNamed({ name: '林哲' })).toBe(true);
+    expect(isLiveSpeakerNamed({ name: '产品小张' })).toBe(true);
+
+    // 1. 已命名发言人（即使发言更少且为 counterpart）不会作为 source 合并到未命名发言人（即使其为 self 且发言更多）
+    const namedVsUnnamedSnap: LiveSessionSnapshot = {
+      ...createInitialLiveSnapshot(),
+      phase: 'stopped',
+      scenario: 'chat',
+      speakers: [
+        { id: 'spk_unnamed', name: '发言人 2', role: 'self' },
+        { id: 'spk_named', name: '林哲', role: 'counterpart' },
+      ],
+      utterances: [
+        {
+          id: 'u1',
+          text: '第一句',
+          startMs: 0,
+          endMs: 1000,
+          speakerId: 'spk_unnamed',
+          speakerSource: 'voiceprint',
+          voiceprintCluster: 'v1',
+          voiceprintVector: [0.1, 0.9, 0.2],
+        },
+        {
+          id: 'u2',
+          text: '第二句',
+          startMs: 1500,
+          endMs: 2500,
+          speakerId: 'spk_unnamed',
+          speakerSource: 'voiceprint',
+          voiceprintCluster: 'v1',
+          voiceprintVector: [0.11, 0.89, 0.21],
+        },
+        {
+          id: 'u3',
+          text: '第三句',
+          startMs: 3000,
+          endMs: 4000,
+          speakerId: 'spk_named',
+          speakerSource: 'manual',
+          voiceprintCluster: 'v1',
+          voiceprintVector: [0.12, 0.88, 0.22],
+        },
+      ],
+    };
+
+    const pairs1 = findSuspectedDuplicateSpeakers(namedVsUnnamedSnap);
+    expect(pairs1).toHaveLength(1);
+    expect(pairs1[0].sourceSpeakerId).toBe('spk_unnamed');
+    expect(pairs1[0].targetSpeakerId).toBe('spk_named');
+
+    // 2. 两位都已明确命名且名称不同时，即使声纹或内容高度相似，也不推荐互相合并
+    const twoNamedSnap: LiveSessionSnapshot = {
+      ...namedVsUnnamedSnap,
+      speakers: [
+        { id: 'spk_a', name: '林哲', role: 'self' },
+        { id: 'spk_b', name: '陈默', role: 'counterpart' },
+      ],
+      utterances: namedVsUnnamedSnap.utterances.map((u) => ({
+        ...u,
+        speakerId: u.speakerId === 'spk_unnamed' ? 'spk_a' : 'spk_b',
+      })),
+    };
+    expect(findSuspectedDuplicateSpeakers(twoNamedSnap)).toEqual([]);
+  });
+
+  it('switches live backend AI service and persists routing choice', () => {
+    const resGemini = updateLiveLlmService('gemini');
+    expect(resGemini.ok).toBe(true);
+    expect(resGemini.provider).toBe('gemini');
+    expect(resGemini.isLocalOnly).toBe(false);
+
+    const resLocal = updateLiveLlmService('local_only');
+    expect(resLocal.ok).toBe(true);
+    expect(resLocal.provider).toBe('local_only');
+    expect(resLocal.isLocalOnly).toBe(true);
+
+    // 还原默认配置
+    updateLiveLlmService('deepseek');
+
+    const resXfyun = switchLiveAsrEngine('xfyun');
+    expect(resXfyun.ok).toBe(true);
+    expect(resXfyun.asrEngine).toBe('xfyun');
+
+    const resHybridVolc = switchLiveAsrEngine('hybrid', 'volcengine_doubao');
+    expect(resHybridVolc.ok).toBe(true);
+    expect(resHybridVolc.asrEngine).toBe('hybrid');
+    expect(resHybridVolc.cloudRefineProvider).toBe('volcengine_doubao');
+
+    const resLocalOnly = switchLiveAsrEngine('local');
+    expect(resLocalOnly.ok).toBe(true);
+    expect(resLocalOnly.asrEngine).toBe('local');
+  });
+
+  it('returns distinct capability matrices for dialogue, chat, listen, and diary scenarios', () => {
+    const dialogueCaps = getLiveScenarioCapabilities('dialogue');
+    expect(dialogueCaps.label).toBe('播客模式');
+    expect(dialogueCaps.supportsPlanningLink).toBe(true);
+    expect(dialogueCaps.allowAddSpeakerInLive).toBe(false);
+    expect(dialogueCaps.supportsEditAssist).toBe(true);
+    expect(dialogueCaps.centerTabs.map((t) => t.key)).toEqual([
+      'workspace',
+      'content',
+      'logic',
+      'analytics',
+    ]);
+
+    const chatCaps = getLiveScenarioCapabilities('chat');
+    expect(chatCaps.label).toBe('讨论模式');
+    expect(chatCaps.allowAddSpeakerInLive).toBe(true);
+    expect(chatCaps.supportsAiParticipantRole).toBe(true);
+    expect(chatCaps.supportsEditAssist).toBe(false);
+    expect(chatCaps.centerTabs.map((t) => t.key)).toEqual(['workspace', 'content', 'logic']);
+
+    const listenSoloCaps = getLiveScenarioCapabilities('listen', { captureAudience: false });
+    expect(listenSoloCaps.isSingleSpeaker).toBe(true);
+    expect(listenSoloCaps.supportsSpeakerAnalysis).toBe(false);
+    expect(listenSoloCaps.centerTabs.map((t) => t.key)).toEqual(['workspace', 'content']);
+
+    const diaryCaps = getLiveScenarioCapabilities('diary');
+    expect(diaryCaps.isSingleSpeaker).toBe(true);
+    expect(diaryCaps.showLeftSpeakerCard).toBe(false);
+    expect(diaryCaps.showLeftQuestionPanel).toBe(false);
+    expect(diaryCaps.centerTabs.map((t) => t.key)).toEqual(['workspace', 'content']);
+  });
+
+  it('reads and dismisses recoverable crash session checkpoint', async () => {
+    const storeMap = new Map<string, string>();
+    const prevWindow = (globalThis as { window?: unknown }).window;
+    Object.defineProperty(globalThis, 'window', {
+      configurable: true,
+      value: {
+        localStorage: {
+          getItem: (k: string) => storeMap.get(k) ?? null,
+          setItem: (k: string, v: string) => {
+            storeMap.set(k, v);
+          },
+          removeItem: (k: string) => {
+            storeMap.delete(k);
+          },
+        },
+      },
+    });
+    try {
+      const {
+        getRecoverableCrashSession,
+        dismissRecoverableCrashSession,
+      } = await import('../engine/liveSessionStore');
+
+      dismissRecoverableCrashSession();
+      expect(getRecoverableCrashSession()).toBeNull();
+
+      storeMap.set(
+        'voxtrim_active_live_session_v1',
+        JSON.stringify({
+          sessionId: 'live_crash_1',
+          title: '异常中断测试录制',
+          scenario: 'dialogue',
+          outputDir: '/tmp/live_crash_1',
+          sessionJsonPath: '/tmp/live_crash_1/session.json',
+          wavPath: '/tmp/live_crash_1/recording.wav',
+          elapsedMs: 12000,
+          utteranceCount: 5,
+          updatedAt: 1700000000000,
+        })
+      );
+
+      const rec = getRecoverableCrashSession();
+      expect(rec).not.toBeNull();
+      expect(rec!.sessionId).toBe('live_crash_1');
+      expect(rec!.title).toBe('异常中断测试录制');
+      expect(rec!.utteranceCount).toBe(5);
+      expect(rec!.sessionJsonPath).toBe('/tmp/live_crash_1/session.json');
+
+      dismissRecoverableCrashSession();
+      expect(getRecoverableCrashSession()).toBeNull();
+    } finally {
+      Object.defineProperty(globalThis, 'window', {
+        configurable: true,
+        value: prevWindow,
+      });
+    }
+  });
+
+  it('tracks question evidenceMs (with fallback) and exports timestamps in markdown', () => {
+    let snap: LiveSessionSnapshot = {
+      ...createInitialLiveSnapshot(),
+      phase: 'recording',
+      scenario: 'interview',
+      title: '时点标记测试',
+      speakers: [
+        { id: 'spk_self', name: '主持人', role: 'self' },
+        { id: 'spk_other_1', name: '嘉宾', role: 'counterpart' },
+      ],
+      utterances: [
+        {
+          id: 'u_1',
+          text: '我们去年决定全面转向端侧语音模型。',
+          startMs: 65000,
+          endMs: 70000,
+          speakerId: 'spk_other_1',
+          speakerSource: 'track',
+        },
+      ],
+    };
+
+    snap = applyLiveEvent(snap, {
+      type: 'insight',
+      seq: 1,
+      profile: { background: [], stories: [], viewpoints: [] },
+      questions: [
+        {
+          id: 'q_explicit',
+          type: 'deepen',
+          text: '转向端侧时遇到的最大瓶颈是什么？',
+          why: '挖难点',
+          relatedTo: '端侧语音模型',
+          evidenceMs: 65200,
+        },
+        {
+          id: 'q_fallback',
+          type: 'follow_up',
+          text: '团队当时有多少人支持这个决定？',
+          why: '补全背景',
+          relatedTo: '团队规模',
+        },
+      ],
+      turnSummaries: [],
+      keyPoints: [],
+      outlineCoverage: [],
+      basedOnUtteranceId: 'u_1',
+      generatedAt: 1000,
+    });
+
+    expect(snap.questions[0].evidenceMs).toBe(65200);
+    expect(snap.questions[1].evidenceMs).toBe(65000);
+
+    // 标记第一条已问，导出 Markdown 应包含 [01:05] 时点
+    snap = {
+      ...snap,
+      questions: snap.questions.map((q) =>
+        q.id === 'q_explicit' ? { ...q, status: 'adopted' } : q
+      ),
+    };
+    const md = buildLiveSessionMarkdown(snap);
+    expect(md).toContain('[01:05] 转向端侧时遇到的最大瓶颈是什么？');
+  });
+
+  it('supports concurrent multitrack partials without overwriting or clearing other tracks', () => {
+    let snap: LiveSessionSnapshot = {
+      ...createInitialLiveSnapshot(),
+      phase: 'recording',
+      scenario: 'dialogue',
+      captureMode: 'multitrack',
+      speakers: [
+        { id: 'spk_0', name: '主持人', role: 'self', trackChannelIndex: 0 },
+        { id: 'spk_1', name: '嘉宾A', role: 'counterpart', trackChannelIndex: 1 },
+      ],
+      trackMappings: [
+        { channelIndex: 0, channelLabel: 'Mic 1', enabled: true, speakerId: 'spk_0', speakerName: '主持人', role: 'self' },
+        { channelIndex: 1, channelLabel: 'Mic 2', enabled: true, speakerId: 'spk_1', speakerName: '嘉宾A', role: 'counterpart' },
+      ],
+    };
+
+    // 轨 1 先开口，轨 0 同时开口 -> 两个文本框同时录入
+    snap = applyLiveEvent(snap, {
+      type: 'partial',
+      text: '我觉得这个方案',
+      startMs: 10000,
+      endMs: 11200,
+      speakerId: 'spk_1',
+      trackChannelIndex: 1,
+    });
+    snap = applyLiveEvent(snap, {
+      type: 'partial',
+      text: '我补充一个前提',
+      startMs: 10500,
+      endMs: 11400,
+      speakerId: 'spk_0',
+      trackChannelIndex: 0,
+    });
+
+    expect(snap.partials).toHaveLength(2);
+    expect(snap.partials![0].trackChannelIndex).toBe(0);
+    expect(snap.partials![0].text).toBe('我补充一个前提');
+    expect(snap.partials![1].trackChannelIndex).toBe(1);
+    expect(snap.partials![1].text).toBe('我觉得这个方案');
+
+    // 轨 0 定稿：仅清空轨 0，轨 1 继续录入
+    snap = applyLiveEvent(snap, {
+      type: 'final',
+      utterance: {
+        id: 'u_mt_1',
+        text: '我补充一个前提条件。',
+        startMs: 10500,
+        endMs: 12000,
+        speakerId: 'spk_0',
+        speakerSource: 'track',
+        trackChannelIndex: 0,
+      },
+    });
+    expect(snap.partials).toHaveLength(1);
+    expect(snap.partials![0].trackChannelIndex).toBe(1);
+    expect(snap.partials![0].text).toBe('我觉得这个方案');
+    expect(snap.partial?.trackChannelIndex).toBe(1);
+
+    // 收到轨 1 空文本清轨信号 -> 清空轨 1
+    snap = applyLiveEvent(snap, {
+      type: 'partial',
+      text: '',
+      startMs: 12500,
+      endMs: 12500,
+      speakerId: 'spk_1',
+      trackChannelIndex: 1,
+    });
+    expect(snap.partials).toHaveLength(0);
+    expect(snap.partial).toBeNull();
   });
 });

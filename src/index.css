@@ -10,6 +10,9 @@
   * {
     box-sizing: border-box;
   }
+  button:not(.text-left):not(.flex-col):not(.whitespace-normal) {
+    white-space: nowrap;
+  }
   ::-webkit-scrollbar {
     width: 6px;
     height: 6px;

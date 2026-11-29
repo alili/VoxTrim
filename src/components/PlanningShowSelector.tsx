@@ -1,5 +1,6 @@
-import React from 'react';
+import React, { useEffect, useState } from 'react';
 import {
+  AlertTriangle,
   ArrowRight,
   Check,
   FileText,
@@ -8,6 +9,7 @@ import {
   Rss,
   Sparkles,
   Trash2,
+  X,
 } from 'lucide-react';
 import { EpisodePlan, ShowProfile } from '../types/planningAndPublish';
 
@@ -28,6 +30,26 @@ export const PlanningShowSelector: React.FC<PlanningShowSelectorProps> = ({
   onOpenCreateShow,
   onDeleteShow,
 }) => {
+  const [pendingDeleteShowId, setPendingDeleteShowId] = useState<string | null>(null);
+
+  const pendingDeleteShow = pendingDeleteShowId
+    ? shows.find((s) => s.id === pendingDeleteShowId) ?? null
+    : null;
+  const pendingDeletePlanCount = pendingDeleteShow
+    ? plans.filter((p) => p.showId === pendingDeleteShow.id).length
+    : 0;
+
+  useEffect(() => {
+    if (!pendingDeleteShow) return;
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setPendingDeleteShowId(null);
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [pendingDeleteShow]);
+
   return (
     <div className="max-w-5xl mx-auto space-y-6">
       <div className="flex flex-wrap items-center justify-between gap-4">
@@ -117,7 +139,7 @@ export const PlanningShowSelector: React.FC<PlanningShowSelectorProps> = ({
                       type="button"
                       onClick={(e) => {
                         e.stopPropagation();
-                        onDeleteShow(show.id);
+                        setPendingDeleteShowId(show.id);
                       }}
                       className="opacity-0 group-hover:opacity-100 p-1 text-zinc-500 hover:text-rose-400 transition cursor-pointer"
                       title="删除节目"
@@ -196,6 +218,79 @@ export const PlanningShowSelector: React.FC<PlanningShowSelectorProps> = ({
               通过 RSS 导入或从零开始
             </div>
           </button>
+        </div>
+      )}
+
+      {pendingDeleteShow && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-sm p-4"
+          onClick={() => setPendingDeleteShowId(null)}
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="delete-show-dialog-title"
+            className="w-full max-w-md rounded-2xl border border-zinc-800 bg-zinc-900 shadow-2xl overflow-hidden"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="px-5 py-4 border-b border-zinc-800 flex items-center justify-between">
+              <div className="flex items-center gap-2.5">
+                <div className="w-8 h-8 rounded-xl bg-rose-500/15 border border-rose-500/30 flex items-center justify-center text-rose-400">
+                  <AlertTriangle className="w-4 h-4" />
+                </div>
+                <h2
+                  id="delete-show-dialog-title"
+                  className="text-sm font-bold text-zinc-100"
+                >
+                  确认删除节目
+                </h2>
+              </div>
+              <button
+                type="button"
+                onClick={() => setPendingDeleteShowId(null)}
+                className="p-1 rounded-lg text-zinc-500 hover:text-zinc-200 hover:bg-zinc-800 transition cursor-pointer"
+                aria-label="关闭"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="px-5 py-4 space-y-2.5 text-xs text-zinc-300 leading-relaxed">
+              <p>
+                确定要删除节目
+                <span className="font-semibold text-zinc-100">
+                  「{pendingDeleteShow.title || '未命名'}」
+                </span>
+                吗？
+              </p>
+              <p className="text-zinc-400">
+                {pendingDeletePlanCount > 0
+                  ? `该节目下包含 ${pendingDeletePlanCount} 期策划单，删除节目将同时删除这些策划单，且操作不可恢复。`
+                  : '删除后将移除该节目的配置与往期记录，且操作不可恢复。'}
+              </p>
+            </div>
+
+            <div className="px-5 py-3.5 border-t border-zinc-800 bg-zinc-950/50 flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setPendingDeleteShowId(null)}
+                className="px-3.5 py-1.5 rounded-lg border border-zinc-700 bg-zinc-800/80 hover:bg-zinc-800 text-xs font-medium text-zinc-200 transition cursor-pointer"
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const targetId = pendingDeleteShow.id;
+                  setPendingDeleteShowId(null);
+                  onDeleteShow(targetId);
+                }}
+                className="px-3.5 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-500 text-xs font-semibold text-white transition cursor-pointer"
+              >
+                确认删除
+              </button>
+            </div>
+          </div>
         </div>
       )}
     </div>

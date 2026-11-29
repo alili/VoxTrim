@@ -11,6 +11,9 @@ CREATE TABLE IF NOT EXISTS shared_documents (
   sections_json TEXT NOT NULL DEFAULT '[]',
   total_duration_sec REAL NOT NULL DEFAULT 0,
   word_count INTEGER NOT NULL DEFAULT 0,
+  access_mode TEXT NOT NULL DEFAULT 'public',
+  access_password_hash TEXT DEFAULT '',
+  owner_user_id TEXT DEFAULT '',
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
 );
@@ -144,7 +147,7 @@ CREATE TABLE IF NOT EXISTS ai_provider_keys (
   updated_at TEXT NOT NULL
 );
 
--- 9. 用户积分钱包表（1000 声点 = ¥1.00）
+-- 9. 用户积分钱包表（100 声望 = ¥1.00，双轨含云端转录时长分钟数）
 CREATE TABLE IF NOT EXISTS user_wallets (
   user_id TEXT PRIMARY KEY,
   balance_points INTEGER NOT NULL DEFAULT 0,
@@ -153,6 +156,12 @@ CREATE TABLE IF NOT EXISTS user_wallets (
   bonus_points INTEGER NOT NULL DEFAULT 0,
   recharged_points INTEGER NOT NULL DEFAULT 0,
   frozen_points INTEGER NOT NULL DEFAULT 0,
+  balance_asr_minutes INTEGER NOT NULL DEFAULT 0,
+  monthly_grant_asr_minutes INTEGER NOT NULL DEFAULT 0,
+  bonus_asr_minutes INTEGER NOT NULL DEFAULT 0,
+  recharged_asr_minutes INTEGER NOT NULL DEFAULT 0,
+  frozen_asr_minutes INTEGER NOT NULL DEFAULT 0,
+  total_spent_asr_minutes INTEGER NOT NULL DEFAULT 0,
   total_recharged_points INTEGER NOT NULL DEFAULT 0,
   total_recharged_fen INTEGER NOT NULL DEFAULT 0,
   total_spent_points INTEGER NOT NULL DEFAULT 0,
@@ -169,6 +178,7 @@ CREATE TABLE IF NOT EXISTS wechat_pay_orders (
   billing_cycle TEXT DEFAULT '', -- month | year
   amount_fen INTEGER NOT NULL,
   points INTEGER NOT NULL,
+  asr_minutes INTEGER NOT NULL DEFAULT 0,
   status TEXT NOT NULL DEFAULT 'pending', -- pending | paid | closed | failed
   code_url TEXT DEFAULT '',
   transaction_id TEXT DEFAULT '',
@@ -185,6 +195,7 @@ CREATE TABLE IF NOT EXISTS point_transactions (
   user_id TEXT NOT NULL,
   tx_type TEXT NOT NULL, -- bonus | recharge | spend | adjust
   points_delta INTEGER NOT NULL,
+  asr_minutes_delta INTEGER NOT NULL DEFAULT 0,
   balance_after INTEGER NOT NULL,
   amount_fen INTEGER NOT NULL DEFAULT 0,
   related_id TEXT DEFAULT '',
@@ -233,6 +244,10 @@ CREATE TABLE IF NOT EXISTS asr_billing_tickets (
   estimated_points INTEGER NOT NULL DEFAULT 0,
   frozen_points INTEGER NOT NULL DEFAULT 0,
   settled_points INTEGER NOT NULL DEFAULT 0,
+  billing_unit TEXT NOT NULL DEFAULT 'points', -- minutes | points
+  estimated_minutes INTEGER NOT NULL DEFAULT 0,
+  frozen_minutes INTEGER NOT NULL DEFAULT 0,
+  settled_minutes INTEGER NOT NULL DEFAULT 0,
   status TEXT NOT NULL DEFAULT 'reserved', -- reserved | settled | refunded | expired
   project_name TEXT DEFAULT '',
   error_message TEXT DEFAULT '',
@@ -242,3 +257,42 @@ CREATE TABLE IF NOT EXISTS asr_billing_tickets (
 );
 
 CREATE INDEX IF NOT EXISTS idx_asr_tickets_user ON asr_billing_tickets(user_id, status, expires_at);
+
+-- 15. 科大讯飞持久化声纹发言人特征库
+CREATE TABLE IF NOT EXISTS xfyun_voiceprint_profiles (
+  id TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL,
+  group_id TEXT NOT NULL,
+  feature_id TEXT NOT NULL,
+  speaker_name TEXT NOT NULL,
+  role TEXT NOT NULL DEFAULT 'guest',
+  notes TEXT NOT NULL DEFAULT '',
+  sample_duration_ms INTEGER NOT NULL DEFAULT 0,
+  source_label TEXT NOT NULL DEFAULT '',
+  xfyun_sid TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  UNIQUE(user_id, feature_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_xfyun_vp_user ON xfyun_voiceprint_profiles(user_id, updated_at DESC);
+
+-- 16. 客户端在线升级版本发布表
+CREATE TABLE IF NOT EXISTS app_releases (
+  id TEXT PRIMARY KEY,
+  version TEXT NOT NULL,
+  platform TEXT NOT NULL DEFAULT 'macos-aarch64',
+  channel TEXT NOT NULL DEFAULT 'stable',
+  download_url TEXT NOT NULL,
+  dmg_url TEXT NOT NULL DEFAULT '',
+  sha256 TEXT NOT NULL DEFAULT '',
+  file_size INTEGER NOT NULL DEFAULT 0,
+  release_notes TEXT NOT NULL DEFAULT '',
+  is_mandatory INTEGER NOT NULL DEFAULT 0,
+  is_active INTEGER NOT NULL DEFAULT 1,
+  published_at TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_app_releases_platform_active ON app_releases(platform, is_active, published_at DESC);

@@ -1,11 +1,14 @@
 import { ENABLE_WECHAT_AUTH_FEATURE } from './wechatAuth';
 
+export type CloudShareAccessMode = 'public' | 'login' | 'password';
+
 export interface CloudShareRecord {
   shareId: string;
   editorToken: string;
   shareUrl: string;
   updatedAt: string;
   requireWechatAuth?: boolean;
+  accessMode?: CloudShareAccessMode;
 }
 
 export interface ShareAccessRequestDto {
@@ -154,6 +157,8 @@ export async function shareTranscriptToCloud(params: {
   ownerOpenId?: string;
   ownerNickname?: string;
   requireWechatAuth?: boolean;
+  accessMode?: CloudShareAccessMode;
+  accessPassword?: string;
   speakers: Array<{ id: string; name: string; color: string; role?: string }>;
   sections: unknown[];
   totalDurationSec: number;
@@ -176,6 +181,7 @@ export async function shareTranscriptToCloud(params: {
 
   const existing = getSavedShareRecord(params.projectKey);
   const requireWechatAuth = params.requireWechatAuth ?? ENABLE_WECHAT_AUTH_FEATURE;
+  const accessMode: CloudShareAccessMode = params.accessMode ?? existing?.accessMode ?? 'public';
   const resp = await fetch(`${baseUrl}/api/shares`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -185,6 +191,8 @@ export async function shareTranscriptToCloud(params: {
       ownerOpenId: params.ownerOpenId || '',
       ownerNickname: params.ownerNickname || '',
       requireWechatAuth,
+      accessMode,
+      accessPassword: params.accessPassword || '',
       title: params.title,
       subtitle: params.subtitle || '',
       projectName: params.projectName || params.title,
@@ -200,6 +208,7 @@ export async function shareTranscriptToCloud(params: {
     shareId?: string;
     editorToken?: string;
     sharePath?: string;
+    accessMode?: CloudShareAccessMode;
     updatedAt?: string;
     error?: string;
   };
@@ -214,6 +223,7 @@ export async function shareTranscriptToCloud(params: {
     shareUrl: `${baseUrl}${data.sharePath || `/s/${data.shareId}`}`,
     updatedAt: data.updatedAt || new Date().toISOString(),
     requireWechatAuth,
+    accessMode: data.accessMode || accessMode,
   };
   saveShareRecord(params.projectKey, record);
   return record;

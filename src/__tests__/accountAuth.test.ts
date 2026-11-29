@@ -587,30 +587,21 @@ describe('accountAuth engine', () => {
     );
   });
 
-  it('支持微信小程序太阳码订单字段与查单返回订阅权限', async () => {
+  it('支持微信订阅下单与查单返回订阅权限', async () => {
     const fetchMock = vi
       .fn()
       .mockResolvedValueOnce(
         new Response(
           JSON.stringify({
             ok: true,
-            mode: 'miniprogram',
-            payChannel: 'miniprogram',
-            outTradeNo: 'vt123456abcdef',
+            mode: 'sandbox',
+            outTradeNo: 'vt_123456_abcdef',
             packageId: 'sub_pro_year',
             orderType: 'subscription',
             packageName: 'Pro 创作版（年付）',
             amountFen: 32800,
             points: 30000,
-            codeUrl: 'miniprogram://pages/voxtrim-vip/index?scene=o=vt123456abcdef',
-            sunCodeDataUrl: 'data:image/png;base64,iVBORw0KGgo=',
-            miniProgramPage: 'pages/voxtrim-vip/index',
-            miniProgramScene: 'o=vt123456abcdef',
-            voxtrimUser: {
-              id: 'usr_abc',
-              nickname: '声裁主播',
-              email: 'host@voxtrim.app',
-            },
+            codeUrl: 'weixin://wxpay/bizpayurl?pr=VOXTRIM_SANDBOX_vt_123456_abcdef',
             status: 'pending',
           }),
           { status: 201 },
@@ -620,12 +611,12 @@ describe('accountAuth engine', () => {
         new Response(
           JSON.stringify({
             order: {
-              outTradeNo: 'vt123456abcdef',
+              outTradeNo: 'vt_123456_abcdef',
               packageId: 'sub_pro_year',
               orderType: 'subscription',
               amountFen: 32800,
               points: 30000,
-              codeUrl: 'miniprogram://pages/voxtrim-vip/index?scene=o=vt123456abcdef',
+              codeUrl: 'weixin://wxpay/bizpayurl?pr=VOXTRIM_SANDBOX_vt_123456_abcdef',
               status: 'paid',
             },
             wallet: {
@@ -652,13 +643,11 @@ describe('accountAuth engine', () => {
     vi.stubGlobal('fetch', fetchMock);
 
     const created = await createWechatRechargeOrder(undefined, 'tok_user_1', 'sub_pro_year');
-    expect(created.mode).toBe('miniprogram');
-    expect(created.payChannel).toBe('miniprogram');
-    expect(created.sunCodeDataUrl).toBe('data:image/png;base64,iVBORw0KGgo=');
-    expect(created.miniProgramScene).toBe('o=vt123456abcdef');
-    expect(created.voxtrimUser?.id).toBe('usr_abc');
+    expect(created.mode).toBe('sandbox');
+    expect(created.orderType).toBe('subscription');
+    expect(created.codeUrl).toContain('weixin://wxpay/bizpayurl');
 
-    const queried = await queryWechatRechargeOrder(undefined, 'tok_user_1', 'vt123456abcdef');
+    const queried = await queryWechatRechargeOrder(undefined, 'tok_user_1', 'vt_123456_abcdef');
     expect(queried.order.status).toBe('paid');
     expect(queried.subscription?.tier).toBe('pro');
     expect((queried.entitlements as { tier?: string })?.tier).toBe('pro');
@@ -672,7 +661,6 @@ describe('accountAuth engine', () => {
           JSON.stringify({
             ok: true,
             mode: 'wechat_v3',
-            payChannel: 'wechat_native',
             outTradeNo: 'vtnative001',
             packageId: 'sub_pro_month',
             orderType: 'subscription',
@@ -722,11 +710,27 @@ describe('accountAuth engine', () => {
 
     const created = await createWechatRechargeOrder(undefined, 'tok_user_1', 'sub_pro_month');
     expect(created.mode).toBe('wechat_v3');
-    expect(created.payChannel).toBe('wechat_native');
     expect(created.codeUrl).toBe('weixin://wxpay/bizpayurl?pr=NativeTest123');
 
     const queried = await queryWechatRechargeOrder(undefined, 'tok_user_1', 'vtnative001');
     expect(queried.order.status).toBe('paid');
     expect(queried.subscription?.tier).toBe('pro');
+  });
+
+  it('dispatches wallet balance changed event via notifyWalletBalanceChanged', async () => {
+    const { notifyWalletBalanceChanged, WALLET_BALANCE_CHANGED_EVENT } = await import(
+      '../engine/accountAuth'
+    );
+    const fakeWindow = new EventTarget();
+    vi.stubGlobal('window', fakeWindow);
+    const received: Array<number | undefined> = [];
+    const handler = (ev: Event) => {
+      received.push((ev as CustomEvent<{ balancePoints?: number }>).detail?.balancePoints);
+    };
+    fakeWindow.addEventListener(WALLET_BALANCE_CHANGED_EVENT, handler);
+    notifyWalletBalanceChanged(8800);
+    notifyWalletBalanceChanged();
+    fakeWindow.removeEventListener(WALLET_BALANCE_CHANGED_EVENT, handler);
+    expect(received).toEqual([8800, undefined]);
   });
 });
