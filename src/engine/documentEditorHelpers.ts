@@ -854,3 +854,186 @@ export function buildProofreadWaveformOverlays(
 
   return overlays;
 }
+
+export interface CloudSerializedSpan {
+  id: string;
+  speakerId: string;
+  speakerName: string;
+  speakerColor: string;
+  text: string;
+  isFiller: boolean;
+  deleted?: boolean;
+  bleeped?: boolean;
+  trackMuted?: boolean;
+  proofreadStatus?: 'pending' | 'confirmed';
+  proofreadKind?: 'delete' | 'highlight' | 'mark';
+  proofreadStyle?: ProofreadMarkStyle;
+  proofreadColor?: string;
+  proofreadAuthor?: string;
+  proofreadNote?: string;
+  startSec: number;
+  endSec: number;
+}
+
+export interface CloudSerializedParagraph {
+  id: string;
+  sectionId: string;
+  startSec: number;
+  endSec: number;
+  charCount: number;
+  spans: CloudSerializedSpan[];
+}
+
+export interface CloudSerializedSection {
+  id: string;
+  title: string;
+  summary: string;
+  startSec: number;
+  endSec: number;
+  wordCount: number;
+  paragraphs: CloudSerializedParagraph[];
+}
+
+const PROOFREAD_COLOR_HEX: Record<ProofreadMarkColor, string> = {
+  amber: '#f59e0b',
+  emerald: '#10b981',
+  rose: '#f43f5e',
+  purple: '#a855f7',
+  sky: '#0ea5e9',
+};
+
+/**
+ * 将文稿章节与 tokenVisualMap 序列化为云端分享文稿结构，保留本地校对标注与剪辑台状态。
+ */
+export function serializeSectionsForCloud(
+  sections: Array<{
+    id: string;
+    title: string;
+    summary?: string;
+    startSec: number;
+    endSec: number;
+    wordCount: number;
+    paragraphs: Array<{
+      id: string;
+      sectionId: string;
+      startSec: number;
+      endSec: number;
+      charCount: number;
+      tokens: Array<{
+        tokenId: string;
+        speakerId: string;
+        speakerName: string;
+        speakerColor: string;
+        text: string;
+        isFiller?: boolean;
+        deleted?: boolean;
+        bleeped?: boolean;
+        trackMuted?: boolean;
+        startSec: number;
+        endSec: number;
+      }>;
+    }>;
+  }>,
+  tokenVisualMap: Map<string, DocumentTokenVisualState>
+): CloudSerializedSection[] {
+  return sections.map((sec) => ({
+    id: sec.id,
+    title: sec.title,
+    summary: sec.summary || '',
+    startSec: sec.startSec,
+    endSec: sec.endSec,
+    wordCount: sec.wordCount,
+    paragraphs: sec.paragraphs.map((p) => {
+      const mergedSpans: CloudSerializedSpan[] = [];
+      for (const tok of p.tokens) {
+        const vis = tokenVisualMap.get(tok.tokenId);
+        const tokDeleted = Boolean(tok.deleted);
+        const tokBleeped = Boolean(tok.bleeped);
+        const tokMuted = Boolean(tok.trackMuted);
+        let proofreadStatus: 'pending' | 'confirmed' | undefined;
+        let proofreadKind: 'delete' | 'highlight' | 'mark' | undefined;
+        let proofreadStyle: ProofreadMarkStyle | undefined;
+        let proofreadColor: string | undefined;
+        let proofreadAuthor: string | undefined;
+        let proofreadNote: string | undefined;
+
+        if (vis?.confirmedDeleted || tokDeleted) {
+          proofreadStatus = 'confirmed';
+          proofreadKind = 'delete';
+          proofreadAuthor = vis?.confirmedDeletedBy || '剪辑台';
+        } else if (vis?.confirmedHighlight) {
+          proofreadStatus = 'confirmed';
+          proofreadKind = 'highlight';
+          proofreadAuthor = vis.confirmedHighlight.confirmedBy || vis.confirmedHighlight.proposedBy;
+        } else if (vis?.pendingDeleteAnnotation) {
+          proofreadStatus = 'pending';
+          proofreadKind = 'delete';
+          proofreadStyle = vis.pendingDeleteAnnotation.markStyle || 'strikethrough';
+          proofreadAuthor = vis.pendingDeleteAnnotation.authorName;
+          proofreadNote = vis.pendingDeleteAnnotation.note;
+        } else if (vis?.pendingHighlightAnnotation) {
+          proofreadStatus = 'pending';
+          proofreadKind = 'highlight';
+          proofreadStyle = vis.pendingHighlightAnnotation.markStyle || 'underline';
+          proofreadAuthor = vis.pendingHighlightAnnotation.authorName;
+          proofreadNote = vis.pendingHighlightAnnotation.note;
+        } else if (vis?.colorMarkAnnotation) {
+          proofreadStatus = 'pending';
+          proofreadKind = 'mark';
+          proofreadStyle = vis.colorMarkAnnotation.markStyle || 'underline';
+          proofreadColor =
+            PROOFREAD_COLOR_HEX[vis.colorMarkAnnotation.markColor] || '#0ea5e9';
+          proofreadAuthor = vis.colorMarkAnnotation.authorName;
+          proofreadNote = vis.colorMarkAnnotation.note;
+        }
+
+        const prev = mergedSpans[mergedSpans.length - 1];
+        if (
+          prev &&
+          prev.speakerId === tok.speakerId &&
+          Boolean(prev.isFiller) === Boolean(tok.isFiller) &&
+          Boolean(prev.deleted) === tokDeleted &&
+          Boolean(prev.bleeped) === tokBleeped &&
+          Boolean(prev.trackMuted) === tokMuted &&
+          prev.proofreadStatus === proofreadStatus &&
+          prev.proofreadKind === proofreadKind &&
+          prev.proofreadStyle === proofreadStyle &&
+          prev.proofreadColor === proofreadColor &&
+          prev.proofreadAuthor === proofreadAuthor &&
+          prev.proofreadNote === proofreadNote
+        ) {
+          prev.text += tok.text;
+          prev.endSec = tok.endSec;
+        } else {
+          mergedSpans.push({
+            id: `span-${tok.tokenId}`,
+            speakerId: tok.speakerId,
+            speakerName: tok.speakerName,
+            speakerColor: tok.speakerColor,
+            text: tok.text,
+            isFiller: Boolean(tok.isFiller),
+            ...(tokDeleted ? { deleted: true } : {}),
+            ...(tokBleeped ? { bleeped: true } : {}),
+            ...(tokMuted ? { trackMuted: true } : {}),
+            ...(proofreadStatus ? { proofreadStatus } : {}),
+            ...(proofreadKind ? { proofreadKind } : {}),
+            ...(proofreadStyle ? { proofreadStyle } : {}),
+            ...(proofreadColor ? { proofreadColor } : {}),
+            ...(proofreadAuthor ? { proofreadAuthor } : {}),
+            ...(proofreadNote ? { proofreadNote } : {}),
+            startSec: tok.startSec,
+            endSec: tok.endSec,
+          });
+        }
+      }
+      return {
+        id: p.id,
+        sectionId: p.sectionId,
+        startSec: p.startSec,
+        endSec: p.endSec,
+        charCount: p.charCount,
+        spans: mergedSpans,
+      };
+    }),
+  }));
+}

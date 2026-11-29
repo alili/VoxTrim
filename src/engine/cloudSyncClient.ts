@@ -168,8 +168,11 @@ export async function shareTranscriptToCloud(params: {
     authorName: string;
     authorAvatar: string;
     authorColor: string;
+    noteType?: 'comment' | 'cut' | 'typo' | 'highlight';
     targetParagraphId: string;
     targetQuote: string;
+    startSec?: number;
+    endSec?: number;
     content: string;
     resolved: boolean;
   }>;

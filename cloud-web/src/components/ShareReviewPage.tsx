@@ -838,31 +838,45 @@ const ShareReviewPageInner: React.FC<ShareReviewPageProps> = ({ shareId, onNavig
                           let spanStyle: React.CSSProperties | undefined;
                           let spanTitle: string | undefined;
 
+                          const noteSuffix = span.proofreadNote ? `：${span.proofreadNote}` : '';
                           if (isConfirmedDeleted) {
                             spanClass =
                               'line-through decoration-rose-500 bg-slate-100 text-slate-400 px-0.5 rounded';
-                            spanTitle = `${span.proofreadAuthor || '剪辑台'}已剪除`;
+                            spanTitle = `${span.proofreadAuthor || '剪辑台'}已剪除${noteSuffix}`;
                           } else if (span.bleeped) {
                             spanClass =
                               'bg-violet-50 text-violet-700 underline decoration-violet-400 decoration-dashed px-0.5 rounded';
-                            spanTitle = '剪辑台已消音';
+                            spanTitle = `剪辑台已消音${noteSuffix}`;
                           } else if (span.proofreadKind === 'delete' && span.proofreadStatus === 'pending') {
                             spanClass =
                               'bg-rose-50 text-rose-700 line-through decoration-rose-400 decoration-dashed px-0.5 rounded';
-                            spanTitle = `${span.proofreadAuthor || '校对'}建议删减`;
+                            spanTitle = `${span.proofreadAuthor || '校对'}建议删减${noteSuffix}`;
                           } else if (span.proofreadKind === 'highlight') {
                             spanClass =
                               'bg-amber-50 text-amber-900 underline decoration-amber-400 underline-offset-4 px-0.5 rounded';
-                            spanTitle = span.proofreadAuthor
-                              ? `${span.proofreadAuthor}标注金句`
-                              : '金句高光';
+                            spanTitle = `${span.proofreadAuthor ? `${span.proofreadAuthor}标注金句` : '金句高光'}${noteSuffix}`;
                           } else if (span.proofreadKind === 'mark') {
-                            spanClass = 'underline underline-offset-4 px-0.5 rounded';
-                            spanStyle = {
-                              textDecorationColor: span.proofreadColor || '#6366f1',
-                              backgroundColor: `${span.proofreadColor || '#6366f1'}18`,
-                            };
-                            spanTitle = span.proofreadAuthor ? `${span.proofreadAuthor}划线标注` : '划线标注';
+                            const markColor = span.proofreadColor || '#6366f1';
+                            if (span.proofreadStyle === 'highlight') {
+                              spanClass = 'px-0.5 rounded';
+                              spanStyle = {
+                                backgroundColor: `${markColor}30`,
+                                borderBottom: `2px solid ${markColor}`,
+                              };
+                            } else if (span.proofreadStyle === 'strikethrough') {
+                              spanClass = 'line-through px-0.5 rounded';
+                              spanStyle = {
+                                textDecorationColor: markColor,
+                                backgroundColor: `${markColor}14`,
+                              };
+                            } else {
+                              spanClass = 'underline underline-offset-4 px-0.5 rounded';
+                              spanStyle = {
+                                textDecorationColor: markColor,
+                                backgroundColor: `${markColor}18`,
+                              };
+                            }
+                            spanTitle = `${span.proofreadAuthor ? `${span.proofreadAuthor}标注` : '校对标注'}${noteSuffix}`;
                           } else if (span.isFiller) {
                             spanClass = 'text-slate-400 underline decoration-dotted';
                             spanTitle = '口水词';

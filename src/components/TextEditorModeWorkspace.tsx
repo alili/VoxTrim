@@ -25,6 +25,7 @@ import {
   renameOutlineSection,
   resolveEffectiveAnnotationStatus,
   resolveSelectedTokensByBoundary,
+  serializeSectionsForCloud,
   splitOutlineSectionAtTime,
   suggestOutlineTitleFromText,
 } from '../engine/documentEditorHelpers';
@@ -1230,6 +1231,124 @@ export const TextEditorModeWorkspace: React.FC<TextEditorModeWorkspaceProps> = R
     void resolveCloudComment(projectShareKey, cmtId, nextResolved);
   };
 
+  const lastSyncedSignatureRef = useRef<string>('');
+  const isAutoSyncingRef = useRef(false);
+
+  const buildCloudPublishPayload = useCallback(() => {
+    const speakers = state.tracks.map((tr) => ({
+      id: tr.id,
+      name: tr.name || '发言人',
+      color: tr.color || '#4f46e5',
+      role: tr.role,
+    }));
+    const totalDurationSec =
+      documentSections.length > 0
+        ? documentSections[documentSections.length - 1].endSec
+        : 0;
+    const wordCount = documentSections.reduce((sum, sec) => sum + sec.wordCount, 0);
+
+    const serializedSections = serializeSectionsForCloud(documentSections, tokenVisualMap);
+
+    const initialComments = comments.map((c) => ({
+      id: c.id,
+      authorName: c.authorName,
+      authorAvatar: c.authorAvatar,
+      authorColor: c.authorColor,
+      noteType: 'comment' as const,
+      targetParagraphId: c.targetParagraphId,
+      targetQuote: c.targetQuote,
+      startSec: c.startSec ?? 0,
+      endSec: c.startSec ?? 0,
+      content: c.content,
+      resolved: c.resolved,
+    }));
+
+    return {
+      speakers,
+      totalDurationSec,
+      wordCount,
+      serializedSections,
+      initialComments,
+    };
+  }, [state.tracks, documentSections, tokenVisualMap, comments]);
+
+  const cloudPayloadSignature = useMemo(() => {
+    const annSig = (state.documentAnnotations ?? [])
+      .map((a) => `${a.id}:${a.kind}:${a.markStyle}:${a.markColor}:${a.status}:${a.note || ''}`)
+      .join('|');
+    const cmtSig = comments
+      .map((c) => `${c.id}:${c.resolved}:${c.content}`)
+      .join('|');
+    const hlSig = state.highlights.map((h) => `${h.id}:${h.sourceStartMs}-${h.sourceEndMs}`).join('|');
+    const secSig = documentSections
+      .map((s) => `${s.id}:${s.title}:${s.wordCount}`)
+      .join('|');
+    return `${state.projectTitle || ''}::${deletedWordCount}::${annSig}::${cmtSig}::${hlSig}::${secSig}`;
+  }, [
+    state.projectTitle,
+    state.documentAnnotations,
+    state.highlights,
+    comments,
+    documentSections,
+    deletedWordCount,
+  ]);
+
+  // 已分享项目在本地标注、批注或剪辑状态变化后，自动防抖同步到云端文稿
+  useEffect(() => {
+    if (!shareRecord || documentSections.length === 0) return;
+    if (isSharingToCloud || isSyncingComments || isAutoSyncingRef.current) return;
+    if (!getCloudBaseUrl()) return;
+    if (lastSyncedSignatureRef.current === cloudPayloadSignature) return;
+
+    const timer = window.setTimeout(async () => {
+      if (isAutoSyncingRef.current) return;
+      isAutoSyncingRef.current = true;
+      try {
+        const {
+          speakers,
+          totalDurationSec,
+          wordCount,
+          serializedSections,
+          initialComments,
+        } = buildCloudPublishPayload();
+        const rec = await shareTranscriptToCloud({
+          projectKey: projectShareKey,
+          title: state.projectTitle || '未命名播客文稿',
+          projectName: state.projectTitle || '未命名播客文稿',
+          ownerOpenId: accountSession?.user.id || '',
+          ownerNickname: accountSession?.user.nickname || '',
+          requireWechatAuth: false,
+          accessMode: shareRecord.accessMode ?? shareAccessMode,
+          speakers,
+          sections: serializedSections,
+          totalDurationSec,
+          wordCount,
+          initialComments,
+        });
+        lastSyncedSignatureRef.current = cloudPayloadSignature;
+        setShareRecord(rec);
+      } catch (err) {
+        console.warn('[CloudSync] 自动同步本地标注到云端失败:', err);
+      } finally {
+        isAutoSyncingRef.current = false;
+      }
+    }, 1200);
+
+    return () => window.clearTimeout(timer);
+  }, [
+    shareRecord,
+    documentSections.length,
+    isSharingToCloud,
+    isSyncingComments,
+    cloudPayloadSignature,
+    buildCloudPublishPayload,
+    projectShareKey,
+    state.projectTitle,
+    accountSession?.user.id,
+    accountSession?.user.nickname,
+    shareAccessMode,
+  ]);
+
   // 分享文稿到 Cloudflare 网页端
   const handlePublishToCloud = async () => {
     setShareErrorMsg(null);
@@ -1239,18 +1358,6 @@ export const TextEditorModeWorkspace: React.FC<TextEditorModeWorkspaceProps> = R
     }
     setIsSharingToCloud(true);
     try {
-      const speakers = state.tracks.map((tr) => ({
-        id: tr.id,
-        name: tr.name || '发言人',
-        color: tr.color || '#4f46e5',
-        role: tr.role,
-      }));
-      const totalDurationSec =
-        documentSections.length > 0
-          ? documentSections[documentSections.length - 1].endSec
-          : 0;
-      const wordCount = documentSections.reduce((sum, sec) => sum + sec.wordCount, 0);
-
       if (
         shareAccessMode === 'password' &&
         !shareAccessPassword.trim() &&
@@ -1261,119 +1368,13 @@ export const TextEditorModeWorkspace: React.FC<TextEditorModeWorkspaceProps> = R
         return;
       }
 
-      const serializedSections = documentSections.map((sec) => ({
-        id: sec.id,
-        title: sec.title,
-        summary: sec.summary || '',
-        startSec: sec.startSec,
-        endSec: sec.endSec,
-        wordCount: sec.wordCount,
-        paragraphs: sec.paragraphs.map((p) => {
-          type SerializedSpan = {
-            id: string;
-            speakerId: string;
-            speakerName: string;
-            speakerColor: string;
-            text: string;
-            isFiller: boolean;
-            deleted?: boolean;
-            bleeped?: boolean;
-            trackMuted?: boolean;
-            proofreadStatus?: 'pending' | 'confirmed';
-            proofreadKind?: 'delete' | 'highlight' | 'mark';
-            proofreadColor?: string;
-            proofreadAuthor?: string;
-            startSec: number;
-            endSec: number;
-          };
-          const mergedSpans: SerializedSpan[] = [];
-          for (const tok of p.tokens) {
-            const vis = tokenVisualMap.get(tok.tokenId);
-            const tokDeleted = Boolean(tok.deleted);
-            const tokBleeped = Boolean(tok.bleeped);
-            const tokMuted = Boolean(tok.trackMuted);
-            let proofreadStatus: 'pending' | 'confirmed' | undefined;
-            let proofreadKind: 'delete' | 'highlight' | 'mark' | undefined;
-            let proofreadColor: string | undefined;
-            let proofreadAuthor: string | undefined;
-
-            if (vis?.confirmedDeleted || tokDeleted) {
-              proofreadStatus = 'confirmed';
-              proofreadKind = 'delete';
-              proofreadAuthor = vis?.confirmedDeletedBy || '剪辑台';
-            } else if (vis?.confirmedHighlight) {
-              proofreadStatus = 'confirmed';
-              proofreadKind = 'highlight';
-            } else if (vis?.pendingDeleteAnnotation) {
-              proofreadStatus = 'pending';
-              proofreadKind = 'delete';
-              proofreadAuthor = vis.pendingDeleteAnnotation.authorName;
-            } else if (vis?.pendingHighlightAnnotation) {
-              proofreadStatus = 'pending';
-              proofreadKind = 'highlight';
-              proofreadAuthor = vis.pendingHighlightAnnotation.authorName;
-            } else if (vis?.colorMarkAnnotation) {
-              proofreadStatus = 'pending';
-              proofreadKind = 'mark';
-              const mc = vis.colorMarkAnnotation.markColor;
-              proofreadColor =
-                mc === 'amber'
-                  ? '#f59e0b'
-                  : mc === 'emerald'
-                    ? '#10b981'
-                    : mc === 'rose'
-                      ? '#f43f5e'
-                      : mc === 'purple'
-                        ? '#a855f7'
-                        : '#0ea5e9';
-              proofreadAuthor = vis.colorMarkAnnotation.authorName;
-            }
-
-            const prev = mergedSpans[mergedSpans.length - 1];
-            if (
-              prev &&
-              prev.speakerId === tok.speakerId &&
-              Boolean(prev.isFiller) === Boolean(tok.isFiller) &&
-              Boolean(prev.deleted) === tokDeleted &&
-              Boolean(prev.bleeped) === tokBleeped &&
-              Boolean(prev.trackMuted) === tokMuted &&
-              prev.proofreadStatus === proofreadStatus &&
-              prev.proofreadKind === proofreadKind &&
-              prev.proofreadColor === proofreadColor &&
-              prev.proofreadAuthor === proofreadAuthor
-            ) {
-              prev.text += tok.text;
-              prev.endSec = tok.endSec;
-            } else {
-              mergedSpans.push({
-                id: `span-${tok.tokenId}`,
-                speakerId: tok.speakerId,
-                speakerName: tok.speakerName,
-                speakerColor: tok.speakerColor,
-                text: tok.text,
-                isFiller: Boolean(tok.isFiller),
-                ...(tokDeleted ? { deleted: true } : {}),
-                ...(tokBleeped ? { bleeped: true } : {}),
-                ...(tokMuted ? { trackMuted: true } : {}),
-                ...(proofreadStatus ? { proofreadStatus } : {}),
-                ...(proofreadKind ? { proofreadKind } : {}),
-                ...(proofreadColor ? { proofreadColor } : {}),
-                ...(proofreadAuthor ? { proofreadAuthor } : {}),
-                startSec: tok.startSec,
-                endSec: tok.endSec,
-              });
-            }
-          }
-          return {
-            id: p.id,
-            sectionId: p.sectionId,
-            startSec: p.startSec,
-            endSec: p.endSec,
-            charCount: p.charCount,
-            spans: mergedSpans,
-          };
-        }),
-      }));
+      const {
+        speakers,
+        totalDurationSec,
+        wordCount,
+        serializedSections,
+        initialComments,
+      } = buildCloudPublishPayload();
 
       const rec = await shareTranscriptToCloud({
         projectKey: projectShareKey,
@@ -1388,18 +1389,10 @@ export const TextEditorModeWorkspace: React.FC<TextEditorModeWorkspaceProps> = R
         sections: serializedSections,
         totalDurationSec,
         wordCount,
-        initialComments: comments.map((c) => ({
-          id: c.id,
-          authorName: c.authorName,
-          authorAvatar: c.authorAvatar,
-          authorColor: c.authorColor,
-          targetParagraphId: c.targetParagraphId,
-          targetQuote: c.targetQuote,
-          content: c.content,
-          resolved: c.resolved,
-        })),
+        initialComments,
       });
 
+      lastSyncedSignatureRef.current = cloudPayloadSignature;
       setShareRecord(rec);
       setShareStatusMsg(
         '已自动上传文稿到 Cloudflare 网页端！可将下方链接发给嘉宾或制作人在线查看与修改。'

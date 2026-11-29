@@ -1287,6 +1287,49 @@ export const onRequest: PagesFunction<Env> = async (context) => {
           : undefined;
       const rawPassword = typeof body.accessPassword === 'string' ? body.accessPassword.trim() : '';
 
+      const syncInitialCommentsToShare = async (targetShareId: string) => {
+        if (!Array.isArray(body.initialComments) || body.initialComments.length === 0) {
+          return;
+        }
+        const stmt = db.prepare(
+          `INSERT INTO share_comments
+           (id, share_id, author_name, author_avatar, author_color, note_type, target_paragraph_id, target_quote, start_sec, end_sec, content, source, resolved, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(id) DO UPDATE SET
+             target_quote = excluded.target_quote,
+             start_sec = excluded.start_sec,
+             end_sec = excluded.end_sec,
+             content = excluded.content,
+             resolved = excluded.resolved,
+             updated_at = excluded.updated_at
+           WHERE share_comments.share_id = excluded.share_id`
+        );
+        const batch = body.initialComments
+          .filter((c) => c && c.content && c.targetParagraphId)
+          .map((c) =>
+            stmt.bind(
+              c.id || generateShortId('cmt'),
+              targetShareId,
+              c.authorName || '剪辑师',
+              c.authorAvatar || (c.authorName || '剪').slice(0, 1),
+              c.authorColor || '#4f46e5',
+              c.noteType || 'comment',
+              c.targetParagraphId,
+              c.targetQuote || '',
+              Number(c.startSec || 0),
+              Number(c.endSec || 0),
+              String(c.content).trim(),
+              'desktop',
+              c.resolved ? 1 : 0,
+              now,
+              now
+            )
+          );
+        if (batch.length > 0) {
+          await db.batch(batch);
+        }
+      };
+
       // 若提供了 shareId 和匹配的 editorToken，则更新已有分享
       if (body.shareId && body.editorToken) {
         const existing = await db
@@ -1336,6 +1379,8 @@ export const onRequest: PagesFunction<Env> = async (context) => {
             )
             .run();
 
+          await syncInitialCommentsToShare(existing.id);
+
           return jsonResponse({
             shareId: existing.id,
             editorToken: existing.editor_token,
@@ -1382,37 +1427,7 @@ export const onRequest: PagesFunction<Env> = async (context) => {
         .run();
 
       // 同步剪辑师本地已有备注到云端
-      if (Array.isArray(body.initialComments) && body.initialComments.length > 0) {
-        const stmt = db.prepare(
-          `INSERT OR IGNORE INTO share_comments
-           (id, share_id, author_name, author_avatar, author_color, note_type, target_paragraph_id, target_quote, start_sec, end_sec, content, source, resolved, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-        );
-        const batch = body.initialComments
-          .filter((c) => c && c.content && c.targetParagraphId)
-          .map((c) =>
-            stmt.bind(
-              c.id || generateShortId('cmt'),
-              shareId,
-              c.authorName || '剪辑师',
-              c.authorAvatar || (c.authorName || '剪').slice(0, 1),
-              c.authorColor || '#4f46e5',
-              c.noteType || 'comment',
-              c.targetParagraphId,
-              c.targetQuote || '',
-              Number(c.startSec || 0),
-              Number(c.endSec || 0),
-              String(c.content).trim(),
-              'desktop',
-              c.resolved ? 1 : 0,
-              now,
-              now
-            )
-          );
-        if (batch.length > 0) {
-          await db.batch(batch);
-        }
-      }
+      await syncInitialCommentsToShare(shareId);
 
       return jsonResponse(
         {

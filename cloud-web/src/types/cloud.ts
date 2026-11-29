@@ -20,8 +20,10 @@ export interface SharedParagraphSpan {
   trackMuted?: boolean;
   proofreadStatus?: 'pending' | 'confirmed';
   proofreadKind?: 'delete' | 'highlight' | 'mark';
+  proofreadStyle?: 'underline' | 'highlight' | 'strikethrough';
   proofreadColor?: string;
   proofreadAuthor?: string;
+  proofreadNote?: string;
   startSec: number;
   endSec: number;
 }
