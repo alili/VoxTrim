@@ -94,16 +94,25 @@ jobs:
           security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
           security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
           security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          curl -fsSL http://certs.apple.com/devidg2.der -o "$RUNNER_TEMP/devidg2.der" || true
+          if [ -s "$RUNNER_TEMP/devidg2.der" ]; then
+            security import "$RUNNER_TEMP/devidg2.der" -k "$KEYCHAIN_PATH" || true
+          fi
           security import "$RUNNER_TEMP/certificate.p12" -P "$APPLE_CERTIFICATE_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
           security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
           security list-keychain -d user -s "$KEYCHAIN_PATH" login.keychain-db
 
+          security find-identity -v -p codesigning "$KEYCHAIN_PATH" || true
           IDENTITY="${APPLE_SIGNING_IDENTITY:-}"
           if [ -z "$IDENTITY" ]; then
-            IDENTITY=$(security find-identity -v -p codesigning "$KEYCHAIN_PATH" | sed -n 's/.*"\(Developer ID Application:[^"]*\)".*/\1/p' | head -n 1)
+            IDENTITY=$(security find-identity -v -p codesigning "$KEYCHAIN_PATH" | sed -n 's/.*"\(Developer ID Application:[^"]*\)".*/\1/p' | head -n 1 || true)
+          fi
+          if [ -z "$IDENTITY" ]; then
+            echo "::error::已配置 APPLE_CERTIFICATE，但未能解析到有效的 Developer ID Application 签名身份（请确认导出 .p12 时包含私钥，且密码正确）。"
+            exit 1
           fi
           echo "identity=$IDENTITY" >> "$GITHUB_OUTPUT"
-          rm -f "$RUNNER_TEMP/certificate.p12"
+          rm -f "$RUNNER_TEMP/certificate.p12" "$RUNNER_TEMP/devidg2.der"
 
       - name: Build macOS app & package DMG (${{ matrix.target }})
         if: runner.os == 'macOS'

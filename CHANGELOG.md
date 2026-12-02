@@ -5,6 +5,7 @@
 ---
 
 ### [Unreleased]
+- **修复 (ci)**：导入 Developer ID G2 中间证书并校验签名身份解析
 - **新增 (release)**：为 macOS DMG 打包与 CI 接入 Apple 公证 (notarytool) 与票据装订
 - **修复 (ci)**：修复 release.yml steps.if 中 secrets 引用导致的工作流解析失败
 
