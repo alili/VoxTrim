@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from 'react';
+import { requestConfirm } from './ConfirmDialog';
 import {
   CheckCircle2,
   KeyRound,
@@ -132,6 +133,11 @@ export const ClientAdminAuthModal: React.FC<ClientAdminAuthModalProps> = ({
   };
 
   const handleRemoveWechatOpenId = async (openId: string) => {
+    const ok = await requestConfirm({
+      title: '确认解绑微信 OpenID',
+      message: `确定要从管理员白名单解绑「${openId}」吗？`,
+    });
+    if (!ok) return;
     const nextCfg: ClientAdminConfig = {
       ...config,
       allowedWechatOpenIds: config.allowedWechatOpenIds.filter((id) => id !== openId),

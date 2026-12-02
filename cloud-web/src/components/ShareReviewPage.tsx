@@ -6,7 +6,7 @@ import {
   Copy,
   Eye,
   EyeOff,
-  Filter,
+  Highlighter,
   ListTree,
   Lock,
   LogIn,
@@ -81,6 +81,98 @@ function formatSec(sec: number): string {
   return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
 }
 
+const CLOUD_MARK_COLORS = [
+  { id: 'sky', label: '蓝线标注', color: '#0ea5e9', style: 'underline' as const },
+  { id: 'emerald', label: '绿线标注', color: '#10b981', style: 'underline' as const },
+  { id: 'purple', label: '紫线标注', color: '#a855f7', style: 'underline' as const },
+  { id: 'rose', label: '红线标注', color: '#f43f5e', style: 'underline' as const },
+] as const;
+
+function renderSpanTextWithCloudComments(
+  text: string,
+  baseClass: string,
+  baseStyle: React.CSSProperties | undefined,
+  baseTitle: string | undefined,
+  openComments: ShareCommentItem[]
+): React.ReactNode {
+  if (!text || openComments.length === 0) {
+    return (
+      <span className={baseClass} style={baseStyle} title={baseTitle}>
+        {text}
+      </span>
+    );
+  }
+
+  // 在当前 span 文本中匹配第一条命中的云端未解决标注（按出现位置拆分渲染）
+  let matchedComment: ShareCommentItem | null = null;
+  let matchIdx = -1;
+  for (const cmt of openComments) {
+    const quote = (cmt.targetQuote || '').trim();
+    if (!quote) continue;
+    const idx = text.indexOf(quote);
+    if (idx !== -1 && (matchIdx === -1 || idx < matchIdx)) {
+      matchIdx = idx;
+      matchedComment = cmt;
+    }
+  }
+
+  if (!matchedComment || matchIdx === -1) {
+    return (
+      <span className={baseClass} style={baseStyle} title={baseTitle}>
+        {text}
+      </span>
+    );
+  }
+
+  const quote = matchedComment.targetQuote.trim();
+  const before = text.slice(0, matchIdx);
+  const hit = text.slice(matchIdx, matchIdx + quote.length);
+  const after = text.slice(matchIdx + quote.length);
+
+  const cmtColor = matchedComment.authorColor || '#0ea5e9';
+  let hitClass = baseClass;
+  let hitStyle: React.CSSProperties | undefined = baseStyle;
+
+  if (matchedComment.noteType === 'cut') {
+    hitClass = 'bg-rose-50 text-rose-700 line-through decoration-rose-500 px-0.5 rounded';
+    hitStyle = undefined;
+  } else if (matchedComment.noteType === 'highlight') {
+    hitClass = 'bg-amber-50 text-amber-950 underline decoration-amber-400 underline-offset-4 px-0.5 rounded';
+    hitStyle = undefined;
+  } else if (matchedComment.noteType === 'typo') {
+    hitClass = 'bg-amber-50/80 text-amber-900 underline decoration-wavy decoration-amber-500 underline-offset-4 px-0.5 rounded';
+    hitStyle = undefined;
+  } else if (matchedComment.content.startsWith('[荧光高亮]')) {
+    hitClass = 'px-0.5 rounded';
+    hitStyle = {
+      backgroundColor: `${cmtColor}33`,
+      borderBottom: `2px solid ${cmtColor}`,
+    };
+  } else {
+    hitClass = 'underline underline-offset-4 px-0.5 rounded';
+    hitStyle = {
+      textDecorationColor: cmtColor,
+      backgroundColor: `${cmtColor}18`,
+    };
+  }
+
+  const hitTitle = `${matchedComment.authorName || '协作成员'}：${matchedComment.content}`;
+
+  return (
+    <>
+      {before && (
+        <span className={baseClass} style={baseStyle} title={baseTitle}>
+          {before}
+        </span>
+      )}
+      <span className={hitClass} style={hitStyle} title={hitTitle}>
+        {hit}
+      </span>
+      {after && renderSpanTextWithCloudComments(after, baseClass, baseStyle, baseTitle, openComments)}
+    </>
+  );
+}
+
 export const ShareReviewPage: React.FC<ShareReviewPageProps> = (props) => (
   <LightContextMenuProvider>
     <ShareReviewPageInner {...props} />
@@ -96,7 +188,6 @@ const ShareReviewPageInner: React.FC<ShareReviewPageProps> = ({ shareId, onNavig
   const [error, setError] = useState<string | null>(null);
 
   const [searchQuery, setSearchQuery] = useState('');
-  const [speakerFilter, setSpeakerFilter] = useState<string>('all');
   const [commentFilter, setCommentFilter] = useState<'all' | 'open' | 'resolved'>('all');
   // 默认隐藏口水词，并默认同步显示已有剪辑状态
   const [hideFillerWords, setHideFillerWords] = useState(true);
@@ -293,6 +384,49 @@ const ShareReviewPageInner: React.FC<ShareReviewPageProps> = ({ shareId, onNavig
     setTimeout(() => {
       draftTextareaRef.current?.focus();
     }, 30);
+  };
+
+  const [quickMarking, setQuickMarking] = useState(false);
+
+  const handleQuickColorMark = async (
+    paragraph: SharedParagraph,
+    quote: string,
+    opts: { noteType: ShareNoteType; color: string; label: string }
+  ) => {
+    const cleanQuote = quote.trim();
+    if (!cleanQuote || quickMarking) return;
+    const finalName = authorName.trim() || '网页协作者';
+    try {
+      localStorage.setItem('tapwave_reviewer_name', finalName);
+    } catch {
+      // ignore
+    }
+    setQuickMarking(true);
+    setSelectionToolbar(null);
+    try {
+      window.getSelection()?.removeAllRanges();
+    } catch {
+      // ignore
+    }
+    try {
+      const created = await createShareComment(shareId, {
+        authorName: finalName,
+        authorColor: opts.color,
+        noteType: opts.noteType,
+        targetParagraphId: paragraph.id,
+        targetQuote: cleanQuote,
+        startSec: paragraph.startSec,
+        endSec: paragraph.endSec,
+        content: `[${opts.label}]`,
+      });
+      setDoc((prev) =>
+        prev ? { ...prev, comments: [created, ...prev.comments] } : prev
+      );
+    } catch (err) {
+      alert(err instanceof Error ? err.message : '添加颜色划线标注失败');
+    } finally {
+      setQuickMarking(false);
+    }
   };
 
   const handleSubmitComment = async (e: React.FormEvent) => {
@@ -529,22 +663,6 @@ const ShareReviewPageInner: React.FC<ShareReviewPageProps> = ({ shareId, onNavig
               />
             </div>
 
-            <div className="flex items-center gap-1 bg-slate-100 rounded-lg px-2 py-1">
-              <Filter className="w-3.5 h-3.5 text-slate-400" />
-              <select
-                value={speakerFilter}
-                onChange={(e) => setSpeakerFilter(e.target.value)}
-                className="text-xs bg-transparent outline-none text-slate-700"
-              >
-                <option value="all">全部说话人</option>
-                {doc.speakers.map((sp) => (
-                  <option key={sp.id} value={sp.id}>
-                    {sp.name}
-                  </option>
-                ))}
-              </select>
-            </div>
-
             <button
               type="button"
               onClick={() => setHideFillerWords((v) => !v)}
@@ -688,14 +806,9 @@ const ShareReviewPageInner: React.FC<ShareReviewPageProps> = ({ shareId, onNavig
                   ) {
                     return null;
                   }
-                  if (
-                    speakerFilter !== 'all' &&
-                    !para.spans.some((s) => s.speakerId === speakerFilter)
-                  ) {
-                    return null;
-                  }
 
                   const paraComments = commentsByParagraph.get(para.id) || [];
+                  const openParaComments = paraComments.filter((c) => !c.resolved);
                   const primarySpeaker = para.spans[0];
 
                   return (
@@ -707,7 +820,6 @@ const ShareReviewPageInner: React.FC<ShareReviewPageProps> = ({ shareId, onNavig
                         const selText = window.getSelection()?.toString().trim() || '';
                         const targetText = selText || fullText;
                         const speakerName = primarySpeaker?.speakerName || '发言人';
-                        const speakerId = primarySpeaker?.speakerId;
                         const items: LightContextMenuItem[] = [
                           {
                             type: 'header',
@@ -764,21 +876,6 @@ const ShareReviewPageInner: React.FC<ShareReviewPageProps> = ({ shareId, onNavig
                               copyText(`[${formatSec(para.startSec)}] ${speakerName}：${targetText}`),
                           },
                         ];
-                        if (speakerId) {
-                          items.push({ type: 'separator', id: 'sep-cpara-2' });
-                          items.push({
-                            type: 'action',
-                            id: 'cpara-filter-spk',
-                            label:
-                              speakerFilter === speakerId
-                                ? '显示全部说话人'
-                                : `仅看「${speakerName}」的发言`,
-                            icon: Filter,
-                            checked: speakerFilter === speakerId,
-                            onSelect: () =>
-                              setSpeakerFilter((cur) => (cur === speakerId ? 'all' : speakerId)),
-                          });
-                        }
                         openContextMenuFromEvent(e, items);
                       }}
                       className="group relative rounded-xl p-3 -mx-3 hover:bg-slate-50/90 transition"
@@ -883,14 +980,15 @@ const ShareReviewPageInner: React.FC<ShareReviewPageProps> = ({ shareId, onNavig
                           }
 
                           return (
-                            <span
-                              key={span.id}
-                              className={spanClass}
-                              style={spanStyle}
-                              title={spanTitle}
-                            >
-                              {span.text}
-                            </span>
+                            <React.Fragment key={span.id}>
+                              {renderSpanTextWithCloudComments(
+                                span.text,
+                                spanClass,
+                                spanStyle,
+                                spanTitle,
+                                openParaComments
+                              )}
+                            </React.Fragment>
                           );
                         })}
                       </p>
@@ -1120,34 +1218,110 @@ const ShareReviewPageInner: React.FC<ShareReviewPageProps> = ({ shareId, onNavig
         </aside>
       </div>
 
-      {/* 划词浮动标注条 */}
+      {/* 划词浮动标注条（颜色与划线标注 + 备注） */}
       {selectionToolbar && (
         <div
           style={{ left: selectionToolbar.x, top: selectionToolbar.y }}
           onMouseDown={(e) => e.preventDefault()}
-          className="fixed z-50 -translate-x-1/2 -translate-y-full bg-white border border-slate-200 rounded-xl shadow-xl p-1 flex items-center gap-0.5"
+          className="fixed z-50 -translate-x-1/2 -translate-y-full bg-white border border-slate-200 rounded-xl shadow-xl p-1 flex items-center gap-0.5 flex-wrap max-w-[92vw]"
         >
-          {(
-            [
-              { type: 'comment', label: '备注', tone: 'text-sky-700 hover:bg-sky-50' },
-              { type: 'cut', label: '建议删减', tone: 'text-rose-700 hover:bg-rose-50' },
-              { type: 'typo', label: '错字修正', tone: 'text-amber-700 hover:bg-amber-50' },
-              { type: 'highlight', label: '保留金句', tone: 'text-emerald-700 hover:bg-emerald-50' },
-            ] as const
-          ).map((btn) => (
-            <button
-              key={btn.type}
-              type="button"
-              onClick={() =>
-                handleOpenDraft(selectionToolbar.paragraph, btn.type, selectionToolbar.quote)
-              }
-              className={`px-2.5 py-1 rounded-lg text-xs font-medium flex items-center gap-1 transition cursor-pointer ${btn.tone}`}
-            >
-              {NOTE_TYPE_META[btn.type].icon}
-              <span>{btn.label}</span>
-            </button>
-          ))}
+          <button
+            type="button"
+            disabled={quickMarking}
+            onClick={() =>
+              void handleQuickColorMark(selectionToolbar.paragraph, selectionToolbar.quote, {
+                noteType: 'cut',
+                color: '#f43f5e',
+                label: '建议删减',
+              })
+            }
+            className="px-2 py-1 rounded-lg text-xs font-medium text-rose-700 hover:bg-rose-50 flex items-center gap-1 transition cursor-pointer"
+            title="红线划删建议（不改原文，同步回剪辑台）"
+          >
+            <Scissors className="w-3 h-3" />
+            <span className="line-through decoration-rose-500">建议删减</span>
+          </button>
+
+          <button
+            type="button"
+            disabled={quickMarking}
+            onClick={() =>
+              void handleQuickColorMark(selectionToolbar.paragraph, selectionToolbar.quote, {
+                noteType: 'highlight',
+                color: '#f59e0b',
+                label: '建议金句',
+              })
+            }
+            className="px-2 py-1 rounded-lg text-xs font-medium text-amber-800 hover:bg-amber-50 flex items-center gap-1 transition cursor-pointer"
+            title="金句下划线标注"
+          >
+            <Sparkles className="w-3 h-3 text-amber-500" />
+            <span className="underline decoration-amber-400 underline-offset-2">金句</span>
+          </button>
+
+          <button
+            type="button"
+            disabled={quickMarking}
+            onClick={() =>
+              void handleQuickColorMark(selectionToolbar.paragraph, selectionToolbar.quote, {
+                noteType: 'comment',
+                color: '#f59e0b',
+                label: '荧光高亮',
+              })
+            }
+            className="px-2 py-1 rounded-lg text-xs font-medium text-amber-900 bg-amber-100/70 hover:bg-amber-200/70 flex items-center gap-1 transition cursor-pointer"
+            title="黄色荧光高亮标注"
+          >
+            <Highlighter className="w-3 h-3 text-amber-600" />
+            <span>高亮</span>
+          </button>
+
           <div className="w-px h-4 bg-slate-200 mx-0.5" />
+
+          <div className="flex items-center gap-1 px-1" title="颜色划线标注">
+            {CLOUD_MARK_COLORS.map((item) => (
+              <button
+                key={item.id}
+                type="button"
+                disabled={quickMarking}
+                onClick={() =>
+                  void handleQuickColorMark(selectionToolbar.paragraph, selectionToolbar.quote, {
+                    noteType: 'comment',
+                    color: item.color,
+                    label: item.label,
+                  })
+                }
+                title={item.label}
+                className="w-5 h-5 rounded-md hover:bg-slate-100 flex flex-col items-center justify-center transition cursor-pointer"
+              >
+                <span
+                  className="text-[11px] font-bold leading-none"
+                  style={{ color: item.color }}
+                >
+                  A
+                </span>
+                <span
+                  className="w-3 h-[2px] rounded-full mt-0.5"
+                  style={{ backgroundColor: item.color }}
+                />
+              </button>
+            ))}
+          </div>
+
+          <div className="w-px h-4 bg-slate-200 mx-0.5" />
+
+          <button
+            type="button"
+            onClick={() =>
+              handleOpenDraft(selectionToolbar.paragraph, 'comment', selectionToolbar.quote)
+            }
+            className="px-2 py-1 rounded-lg text-xs font-medium text-sky-700 hover:bg-sky-50 flex items-center gap-1 transition cursor-pointer"
+            title="填写详细文字备注"
+          >
+            <MessageSquarePlus className="w-3 h-3" />
+            <span>写备注</span>
+          </button>
+
           <button
             type="button"
             onClick={() => {

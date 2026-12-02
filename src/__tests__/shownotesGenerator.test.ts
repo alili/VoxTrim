@@ -8,17 +8,25 @@ import {
 import { computeEditedTimeline } from '../engine/timelineEngine';
 import {
   buildCleanContentSegmentsForAi,
+  buildGuestsFromPlanning,
   buildGuestsFromTracks,
   buildLocalShownotes,
+  buildLocalShownotesStep,
   buildPureSrtTranscript,
+  buildTimelineItemsFromProject,
   countSummaryChars,
+  createEmptyShownotes,
+  extractLocalReferences,
   formatShownotesMarkdown,
   formatShownotesPlainText,
   formatTimecode,
   formatPodcastTimestamps,
+  getShownotesStepProgress,
   mergeCloudShownotes,
+  mergeCloudShownotesStep,
   stripTranscriptTagsForAi,
 } from '../engine/shownotesGenerator';
+import { formatShownotesHtml } from '../engine/wavpubClient';
 import { parseSubtitleDocument } from '../engine/subtitleAligner';
 import { PodcastProjectState, ShownotesTimelineItem } from '../types/podcast';
 
@@ -193,18 +201,16 @@ describe('Shownotes 一键生成与持久化引擎', () => {
     const md = formatShownotesMarkdown(sn);
     const txt = formatShownotesPlainText(sn);
 
-    expect(md).toContain('chenmo@example.com');
-    expect(md).toContain('即刻 @陈默硬件笔记');
-    expect(md).toContain('签名版《硬件创业手记》');
-    expect(md).toContain('硬核出海');
-    expect(md).toContain('听友专属供应链清单 PDF');
-    expect(md).toContain('暗号：AI42');
+    expect(md).toContain('【微信：chenmo@example.com】');
+    expect(md).toContain('【即刻 @陈默硬件笔记】');
+    expect(md).not.toContain('## 🎉 活动信息');
+    expect(md).not.toContain('## 🎁 听友福利');
 
-    expect(txt).toContain('【节目简介】');
-    expect(txt).toContain('【节目嘉宾】');
+    expect(txt).not.toContain('【节目简介】');
+    expect(txt).toContain('【嘉宾与主播】');
     expect(txt).toContain('【时间轴】');
-    expect(txt).toContain('【活动信息】');
-    expect(txt).toContain('【听友福利】');
+    expect(txt).not.toContain('【活动信息】');
+    expect(txt).not.toContain('【听友福利】');
   });
 
   it('音轨改名同步嘉宾名称，且 .podcraft 序列化完整保留 shownotes', () => {
@@ -414,7 +420,8 @@ describe('Shownotes 一键生成与持久化引擎', () => {
     // 调换嘉宾顺序
     const reordered = [sn.guests[1], sn.guests[0]];
     reordered[0].contact = 'wx_chenmo';
-    reordered[0].bio = '硬件创业者、AI产品经理, 开源作者';
+    reordered[0].tags = ['硬件创业者', 'AI产品经理', '开源作者'];
+    reordered[0].bio = '十年硬件开发经验';
     reordered[0].socialAccounts = [
       { platform: '即刻', handle: '@陈默', url: 'https://web.okjike.com/u/chenmo' },
       { platform: '小红书', handle: '@陈默笔记', url: 'https://xhs.example.com/123' },
@@ -429,14 +436,15 @@ describe('Shownotes 一键生成与持久化引擎', () => {
     const md = formatShownotesMarkdown(sn);
     const txt = formatShownotesPlainText(sn);
 
-    expect(md).toContain('**陈默**（微信：wx_chenmo｜飞行嘉宾）');
+    expect(md).toContain(
+      '**陈默**【微信：wx_chenmo】【即刻：[@陈默](https://web.okjike.com/u/chenmo)】【小红书：[@陈默笔记](https://xhs.example.com/123)】'
+    );
     expect(md).toContain('硬件创业者 / AI产品经理 / 开源作者');
-    expect(md).toContain('[即刻 @陈默](https://web.okjike.com/u/chenmo)');
-    expect(md).toContain('[小红书 @陈默笔记](https://xhs.example.com/123)');
+    expect(md).toContain('十年硬件开发经验');
 
-    expect(txt).toContain('• 陈默（微信：wx_chenmo｜飞行嘉宾）');
+    expect(txt).toContain('陈默【微信：wx_chenmo】【即刻：@陈默 (https://web.okjike.com/u/chenmo)】【小红书：@陈默笔记 (https://xhs.example.com/123)】');
     expect(txt).toContain('硬件创业者 / AI产品经理 / 开源作者');
-    expect(txt).toContain('即刻 @陈默 (https://web.okjike.com/u/chenmo)');
+    expect(txt).toContain('十年硬件开发经验');
   });
 
   it('生成 3 种风格备选标题、避免流水账开头，并按需提取与导出书影音延伸资料', () => {
@@ -566,5 +574,206 @@ describe('Shownotes 一键生成与持久化引擎', () => {
     expect(parsed.format).toBe('srt');
     expect(parsed.cues.length).toBeGreaterThanOrEqual(2);
     expect(parsed.cues.some((c) => c.text === '今天复盘完毕。')).toBe(true);
+  });
+
+  it('复用文稿阶段章节生成时间轴、从规划同步主播嘉宾输出复合 Markdown、从 SRT 提取参考资料并支持简介与资料配图', () => {
+    const project = buildSampleEditedProject();
+    project.planningSnapshot = {
+      showTitle: '声裁对谈',
+      episodeNumber: 42,
+      hostIds: ['p_host'],
+      guestIds: ['p_guest'],
+      people: [
+        {
+          id: 'p_host',
+          name: '林深',
+          role: 'host',
+          title: '主理人',
+          organization: '声裁FM',
+          bio: '关注效率与声音创作',
+          expertiseTags: ['播客'],
+          notableWorks: '',
+          socialAccounts: [{ platform: '即刻', handle: '@linshen', url: 'https://okjk.co/linshen' }],
+          contact: '',
+          notes: '',
+          avatarColor: '#3b82f6',
+          createdAt: '2026-01-01',
+          updatedAt: '2026-01-01',
+        },
+        {
+          id: 'p_guest',
+          name: '陈默',
+          nickname: '默默',
+          role: 'guest',
+          title: '硬件创始人',
+          organization: '微光智造',
+          bio: '十年供应链一线老兵',
+          avatarUrl: 'https://example.com/chenmo-avatar.png',
+          posterUrl: 'https://example.com/chenmo.png',
+          expertiseTags: ['AI硬件'],
+          notableWorks: '',
+          socialAccounts: [{ platform: 'X', handle: '@chenmo', url: 'https://x.com/chenmo' }],
+          contact: '',
+          notes: '内部备注不应导出',
+          avatarColor: '#10b981',
+          createdAt: '2026-01-01',
+          updatedAt: '2026-01-01',
+        },
+      ],
+    };
+
+    const timeline = computeEditedTimeline(project);
+    // 1. 时间轴直接复用文稿阶段非泛化章节标题（不截断为 8 字）
+    const tlItems = buildTimelineItemsFromProject(project, timeline);
+    expect(tlItems.some((t) => t.title === '开场：为什么今年大家都在聊AI硬件')).toBe(true);
+    expect(tlItems.some((t) => t.title === '供应链避坑与产品定义')).toBe(true);
+
+    // 2. 从规划同步主播与嘉宾并生成复合 Markdown
+    const syncedGuests = buildGuestsFromPlanning(project);
+    expect(syncedGuests).toHaveLength(2);
+    expect(syncedGuests[0].roleLabel).toBe('主播');
+    expect(syncedGuests[1].name).toBe('默默');
+    expect(syncedGuests[1].customAvatarUrl).toBe('https://example.com/chenmo.png');
+
+    // 3. 从上传的剪辑 SRT 提取参考资料建议
+    const srtSample = `1
+00:00:01,000 --> 00:00:05,000
+今天强烈推荐大家读一下《硬件创业十讲》这本书。
+
+2
+00:00:06,000 --> 00:00:10,000
+我们平时也会使用工具 Cursor 以及访问 https://wav.pub 来发布节目。`;
+    const srtRefs = extractLocalReferences(project, srtSample);
+    expect(srtRefs.some((r) => r.title === '《硬件创业十讲》' && r.category === 'book')).toBe(true);
+    expect(srtRefs.some((r) => r.note === 'https://wav.pub')).toBe(true);
+    expect(srtRefs.some((r) => r.title === 'Cursor' && r.category === 'tool')).toBe(true);
+
+    // 4. 简介模块、参考资料模块配图与自定义 Markdown 选填模块导出到 Markdown 与 HTML
+    const sn = buildLocalShownotes(project, timeline);
+    sn.summaryImages = [{ id: 'si_1', url: 'https://example.com/intro.png', caption: '录制现场' }];
+    sn.references = [{ ...srtRefs[0], imageUrl: 'https://example.com/book.png' }];
+    sn.optionalModules = [
+      {
+        id: 'opt_1',
+        name: '听友福利',
+        content: '## 🎁 听友福利\n- 关注公众号领取[资料](https://example.com/gift)',
+      },
+      {
+        id: 'opt_2',
+        name: '合作交流',
+        content: '- 商务合作请联系邮箱',
+      },
+    ];
+
+    const md = formatShownotesMarkdown(sn);
+    expect(md).toContain('## 🎙️ 嘉宾与主播');
+    expect(md).toContain('**林深**【即刻：[@linshen](https://okjk.co/linshen)】');
+    expect(md).toContain('主理人@声裁FM');
+    expect(md).toContain('**默默**【X：[@chenmo](https://x.com/chenmo)】');
+    expect(md).toContain('硬件创始人@微光智造');
+    expect(md).toContain('![录制现场](https://example.com/intro.png)');
+    expect(md).toContain('![《硬件创业十讲》](https://example.com/book.png)');
+    expect(md).toContain('![默默 海报](https://example.com/chenmo.png)');
+    expect(md).toContain('## 合作交流\n- 商务合作请联系邮箱');
+    expect(md).not.toContain('## 🎉 活动信息');
+    expect(md).not.toContain('内部备注不应导出');
+
+    const html = formatShownotesHtml(sn);
+    expect(html).toContain('https://example.com/intro.png');
+    expect(html).toContain('https://example.com/book.png');
+    expect(html).toContain('https://example.com/chenmo.png');
+    expect(html).toContain('硬件创始人@微光智造');
+    expect(html).toContain('<h3>🎁 听友福利</h3>');
+    expect(html).toContain('<h3>合作交流</h3>');
+    expect(html).toContain('<ul><li>关注公众号领取<a href="https://example.com/gift"');
+  });
+
+  it('creates empty shownotes and only counts manually confirmed steps in progress', () => {
+    const empty = createEmptyShownotes('');
+    expect(empty.episodeTitle).toBe('');
+    expect(empty.summary).toBe('');
+    expect(empty.guests).toEqual([]);
+    expect(empty.timeline).toEqual([]);
+    expect(empty.references).toEqual([]);
+    expect(getShownotesStepProgress(empty)).toEqual({
+      done: 0,
+      total: 5,
+      percent: 0,
+      steps: {
+        meta: false,
+        summary: false,
+        guests: false,
+        timeline: false,
+        references: false,
+      },
+    });
+
+    // 即使已有草稿内容，未手动确认也不计入完成度
+    const unconfirmedDraft = {
+      ...empty,
+      episodeTitle: '草稿标题',
+      summary: '草稿简介',
+      confirmedSteps: { meta: true, summary: false },
+    };
+    const progress = getShownotesStepProgress(unconfirmedDraft);
+    expect(progress.done).toBe(1);
+    expect(progress.total).toBe(5);
+    expect(progress.percent).toBe(20);
+    expect(progress.steps.meta).toBe(true);
+    expect(progress.steps.summary).toBe(false);
+  });
+
+  it('generates and merges a single shownotes step without overwriting other steps or confirmations', () => {
+    const project = buildSampleEditedProject();
+    const timeline = computeEditedTimeline(project);
+    const current = {
+      ...createEmptyShownotes('已有手动标题'),
+      summary: '已有手动简介',
+      timeline: [{ id: 'tl_keep', timeSec: 12, title: '保留章节', summary: '保留说明' }],
+      confirmedSteps: {
+        meta: true,
+        summary: true,
+        timeline: true,
+      },
+    };
+
+    const summaryPatch = buildLocalShownotesStep('summary', project, timeline, current);
+    expect(summaryPatch.summary).toBeTruthy();
+    expect(summaryPatch.timeline).toBeUndefined();
+
+    const mergedSummary = mergeCloudShownotesStep(
+      current,
+      'summary',
+      { summary: '云端生成的单步简介内容。' },
+      summaryPatch
+    );
+    expect(mergedSummary.summary).toBe('云端生成的单步简介内容。');
+    expect(mergedSummary.episodeTitle).toBe('已有手动标题');
+    expect(mergedSummary.timeline).toEqual(current.timeline);
+    expect(mergedSummary.confirmedSteps?.meta).toBe(true);
+    expect(mergedSummary.confirmedSteps?.timeline).toBe(true);
+    // 重新生成的步骤必须重置为未确认，等待用户手动确认
+    expect(mergedSummary.confirmedSteps?.summary).toBe(false);
+
+    const metaPatch = buildLocalShownotesStep('meta', project, timeline, mergedSummary);
+    expect(metaPatch.titleOptions?.length).toBe(3);
+    const mergedMeta = mergeCloudShownotesStep(
+      mergedSummary,
+      'meta',
+      {
+        episodeTitle: 'AI 推荐单集标题',
+        titleOptions: [
+          { style: 'pain_point', label: '悬念/痛点型', title: '标题 A' },
+          { style: 'insight', label: '干货/金句型', title: '标题 B' },
+          { style: 'narrative', label: '温和/陪伴型', title: '标题 C' },
+        ],
+      },
+      metaPatch
+    );
+    expect(mergedMeta.episodeTitle).toBe('AI 推荐单集标题');
+    expect(mergedMeta.titleOptions).toHaveLength(3);
+    expect(mergedMeta.summary).toBe('云端生成的单步简介内容。');
+    expect(mergedMeta.confirmedSteps?.meta).toBe(false);
+    expect(mergedMeta.confirmedSteps?.timeline).toBe(true);
   });
 });

@@ -2,11 +2,11 @@ use crate::models::{
     ColdOpenRenderSpec, DetectedSpeechSegment, ImportProgressPayload, InspectProjectRequest,
     RenderMixRequest, RenderMixResponse, TimeRangeMs, TrackInspectionResult,
 };
-use hound::{SampleFormat, WavReader, WavSpec, WavWriter};
+use hound::{SampleFormat, WavReader};
 use rustfft::{num_complex::Complex, FftPlanner};
 use std::f32::consts::PI;
 use std::fs::{self, File};
-use std::io::{BufReader, Read};
+use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
 
@@ -270,29 +270,266 @@ pub fn read_wav_f32(path: &str) -> Result<Vec<f32>, String> {
     }
 }
 
+#[inline]
+fn apply_soft_limiter_f32(s: f32, ceiling: f32) -> f32 {
+    let limited = if s.abs() > ceiling {
+        s.signum() * (ceiling + (1.0 - ceiling) * ((s.abs() - ceiling) / 0.5).tanh() * 0.08)
+    } else {
+        s
+    };
+    limited.clamp(-0.999, 0.999)
+}
+
+/// Directly loads any audio file into 48kHz mono f32 PCM in memory with zero temp WAV files.
+/// Fast path reads 48kHz mono WAV directly from disk without spawning ffmpeg.
+pub fn load_audio_48k_mono_f32(input_path: &str) -> Result<Vec<f32>, String> {
+    if let Ok(reader) = WavReader::open(input_path) {
+        let spec = reader.spec();
+        if spec.sample_rate == SAMPLE_RATE && spec.channels == 1 {
+            drop(reader);
+            return read_wav_f32(input_path);
+        }
+    }
+
+    let mut child = Command::new(find_ffmpeg_bin())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .args([
+            "-nostdin",
+            "-loglevel",
+            "error",
+            "-threads",
+            "0",
+            "-i",
+            input_path,
+            "-vn",
+            "-ac",
+            "1",
+            "-ar",
+            "48000",
+            "-f",
+            "f32le",
+            "pipe:1",
+        ])
+        .spawn()
+        .map_err(|e| format!("无法启动 ffmpeg 解码 {}: {}", input_path, e))?;
+
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "无法读取 ffmpeg 解码输出流".to_string())?;
+    let mut reader = BufReader::with_capacity(262_144, stdout);
+    let mut raw_bytes = Vec::new();
+    reader
+        .read_to_end(&mut raw_bytes)
+        .map_err(|e| format!("读取解码音频流失败: {}", e))?;
+
+    let output = child.wait_with_output().map_err(|e| e.to_string())?;
+    if !output.status.success() {
+        let err_msg = String::from_utf8_lossy(&output.stderr);
+        return Err(format!("音频解码失败 ({}): {}", input_path, err_msg.trim()));
+    }
+
+    let n_samples = raw_bytes.len() / 4;
+    let mut samples = Vec::with_capacity(n_samples);
+    for chunk in raw_bytes.chunks_exact(4) {
+        samples.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+    }
+    Ok(samples)
+}
+
+/// Streams f32 PCM through an ffmpeg audio filter graph in memory without temp files.
+fn pipe_f32_through_ffmpeg_filter(samples: &[f32], af: &str) -> Result<Vec<f32>, String> {
+    let mut child = Command::new(find_ffmpeg_bin())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .args([
+            "-nostdin",
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "f32le",
+            "-ar",
+            "48000",
+            "-ac",
+            "1",
+            "-i",
+            "pipe:0",
+            "-af",
+            af,
+            "-f",
+            "f32le",
+            "-ar",
+            "48000",
+            "-ac",
+            "1",
+            "pipe:1",
+        ])
+        .spawn()
+        .map_err(|e| format!("无法启动 ffmpeg 滤波: {}", e))?;
+
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| "无法打开 ffmpeg 输入管道".to_string())?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "无法打开 ffmpeg 输出管道".to_string())?;
+
+    let out_bytes: Vec<u8> = std::thread::scope(|s| -> Result<Vec<u8>, String> {
+        let writer_handle = s.spawn(move || -> Result<(), String> {
+            let mut buf_writer = BufWriter::with_capacity(262_144, &mut stdin);
+            let mut byte_chunk = Vec::with_capacity(65_536 * 4);
+            for chunk in samples.chunks(65_536) {
+                byte_chunk.clear();
+                for &v in chunk {
+                    byte_chunk.extend_from_slice(&v.to_le_bytes());
+                }
+                buf_writer
+                    .write_all(&byte_chunk)
+                    .map_err(|e| format!("写入 ffmpeg 管道失败: {}", e))?;
+            }
+            buf_writer
+                .flush()
+                .map_err(|e| format!("刷新 ffmpeg 管道失败: {}", e))?;
+            drop(buf_writer);
+            drop(stdin);
+            Ok(())
+        });
+
+        let mut out_reader = BufReader::with_capacity(262_144, stdout);
+        let mut buf = Vec::with_capacity(samples.len() * 4);
+        out_reader
+            .read_to_end(&mut buf)
+            .map_err(|e| format!("读取 ffmpeg 滤波输出失败: {}", e))?;
+
+        writer_handle
+            .join()
+            .map_err(|_| "ffmpeg 管道写入线程异常".to_string())??;
+
+        Ok(buf)
+    })?;
+
+    let output = child.wait_with_output().map_err(|e| e.to_string())?;
+    if !output.status.success() {
+        let err_msg = String::from_utf8_lossy(&output.stderr);
+        return Err(format!("ffmpeg 滤波处理失败: {}", err_msg.trim()));
+    }
+
+    let n_samples = out_bytes.len() / 4;
+    let mut out_samples = Vec::with_capacity(n_samples);
+    for chunk in out_bytes.chunks_exact(4) {
+        out_samples.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+    }
+    Ok(out_samples)
+}
+
+/// Encodes f32 PCM samples directly to MP3 via ffmpeg stdin pipe without temp WAV files.
+fn encode_mp3_from_f32_pipe(samples: &[f32], output_path: &str) -> Result<(), String> {
+    if let Some(parent) = Path::new(output_path).parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let mut child = Command::new(find_ffmpeg_bin())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .args([
+            "-nostdin",
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "f32le",
+            "-ar",
+            "48000",
+            "-ac",
+            "1",
+            "-i",
+            "pipe:0",
+            "-codec:a",
+            "libmp3lame",
+            "-b:a",
+            "192k",
+            output_path,
+        ])
+        .spawn()
+        .map_err(|e| format!("无法启动 ffmpeg MP3 编码: {}", e))?;
+
+    {
+        let mut stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| "无法打开 ffmpeg MP3 输入管道".to_string())?;
+        let mut buf_writer = BufWriter::with_capacity(262_144, &mut stdin);
+        let ceiling = db_to_linear(-1.0);
+        let mut byte_chunk = Vec::with_capacity(65_536 * 4);
+        for chunk in samples.chunks(65_536) {
+            byte_chunk.clear();
+            for &s in chunk {
+                let clamped = apply_soft_limiter_f32(s, ceiling);
+                byte_chunk.extend_from_slice(&clamped.to_le_bytes());
+            }
+            buf_writer
+                .write_all(&byte_chunk)
+                .map_err(|e| format!("写入 MP3 编码管道失败: {}", e))?;
+        }
+        buf_writer
+            .flush()
+            .map_err(|e| format!("刷新 MP3 编码管道失败: {}", e))?;
+    }
+
+    let output = child.wait_with_output().map_err(|e| e.to_string())?;
+    if !output.status.success() {
+        let err_msg = String::from_utf8_lossy(&output.stderr);
+        return Err(format!("导出 MP3 编码失败: {}", err_msg.trim()));
+    }
+    Ok(())
+}
+
+/// Fast buffered bulk WAV writer (16-bit PCM mono 48kHz) avoiding per-sample hound calls.
 pub fn write_wav_f32(path: &str, samples: &[f32]) -> Result<(), String> {
     if let Some(parent) = Path::new(path).parent() {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
-    let spec = WavSpec {
-        channels: 1,
-        sample_rate: SAMPLE_RATE,
-        bits_per_sample: 16,
-        sample_format: SampleFormat::Int,
-    };
-    let mut writer = WavWriter::create(path, spec).map_err(|e| e.to_string())?;
+    let file = File::create(path).map_err(|e| e.to_string())?;
+    let mut writer = BufWriter::with_capacity(262_144, file);
+    let data_bytes = (samples.len() as u64).saturating_mul(2);
+    let data_size_u32 = data_bytes.min(u32::MAX as u64 - 36) as u32;
+    let riff_size_u32 = data_size_u32.saturating_add(36);
+    let byte_rate = SAMPLE_RATE * 2;
+
+    let mut header = [0u8; 44];
+    header[0..4].copy_from_slice(b"RIFF");
+    header[4..8].copy_from_slice(&riff_size_u32.to_le_bytes());
+    header[8..12].copy_from_slice(b"WAVE");
+    header[12..16].copy_from_slice(b"fmt ");
+    header[16..20].copy_from_slice(&16u32.to_le_bytes());
+    header[20..22].copy_from_slice(&1u16.to_le_bytes()); // PCM
+    header[22..24].copy_from_slice(&1u16.to_le_bytes()); // Mono
+    header[24..28].copy_from_slice(&SAMPLE_RATE.to_le_bytes());
+    header[28..32].copy_from_slice(&byte_rate.to_le_bytes());
+    header[32..34].copy_from_slice(&2u16.to_le_bytes()); // Block align
+    header[34..36].copy_from_slice(&16u16.to_le_bytes()); // Bits per sample
+    header[36..40].copy_from_slice(b"data");
+    header[40..44].copy_from_slice(&data_size_u32.to_le_bytes());
+    writer.write_all(&header).map_err(|e| e.to_string())?;
+
     let ceiling = db_to_linear(-1.0);
-    for &s in samples {
-        let limited = if s.abs() > ceiling {
-            s.signum() * (ceiling + (1.0 - ceiling) * ((s.abs() - ceiling) / 0.5).tanh() * 0.08)
-        } else {
-            s
-        };
-        let clamped = limited.clamp(-0.999, 0.999);
-        let pcm = (clamped * 32767.0) as i16;
-        writer.write_sample(pcm).map_err(|e| e.to_string())?;
+    let mut byte_chunk = Vec::with_capacity(65_536 * 2);
+    for chunk in samples.chunks(65_536) {
+        byte_chunk.clear();
+        for &s in chunk {
+            let clamped = apply_soft_limiter_f32(s, ceiling);
+            let pcm = (clamped * 32767.0) as i16;
+            byte_chunk.extend_from_slice(&pcm.to_le_bytes());
+        }
+        writer.write_all(&byte_chunk).map_err(|e| e.to_string())?;
     }
-    writer.finalize().map_err(|e| e.to_string())?;
+    writer.flush().map_err(|e| e.to_string())?;
     Ok(())
 }
 
@@ -947,18 +1184,24 @@ fn slice_bgm_samples(samples: Vec<f32>, source_start_ms: Option<i64>, source_end
     }
 }
 
-fn render_cold_open_block(full_aligned_mix: &[f32], spec: &ColdOpenRenderSpec) -> Vec<f32> {
+fn render_cold_open_block(full_aligned_mix: &[f32], spec: &ColdOpenRenderSpec) -> (Vec<f32>, Vec<(usize, usize)>) {
     let has_clips = spec.enabled && !spec.clips.is_empty();
     let has_intro_vo = spec.intro_vo_wav_path.as_ref().map_or(false, |p| !p.trim().is_empty());
     let has_intro_bgm = spec.bgm_wav_path.as_ref().map_or(false, |p| !p.trim().is_empty());
-    if !has_clips && !has_intro_vo && !has_intro_bgm {
-        return Vec::new();
+    let explicit_prefix_samples = spec
+        .prefix_duration_ms
+        .map(|ms| ((ms.max(0) as usize) * (SAMPLE_RATE as usize)) / 1000);
+    if !has_clips && !has_intro_vo && !has_intro_bgm && explicit_prefix_samples.unwrap_or(0) == 0 {
+        return (Vec::new(), Vec::new());
     }
 
     // Pure Intro BGM mode (no highlights clips and no intro voiceover)
     if !has_clips && !has_intro_vo {
         let bgm_total_samples = ((spec.intro_bgm_duration_ms.unwrap_or(10_000).max(500) as usize) * (SAMPLE_RATE as usize)) / 1000;
-        let mut voice_track = vec![0.0_f32; bgm_total_samples];
+        let canvas_samples = explicit_prefix_samples
+            .map(|p| if has_intro_bgm { p.max(bgm_total_samples) } else { p })
+            .unwrap_or(bgm_total_samples);
+        let mut voice_track = vec![0.0_f32; canvas_samples];
         let mut bgm_samples = spec
             .bgm_wav_path
             .as_ref()
@@ -976,52 +1219,62 @@ fn render_cold_open_block(full_aligned_mix: &[f32], spec: &ColdOpenRenderSpec) -
             let normal_g = db_to_linear(spec.normal_gain_db);
             let fade_in_len = ((spec.intro_bgm_fade_in_ms.unwrap_or(800).max(50) as usize) * (SAMPLE_RATE as usize)) / 1000;
             let fade_out_len = ((spec.intro_bgm_fade_out_ms.unwrap_or(800).max(50) as usize) * (SAMPLE_RATE as usize)) / 1000;
+            let bgm_start = spec
+                .intro_bgm_start_offset_ms
+                .map(|ms| ((ms.max(0) as usize) * (SAMPLE_RATE as usize)) / 1000)
+                .unwrap_or(0)
+                .min(voice_track.len());
+            let bgm_end = (bgm_start + bgm_total_samples).min(voice_track.len());
+            let bgm_span = bgm_end.saturating_sub(bgm_start);
 
-            for i in 0..voice_track.len() {
+            for rel_i in 0..bgm_span {
                 let mut edge_fade = 1.0_f32;
-                if i < fade_in_len {
-                    edge_fade = (i as f32) / (fade_in_len as f32);
-                } else if voice_track.len() > fade_out_len && i >= voice_track.len() - fade_out_len {
-                    let rem = voice_track.len() - i;
+                if rel_i < fade_in_len {
+                    edge_fade = (rel_i as f32) / (fade_in_len as f32);
+                } else if bgm_span > fade_out_len && rel_i >= bgm_span - fade_out_len {
+                    let rem = bgm_span - rel_i;
                     edge_fade = (rem as f32) / (fade_out_len as f32);
                 }
-                let bgm_val = bgm_samples[i % bgm_samples.len()];
-                voice_track[i] = bgm_val * normal_g * edge_fade;
+                let bgm_val = bgm_samples[rel_i % bgm_samples.len()];
+                voice_track[bgm_start + rel_i] = bgm_val * normal_g * edge_fade;
             }
         }
-        return voice_track;
+        return (voice_track, Vec::new());
     }
 
     let lead_samples = ((spec.intro_lead_in_ms.max(0) as usize) * (SAMPLE_RATE as usize)) / 1000;
     let tail_samples = ((spec.outro_tail_ms.max(0) as usize) * (SAMPLE_RATE as usize)) / 1000;
     let gap_samples = ((spec.gap_ms.max(200) as usize) * (SAMPLE_RATE as usize)) / 1000;
 
-    let mut voice_track = vec![0.0_f32; lead_samples];
-    let mut voice_active_mask = vec![false; lead_samples];
+    let mut placed_segments: Vec<(usize, Vec<f32>)> = Vec::new();
+    let mut cursor_samples = lead_samples;
+    let mut max_clips_end = 0usize;
 
-    for (idx, clip) in spec.clips.iter().enumerate() {
-        let s_idx = ((clip.source_start_ms.max(0) as usize) * (SAMPLE_RATE as usize)) / 1000;
-        let e_idx = ((clip.source_end_ms.max(0) as usize) * (SAMPLE_RATE as usize)) / 1000;
-        if s_idx < full_aligned_mix.len() && e_idx > s_idx {
-            let clamped_e = e_idx.min(full_aligned_mix.len());
-            let mut clip_buf = full_aligned_mix[s_idx..clamped_e].to_vec();
-            if clip_buf.len() >= (SAMPLE_RATE as usize) / 10 {
-                let _ = normalize_master_mix_loudness(&mut clip_buf, -16.0, -1.0);
-            }
-            let prev_len = voice_track.len();
-            append_with_equal_power_crossfade(&mut voice_track, &clip_buf, 960);
-            voice_active_mask.resize(voice_track.len(), true);
-            for flag in &mut voice_active_mask[prev_len..] {
-                *flag = true;
-            }
-            if idx + 1 < spec.clips.len() {
-                voice_track.extend(std::iter::repeat(0.0).take(gap_samples));
-                voice_active_mask.extend(std::iter::repeat(false).take(gap_samples));
+    if has_clips {
+        for clip in &spec.clips {
+            let s_idx = ((clip.source_start_ms.max(0) as usize) * (SAMPLE_RATE as usize)) / 1000;
+            let e_idx = ((clip.source_end_ms.max(0) as usize) * (SAMPLE_RATE as usize)) / 1000;
+            if s_idx < full_aligned_mix.len() && e_idx > s_idx {
+                let clamped_e = e_idx.min(full_aligned_mix.len());
+                let mut clip_buf = full_aligned_mix[s_idx..clamped_e].to_vec();
+                if clip_buf.len() >= (SAMPLE_RATE as usize) / 10 {
+                    let _ = normalize_master_mix_loudness(&mut clip_buf, -16.0, -1.0);
+                }
+                let start_idx = clip
+                    .intro_start_ms
+                    .map(|ms| ((ms.max(0) as usize) * (SAMPLE_RATE as usize)) / 1000)
+                    .unwrap_or(cursor_samples);
+                let end_idx = start_idx + clip_buf.len();
+                if end_idx > max_clips_end {
+                    max_clips_end = end_idx;
+                }
+                cursor_samples = end_idx + gap_samples;
+                placed_segments.push((start_idx, clip_buf));
             }
         }
     }
 
-    // Append Fixed Intro Voiceover if provided
+    // Place Fixed Intro Voiceover at its timeline startOffsetMs (or after clips if omitted)
     if let Some(ref vo_path) = spec.intro_vo_wav_path {
         let vo_samples = (|| -> Option<Vec<f32>> {
             let tmp_vo = std::env::temp_dir().join(format!("podcraft_vo_{}.wav", std::process::id()));
@@ -1032,31 +1285,73 @@ fn render_cold_open_block(full_aligned_mix: &[f32], spec: &ColdOpenRenderSpec) -
         if let Some(mut vo_buf) = vo_samples {
             if !vo_buf.is_empty() {
                 let _ = normalize_master_mix_loudness(&mut vo_buf, -16.0, -1.0);
-                // Short breath gap before fixed voiceover
                 let vo_lead_gap = (350usize * (SAMPLE_RATE as usize)) / 1000;
-                voice_track.extend(std::iter::repeat(0.0).take(vo_lead_gap));
-                voice_active_mask.extend(std::iter::repeat(false).take(vo_lead_gap));
-
-                let prev_len = voice_track.len();
-                append_with_equal_power_crossfade(&mut voice_track, &vo_buf, 960);
-                voice_active_mask.resize(voice_track.len(), true);
-                for flag in &mut voice_active_mask[prev_len..] {
-                    *flag = true;
-                }
+                let default_vo_start = if max_clips_end > 0 {
+                    max_clips_end + vo_lead_gap
+                } else {
+                    0
+                };
+                let vo_start_idx = spec
+                    .intro_vo_start_offset_ms
+                    .map(|ms| ((ms.max(0) as usize) * (SAMPLE_RATE as usize)) / 1000)
+                    .unwrap_or(default_vo_start);
+                placed_segments.push((vo_start_idx, vo_buf));
             }
         }
     }
 
-    voice_track.extend(std::iter::repeat(0.0).take(tail_samples));
-    voice_active_mask.extend(std::iter::repeat(false).take(tail_samples));
+    let max_voice_end = placed_segments
+        .iter()
+        .map(|(s, b)| s + b.len())
+        .max()
+        .unwrap_or(0);
+    let mut total_samples = if let Some(prefix_samples) = explicit_prefix_samples {
+        max_voice_end.max(prefix_samples)
+    } else if max_voice_end > 0 {
+        max_voice_end + tail_samples
+    } else {
+        0
+    };
 
-    let bgm_target_len = spec.intro_bgm_duration_ms
-        .map(|ms| ((ms.max(0) as usize) * (SAMPLE_RATE as usize)) / 1000)
-        .unwrap_or(voice_track.len());
-    if bgm_target_len > voice_track.len() {
-        let diff = bgm_target_len - voice_track.len();
-        voice_track.extend(std::iter::repeat(0.0).take(diff));
-        voice_active_mask.extend(std::iter::repeat(false).take(diff));
+    if has_intro_bgm {
+        let bgm_start_off = spec
+            .intro_bgm_start_offset_ms
+            .map(|ms| ((ms.max(0) as usize) * (SAMPLE_RATE as usize)) / 1000)
+            .unwrap_or(0);
+        let bgm_target_len = spec
+            .intro_bgm_duration_ms
+            .map(|ms| bgm_start_off + ((ms.max(0) as usize) * (SAMPLE_RATE as usize)) / 1000)
+            .unwrap_or(total_samples);
+        if bgm_target_len > total_samples {
+            total_samples = bgm_target_len;
+        }
+    }
+
+    let mut voice_track = vec![0.0_f32; total_samples];
+    let mut voice_active_mask = vec![false; total_samples];
+    let mut voice_ranges: Vec<(usize, usize)> = Vec::new();
+    let edge_fade_max = (10usize * (SAMPLE_RATE as usize)) / 1000; // 10ms anti-click fade
+
+    for (start_idx, buf) in placed_segments {
+        let len = buf.len();
+        if len == 0 || start_idx >= voice_track.len() {
+            continue;
+        }
+        let fade_len = edge_fade_max.min(len / 4);
+        let usable = len.min(voice_track.len() - start_idx);
+        voice_ranges.push((start_idx, start_idx + usable));
+        for i in 0..usable {
+            let mut env = 1.0_f32;
+            if fade_len > 0 {
+                if i < fade_len {
+                    env = (i as f32) / (fade_len as f32);
+                } else if i >= len - fade_len {
+                    env = ((len - i) as f32) / (fade_len as f32);
+                }
+            }
+            voice_track[start_idx + i] += buf[i] * env;
+            voice_active_mask[start_idx + i] = true;
+        }
     }
 
     let mut bgm_samples = spec
@@ -1130,7 +1425,7 @@ fn render_cold_open_block(full_aligned_mix: &[f32], spec: &ColdOpenRenderSpec) -
         let _ = normalize_master_mix_loudness(&mut voice_track, -16.0, -1.0);
     }
 
-    voice_track
+    (voice_track, voice_ranges)
 }
 
 /// Measures ITU-R BS.1770-4 / EBU R128 integrated loudness (LUFS) of 48kHz mono samples.
@@ -1369,27 +1664,211 @@ pub fn normalize_master_mix_loudness(
     Ok((initial_lufs, total_delta_db))
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct PcmBleedSimilarity {
+    pub wave_ncc: f32,
+    pub env_corr: f32,
+    pub is_similar_bleed: bool,
+}
+
+/// 评估两路 48kHz PCM 切片的波形与包络相似度，用于主发言强力避让模式识别大音量同源串音。
+pub fn compute_pcm_bleed_similarity(dom: &[f32], sec: &[f32]) -> PcmBleedSimilarity {
+    let n = dom.len().min(sec.len());
+    if n < 240 {
+        return PcmBleedSimilarity {
+            wave_ncc: 0.0,
+            env_corr: 0.0,
+            is_similar_bleed: false,
+        };
+    }
+
+    // 1. 4x 降采样（12kHz）延迟容错归一化互相关（覆盖 ±8ms 同屋麦距）
+    let m = n / 4;
+    let mut ds_a = Vec::with_capacity(m);
+    let mut ds_b = Vec::with_capacity(m);
+    for i in 0..m {
+        ds_a.push(dom[i * 4]);
+        ds_b.push(sec[i * 4]);
+    }
+
+    let max_lag = 96usize.min(m / 3);
+    let mut max_wave_ncc = 0.0_f32;
+    let mut lag = -(max_lag as isize);
+    while lag <= max_lag as isize {
+        let start_a = if lag < 0 { (-lag) as usize } else { 0 };
+        let start_b = if lag > 0 { lag as usize } else { 0 };
+        let overlap = m.saturating_sub(start_a.max(start_b));
+        if overlap >= 32 {
+            let mut sum_a = 0.0_f64;
+            let mut sum_b = 0.0_f64;
+            for k in 0..overlap {
+                sum_a += ds_a[start_a + k] as f64;
+                sum_b += ds_b[start_b + k] as f64;
+            }
+            let mean_a = sum_a / overlap as f64;
+            let mean_b = sum_b / overlap as f64;
+            let mut dot = 0.0_f64;
+            let mut ea = 0.0_f64;
+            let mut eb = 0.0_f64;
+            for k in 0..overlap {
+                let da = ds_a[start_a + k] as f64 - mean_a;
+                let db = ds_b[start_b + k] as f64 - mean_b;
+                dot += da * db;
+                ea += da * da;
+                eb += db * db;
+            }
+            if ea > 1e-12 && eb > 1e-12 {
+                let ncc = (dot.abs() / (ea * eb).sqrt()) as f32;
+                if ncc > max_wave_ncc {
+                    max_wave_ncc = ncc;
+                }
+            }
+        }
+        lag += 2;
+    }
+
+    // 2. 2.5ms 子帧 RMS 包络 Pearson 相关（应对房间混响导致的相位失真）
+    let mut best_env_corr = 0.0_f32;
+    const ENV_BLOCK: usize = 120;
+    if n >= 720 {
+        let num_blocks = (n / ENV_BLOCK).min(16);
+        let mut env_a = Vec::with_capacity(num_blocks);
+        let mut env_b = Vec::with_capacity(num_blocks);
+        for b in 0..num_blocks {
+            let s = b * ENV_BLOCK;
+            let e = s + ENV_BLOCK;
+            let mut sq_a = 0.0_f64;
+            let mut sq_b = 0.0_f64;
+            for idx in s..e {
+                let va = dom[idx] as f64;
+                let vb = sec[idx] as f64;
+                sq_a += va * va;
+                sq_b += vb * vb;
+            }
+            env_a.push((sq_a / ENV_BLOCK as f64).sqrt() as f32);
+            env_b.push((sq_b / ENV_BLOCK as f64).sqrt() as f32);
+        }
+
+        let calc_cv = |v: &[f32]| -> f32 {
+            let mean = v.iter().sum::<f32>() / (v.len().max(1) as f32);
+            if mean <= 1e-6 {
+                return 0.0;
+            }
+            let var = v.iter().map(|x| (x - mean) * (x - mean)).sum::<f32>() / (v.len() as f32);
+            var.sqrt() / mean
+        };
+
+        if calc_cv(&env_a) >= 0.08 && calc_cv(&env_b) >= 0.08 {
+            for elag in -2isize..=2isize {
+                let sa = if elag < 0 { (-elag) as usize } else { 0 };
+                let sb = if elag > 0 { elag as usize } else { 0 };
+                let olen = num_blocks.saturating_sub(sa.max(sb));
+                if olen < 4 {
+                    continue;
+                }
+                let mean_a = env_a[sa..sa + olen].iter().sum::<f32>() / (olen as f32);
+                let mean_b = env_b[sb..sb + olen].iter().sum::<f32>() / (olen as f32);
+                let mut dot = 0.0_f64;
+                let mut ea = 0.0_f64;
+                let mut eb = 0.0_f64;
+                for k in 0..olen {
+                    let da = (env_a[sa + k] - mean_a) as f64;
+                    let db = (env_b[sb + k] - mean_b) as f64;
+                    dot += da * db;
+                    ea += da * da;
+                    eb += db * db;
+                }
+                if ea > 1e-12 && eb > 1e-12 {
+                    let corr = (dot / (ea * eb).sqrt()) as f32;
+                    if corr > best_env_corr {
+                        best_env_corr = corr;
+                    }
+                }
+            }
+        }
+    }
+
+    let is_similar_bleed =
+        max_wave_ncc >= 0.62 || (max_wave_ncc >= 0.38 && best_env_corr >= 0.78);
+
+    PcmBleedSimilarity {
+        wave_ncc: max_wave_ncc,
+        env_corr: best_env_corr,
+        is_similar_bleed,
+    }
+}
+
+/// Precomputes a per-frame boolean mask for millisecond intervals in O(N_intervals) time.
+fn build_interval_frame_mask<'a, I>(
+    intervals: I,
+    n_frames: usize,
+    frame_step_ms: i64,
+    pre_ms: i64,
+    post_ms: i64,
+) -> Vec<bool>
+where
+    I: IntoIterator<Item = (i64, i64)>,
+{
+    let mut mask = vec![false; n_frames];
+    if n_frames == 0 || frame_step_ms <= 0 {
+        return mask;
+    }
+    for (start_ms, end_ms) in intervals {
+        let lo_ms = (start_ms - pre_ms).max(0);
+        let hi_ms = end_ms + post_ms;
+        if hi_ms < 0 || hi_ms < lo_ms {
+            continue;
+        }
+        let s_idx = ((lo_ms + frame_step_ms - 1) / frame_step_ms) as usize;
+        let e_idx = ((hi_ms / frame_step_ms) as usize).min(n_frames - 1);
+        if s_idx <= e_idx && s_idx < n_frames {
+            for flag in &mut mask[s_idx..=e_idx] {
+                *flag = true;
+            }
+        }
+    }
+    mask
+}
+
 pub fn render_master_podcast_mix(req: &RenderMixRequest) -> Result<RenderMixResponse, String> {
+    render_master_podcast_mix_with_progress(req, |_, _, _| {})
+}
+
+pub fn render_master_podcast_mix_with_progress<F>(
+    req: &RenderMixRequest,
+    mut on_progress: F,
+) -> Result<RenderMixResponse, String>
+where
+    F: FnMut(u8, &str, &str),
+{
     let speaker_tracks: Vec<&TrackInspectionResult> =
         req.tracks.iter().filter(|t| !t.is_ref).collect();
     if speaker_tracks.is_empty() {
         return Err("没有可导出的发言人音轨".into());
     }
 
-    let tmp_dir = std::env::temp_dir().join(format!("podcraft_render_{}", std::process::id()));
-    fs::create_dir_all(&tmp_dir).map_err(|e| e.to_string())?;
+    on_progress(15, "export_load", "正在并行读取并解码发言人音轨...");
 
-    let mut loaded_stems: Vec<(&TrackInspectionResult, Vec<f32>, Vec<f32>)> = Vec::new();
+    let raw_stems_res: Vec<Result<Vec<f32>, String>> = std::thread::scope(|s| {
+        let handles: Vec<_> = speaker_tracks
+            .iter()
+            .map(|tr| s.spawn(move || load_audio_48k_mono_f32(&tr.normalized_wav_path)))
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| {
+                h.join()
+                    .map_err(|_| "音轨解码线程异常".to_string())?
+            })
+            .collect()
+    });
+
+    let mut loaded_stems: Vec<(&TrackInspectionResult, Vec<f32>, Vec<f32>)> =
+        Vec::with_capacity(speaker_tracks.len());
     let mut max_len = 0usize;
 
-    for tr in &speaker_tracks {
-        let tmp_wav = tmp_dir
-            .join(format!("render_stem_{}.wav", tr.id))
-            .to_string_lossy()
-            .to_string();
-        normalize_to_wav48k(&tr.normalized_wav_path, &tmp_wav)?;
-        let raw = read_wav_f32(&tmp_wav)?;
-        let _ = fs::remove_file(&tmp_wav);
+    for (tr, raw_res) in speaker_tracks.iter().zip(raw_stems_res) {
+        let raw = raw_res?;
 
         let offset_samples = ((tr.sync_offset_ms as i128) * (SAMPLE_RATE as i128)) / 1000;
         let mut aligned = Vec::new();
@@ -1417,11 +1896,12 @@ pub fn render_master_podcast_mix(req: &RenderMixRequest) -> Result<RenderMixResp
         }
         loaded_stems.push((tr, aligned, room_tone));
     }
-    let _ = fs::remove_dir_all(&tmp_dir);
 
     if max_len == 0 {
         return Err("音轨内容为空".into());
     }
+
+    on_progress(35, "export_mix", "正在进行多轨门限防串音与混音合成...");
 
     let mut master_timeline = vec![0.0_f32; max_len];
     let default_room_tone = loaded_stems
@@ -1484,16 +1964,67 @@ pub fn render_master_podcast_mix(req: &RenderMixRequest) -> Result<RenderMixResp
     let mut noise_floor = vec![0.0025_f32; n_stems];
     let mut hold_frames_rem = vec![0usize; n_stems];
     let frame_step = 480usize; // 10ms
+    let frame_step_ms = 10i64;
     let look_extra = 240usize; // 5ms lookahead
+    let n_frames = (max_len + frame_step - 1) / frame_step;
 
-    for chunk_start in (0..max_len).step_by(frame_step) {
+    let laughter_mask = build_interval_frame_mask(
+        req.active_intervals
+            .iter()
+            .filter(|iv| iv.is_laughter_or_overlap)
+            .map(|iv| (iv.start_ms, iv.end_ms)),
+        n_frames,
+        frame_step_ms,
+        lookahead_ms,
+        hold_ms,
+    );
+    let stem_primary_masks: Vec<Vec<bool>> = prep_stems
+        .iter()
+        .map(|(id, _, _, _)| {
+            if !has_primary_spec {
+                vec![false; n_frames]
+            } else {
+                build_interval_frame_mask(
+                    req.primary_intervals
+                        .iter()
+                        .filter(|iv| iv.track_id == *id)
+                        .map(|iv| (iv.start_ms, iv.end_ms)),
+                    n_frames,
+                    frame_step_ms,
+                    lookahead_ms,
+                    hold_ms,
+                )
+            }
+        })
+        .collect();
+    let stem_active_masks: Vec<Vec<bool>> = prep_stems
+        .iter()
+        .map(|(id, _, _, _)| {
+            if req.auto_solo_mode == "off" || n_stems <= 1 {
+                vec![false; n_frames]
+            } else {
+                build_interval_frame_mask(
+                    req.active_intervals
+                        .iter()
+                        .filter(|iv| iv.track_id == *id)
+                        .map(|iv| (iv.start_ms, iv.end_ms)),
+                    n_frames,
+                    frame_step_ms,
+                    80,
+                    180,
+                )
+            }
+        })
+        .collect();
+
+    let mut rms_cur = vec![0.0_f32; n_stems];
+    let mut rms_eff = vec![0.0_f32; n_stems];
+    let mut primary_hit = vec![false; n_stems];
+
+    for (frame_idx, chunk_start) in (0..max_len).step_by(frame_step).enumerate() {
         let chunk_end = (chunk_start + frame_step).min(max_len);
         let look_end = (chunk_end + look_extra).min(max_len);
         let chunk_len = (chunk_end - chunk_start).max(1) as f64;
-        let t_ms = ((chunk_start as i64) * 1000) / (SAMPLE_RATE as i64);
-
-        let mut rms_cur = vec![0.0_f32; n_stems];
-        let mut rms_eff = vec![0.0_f32; n_stems];
         let mut max_rms = 0.0_f32;
 
         for (ti, (_id, stem, _rt, base_gain)) in prep_stems.iter().enumerate() {
@@ -1530,38 +2061,45 @@ pub fn render_master_podcast_mix(req: &RenderMixRequest) -> Result<RenderMixResp
             }
         }
 
-        let any_laughter = req.active_intervals.iter().any(|iv| {
-            iv.is_laughter_or_overlap
-                && t_ms >= iv.start_ms - lookahead_ms
-                && t_ms <= iv.end_ms + hold_ms
-        });
-        let primary_hit: Vec<bool> = prep_stems
-            .iter()
-            .map(|(id, _, _, _)| {
-                has_primary_spec
-                    && req.primary_intervals.iter().any(|iv| {
-                        iv.track_id == *id
-                            && t_ms >= iv.start_ms - lookahead_ms
-                            && t_ms <= iv.end_ms + hold_ms
-                    })
-            })
-            .collect();
-        let any_primary_now = primary_hit.iter().any(|&p| p);
+        let any_laughter = laughter_mask[frame_idx];
+        let mut any_primary_now = false;
+        let mut dom_ti = 0usize;
+        let mut dom_loudness = -1.0_f32;
+        for ti in 0..n_stems {
+            let hit = stem_primary_masks[ti][frame_idx];
+            primary_hit[ti] = hit;
+            if hit {
+                any_primary_now = true;
+            }
+            if rms_eff[ti] > dom_loudness {
+                dom_loudness = rms_eff[ti];
+                dom_ti = ti;
+            }
+        }
+        if any_primary_now {
+            let mut pri_best_ti: Option<usize> = None;
+            let mut pri_best_rms = -1.0_f32;
+            for ti in 0..n_stems {
+                if primary_hit[ti] && rms_eff[ti] >= max_rms * 0.80 && rms_eff[ti] > pri_best_rms {
+                    pri_best_rms = rms_eff[ti];
+                    pri_best_ti = Some(ti);
+                }
+            }
+            if let Some(pti) = pri_best_ti {
+                dom_ti = pti;
+            }
+        }
 
-        for (ti, (id, stem, room_tone, base_gain)) in prep_stems.iter().enumerate() {
+        for (ti, (_id, stem, room_tone, base_gain)) in prep_stems.iter().enumerate() {
             let eff = rms_eff[ti];
             let floor_thr = (noise_floor[ti] * 3.1).max(0.011);
             let dom_ratio = if max_rms > 1e-6 { eff / max_rms } else { 1.0 };
             let sub_len = chunk_end - chunk_start;
 
-            let target_gate = if req.auto_solo_mode == "off" || n_stems <= 1 {
+            let mut target_gate = if req.auto_solo_mode == "off" || n_stems <= 1 {
                 1.0_f32
             } else {
-                let transcript_active = req.active_intervals.iter().any(|iv| {
-                    iv.track_id == *id
-                        && t_ms >= iv.start_ms - 80
-                        && t_ms <= iv.end_ms + 180
-                });
+                let transcript_active = stem_active_masks[ti][frame_idx];
                 let indep_speech = eff >= floor_thr && (max_rms < 0.018 || dom_ratio >= 0.35);
 
                 if any_primary_now {
@@ -1610,6 +2148,24 @@ pub fn render_master_podcast_mix(req: &RenderMixRequest) -> Result<RenderMixResp
                     }
                 }
             };
+
+            if req.auto_solo_mode == "hard_mute"
+                && n_stems > 1
+                && max_rms >= 0.014
+                && ti != dom_ti
+                && target_gate > single_bleed_gain + 0.05
+                && eff >= floor_thr * 0.8
+            {
+                let win_start = chunk_start.saturating_sub(960);
+                let sim = compute_pcm_bleed_similarity(
+                    &prep_stems[dom_ti].1[win_start..chunk_end],
+                    &stem[win_start..chunk_end],
+                );
+                if sim.is_similar_bleed {
+                    hold_frames_rem[ti] = 0;
+                    target_gate = single_bleed_gain;
+                }
+            }
 
             let mut g = if gate_g[ti] < 0.0 { target_gate } else { gate_g[ti] };
             let coeff = if target_gate > g { coeff_att } else { coeff_rel };
@@ -1660,7 +2216,9 @@ pub fn render_master_podcast_mix(req: &RenderMixRequest) -> Result<RenderMixResp
         }
     }
 
-    let cold_open_pcm = render_cold_open_block(&master_timeline, &req.cold_open);
+    on_progress(55, "export_edit", "正在执行气口剪辑拼接与垫乐混音...");
+
+    let (cold_open_pcm, mut voice_ranges) = render_cold_open_block(&master_timeline, &req.cold_open);
     let cold_open_duration_ms = ((cold_open_pcm.len() as i64) * 1000) / (SAMPLE_RATE as i64);
 
     let mut edited_body: Vec<f32> = Vec::new();
@@ -1708,8 +2266,13 @@ pub fn render_master_podcast_mix(req: &RenderMixRequest) -> Result<RenderMixResp
     }
 
     let mut final_mix = cold_open_pcm;
+    let body_start_idx = final_mix.len();
     if !edited_body.is_empty() {
-        append_with_equal_power_crossfade(&mut final_mix, &edited_body, 1200);
+        if req.cold_open.prefix_duration_ms.is_some() {
+            final_mix.extend_from_slice(&edited_body);
+        } else {
+            append_with_equal_power_crossfade(&mut final_mix, &edited_body, 1200);
+        }
     }
 
     // =========================================================================
@@ -1718,19 +2281,18 @@ pub fn render_master_podcast_mix(req: &RenderMixRequest) -> Result<RenderMixResp
     // 统一等价 BGM 片段混音（支持多个 BGM 或同一 BGM 多次使用，独立位置与截取长度，超出片尾自动延长）
     // =========================================================================
     let speech_end_idx = final_mix.len();
-    let mix_bgm_clip_into_final = |final_mix: &mut Vec<f32>, clip: &crate::models::OutroBgmRenderSpec, idx: usize| {
+    if speech_end_idx > body_start_idx {
+        // 正式内容作为单一连续整体做避让：内部哪怕存在静止/停顿，也不会被 ducking 填充
+        voice_ranges.push((body_start_idx, speech_end_idx));
+    }
+    let mix_bgm_clip_into_final = |final_mix: &mut Vec<f32>, clip: &crate::models::OutroBgmRenderSpec, _idx: usize| {
         if !clip.enabled || final_mix.is_empty() {
             return;
         }
         let Some(ref p) = clip.bgm_wav_path else {
             return;
         };
-        let tmp_bgm = std::env::temp_dir().join(format!("podcraft_bgm_clip_{}_{}.wav", std::process::id(), idx));
-        let tmp_str = tmp_bgm.to_string_lossy().to_string();
-        if normalize_to_wav48k(p, &tmp_str).is_err() {
-            return;
-        }
-        let Ok(mut bgm_samples) = read_wav_f32(&tmp_str) else {
+        let Ok(mut bgm_samples) = load_audio_48k_mono_f32(p) else {
             return;
         };
         if bgm_samples.is_empty() {
@@ -1772,27 +2334,23 @@ pub fn render_master_podcast_mix(req: &RenderMixRequest) -> Result<RenderMixResp
         let ducked_g = db_to_linear(clip.ducked_gain_db);
         let fade_in_len = ((clip.fade_in_ms.unwrap_or(800).max(50) as usize) * (SAMPLE_RATE as usize)) / 1000;
         let fade_out_len = ((clip.fade_out_ms.unwrap_or(800).max(50) as usize) * (SAMPLE_RATE as usize)) / 1000;
-        let win = (50usize * (SAMPLE_RATE as usize)) / 1000;
         let lookahead = fade_out_len.min(span);
         let attack_tau = ((fade_out_len as f32) / (SAMPLE_RATE as f32) / 3.0).max(0.02);
         let release_tau = ((fade_in_len as f32) / (SAMPLE_RATE as f32) / 3.0).max(0.02);
         let coeff_attack = 1.0_f32 - (-1.0_f32 / (attack_tau * SAMPLE_RATE as f32)).exp();
         let coeff_release = 1.0_f32 - (-1.0_f32 / (release_tau * SAMPLE_RATE as f32)).exp();
 
+        // 仅金句间隙与正片结束后的区域保持未避让；正片整体与每段金句/口播保持持续避让
         let mut voice_mask = vec![false; span];
-        let mut c = 0usize;
-        while c < span {
-            let c_end = (c + win).min(span);
-            let mut sum_sq = 0.0_f64;
-            for s in &final_mix[start_idx + c..start_idx + c_end] {
-                sum_sq += (*s as f64) * (*s as f64);
+        for &(vs, ve) in &voice_ranges {
+            if ve <= start_idx || vs >= end_idx {
+                continue;
             }
-            let rms = (sum_sq / ((c_end - c).max(1) as f64)).sqrt();
-            let active = rms > 0.015;
-            for f in &mut voice_mask[c..c_end] {
-                *f = active;
+            let local_s = vs.saturating_sub(start_idx);
+            let local_e = (ve - start_idx).min(span);
+            for f in &mut voice_mask[local_s..local_e] {
+                *f = true;
             }
-            c = c_end;
         }
 
         let mut current_g = normal_g;
@@ -1822,49 +2380,18 @@ pub fn render_master_podcast_mix(req: &RenderMixRequest) -> Result<RenderMixResp
         mix_bgm_clip_into_final(&mut final_mix, outro, 0);
     }
 
-    // 若开启去口水音/高通降噪，先在响度标准化之前执行，避免滤波改变最终响度与真峰值
+    // 若开启去口水音/高通降噪，先在响度标准化之前通过内存管道执行，避免大文件磁盘读写
     if req.de_click_enabled {
-        let tmp_in = format!("{}.declick_in.wav", req.output_path);
-        let tmp_out = format!("{}.declick_out.wav", req.output_path);
-        if write_wav_f32(&tmp_in, &final_mix).is_ok() {
-            let af = if req.de_click_strength == "strong" {
-                "highpass=f=85,adeclick=w=55:o=75:a=2:t=1.6:b=2,equalizer=f=6200:t=q:w=2.4:g=-3.5"
-            } else {
-                "highpass=f=80,adeclick=w=45:o=75:a=2:t=2.2:b=2"
-            };
-            let status = Command::new(find_ffmpeg_bin())
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::piped())
-                .args([
-                    "-nostdin",
-                    "-loglevel",
-                    "error",
-                    "-y",
-                    "-i",
-                    &tmp_in,
-                    "-af",
-                    af,
-                    "-ar",
-                    "48000",
-                    "-ac",
-                    "1",
-                    "-c:a",
-                    "pcm_f32le",
-                    &tmp_out,
-                ])
-                .output();
-            if let Ok(out) = status {
-                if out.status.success() {
-                    if let Ok(cleaned) = read_wav_f32(&tmp_out) {
-                        if !cleaned.is_empty() {
-                            final_mix = cleaned;
-                        }
-                    }
-                }
+        on_progress(70, "export_declick", "正在执行高通降噪与去口水音瞬态修复...");
+        let af = if req.de_click_strength == "strong" {
+            "highpass=f=85,adeclick=w=55:o=75:a=2:t=1.6:b=2,equalizer=f=6200:t=q:w=2.4:g=-3.5"
+        } else {
+            "highpass=f=80,adeclick=w=45:o=75:a=2:t=2.2:b=2"
+        };
+        if let Ok(cleaned) = pipe_f32_through_ffmpeg_filter(&final_mix, af) {
+            if !cleaned.is_empty() {
+                final_mix = cleaned;
             }
-            let _ = fs::remove_file(&tmp_in);
-            let _ = fs::remove_file(&tmp_out);
         }
     }
 
@@ -1874,12 +2401,12 @@ pub fn render_master_podcast_mix(req: &RenderMixRequest) -> Result<RenderMixResp
     // 并应用 -1.0 dBTP 广播级峰值透明保护，杜绝任何有损编码过冲削波爆音。
     // =========================================================================
     if req.loudness_align_enabled {
+        on_progress(78, "export_loudness", "正在执行 -16.0 LUFS 母带响度二次标准化...");
         match normalize_master_mix_loudness(&mut final_mix, req.target_lufs, -1.0) {
             Ok((meas_lufs, delta_db)) => {
-                let final_lufs = measure_integrated_lufs(&final_mix);
                 eprintln!(
-                    "[render_master_podcast_mix] 最终合并成片二次音量标准化完成: 测量响度 {:.1} LUFS -> 目标 {:.1} LUFS (调整 {:+.1} dB, 实测成片 {:.1} LUFS)",
-                    meas_lufs, req.target_lufs, delta_db, final_lufs
+                    "[render_master_podcast_mix] 最终合并成片二次音量标准化完成: 测量响度 {:.1} LUFS -> 目标 {:.1} LUFS (调整 {:+.1} dB, 预计成片 {:.1} LUFS)",
+                    meas_lufs, req.target_lufs, delta_db, meas_lufs + delta_db
                 );
             }
             Err(e) => {
@@ -1891,31 +2418,10 @@ pub fn render_master_podcast_mix(req: &RenderMixRequest) -> Result<RenderMixResp
     let duration_ms = ((final_mix.len() as i64) * 1000) / (SAMPLE_RATE as i64);
 
     if req.output_path.to_lowercase().ends_with(".mp3") {
-        let tmp_wav = format!("{}.tmp.wav", req.output_path);
-        write_wav_f32(&tmp_wav, &final_mix)?;
-        let mut cmd = Command::new(find_ffmpeg_bin());
-        cmd.stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .args([
-                "-nostdin",
-                "-loglevel",
-                "error",
-                "-y",
-                "-i",
-                &tmp_wav,
-                "-codec:a",
-                "libmp3lame",
-                "-b:a",
-                "192k",
-                &req.output_path,
-            ]);
-        let output = cmd.output().map_err(|e| e.to_string())?;
-        let _ = fs::remove_file(&tmp_wav);
-        if !output.status.success() {
-            return Err("导出 MP3 编码失败".into());
-        }
+        on_progress(86, "export_encode", "正在编码输出 192kbps MP3 成片...");
+        encode_mp3_from_f32_pipe(&final_mix, &req.output_path)?;
     } else {
+        on_progress(86, "export_encode", "正在写入无损 WAV 成片...");
         write_wav_f32(&req.output_path, &final_mix)?;
     }
 
@@ -2146,5 +2652,80 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_buffered_wav_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("podcraft_wav_rt_{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let wav_path = dir.join("roundtrip.wav").to_string_lossy().to_string();
+
+        let src: Vec<f32> = (0..4800)
+            .map(|i| 0.35 * (2.0 * PI * 440.0 * (i as f32) / SAMPLE_RATE as f32).sin())
+            .collect();
+        write_wav_f32(&wav_path, &src).expect("write_wav_f32 should succeed");
+        let loaded = load_audio_48k_mono_f32(&wav_path).expect("load_audio_48k_mono_f32 should succeed");
+
+        assert_eq!(loaded.len(), src.len());
+        let max_err = src
+            .iter()
+            .zip(loaded.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(max_err < 0.0005, "WAV roundtrip max error too high: {}", max_err);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_interval_frame_mask_equivalence() {
+        let intervals = vec![(120_i64, 350_i64), (1000_i64, 1020_i64)];
+        let n_frames = 150;
+        let pre = 100_i64;
+        let post = 200_i64;
+        let mask = build_interval_frame_mask(intervals.iter().copied(), n_frames, 10, pre, post);
+
+        for (idx, &hit) in mask.iter().enumerate() {
+            let t_ms = (idx as i64) * 10;
+            let expected = intervals
+                .iter()
+                .any(|&(s, e)| t_ms >= s - pre && t_ms <= e + post);
+            assert_eq!(hit, expected, "Mismatch at frame {} (t_ms={})", idx, t_ms);
+        }
+    }
+
+    #[test]
+    fn test_pcm_bleed_similarity_distinguishes_crosstalk_from_distinct_speech() {
+        let len = 1440usize; // 30ms @ 48kHz
+        let mut dom = vec![0.0_f32; len];
+        let mut bleed = vec![0.0_f32; len];
+        let mut distinct = vec![0.0_f32; len];
+        let delay = 144usize; // 3ms delay
+
+        for i in 0..len {
+            let t = i as f32 / SAMPLE_RATE as f32;
+            let env = 0.5 + 0.5 * (2.0 * PI * 40.0 * t).sin();
+            dom[i] = env * ((2.0 * PI * 220.0 * t).sin() * 0.6 + (2.0 * PI * 440.0 * t).sin() * 0.4);
+            let env_dist = 0.5 + 0.5 * (2.0 * PI * 65.0 * t + 1.2).cos();
+            distinct[i] =
+                env_dist * ((2.0 * PI * 610.0 * t + 0.7).sin() * 0.55 + (2.0 * PI * 930.0 * t).cos() * 0.35);
+        }
+        for i in delay..len {
+            bleed[i] = dom[i - delay] * 0.65;
+        }
+
+        let sim_bleed = compute_pcm_bleed_similarity(&dom, &bleed);
+        assert!(
+            sim_bleed.is_similar_bleed,
+            "expected delayed loud bleed to be detected as similar, got {:?}",
+            sim_bleed
+        );
+
+        let sim_distinct = compute_pcm_bleed_similarity(&dom, &distinct);
+        assert!(
+            !sim_distinct.is_similar_bleed,
+            "expected distinct speaker signal not to be flagged as bleed, got {:?}",
+            sim_distinct
+        );
     }
 }

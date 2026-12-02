@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from 'react';
+import { requestConfirm } from './ConfirmDialog';
 import {
   Check,
   Fingerprint,
@@ -108,6 +109,12 @@ export const XfyunVoiceprintLibraryModal: React.FC<XfyunVoiceprintLibraryModalPr
   };
 
   const handleDelete = async (profileId: string) => {
+    const target = profiles.find((p) => p.id === profileId);
+    const ok = await requestConfirm({
+      title: '确认删除声纹特征',
+      message: `确定要从云端声纹库删除「${target?.speakerName || profileId}」吗？该操作不可恢复。`,
+    });
+    if (!ok) return;
     setBusyId(profileId);
     try {
       await onDeleteProfile(profileId);

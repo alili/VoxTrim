@@ -5,10 +5,12 @@ import {
   serializeProjectToPodcraftJson,
 } from '../data/emptyProject';
 import {
+  buildBgmVoiceWindows,
   computeColdOpenDurationSec,
   computeEditedTimeline,
   computeIntroBgmDurationSec,
   computeIntroBgmDuckMultiplier,
+  resolveColdOpenClipWindows,
   resolveEffectiveHighlightGapSec,
 } from '../engine/timelineEngine';
 import {
@@ -964,5 +966,103 @@ describe('金句起止时间段、自动间隔、固定口播与片头 BGM 人�
     const atColdSecondaryBleep = resolveEditedPlayheadToSource(state, tl, 3.5);
     expect(atColdSecondaryBleep.inColdOpen).toBe(true);
     expect(atColdSecondaryBleep.isBleeped).toBe(true);
+  });
+
+  it('正式内容作为整体对片头/片尾 BGM 避让：仅金句间隙放大音量，正片内部静止不被 ducking 填充', () => {
+    const state = createEmptyProjectState();
+    state.coldOpenEnabled = true;
+    state.highlightGapSec = 3.0;
+    state.highlights = [
+      {
+        id: 'hl_1',
+        speakerId: 'sp1',
+        speakerName: '主播',
+        text: '金句一',
+        sourceStartMs: 0,
+        sourceEndMs: 3000,
+        durationSec: 3.0,
+        selectionSource: 'manual_pick',
+      },
+      {
+        id: 'hl_2',
+        speakerId: 'sp1',
+        speakerName: '主播',
+        text: '金句二',
+        sourceStartMs: 5000,
+        sourceEndMs: 8000,
+        durationSec: 3.0,
+        selectionSource: 'manual_pick',
+      },
+    ];
+    state.blocks = [
+      {
+        blockId: 'b1',
+        speakerId: 'sp1',
+        chapterTitle: '正片',
+        tokens: [
+          {
+            id: 'w1',
+            text: '正片前半',
+            type: 'word',
+            sourceStartMs: 0,
+            sourceEndMs: 4000,
+            durationSec: 4.0,
+            origDurationSec: 4.0,
+            deleted: false,
+          },
+          // 正片内部长达 4 秒的静止停顿（含片尾前连续正片中的静止）
+          {
+            id: 'sil1',
+            text: '[停顿]',
+            type: 'silence',
+            sourceStartMs: 4000,
+            sourceEndMs: 8000,
+            durationSec: 4.0,
+            origDurationSec: 4.0,
+            deleted: false,
+          },
+          {
+            id: 'w2',
+            text: '正片结尾',
+            type: 'word',
+            sourceStartMs: 8000,
+            sourceEndMs: 12000,
+            durationSec: 4.0,
+            origDurationSec: 4.0,
+            deleted: false,
+          },
+        ],
+      },
+    ];
+
+    const tl = computeEditedTimeline(state);
+    const coldWins = resolveColdOpenClipWindows(
+      state.highlights,
+      resolveEffectiveHighlightGapSec(state)
+    );
+    const voiceWindows = buildBgmVoiceWindows({
+      coldOpenEnabled: true,
+      coldClipWindows: coldWins,
+      introVoiceoverEnabled: false,
+      introVoiceoverStartSec: tl.introVoiceoverStartSec,
+      introVoiceoverDurationSec: tl.introVoiceoverDurationSec,
+      prefixDurationSec: tl.prefixDurationSec,
+      editedBodyDurationSec: tl.editedBodyDurationSec,
+    });
+
+    const fadeInSec = 0.8;
+    const fadeOutSec = 0.8;
+    const duckRatio = 0.2;
+
+    // 1. 金句一（2.0~5.0s）期间避让
+    expect(computeIntroBgmDuckMultiplier(3.5, voiceWindows, fadeInSec, fadeOutSec, duckRatio)).toBeCloseTo(0.2, 4);
+    // 2. 金句一与金句二之间的间隙（5.0~8.0s，中点 6.5s）放大 BGM 音量至 1.0
+    expect(computeIntroBgmDuckMultiplier(6.5, voiceWindows, fadeInSec, fadeOutSec, duckRatio)).toBeCloseTo(1.0, 4);
+    // 3. 正式内容整体（prefixDurationSec ~ prefixDurationSec + editedBodyDurationSec）内部即使有 4s 静止停顿，也始终保持 duckRatio，不被填充
+    const midSilenceSec = tl.prefixDurationSec + 6.0;
+    expect(computeIntroBgmDuckMultiplier(midSilenceSec, voiceWindows, fadeInSec, fadeOutSec, duckRatio)).toBeCloseTo(0.2, 4);
+    // 4. 片尾正片结束之后，BGM 才自然浮起恢复至 1.0
+    const afterBodySec = tl.prefixDurationSec + tl.editedBodyDurationSec + 1.0;
+    expect(computeIntroBgmDuckMultiplier(afterBodySec, voiceWindows, fadeInSec, fadeOutSec, duckRatio)).toBeCloseTo(1.0, 4);
   });
 });

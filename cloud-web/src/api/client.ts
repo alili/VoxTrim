@@ -372,15 +372,25 @@ export async function fetchAdminUserAiLogs(
   );
 }
 
+export interface AdminPointTransactionsResponse {
+  transactions: AdminPointTransactionItem[];
+  total: number;
+  page: number;
+  pageSize: number;
+  totalPages: number;
+}
+
 export async function fetchAdminPointTransactions(
   token: string,
-  params: { userId?: string; type?: string }
-): Promise<{ transactions: AdminPointTransactionItem[] }> {
+  params: { userId?: string; type?: string; page?: number; pageSize?: number }
+): Promise<AdminPointTransactionsResponse> {
   const qs = new URLSearchParams();
   if (params.userId?.trim()) qs.set('userId', params.userId.trim());
   if (params.type && params.type !== 'all') qs.set('type', params.type);
+  if (params.page && params.page > 0) qs.set('page', String(params.page));
+  if (params.pageSize && params.pageSize > 0) qs.set('pageSize', String(params.pageSize));
   const query = qs.toString();
-  return requestJson<{ transactions: AdminPointTransactionItem[] }>(
+  return requestJson<AdminPointTransactionsResponse>(
     `/api/admin/point-transactions${query ? `?${query}` : ''}`,
     {
       headers: { Authorization: `Bearer ${token}` },

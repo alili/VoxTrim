@@ -65,12 +65,20 @@ describe('billingClient entitlements and 100 points = 1 CNY rules', () => {
     expect(studio.monthlyGrantAsrMinutes).toBe(360);
     expect(studio.monthlyGrantPoints).toBe(1_800);
     expect(studio.pointsDiscount).toBe(0.9);
-    expect(canUseModuleFeature(studio, 'multi_scenario_record')).toBe(true);
+    expect(canUseModuleFeature(studio, 'multi_scenario_record')).toBe(false);
     expect(canUseModuleFeature(studio, 'style_profile_export')).toBe(true);
     expect(canUseModuleFeature(studio, 'byok')).toBe(true);
     expect(canUseModuleFeature(studio, 'wechat_article')).toBe(true);
     expect(getRequiredTierForGate('style_profile_export')).toBe('studio');
     expect(getRequiredTierForGate('ai_logic_map')).toBe('pro');
+    expect(getRequiredTierForGate('multi_scenario_record')).toBe('dev');
+
+    const dev = getEntitlementsForTier('dev', '2026-12-31T00:00:00Z');
+    expect(dev.monthlyGrantPoints).toBe(100_000);
+    expect(canUseModuleFeature(dev, 'multi_scenario_record')).toBe(true);
+    expect(canUseModuleFeature(dev, 'style_profile_export')).toBe(true);
+    expect(canUseModuleFeature(dev, 'byok')).toBe(true);
+    expect(canUseModuleFeature(dev, 'wechat_article')).toBe(true);
   });
 
   it('restricts Free tier to local and economy models while allowing Pro/Studio full access', () => {

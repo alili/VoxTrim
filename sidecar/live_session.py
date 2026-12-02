@@ -1407,6 +1407,15 @@ class SpeakerResolver:
             }
 
 
+# 多轨并行录入低电平门限：低于该电平（≈ -36.5 dBFS）或远低于本轨常态人声的弱信号不进入文字转录
+MULTITRACK_LOW_LEVEL_RMS_FLOOR = 0.015        # ≈ -36.5 dBFS 绝对低电平门槛
+MULTITRACK_LOW_LEVEL_NOISE_MULT = 3.2         # 至少高出本轨自适应底噪 3.2 倍 (~+10 dB)
+MULTITRACK_LOW_LEVEL_SPEECH_REF_RATIO = 0.18  # 已校准人声轨时，低于常态说话电平 18% (~-15 dB) 视为低电平
+MULTITRACK_SECONDARY_LOW_RATIO = 0.30         # 他轨主讲时，副轨归一化强度 <30% 且 RMS <0.045 视为低电平串音
+MULTITRACK_ASR_MIN_ACTIVE_RMS = 0.015         # 多轨本地 VAD 段落送入解码前的最低有效 RMS
+MULTITRACK_ASR_MIN_PEAK_ABS = 0.040           # 多轨本地 VAD 段落送入解码前的最低峰值幅度
+
+
 class TrackEnergyTracker:
     """
     实时硬件多音轨 DSP 处理器：
@@ -1592,6 +1601,7 @@ class TrackEnergyTracker:
                 "dominantChannel": None,
                 "activeChannels": [],
                 "bleedChannels": [],
+                "lowLevelChannels": [],
             }
         max_len = max((len(arr) for arr in channel_pcms.values()), default=0)
         if max_len == 0:
@@ -1605,6 +1615,7 @@ class TrackEnergyTracker:
                 "dominantChannel": None,
                 "activeChannels": [],
                 "bleedChannels": [],
+                "lowLevelChannels": [],
             }
 
         all_chs = sorted(channel_pcms.keys())
@@ -1658,6 +1669,7 @@ class TrackEnergyTracker:
             frame_dom_scores: Dict[int, float] = {ch: 0.0 for ch in chs}
             frame_active_set: set[int] = set()
             frame_bleed_set: set[int] = set()
+            frame_low_level_set: set[int] = set()
 
             pos = 0
             while pos < max_len:
@@ -1667,6 +1679,7 @@ class TrackEnergyTracker:
 
                 sf_rms: Dict[int, float] = {}
                 sf_norm: Dict[int, float] = {}
+                sf_voiced_thr: Dict[int, float] = {}
                 sf_active: List[int] = []
 
                 for ch in chs:
@@ -1680,7 +1693,23 @@ class TrackEnergyTracker:
                         nf = min(0.03, 0.992 * nf + 0.008 * r)
                     self._noise_floor[ch] = nf
 
-                    voiced_thr = 0.004 if use_raw_dc_fallback else max(0.004, nf * 2.4)
+                    if use_raw_dc_fallback:
+                        voiced_thr = MULTITRACK_LOW_LEVEL_RMS_FLOOR
+                    else:
+                        base_thr = max(
+                            MULTITRACK_LOW_LEVEL_RMS_FLOOR,
+                            nf * MULTITRACK_LOW_LEVEL_NOISE_MULT,
+                        )
+                        if self._speech_ref_calibrated.get(ch, False):
+                            rel_thr = (
+                                self._speech_ref.get(ch, 0.06)
+                                * MULTITRACK_LOW_LEVEL_SPEECH_REF_RATIO
+                            )
+                            voiced_thr = max(base_thr, rel_thr)
+                        else:
+                            voiced_thr = base_thr
+                    sf_voiced_thr[ch] = voiced_thr
+
                     excess = max(0.0, r - nf * 1.35)
                     if use_raw_dc_fallback:
                         norm_val = r
@@ -1694,6 +1723,8 @@ class TrackEnergyTracker:
 
                     if r >= voiced_thr:
                         sf_active.append(ch)
+                    elif r > 0.0015:
+                        frame_low_level_set.add(ch)
 
                 sf_bleed: set[int] = set()
                 dom_ch: Optional[int] = None
@@ -1718,7 +1749,7 @@ class TrackEnergyTracker:
                             is_b = True
                         elif bg is not None and sf_rms[other] <= best_rms * bg * 1.45 and sf_norm[other] < 0.35:
                             is_b = True
-                        elif sf_norm[other] < best_norm * 0.25 and sf_rms[other] < 0.04:
+                        elif sf_norm[other] < best_norm * MULTITRACK_SECONDARY_LOW_RATIO and sf_rms[other] < 0.045:
                             is_b = True
 
                         if is_b:
@@ -1728,7 +1759,7 @@ class TrackEnergyTracker:
                     if not use_raw_dc_fallback and best_ch not in sf_bleed:
                         others_non_bleed = [c for c in sf_active if c != best_ch and c not in sf_bleed]
                         nf_best = self._noise_floor.get(best_ch, 0.002)
-                        if not others_non_bleed and best_rms >= max(0.008, nf_best * 3.0):
+                        if not others_non_bleed and best_rms >= max(0.020, nf_best * 3.5):
                             prev_ref = self._speech_ref.get(best_ch, best_rms)
                             new_ref = max(0.012, min(0.50, 0.96 * prev_ref + 0.04 * best_rms))
                             self._speech_ref[best_ch] = new_ref
@@ -1752,20 +1783,27 @@ class TrackEnergyTracker:
                     )
                 )
 
-                # Apply smoothed gating + automix
+                # Apply smoothed gating + automix (zero out low-level & bleed for ASR)
                 for ch in chs:
                     is_open = ch in clean_active
                     if is_open:
-                        self._hold_subframes[ch] = 8  # 160ms hold
-                        target_gain = 1.0
+                        self._hold_subframes[ch] = 5  # 100ms hold
+                        v_thr = sf_voiced_thr[ch]
+                        knee_hi = v_thr * 1.4
+                        r_val = sf_rms[ch]
+                        if not use_raw_dc_fallback and r_val < knee_hi:
+                            ratio = max(0.0, min(1.0, (r_val - v_thr) / max(1e-6, knee_hi - v_thr)))
+                            target_gain = 0.35 + 0.65 * ratio
+                        else:
+                            target_gain = 1.0
                     else:
                         rem = self._hold_subframes.get(ch, 0)
                         if rem > 0 and ch not in sf_bleed:
                             self._hold_subframes[ch] = rem - 1
-                            target_gain = 1.0
+                            target_gain = 0.2 + 0.8 * (rem / 5.0)
                         else:
                             self._hold_subframes[ch] = 0
-                            target_gain = 0.0 if ch in sf_bleed else 0.02
+                            target_gain = 0.0
 
                     prev_g = self._prev_gain.get(ch, target_gain)
                     seg_len = end - pos
@@ -1803,6 +1841,8 @@ class TrackEnergyTracker:
             if frame_active_set:
                 dominant_channel = max(frame_active_set, key=lambda c: frame_dom_scores.get(c, 0.0))
 
+            low_level_only = sorted(frame_low_level_set - frame_active_set - frame_bleed_set)
+
             return {
                 "startMs": frame_start_ms,
                 "endMs": frame_end_ms,
@@ -1812,6 +1852,7 @@ class TrackEnergyTracker:
                 "dominantChannel": dominant_channel,
                 "activeChannels": sorted(frame_active_set),
                 "bleedChannels": sorted(frame_bleed_set),
+                "lowLevelChannels": low_level_only,
             }
 
     def append_frame(self, channel_pcms: Dict[int, np.ndarray]) -> np.ndarray:
@@ -1847,6 +1888,30 @@ class TrackEnergyTracker:
             ch_score = score_totals.get(channel_index, 0.0)
             ratio = score_totals[best_ch] / max(ch_score, 1e-6)
             return bleed_ratio, best_ch, ratio
+
+    def has_channel_speech_activity(
+        self, channel_index: int, start_ms: int, end_ms: int
+    ) -> Tuple[bool, float]:
+        """
+        检查 channel_index 在 [start_ms - 200, end_ms + 200] 窗口内是否存在有效（高于低电平门槛且非串音）的语音活动。
+        若窗口内无子帧覆盖，fail-open 返回 (True, 1.0)。
+        """
+        with self.lock:
+            if not self.subframes:
+                return True, 1.0
+            q_start = max(0, int(start_ms) - 200)
+            q_end = max(q_start + 1, int(end_ms) + 200)
+            total_sf = 0
+            active_sf = 0
+            for sf_start, sf_end, _dom_ch, active_chs, _scores, _bleed_chs in self.subframes:
+                if sf_end <= q_start or sf_start >= q_end:
+                    continue
+                total_sf += 1
+                if channel_index in active_chs:
+                    active_sf += 1
+            if total_sf == 0:
+                return True, 1.0
+            return active_sf > 0, active_sf / float(total_sf)
 
     def resolve_speaker_detailed(
         self, start_ms: int, end_ms: int
@@ -4155,6 +4220,24 @@ class MultitrackLocalStreamingAsr:
         self._finished.wait(timeout=timeout_sec)
 
     @staticmethod
+    def _has_sufficient_speech_energy(samples_f32: np.ndarray) -> bool:
+        """多轨并行录入时过滤低电平音频段，避免底噪或弱杂音触发本地文字转录。"""
+        if samples_f32 is None or samples_f32.size < 320:
+            return False
+        peak_abs = float(np.max(np.abs(samples_f32)))
+        if peak_abs < MULTITRACK_ASR_MIN_PEAK_ABS:
+            return False
+        win = 320  # 20ms @ 16kHz
+        n_wins = int(samples_f32.size) // win
+        if n_wins <= 0:
+            rms = float(np.sqrt(np.mean(samples_f32 * samples_f32, dtype=np.float64) + 1e-12))
+            return rms >= MULTITRACK_ASR_MIN_ACTIVE_RMS
+        reshaped = samples_f32[: n_wins * win].reshape(n_wins, win)
+        win_rms = np.sqrt(np.mean(reshaped * reshaped, axis=1, dtype=np.float64) + 1e-12)
+        active_rms = float(np.percentile(win_rms, 90))
+        return active_rms >= MULTITRACK_ASR_MIN_ACTIVE_RMS
+
+    @staticmethod
     def _decode_samples(rec: Any, punct: Any, samples_f32: np.ndarray) -> str:
         if samples_f32.size < 1600:
             return ""
@@ -4219,6 +4302,20 @@ class MultitrackLocalStreamingAsr:
                 end_samp = start_samp + int(seg_samples.size)
                 s_ms = int(start_samp * 1000 // LIVE_SAMPLE_RATE)
                 e_ms = int(end_samp * 1000 // LIVE_SAMPLE_RATE)
+                if not self._has_sufficient_speech_energy(seg_samples):
+                    had_partial = bool(last_partial_text.get(ch))
+                    last_partial_text[ch] = ""
+                    if had_partial:
+                        self.on_partial(
+                            {
+                                "text": "",
+                                "startMs": s_ms,
+                                "endMs": e_ms,
+                                "channelIndex": ch,
+                                "cloudSpeakerId": None,
+                            }
+                        )
+                    continue
                 text, words = _decode_samples_with_words(rec, punct, seg_samples, s_ms, e_ms)
                 had_partial = bool(last_partial_text.get(ch))
                 last_partial_text[ch] = ""
@@ -4286,6 +4383,8 @@ class MultitrackLocalStreamingAsr:
                             cur_samples = np.asarray(getattr(cur_seg, "samples", []) or [], dtype=np.float32)
                             if cur_samples.size >= int(0.32 * LIVE_SAMPLE_RATE):
                                 tail = cur_samples[-10 * LIVE_SAMPLE_RATE :]
+                                if not self._has_sufficient_speech_energy(tail):
+                                    continue
                                 p_text = self._decode_samples(rec, punct, tail)
                                 if p_text and p_text != last_partial_text.get(ch, ""):
                                     last_partial_text[ch] = p_text
@@ -4792,6 +4891,10 @@ class XfyunStreamingAsr:
                     if item is None:
                         break
                     start_ms, chunk = item
+                    if self.channel_index is not None and not sent_first:
+                        pcm_view = np.frombuffer(chunk, dtype="<i2")
+                        if pcm_view.size == 0 or not np.any(pcm_view):
+                            continue
                     if session_start_ms_holder[0] is None:
                         session_start_ms_holder[0] = max(0, int(start_ms))
                     audio_b64 = base64.b64encode(chunk).decode("ascii")
@@ -7662,6 +7765,14 @@ def run_live_session() -> None:
     def _on_partial(p: Dict[str, Any]) -> None:
         spk_id = None
         ch_idx = p.get("channelIndex")
+        if ch_idx is not None and track_tracker.enabled and str(p.get("text") or "").strip():
+            has_speech, _ = track_tracker.has_channel_speech_activity(
+                int(ch_idx),
+                int(p.get("startMs") or 0),
+                int(p.get("endMs") or 0),
+            )
+            if not has_speech:
+                return
         if ch_idx is not None and track_tracker.enabled:
             ch_hit = track_tracker.resolve_channel_speaker(int(ch_idx))
             if ch_hit:
@@ -7755,7 +7866,8 @@ def run_live_session() -> None:
         if ch_idx is not None and track_tracker.enabled:
             ch_int = int(ch_idx)
             ch_hit = track_tracker.resolve_channel_speaker(ch_int)
-            if ghost_filter.should_drop(ch_int, start_ms, end_ms, text, track_tracker):
+            has_speech, _ = track_tracker.has_channel_speech_activity(ch_int, start_ms, end_ms)
+            if not has_speech or ghost_filter.should_drop(ch_int, start_ms, end_ms, text, track_tracker):
                 clear_ev: Dict[str, Any] = {
                     "type": "partial",
                     "text": "",
@@ -8291,7 +8403,8 @@ def run_live_session() -> None:
             dom_ch = frame_res.get("dominantChannel")
             act_chs = tuple(frame_res.get("activeChannels") or [])
             bld_chs = tuple(frame_res.get("bleedChannels") or [])
-            sig = (dom_ch, act_chs, bld_chs)
+            low_chs = tuple(frame_res.get("lowLevelChannels") or [])
+            sig = (dom_ch, act_chs, bld_chs, low_chs)
             now_ts = time.monotonic()
             if sig != last_track_status_sig or (now_ts - last_track_status_at) >= 0.25:
                 last_track_status_sig = sig
@@ -8302,6 +8415,7 @@ def run_live_session() -> None:
                         "dominantChannel": dom_ch,
                         "activeChannels": list(act_chs),
                         "bleedChannels": list(bld_chs),
+                        "lowLevelChannels": list(low_chs),
                     }
                 )
         elif ctype == "update_track_mappings":

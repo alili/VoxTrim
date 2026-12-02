@@ -27,6 +27,7 @@ struct LiveEventPayload {
 struct StartEnvelope {
     session_id: Option<String>,
     output_dir: Option<String>,
+    base_output_dir: Option<String>,
     title: Option<String>,
 }
 
@@ -83,12 +84,15 @@ fn format_utc_compact_timestamp() -> String {
     format!("{:04}{:02}{:02}-{:02}{:02}{:02}", yr, m, d, hh, mm, ss)
 }
 
+fn resolve_session_folder_name(title: &str) -> String {
+    format!("{}-{}", format_utc_compact_timestamp(), sanitize_title(title))
+}
+
 fn resolve_default_output_dir(title: &str) -> Result<PathBuf, String> {
     let base = crate::get_user_home_dir()
         .ok_or_else(|| "无法获取用户主目录以创建录制文件夹".to_string())?
         .join("TapWave Recordings");
-    let folder = format!("{}-{}", format_utc_compact_timestamp(), sanitize_title(title));
-    Ok(base.join(folder))
+    Ok(base.join(resolve_session_folder_name(title)))
 }
 
 #[tauri::command]
@@ -107,11 +111,18 @@ fn live_session_start_sync(app: AppHandle, start_json: String) -> Result<String,
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| "live_default".to_string());
 
+    let title_for_dir = env.title.as_deref().unwrap_or("录制");
     let output_dir_str = match env.output_dir.as_deref().map(str::trim) {
         Some(s) if !s.is_empty() => s.to_string(),
-        _ => resolve_default_output_dir(env.title.as_deref().unwrap_or("录制"))?
-            .to_string_lossy()
-            .to_string(),
+        _ => match env.base_output_dir.as_deref().map(str::trim) {
+            Some(base) if !base.is_empty() => PathBuf::from(base)
+                .join(resolve_session_folder_name(title_for_dir))
+                .to_string_lossy()
+                .to_string(),
+            _ => resolve_default_output_dir(title_for_dir)?
+                .to_string_lossy()
+                .to_string(),
+        },
     };
     fs::create_dir_all(&output_dir_str)
         .map_err(|e| format!("创建录制目录失败 ({}): {}", output_dir_str, e))?;

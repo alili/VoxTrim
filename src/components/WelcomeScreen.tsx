@@ -1,16 +1,12 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   BookOpen,
-  CheckCircle2,
   ChevronDown,
   ChevronRight,
   ClipboardList,
-  Copy,
   FileJson,
-  FolderOpen,
   FolderPlus,
   History,
-  MessageCircle,
   MessageSquare,
   Mic,
   Plus,
@@ -19,22 +15,9 @@ import {
   Rocket,
   Save,
   Scissors,
-  Share2,
-  Trash2,
   Users,
 } from 'lucide-react';
 import { useContextMenu, type ContextMenuItem } from './contextMenu';
-import {
-  getSavedShareRecord,
-  syncCommentsFromCloud,
-  type CloudShareRecord,
-} from '../engine/cloudSyncClient';
-import {
-  copyTextToClipboard,
-  isTauriRuntime,
-  revealPathInFileManager,
-} from '../engine/tauriBridge';
-import { formatRecentDuration, formatRecentTime, RecentProjectItem } from '../engine/recentProjects';
 import {
   getPlansForShow,
   loadPlanningStudioState,
@@ -44,12 +27,10 @@ import {
 import { loadRecentLiveSessions, useLiveSession } from '../engine/liveSessionStore';
 import { formatLiveMmSs } from '../engine/liveMinutesExporter';
 import type { PlanningNavTab } from './PlanningWorkspace';
-import type { EpisodePlanStatus } from '../types/planningAndPublish';
 
 export type RecordingScenarioMode = 'dialogue' | 'chat' | 'listen' | 'diary';
 
 interface WelcomeScreenProps {
-  recentProjects: RecentProjectItem[];
   onOpenPlanning: (
     tab?: PlanningNavTab,
     options?: { showId?: string; openCreateShow?: boolean }
@@ -58,10 +39,6 @@ interface WelcomeScreenProps {
   onOpenRecordingHome: () => void;
   onImportAudioFiles: () => void;
   onOpenProjectFile: () => void;
-  onOpenProjectFilePath: (filePath: string) => void;
-  onRemoveRecentProject?: (filePath: string) => void;
-  onClearRecentProjects: () => void;
-  onNotify?: (msg: string) => void;
   onOpenPublish: () => void;
   onDropFiles: (files: FileList) => void;
 }
@@ -122,43 +99,12 @@ const RECORDING_MODE_OPTIONS: Array<{
   },
 ];
 
-const PLAN_DRAFT_STATUS_META: Record<
-  EpisodePlanStatus,
-  { label: string; cls: string }
-> = {
-  draft: {
-    label: '构思草稿',
-    cls: 'bg-zinc-800 text-zinc-300 border-zinc-700',
-  },
-  outlined: {
-    label: '大纲已定',
-    cls: 'bg-indigo-500/15 text-indigo-300 border-indigo-500/30',
-  },
-  guest_shared: {
-    label: '已发嘉宾',
-    cls: 'bg-cyan-500/15 text-cyan-300 border-cyan-500/30',
-  },
-  ready_to_record: {
-    label: '待录制',
-    cls: 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30',
-  },
-  recorded: {
-    label: '已录制',
-    cls: 'bg-zinc-800/70 text-zinc-400 border-zinc-700/60',
-  },
-};
-
 export const WelcomeScreen: React.FC<WelcomeScreenProps> = ({
-  recentProjects,
   onOpenPlanning,
   onOpenRecordingMode,
   onOpenRecordingHome,
   onImportAudioFiles,
   onOpenProjectFile,
-  onOpenProjectFilePath,
-  onRemoveRecentProject,
-  onClearRecentProjects,
-  onNotify,
   onOpenPublish,
   onDropFiles,
 }) => {
@@ -198,80 +144,8 @@ export const WelcomeScreen: React.FC<WelcomeScreenProps> = ({
     return planningSummary.shows[0];
   }, [hasShows, planningState.activeShowId, planningSummary.shows]);
 
-  const activeShowDrafts = useMemo(() => {
-    if (!primaryShow) return [];
-    return [...primaryShow.plans]
-      .filter((p) => p.status !== 'recorded')
-      .sort((a, b) => (b.updatedAt || b.createdAt).localeCompare(a.updatedAt || a.createdAt));
-  }, [primaryShow]);
   const [showPickerOpen, setShowPickerOpen] = useState(false);
   const showPickerRef = useRef<HTMLDivElement | null>(null);
-
-  const visibleRecentProjects = useMemo(() => recentProjects.slice(0, 6), [recentProjects]);
-  const sharedRecentMap = useMemo(() => {
-    const map: Record<string, CloudShareRecord> = {};
-    for (const proj of visibleRecentProjects) {
-      const rec = getSavedShareRecord(proj.title);
-      if (rec) {
-        map[proj.filePath] = rec;
-      }
-    }
-    return map;
-  }, [visibleRecentProjects]);
-
-  const [shareFeedbackMap, setShareFeedbackMap] = useState<
-    Record<
-      string,
-      | { status: 'loading' }
-      | { status: 'ready'; total: number; resolved: number; pending: number }
-      | { status: 'error' }
-    >
-  >({});
-
-  useEffect(() => {
-    let cancelled = false;
-    const targets = visibleRecentProjects.filter((p) => Boolean(sharedRecentMap[p.filePath]));
-    if (targets.length === 0) {
-      setShareFeedbackMap({});
-      return;
-    }
-
-    const initial: Record<string, { status: 'loading' }> = {};
-    for (const p of targets) {
-      initial[p.filePath] = { status: 'loading' };
-    }
-    setShareFeedbackMap(initial);
-
-    void Promise.all(
-      targets.map(async (proj) => {
-        try {
-          const res = await syncCommentsFromCloud(proj.title);
-          if (cancelled) return;
-          const total = res.comments.length;
-          const resolved = res.comments.filter((c) => c.resolved).length;
-          setShareFeedbackMap((prev) => ({
-            ...prev,
-            [proj.filePath]: {
-              status: 'ready',
-              total,
-              resolved,
-              pending: total - resolved,
-            },
-          }));
-        } catch {
-          if (cancelled) return;
-          setShareFeedbackMap((prev) => ({
-            ...prev,
-            [proj.filePath]: { status: 'error' },
-          }));
-        }
-      })
-    );
-
-    return () => {
-      cancelled = true;
-    };
-  }, [visibleRecentProjects, sharedRecentMap]);
 
   useEffect(() => {
     if (!showPickerOpen) return;
@@ -536,6 +410,135 @@ export const WelcomeScreen: React.FC<WelcomeScreenProps> = ({
           </div>
         </div>
 
+        {/* 顶部节目栏：展示所有节目，支持新增节目、查看节目详情与进入节目规划 */}
+        <section className="rounded-2xl border border-indigo-500/25 bg-zinc-900/55 p-4 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2 px-0.5">
+            <div className="flex items-center gap-2">
+              <Radio className="w-4 h-4 text-indigo-400" />
+              <span className="text-xs font-bold text-zinc-100">我的节目</span>
+              <span className="text-[11px] text-zinc-400">
+                {hasShows ? `共 ${planningSummary.shows.length} 档节目` : '暂未创建节目'}
+              </span>
+            </div>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => onOpenPlanning('people')}
+                className="px-2.5 py-1 rounded-lg border border-zinc-800 bg-zinc-950/70 hover:bg-zinc-800 text-[11px] text-zinc-300 inline-flex items-center gap-1 cursor-pointer transition"
+              >
+                <Users className="w-3 h-3 text-emerald-400" />
+                <span>嘉宾库 ({planningSummary.peopleCount})</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => onOpenPlanning('plan', { openCreateShow: true })}
+                className="px-2.5 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer transition shadow-sm"
+              >
+                <Plus className="w-3 h-3" />
+                <span>新增节目</span>
+              </button>
+            </div>
+          </div>
+
+          {!hasShows ? (
+            <div className="p-4 rounded-xl border border-dashed border-zinc-800 bg-zinc-950/40 flex flex-wrap items-center justify-between gap-3">
+              <p className="text-xs text-zinc-400">
+                创建一个全新播客节目，或输入已有 RSS 链接导入往期单集，即可开启选题策划与节目日历排期。
+              </p>
+              <button
+                type="button"
+                onClick={() => onOpenPlanning('plan', { openCreateShow: true })}
+                className="px-3 py-1.5 rounded-xl border border-indigo-500/40 bg-indigo-500/15 hover:bg-indigo-500/25 text-xs font-medium text-indigo-200 inline-flex items-center gap-1.5 cursor-pointer"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                <span>立即新增节目</span>
+              </button>
+            </div>
+          ) : (
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
+              {planningSummary.shows.map(({ show, planCount, episodeCount }) => {
+                const isActiveShow = primaryShow?.show.id === show.id;
+                return (
+                  <div
+                    key={show.id}
+                    onClick={() => {
+                      const next = selectActiveShow(planningState, show.id);
+                      savePlanningStudioState(next);
+                      setPlanningState(next);
+                      onOpenPlanning('plan', { showId: show.id });
+                    }}
+                    className={`group p-3 rounded-xl border transition cursor-pointer flex items-center gap-3 ${
+                      isActiveShow
+                        ? 'bg-indigo-950/25 border-indigo-500/45 hover:border-indigo-400/70'
+                        : 'bg-zinc-950/70 border-zinc-800/80 hover:bg-zinc-800/80 hover:border-indigo-500/40'
+                    }`}
+                  >
+                    {show.coverUrl ? (
+                      <img
+                        src={show.coverUrl}
+                        alt={show.title}
+                        className="w-11 h-11 rounded-lg object-cover border border-zinc-700 shrink-0"
+                      />
+                    ) : (
+                      <div className="w-11 h-11 rounded-lg bg-indigo-500/15 border border-indigo-500/30 text-indigo-300 flex items-center justify-center shrink-0">
+                        <Radio className="w-5 h-5" />
+                      </div>
+                    )}
+                    <div className="min-w-0 flex-1 space-y-1">
+                      <div className="flex items-center justify-between gap-1.5">
+                        <span className="text-xs font-bold text-zinc-100 group-hover:text-white truncate">
+                          {show.title}
+                        </span>
+                        {isActiveShow && (
+                          <span className="px-1.5 py-0.5 rounded bg-indigo-500/20 border border-indigo-500/35 text-[9.5px] text-indigo-200 shrink-0">
+                            当前
+                          </span>
+                        )}
+                      </div>
+                      <div className="text-[10.5px] text-zinc-400 truncate">
+                        {episodeCount > 0 ? `${episodeCount} 期已发布` : '新策划节目'} · {planCount} 期规划
+                      </div>
+                      <div className="flex items-center gap-2 pt-0.5">
+                        <span className="text-[10.5px] text-indigo-300 group-hover:text-indigo-200 font-medium">
+                          进入规划 →
+                        </span>
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            const next = selectActiveShow(planningState, show.id);
+                            savePlanningStudioState(next);
+                            setPlanningState(next);
+                            onOpenPlanning('calendar', { showId: show.id });
+                          }}
+                          className="text-[10.5px] text-emerald-300/90 hover:text-emerald-200 hover:underline cursor-pointer"
+                        >
+                          节目日历
+                        </button>
+                        {show.rssUrl && (
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              const next = selectActiveShow(planningState, show.id);
+                              savePlanningStudioState(next);
+                              setPlanningState(next);
+                              onOpenPlanning('rss', { showId: show.id });
+                            }}
+                            className="text-[10.5px] text-amber-300/90 hover:text-amber-200 hover:underline cursor-pointer"
+                          >
+                            节目详情
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </section>
+
         {/* 下方主任务二选一：选择录制 或 已有音频直接剪辑 */}
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 items-stretch">
           {/* 左卡 · 录音频 */}
@@ -710,267 +713,6 @@ export const WelcomeScreen: React.FC<WelcomeScreenProps> = ({
             </div>
           </section>
         </div>
-
-        {/* 当前节目规划草稿 */}
-        {primaryShow && activeShowDrafts.length > 0 && (
-          <div className="rounded-2xl border border-indigo-500/25 bg-zinc-900/55 p-4 space-y-3">
-            <div className="flex items-center justify-between text-xs px-0.5">
-              <span className="flex items-center gap-1.5 font-medium text-zinc-200">
-                <ClipboardList className="w-3.5 h-3.5 text-indigo-400" />
-                <span>当前节目规划草稿</span>
-                <span className="text-[11px] text-zinc-400 font-normal">
-                  · {primaryShow.show.title} ({activeShowDrafts.length})
-                </span>
-              </span>
-              <button
-                type="button"
-                onClick={() => onOpenPlanning('plan', { showId: primaryShow.show.id })}
-                className="text-[11px] text-indigo-300 hover:text-indigo-200 hover:underline cursor-pointer"
-              >
-                进入策划工作台 →
-              </button>
-            </div>
-            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2">
-              {activeShowDrafts.slice(0, 6).map((plan) => {
-                const statusMeta = PLAN_DRAFT_STATUS_META[plan.status] || PLAN_DRAFT_STATUS_META.draft;
-                const displayTitle =
-                  plan.selectedTopicTitle?.trim() || plan.title.trim() || '未命名规划草稿';
-                const previewText = plan.initialIdea?.trim() || plan.guestBackground?.trim() || '';
-                return (
-                  <button
-                    key={plan.id}
-                    type="button"
-                    onClick={() => {
-                      const next = {
-                        ...selectActiveShow(planningState, primaryShow.show.id),
-                        activePlanId: plan.id,
-                      };
-                      savePlanningStudioState(next);
-                      setPlanningState(next);
-                      onOpenPlanning('plan', { showId: primaryShow.show.id });
-                    }}
-                    className="group p-3 rounded-xl bg-zinc-950/75 hover:bg-zinc-800/90 border border-zinc-800/80 hover:border-indigo-500/45 transition cursor-pointer text-left flex flex-col justify-between gap-2"
-                  >
-                    <div className="space-y-1.5 min-w-0">
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="text-xs font-medium text-zinc-100 group-hover:text-white truncate">
-                          {displayTitle}
-                        </span>
-                        <span
-                          className={`text-[10px] px-1.5 py-0.5 rounded border shrink-0 ${statusMeta.cls}`}
-                        >
-                          {statusMeta.label}
-                        </span>
-                      </div>
-                      {previewText && (
-                        <p className="text-[11px] text-zinc-400 line-clamp-1">
-                          {previewText}
-                        </p>
-                      )}
-                    </div>
-                    <div className="flex items-center justify-between text-[10px] text-zinc-500">
-                      <span>
-                        {plan.questions.length > 0 ? `${plan.questions.length} 个提纲问题` : '待完善提纲'}
-                        {plan.plannedRecordDate ? ` · 拟录 ${plan.plannedRecordDate}` : ''}
-                      </span>
-                      <span className="text-indigo-300 opacity-0 group-hover:opacity-100 transition font-medium">
-                        继续规划 →
-                      </span>
-                    </div>
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-        )}
-
-        {/* 近期编辑工程 */}
-        {recentProjects.length > 0 && (
-          <div className="rounded-2xl border border-zinc-800/90 bg-zinc-900/55 p-4 space-y-3">
-            <div className="flex items-center justify-between text-xs px-0.5">
-              <span className="flex items-center gap-1.5 font-medium text-zinc-300">
-                <History className="w-3.5 h-3.5 text-blue-400" />
-                <span>近期编辑工程</span>
-              </span>
-              <button
-                type="button"
-                onClick={onClearRecentProjects}
-                className="text-[11px] text-zinc-500 hover:text-zinc-300 hover:underline cursor-pointer"
-              >
-                清空记录
-              </button>
-            </div>
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-2 max-h-56 overflow-y-auto pr-0.5">
-              {visibleRecentProjects.map((proj) => {
-                const shareRec = sharedRecentMap[proj.filePath];
-                const feedbackState = shareFeedbackMap[proj.filePath];
-                return (
-                <div
-                  key={proj.filePath}
-                  onClick={() => onOpenProjectFilePath(proj.filePath)}
-                  onContextMenu={(e) => {
-                    const items: ContextMenuItem[] = [
-                      {
-                        type: 'header',
-                        id: `hdr-recent-${proj.filePath}`,
-                        label: `近期工程 · ${proj.title}`,
-                      },
-                      {
-                        type: 'action',
-                        id: 'recent-open',
-                        label: '打开工程',
-                        icon: FileJson,
-                        tone: 'primary',
-                        onSelect: () => onOpenProjectFilePath(proj.filePath),
-                      },
-                      ...(shareRec
-                        ? [
-                            {
-                              type: 'action' as const,
-                              id: 'recent-copy-share-url',
-                              label: '复制分享文稿链接',
-                              icon: Share2,
-                              onSelect: () => {
-                                void copyTextToClipboard(shareRec.shareUrl).then((ok) => {
-                                  if (ok) onNotify?.('已复制分享文稿链接');
-                                });
-                              },
-                            },
-                          ]
-                        : []),
-                      {
-                        type: 'action',
-                        id: 'recent-copy-path',
-                        label: '复制工程路径',
-                        icon: Copy,
-                        onSelect: () => {
-                          void copyTextToClipboard(proj.filePath).then((ok) => {
-                            if (ok) onNotify?.('已复制工程文件路径');
-                          });
-                        },
-                      },
-                    ];
-                    if (isTauriRuntime()) {
-                      items.push({
-                        type: 'action',
-                        id: 'recent-reveal',
-                        label: '在访达中显示 / 定位文件',
-                        icon: FolderOpen,
-                        onSelect: () => {
-                          void revealPathInFileManager(proj.filePath).then((res) => {
-                            if (!res.ok) onNotify?.(res.error || '定位文件失败');
-                          });
-                        },
-                      });
-                    }
-                    items.push({ type: 'separator', id: 'sep-recent-1' });
-                    if (onRemoveRecentProject) {
-                      items.push({
-                        type: 'action',
-                        id: 'recent-remove',
-                        label: '从最近列表移除',
-                        icon: Trash2,
-                        tone: 'danger',
-                        onSelect: () => onRemoveRecentProject(proj.filePath),
-                      });
-                    }
-                    items.push({
-                      type: 'action',
-                      id: 'recent-clear-all',
-                      label: '清空全部记录',
-                      icon: Trash2,
-                      tone: 'danger',
-                      onSelect: onClearRecentProjects,
-                    });
-                    openContextMenuFromEvent(e, items);
-                  }}
-                  className="group flex items-center justify-between p-2.5 rounded-xl bg-zinc-950/75 hover:bg-zinc-800/90 border border-zinc-800/80 hover:border-zinc-700 transition cursor-pointer text-left"
-                >
-                  <div className="min-w-0 flex-1 pr-3">
-                    <div className="flex items-center gap-2">
-                      <FileJson className="w-3.5 h-3.5 text-amber-400/90 shrink-0" />
-                      <span className="text-xs font-medium text-zinc-200 group-hover:text-white truncate">
-                        {proj.title}
-                      </span>
-                      {typeof proj.tracksCount === 'number' && (
-                        <span className="text-[10px] px-1.5 py-0.5 rounded bg-zinc-800 text-zinc-400 border border-zinc-700/60 shrink-0">
-                          {proj.tracksCount} 轨
-                        </span>
-                      )}
-                      {formatRecentDuration(proj.durationSec) && (
-                        <span className="text-[10px] px-1.5 py-0.5 rounded bg-blue-500/10 text-blue-300 border border-blue-500/25 font-mono shrink-0">
-                          {formatRecentDuration(proj.durationSec)}
-                        </span>
-                      )}
-                    </div>
-                    <p
-                      className="text-[10px] text-zinc-500 truncate mt-0.5 font-mono"
-                      title={proj.filePath}
-                    >
-                      {proj.filePath}
-                    </p>
-                    {shareRec && (
-                      <div className="mt-1.5 flex flex-wrap items-center gap-2">
-                        {!feedbackState || feedbackState.status === 'loading' ? (
-                          <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-indigo-500/10 border border-indigo-500/25 text-[10px] text-indigo-300">
-                            <Share2 className="w-2.5 h-2.5" />
-                            <span>已分享文稿 · 同步反馈中…</span>
-                          </span>
-                        ) : feedbackState.status === 'error' ? (
-                          <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-zinc-800/80 border border-zinc-700 text-[10px] text-zinc-400">
-                            <Share2 className="w-2.5 h-2.5 text-indigo-400" />
-                            <span>已分享文稿</span>
-                          </span>
-                        ) : feedbackState.total === 0 ? (
-                          <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-blue-500/10 border border-blue-500/25 text-[10px] text-blue-300">
-                            <Share2 className="w-2.5 h-2.5" />
-                            <span>已分享文稿 · 暂无反馈</span>
-                          </span>
-                        ) : feedbackState.pending === 0 ? (
-                          <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-emerald-500/10 border border-emerald-500/30 text-[10px] text-emerald-300">
-                            <CheckCircle2 className="w-2.5 h-2.5" />
-                            <span>
-                              反馈已处理 ({feedbackState.resolved}/{feedbackState.total})
-                            </span>
-                          </span>
-                        ) : (
-                          <div className="inline-flex items-center gap-2 px-1.5 py-0.5 rounded-md bg-amber-500/10 border border-amber-500/30 text-[10px] text-amber-300">
-                            <span className="inline-flex items-center gap-1">
-                              <MessageCircle className="w-2.5 h-2.5" />
-                              <span>
-                                反馈进度 {feedbackState.resolved}/{feedbackState.total} ·{' '}
-                                {feedbackState.pending} 条待处理
-                              </span>
-                            </span>
-                            <span className="w-12 h-1.5 rounded-full bg-zinc-800 overflow-hidden shrink-0">
-                              <span
-                                className="block h-full rounded-full bg-amber-400 transition-all"
-                                style={{
-                                  width: `${Math.round(
-                                    (feedbackState.resolved / feedbackState.total) * 100
-                                  )}%`,
-                                }}
-                              />
-                            </span>
-                          </div>
-                        )}
-                      </div>
-                    )}
-                  </div>
-                  <div className="flex items-center gap-2 shrink-0">
-                    <span className="text-[10px] text-zinc-400">
-                      {formatRecentTime(proj.lastOpenedAt)}
-                    </span>
-                    <span className="text-xs text-blue-400 opacity-0 group-hover:opacity-100 transition font-medium">
-                      打开 →
-                    </span>
-                  </div>
-                </div>
-                );
-              })}
-            </div>
-          </div>
-        )}
 
         {/* 底部核心特性提示条 */}
         <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 px-2 pt-2 border-t border-zinc-800/70 text-xs text-zinc-400">

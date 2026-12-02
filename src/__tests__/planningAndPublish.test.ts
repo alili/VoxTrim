@@ -23,14 +23,24 @@ import {
   importPeopleFromTracks,
   loadPlanningStudioState,
   migratePlanningStudioState,
+  personProfileToShownotesGuest,
   savePlanningStudioState,
   selectActiveShow,
+  syncRecordingArtifactsToPlan,
 } from '../engine/planningStore';
+import { isPlanPastPublishTime } from '../engine/planningCalendar';
+import {
+  formatPlanPublishDateToLocalInput,
+  getLifecycleStageDependency,
+  hasPlanRecordingFiles,
+} from '../engine/planningCalendar';
+import { resolveProjectTabDisplay } from '../components/ProjectTabsBar';
 import {
   appendPublishHistory,
   buildWavPubPublishPayload,
   clearPublishHistory,
   createDefaultWavPubConfig,
+  extractWavPubPodcastId,
   formatShownotesHtml,
   loadPublishHistory,
   loadWavPubConfig,
@@ -261,7 +271,9 @@ describe('planningStore & wavpubClient', () => {
     };
 
     const html = formatShownotesHtml(shownotes);
-    expect(html).toContain('<h3>本期简介</h3>');
+    expect(html).not.toContain('<h3>本期简介</h3>');
+    expect(html).toContain('<h3>嘉宾与主播</h3>');
+    expect(html).toContain('本期我们聊了播客制作全流程。');
     expect(html).toContain('02:05 为什么做播客：初衷分享');
 
     const meta: PublishEpisodeMeta = {
@@ -278,6 +290,8 @@ describe('planningStore & wavpubClient', () => {
     expect(payload.status).toBe('draft');
     expect(payload.episodeNumber).toBe(42);
     expect(String(payload.shownotes)).toContain('<h3>时间轴</h3>');
+    expect(String(payload.description)).toContain('时间轴');
+    expect(String(payload.description)).not.toMatch(/<\/?(h3|p|ul|li|strong)\b/i);
 
     appendPublishHistory({
       id: 'h1',
@@ -500,5 +514,333 @@ describe('planningStore & wavpubClient', () => {
     expect(livePrep.title).toBe('端侧语音模型的演进');
     expect(livePrep.counterpartBackground).toContain('十年语音识别研发经验');
     expect(livePrep.goals).toBe('');
+  });
+
+  it('deduplicates repeated RSS shows on import and state migration', () => {
+    let state = createEmptyPlanningState();
+    state = addRssShowToState(state, {
+      rssUrl: 'https://example.com/feed.xml/',
+      title: '声裁电台',
+      episodes: [
+        {
+          id: 'ep1',
+          guid: 'ep1',
+          title: 'EP1',
+          pubDate: '2026-10-01',
+          durationText: '10:00',
+          durationSec: 600,
+          keywords: [],
+          summary: 'desc 1',
+        },
+      ],
+    });
+    expect(state.shows).toHaveLength(1);
+    const firstId = state.shows![0].id;
+
+    // Re-importing same RSS feed (with trailing slash difference / case) updates existing show instead of duplicating
+    state = addRssShowToState(state, {
+      rssUrl: 'https://EXAMPLE.com/feed.xml',
+      title: '声裁电台（更新）',
+      episodes: [
+        {
+          id: 'ep1',
+          guid: 'ep1',
+          title: 'EP1',
+          pubDate: '2026-10-01',
+          durationText: '10:00',
+          durationSec: 600,
+          keywords: [],
+          summary: 'desc 1',
+        },
+        {
+          id: 'ep2',
+          guid: 'ep2',
+          title: 'EP2',
+          pubDate: '2026-10-15',
+          durationText: '12:00',
+          durationSec: 720,
+          keywords: [],
+          summary: 'desc 2',
+        },
+      ],
+    });
+    expect(state.shows).toHaveLength(1);
+    expect(state.shows![0].id).toBe(firstId);
+    expect(state.shows![0].title).toBe('声裁电台（更新）');
+    expect(state.shows![0].pastEpisodes).toHaveLength(2);
+
+    // Migrating legacy state with duplicate shows merges them and preserves plans
+    const migrated = migratePlanningStudioState({
+      shows: [
+        {
+          id: 'dup-1',
+          title: '技术漫谈',
+          description: '',
+          rssUrl: 'https://pod.example.com/rss.xml',
+          source: 'rss',
+          hostIds: ['h1'],
+          pastEpisodes: [],
+          createdAt: '2026-01-01T00:00:00.000Z',
+          updatedAt: '2026-01-01T00:00:00.000Z',
+        },
+        {
+          id: 'dup-2',
+          title: '技术漫谈',
+          description: '',
+          rssUrl: 'https://pod.example.com/rss.xml/',
+          source: 'rss',
+          hostIds: ['h2'],
+          pastEpisodes: [
+            { id: 'e1', guid: 'e1', title: 'Episode 1', pubDate: '2026-01-02', durationText: '05:00', durationSec: 300, keywords: [], summary: 'd' },
+          ],
+          createdAt: '2026-01-01T00:00:00.000Z',
+          updatedAt: '2026-01-02T00:00:00.000Z',
+        },
+      ],
+      activeShowId: 'dup-1',
+      plans: [
+        {
+          id: 'plan-1',
+          showId: 'dup-1',
+          title: '选题草稿',
+          initialIdea: 'idea',
+          plannedRecordDate: '',
+          topicSuggestions: [],
+          tips: {
+            guestHighlights: [],
+            pastEpisodeOverlapNotes: '',
+            pacingTips: [],
+            sensitiveAvoidances: [],
+            breakthroughTechniques: [],
+            hostDivisionTips: [],
+          },
+          materials: [],
+          guestNotes: '',
+          guestIds: [],
+          hostIds: [],
+          questions: [],
+          status: 'draft',
+          createdAt: '2026-01-01T00:00:00.000Z',
+          updatedAt: '2026-01-01T00:00:00.000Z',
+        },
+      ],
+    });
+    expect(migrated.shows).toHaveLength(1);
+    expect(migrated.shows![0].id).toBe('dup-2');
+    expect(migrated.shows![0].hostIds).toEqual(['h1', 'h2']);
+    expect(migrated.activeShowId).toBe('dup-2');
+    expect(migrated.plans[0].showId).toBe('dup-2');
+  });
+
+  it('enforces lifecycle stage dependencies on recording files and syncs recording artifacts', () => {
+    const planWithoutRecording = createEmptyEpisodePlan({
+      id: 'plan-dep-1',
+      title: '全生命周期依赖测试',
+      status: 'outline',
+      linkedRecordingDir: '/tmp/recordings/ep1',
+      linkedRecordingFiles: [],
+    });
+
+    expect(hasPlanRecordingFiles(planWithoutRecording)).toBe(false);
+    expect(getLifecycleStageDependency(planWithoutRecording, 'outline').satisfied).toBe(true);
+    expect(getLifecycleStageDependency(planWithoutRecording, 'recording').satisfied).toBe(true);
+    expect(getLifecycleStageDependency(planWithoutRecording, 'transcript').satisfied).toBe(false);
+    expect(getLifecycleStageDependency(planWithoutRecording, 'editing').satisfied).toBe(false);
+    expect(getLifecycleStageDependency(planWithoutRecording, 'review').satisfied).toBe(false);
+    expect(getLifecycleStageDependency(planWithoutRecording, 'published').satisfied).toBe(false);
+
+    const studio = addPlanToState(createEmptyPlanningState(), planWithoutRecording);
+    savePlanningStudioState(studio);
+
+    const synced = syncRecordingArtifactsToPlan('plan-dep-1', {
+      recordingDir: '/tmp/recordings/ep1',
+      recordingFiles: ['/tmp/recordings/ep1/host.wav', '/tmp/recordings/ep1/guest.wav'],
+      projectFilePath: '/tmp/recordings/ep1/ep1.podcraft',
+      projectTitle: 'ep1.podcraft',
+    });
+    expect(synced).toBe(true);
+
+    const reloaded = loadPlanningStudioState();
+    const updatedPlan = reloaded.plans.find((p) => p.id === 'plan-dep-1')!;
+    expect(updatedPlan.status).toBe('recording');
+    expect(updatedPlan.linkedRecordingDir).toBe('/tmp/recordings/ep1');
+    expect(updatedPlan.linkedRecordingFiles).toEqual([
+      '/tmp/recordings/ep1/host.wav',
+      '/tmp/recordings/ep1/guest.wav',
+    ]);
+    expect(updatedPlan.linkedProjectPath).toBe('/tmp/recordings/ep1/ep1.podcraft');
+
+    expect(hasPlanRecordingFiles(updatedPlan)).toBe(true);
+    expect(getLifecycleStageDependency(updatedPlan, 'transcript').satisfied).toBe(true);
+    expect(getLifecycleStageDependency(updatedPlan, 'editing').satisfied).toBe(true);
+    expect(getLifecycleStageDependency(updatedPlan, 'review').satisfied).toBe(true);
+    expect(getLifecycleStageDependency(updatedPlan, 'published').satisfied).toBe(true);
+  });
+
+  it('resolves plan tab title and show logo instead of untitled project title', () => {
+    const studioWithShow = addRssShowToState(createEmptyPlanningState(), {
+      title: '声裁夜话',
+      rssUrl: 'https://example.com/feed.xml',
+      coverUrl: 'https://example.com/logo.png',
+      episodes: [],
+    });
+    const displayPlan = resolveProjectTabDisplay(
+      {
+        projectTitle: '未命名播客工程_11291630',
+        workspaceLayout: 'plan',
+      },
+      studioWithShow
+    );
+    expect(displayPlan).toEqual({
+      title: '声裁夜话',
+      isPlanTab: true,
+      showLogoUrl: 'https://example.com/logo.png',
+    });
+
+    const displayPlanNoShow = resolveProjectTabDisplay(
+      {
+        projectTitle: '未命名播客工程',
+        workspaceLayout: 'plan',
+      },
+      createEmptyPlanningState()
+    );
+    expect(displayPlanNoShow.title).toBe('节目策划');
+    expect(displayPlanNoShow.isPlanTab).toBe(true);
+
+    const displayMultitrack = resolveProjectTabDisplay(
+      {
+        projectTitle: '',
+        workspaceLayout: 'multitrack',
+      },
+      studioWithShow
+    );
+    expect(displayMultitrack).toEqual({
+      title: '未命名播客工程',
+      isPlanTab: false,
+    });
+  });
+
+  it('prefers guest nickname in shownotes, preserves poster and multiple social links, and hides interview notes', () => {
+    const guestWithNickname = createPersonProfile({
+      name: '张真实姓名',
+      nickname: '小北',
+      role: 'guest',
+      title: '独立开发者',
+      organization: '声裁实验室',
+      bio: '长期关注音频工具与端侧 AI',
+      avatarUrl: 'https://example.com/avatar.png',
+      posterUrl: 'https://example.com/poster.png',
+      socialAccounts: [
+        { platform: '即刻', handle: '@xiaobei', url: 'https://okjk.co/xiaobei' },
+        { platform: 'X', handle: '@xiaobei_dev', url: 'https://x.com/xiaobei_dev' },
+      ],
+      notes: '内部采访备注：不要问前司融资细节',
+    });
+
+    const snGuest = personProfileToShownotesGuest(guestWithNickname, 0);
+    expect(snGuest.name).toBe('小北');
+    expect(snGuest.customAvatarUrl).toBe('https://example.com/poster.png');
+    expect(snGuest.socialAccounts).toHaveLength(2);
+    expect(snGuest.socialAccounts?.[1].url).toBe('https://x.com/xiaobei_dev');
+    expect(snGuest.bio).not.toContain('内部采访备注');
+    expect(JSON.stringify(snGuest)).not.toContain('不要问前司融资细节');
+
+    const guestWithoutNickname = createPersonProfile({
+      name: '陈默',
+      role: 'guest',
+      bio: '语音算法工程师',
+    });
+    const snGuestNoNick = personProfileToShownotesGuest(guestWithoutNickname, 1);
+    expect(snGuestNoNick.name).toBe('陈默');
+
+    const plan = createEmptyEpisodePlan({
+      title: '对谈测试',
+      guestIds: [guestWithNickname.id],
+    });
+    const outlineMd = formatGuestOutlineMarkdown(plan, [], [guestWithNickname], '声裁电台');
+    expect(outlineMd).not.toContain('不要问前司融资细节');
+  });
+
+  it('extracts wav.pub podcastId from creator URL and builds scheduled episode payload', () => {
+    expect(
+      extractWavPubPodcastId(
+        'https://wav.pub/creator/4427aa08-6dbc-4952-8cc2-05870daa734a/episodes'
+      )
+    ).toBe('4427aa08-6dbc-4952-8cc2-05870daa734a');
+
+    const cfg = createDefaultWavPubConfig();
+    cfg.podcastId = '4427aa08-6dbc-4952-8cc2-05870daa734a';
+    const payload = buildWavPubPublishPayload(
+      {
+        episodeTitle: '第 10 期测试',
+        summary: '本期主要聊端侧语音模型。',
+        guests: [],
+        timeline: [],
+        references: [],
+        benefits: [],
+        activity: { title: '', description: '', eventTime: '', locationOrPlatform: '', posterTheme: 'amber_studio', posterSlogan: '', lottery: { enabled: false, prizeName: '', winnerCount: 1, drawCondition: 'random_comment', participationMethod: '', deadline: '', announcementChannel: '' } },
+        closingNote: '',
+      },
+      {
+        showTitle: '第 10 期测试',
+        seasonNumber: '1',
+        episodeNumber: '10',
+        explicit: false,
+        tags: ['AI', '播客'],
+        publishMode: 'schedule',
+        scheduledAt: '2026-12-01T10:00',
+        contentFormat: 'markdown',
+        audioFilePath: '/tmp/ep10.mp3',
+      },
+      cfg
+    );
+
+    expect(payload.podcastId).toBe('4427aa08-6dbc-4952-8cc2-05870daa734a');
+    expect(payload.title).toBe('第 10 期测试');
+    expect(String(payload.description)).toContain('本期主要聊端侧语音模型');
+    expect(payload.publishMode).toBe('schedule');
+    expect(String(payload.scheduledAt)).toMatch(/^\d{4}-\d{2}-\d{2}T/);
+    expect(payload.audioFilePath).toBe('/tmp/ep10.mp3');
+
+    expect(
+      formatPlanPublishDateToLocalInput({ plannedPublishDate: '2026-12-05' })
+    ).toBe('2026-12-05T07:00');
+    expect(
+      formatPlanPublishDateToLocalInput({
+        plannedPublishDate: '',
+        lifecycleDates: { published: '2026-12-06T19:30' },
+      })
+    ).toBe('2026-12-06T19:30');
+  });
+
+  it('detects plans whose publish time has passed', () => {
+    const nowNoon = new Date('2026-11-30T12:00:00').getTime();
+
+    // Exact scheduledAt in linked project takes precedence
+    expect(
+      isPlanPastPublishTime(
+        { status: 'recording', plannedPublishDate: '2026-12-05' },
+        { publishConfig: { episodeMeta: { scheduledAt: '2026-11-30T08:00' } } },
+        nowNoon
+      )
+    ).toBe(true);
+    expect(
+      isPlanPastPublishTime(
+        { status: 'recording', plannedPublishDate: '2026-11-30' },
+        { publishConfig: { episodeMeta: { scheduledAt: '2026-11-30T18:00' } } },
+        nowNoon
+      )
+    ).toBe(false);
+
+    // Date-only plannedPublishDate: past day => hidden; today without published status => visible; today + published => hidden
+    expect(
+      isPlanPastPublishTime({ status: 'recording', plannedPublishDate: '2026-11-29' }, null, nowNoon)
+    ).toBe(true);
+    expect(
+      isPlanPastPublishTime({ status: 'recording', plannedPublishDate: '2026-11-30' }, null, nowNoon)
+    ).toBe(false);
+    expect(
+      isPlanPastPublishTime({ status: 'published', plannedPublishDate: '2026-11-30' }, null, nowNoon)
+    ).toBe(true);
   });
 });

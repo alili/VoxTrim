@@ -115,6 +115,7 @@ const TIER_BADGE: Record<string, { label: string; cls: string }> = {
   free: { label: 'Free', cls: 'bg-slate-100 text-slate-600 border-slate-200' },
   pro: { label: 'Pro', cls: 'bg-indigo-50 text-indigo-700 border-indigo-200' },
   studio: { label: 'Ultra', cls: 'bg-amber-50 text-amber-700 border-amber-200' },
+  dev: { label: 'Dev', cls: 'bg-emerald-50 text-emerald-700 border-emerald-200' },
 };
 
 const TX_TYPE_META: Record<string, { label: string; color: string; badgeCls: string }> = {

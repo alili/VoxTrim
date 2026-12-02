@@ -1,4 +1,5 @@
 import React, { useState } from 'react';
+import { requestConfirm } from './ConfirmDialog';
 import {
   AlertCircle,
   Clock,
@@ -218,7 +219,12 @@ export const AuxBgmConfigMenu: React.FC<AuxBgmConfigMenuProps> = ({
               </button>
               <button
                 type="button"
-                onClick={() => {
+                onClick={async () => {
+                  const ok = await requestConfirm({
+                    title: `确认移除${label}`,
+                    message: `确定要移除「${bgm?.fileName || label}」吗？`,
+                  });
+                  if (!ok) return;
                   if (isPreviewing) {
                     audioPreview.stopBgmPreview();
                     setPreviewingSlot(null);

@@ -77,6 +77,13 @@ export interface SpeakerExpressionSuggestion {
   suggestions: string[];
 }
 
+export interface PreviewListenProgressSummary {
+  totalListenSec: number;
+  maxReachedSec: number;
+  lastPositionSec: number;
+  coveragePct: number;
+}
+
 export interface CutAnalysisReport {
   generatedAt: string;
   projectTitle: string;
@@ -85,6 +92,7 @@ export interface CutAnalysisReport {
   savedDurationSec: number;
   compressionRatioPct: number;
   totalCutCount: number;
+  previewListenProgress: PreviewListenProgressSummary;
   categoryStats: CutCategoryStat[];
   speakerSuggestions: SpeakerExpressionSuggestion[];
   editingStyleSummary: string[];
@@ -636,6 +644,31 @@ export function generateCutAnalysisReport(
       ? Math.round((savedDurationSec / originalDurationSec) * 1000) / 10
       : 0;
 
+  const totalListenSec = Math.max(0, state.previewListenTotalSec ?? 0);
+  const lastPositionSec = Math.max(
+    0,
+    state.previewLastPositionSec ?? state.savedPlayheadSec ?? 0
+  );
+  const rawMaxReached = Math.max(
+    0,
+    state.previewMaxReachedSec ?? 0,
+    lastPositionSec
+  );
+  const maxReachedSec =
+    editedDurationSec > 0
+      ? Math.min(editedDurationSec, rawMaxReached)
+      : rawMaxReached;
+  const coveragePct =
+    editedDurationSec > 0
+      ? Math.min(100, Math.round((maxReachedSec / editedDurationSec) * 1000) / 10)
+      : 0;
+  const previewListenProgress: PreviewListenProgressSummary = {
+    totalListenSec,
+    maxReachedSec,
+    lastPositionSec,
+    coveragePct,
+  };
+
   const catOrder: CutCategory[] = [
     'silence',
     'filler',
@@ -844,6 +877,7 @@ export function generateCutAnalysisReport(
     savedDurationSec,
     compressionRatioPct,
     totalCutCount: allCuts.length,
+    previewListenProgress,
     categoryStats,
     speakerSuggestions,
     editingStyleSummary,

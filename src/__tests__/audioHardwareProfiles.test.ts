@@ -41,8 +41,8 @@ describe('audioHardwareProfiles', () => {
     expect(p46ch.badgeText).toContain('6路分轨');
   });
 
-  it('identifies RØDECaster Pro / Pro II Multitrack with 4-6 tracks skipping Ch1-2 Main Mix', () => {
-    const profile14 = identifyAudioHardware('RØDECaster Pro II Multitrack', 14);
+  it('identifies legacy 14ch RØDECaster Pro Multitrack with 4-6 tracks skipping Ch1-2 Main Mix', () => {
+    const profile14 = identifyAudioHardware('RØDECaster Pro Multitrack', 14);
     expect(profile14.kind).toBe('rodecaster_multitrack');
     expect(profile14.brand).toBe('RØDE');
     expect(profile14.supportsMultitrack).toBe(true);
@@ -63,6 +63,35 @@ describe('audioHardwareProfiles', () => {
     expect(profileUnprobed.channels).toHaveLength(8);
     expect(profileUnprobed.channels.filter((c) => c.defaultEnabled)).toHaveLength(6);
     expect(profileUnprobed.badgeText).toContain('6路分轨');
+  });
+
+  it('identifies RØDECaster Pro Main Multitrack 20ch layout with Ch 1 / 3 / 5 / 7 / 9', () => {
+    const main20 = identifyAudioHardware('RODECaster Pro Main Multitrack', 20);
+    expect(main20.kind).toBe('rodecaster_multitrack');
+    expect(main20.brand).toBe('RØDE');
+    expect(main20.supportsMultitrack).toBe(true);
+    expect(main20.expectedChannels).toBe(20);
+    expect(main20.channels.slice(0, 5).map((c) => c.channelIndex)).toEqual([0, 2, 4, 6, 8]);
+    expect(main20.channels[0]).toMatchObject({
+      channelIndex: 0,
+      defaultLabel: 'Main Mix (Ch 1)',
+      defaultEnabled: false,
+    });
+    const enabled20 = main20.channels.filter((c) => c.defaultEnabled);
+    expect(enabled20.map((c) => c.channelIndex)).toEqual([2, 4, 6, 8]);
+    expect(enabled20.map((c) => c.defaultLabel)).toEqual([
+      'Mic 1 (Ch 3)',
+      'Mic 2 (Ch 5)',
+      'Mic 3 (Ch 7)',
+      'Mic 4 (Ch 9)',
+    ]);
+    expect(main20.badgeText).toContain('Ch 3/5/7/9');
+
+    const pro2 = identifyAudioHardware('RØDECaster Pro II Main Multitrack', 0);
+    expect(pro2.expectedChannels).toBe(20);
+    expect(pro2.channels.filter((c) => c.defaultEnabled).map((c) => c.channelIndex)).toEqual([
+      2, 4, 6, 8,
+    ]);
   });
 
   it('identifies RØDE Wireless PRO as 2-channel L/R split device', () => {
@@ -180,7 +209,7 @@ describe('audioHardwareProfiles', () => {
   });
 
   it('assigns unique speakerIds to disabled channels without colliding with enabled speakers', () => {
-    const profile = identifyAudioHardware('RØDECaster Pro II Multitrack', 8);
+    const profile = identifyAudioHardware('RØDECaster Pro II Multitrack', 20);
     const mappings = buildDefaultTrackMappings(profile, []);
     const disabled = mappings.filter((m) => !m.enabled);
     const enabled = mappings.filter((m) => m.enabled);
@@ -211,16 +240,19 @@ describe('audioHardwareProfiles', () => {
     ]);
     expect(threeNoHost.filter((m) => m.enabled).every((m) => m.role === 'counterpart')).toBe(true);
 
-    // RØDECaster Pro 应跳过 Ch1-2 Main Mix，优先启用 Mic 1..N
-    const rode = identifyAudioHardware('RØDECaster Pro II Multitrack', 8);
+    // RØDECaster Pro Main Multitrack 应跳过 Ch1 Main Mix 与辅助通道，按 Ch 3/5/7/9 启用 Mic 1..N
+    const rode = identifyAudioHardware('RODECaster Pro Main Multitrack', 20);
     const baseRode = buildDefaultTrackMappings(rode, []);
     const rodeTwo = syncTrackMappingsToSpeakerCount(baseRode, 2, { hasHost: true });
+    expect(rodeTwo.filter((m) => m.enabled).map((m) => m.channelIndex)).toEqual([2, 4]);
     expect(rodeTwo.filter((m) => m.enabled).map((m) => m.channelLabel)).toEqual([
-      'Mic 1',
-      'Mic 2',
+      'Mic 1 (Ch 3)',
+      'Mic 2 (Ch 5)',
     ]);
     expect(rodeTwo[0].enabled).toBe(false);
-    expect(rodeTwo[1].enabled).toBe(false);
+
+    const rodeFour = syncTrackMappingsToSpeakerCount(baseRode, 4, { hasHost: true });
+    expect(rodeFour.filter((m) => m.enabled).map((m) => m.channelIndex)).toEqual([2, 4, 6, 8]);
   });
 
   it('resolves display speaker names from explicit mapping, host/guest form fields, or channel fallback', () => {

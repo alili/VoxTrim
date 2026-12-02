@@ -103,6 +103,10 @@ export interface LiveSessionPrep {
   /** 播客模式：关联的节目规划 ID 与标题 */
   linkedPlanId?: string;
   linkedPlanTitle?: string;
+  /** 关联的本地文件夹（自定义录制保存根目录或直存目录） */
+  linkedFolderDir?: string;
+  /** 是否直接保存到关联文件夹根目录（默认 false，即在关联文件夹下按时间与标题新建子文件夹） */
+  linkedFolderUseDirect?: boolean;
   /** 讨论模式：是否启用 AI 作为角色参与讨论 */
   aiParticipantEnabled?: boolean;
   aiParticipantRoleId?: string;
@@ -704,6 +708,7 @@ export type LiveSidecarEvent =
       dominantChannel: number | null;
       activeChannels: number[];
       bleedChannels: number[];
+      lowLevelChannels?: number[];
     }
   | {
       type: 'voiceprint_enrolled';

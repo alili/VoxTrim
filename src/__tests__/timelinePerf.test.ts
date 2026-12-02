@@ -5,10 +5,19 @@ import {
   isSourceMsInTrackMuteRange,
 } from '../engine/audioPreviewEngine';
 import {
+  applyWaveformSelectionToBlocks,
+  coalesceChronologicalBlocks,
   computeEditedTimeline,
   getCachedEditedTimeline,
   OverlapTimelineRegion,
+  projectSourceRangesMsToEditedRatios,
+  snapRangeToWordGaps,
 } from '../engine/timelineEngine';
+import {
+  parseWaveformEnvelopeBinary,
+  sampleCalibratedWaveformPoint,
+  SampledBipolarPoint,
+} from '../engine/waveformEnvelopeLoader';
 import {
   PodcastProjectState,
   SpeakerTrack,
@@ -216,5 +225,114 @@ describe('timeline & playback performance baseline', () => {
 
     expect(isSourceMsInTrackMuteRange(undefined, 'sp_0', 100)).toBe(false);
     expect(findActiveOverlapForTrack([], 'sp_0', 1.0)).toBeUndefined();
+  });
+
+  it('parses 1M-bin WENV with LOD pyramid and samples 1600px frame under 15ms with consistent peaks', () => {
+    const numBins = 1_000_000;
+    const buf = new ArrayBuffer(16 + numBins * 6);
+    const view = new DataView(buf);
+    view.setUint8(0, 0x57); // W
+    view.setUint8(1, 0x45); // E
+    view.setUint8(2, 0x4e); // N
+    view.setUint8(3, 0x56); // V
+    view.setUint32(4, 1, true);
+    view.setUint32(8, 5, true);
+    view.setUint32(12, numBins, true);
+
+    const payload = new Uint16Array(buf, 16, numBins * 3);
+    for (let i = 0; i < numBins; i++) {
+      const wave = Math.round((0.15 + 0.65 * Math.abs(Math.sin(i * 0.013))) * 65535);
+      const base = i * 3;
+      payload[base] = wave;
+      payload[base + 1] = Math.round(wave * 0.92);
+      payload[base + 2] = Math.round(wave * 0.58);
+    }
+
+    const env = parseWaveformEnvelopeBinary(buf);
+    expect(env).not.toBeNull();
+    expect(env!.lodLevels && env!.lodLevels.length).toBe(5);
+
+    const out: SampledBipolarPoint = { posPeak: 0, negPeak: 0, rms: 0, rawPeak: 0 };
+    const cal = {
+      noiseFloorPeak: env!.noiseFloorPeak,
+      noiseFloorRms: env!.noiseFloorRms,
+      p95Peak: env!.p95Peak,
+      p992Peak: env!.p992Peak,
+    };
+    const halfWin = 0.5 / 1600;
+    // Warm up JIT once, then measure median across 5 frames
+    for (let px = 0; px < 1600; px++) {
+      sampleCalibratedWaveformPoint(env!, [], (px + 0.5) / 1600, halfWin, 1.0, cal, env!.p992Peak, out);
+    }
+    const samples: number[] = [];
+    let lastPt: SampledBipolarPoint | null = null;
+    for (let run = 0; run < 5; run++) {
+      const t0 = performance.now();
+      for (let px = 0; px < 1600; px++) {
+        lastPt = sampleCalibratedWaveformPoint(
+          env!,
+          [],
+          (px + 0.5) / 1600,
+          halfWin,
+          1.0,
+          cal,
+          env!.p992Peak,
+          out
+        );
+      }
+      samples.push(performance.now() - t0);
+    }
+    expect(lastPt).toBe(out);
+    expect(lastPt!.posPeak).toBeGreaterThan(0);
+    const medianMs = [...samples].sort((a, b) => a - b)[2];
+    console.log(`[perf] sampleCalibratedWaveformPoint 1M-bins x 1600px median=${medianMs.toFixed(2)}ms samples=[${samples.map((x) => x.toFixed(2)).join(', ')}]`);
+    expect(medianMs).toBeLessThan(15);
+
+    // Consistency check against raw without LOD
+    const envNoLod = { ...env!, lodLevels: undefined };
+    const ptLod = sampleCalibratedWaveformPoint(env!, [], 0.37, halfWin, 1.0, cal, env!.p992Peak);
+    const ptRaw = sampleCalibratedWaveformPoint(envNoLod, [], 0.37, halfWin, 1.0, cal, env!.p992Peak);
+    expect(Math.abs(ptLod.posPeak - ptRaw.posPeak)).toBeLessThan(0.02);
+    expect(Math.abs(ptLod.rms - ptRaw.rms)).toBeLessThan(0.02);
+  });
+
+  it('preserves block-level structural sharing during single-token waveform deletion', () => {
+    const state = buildLargeProject(600, 2);
+    const tl = getCachedEditedTimeline(state);
+    const midTok = tl.mappedTokens[Math.floor(tl.mappedTokens.length / 2)];
+    const outcome = applyWaveformSelectionToBlocks(
+      state,
+      midTok.editedStartSec,
+      midTok.editedEndSec,
+      'ripple_all'
+    );
+
+    expect(outcome.nextBlocks.length).toBe(state.blocks.length);
+    let unchangedCount = 0;
+    for (let i = 0; i < state.blocks.length; i++) {
+      if (outcome.nextBlocks[i] === state.blocks[i]) {
+        unchangedCount++;
+      }
+    }
+    expect(unchangedCount).toBeGreaterThanOrEqual(state.blocks.length - 2);
+  });
+
+  it('keeps coalesceChronologicalBlocks, snapRangeToWordGaps, and projectSourceRangesMsToEditedRatios consistent', () => {
+    const state = buildLargeProject(400, 2);
+    const groups = coalesceChronologicalBlocks(state.blocks);
+    expect(groups.length).toBeGreaterThan(0);
+
+    const snaps = [0, 0.2, 0.5, 0.9, 1.4, 2.0];
+    const [s0, s1] = snapRangeToWordGaps(0.51, 0.55, snaps, 0.02);
+    expect(s0).toBe(0.5);
+    expect(s1).toBe(0.9);
+
+    const tl = getCachedEditedTimeline(state);
+    const ranges = [
+      { sourceStartMs: 200, sourceEndMs: 1200 },
+      { sourceStartMs: 4000, sourceEndMs: 5500 },
+    ];
+    const ratios = projectSourceRangesMsToEditedRatios(tl, ranges);
+    expect(ratios.length).toBeGreaterThan(0);
   });
 });

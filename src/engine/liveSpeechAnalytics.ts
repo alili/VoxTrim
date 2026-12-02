@@ -2580,6 +2580,19 @@ export function computeOutlineProgress(outline: LiveOutlineItem[]): OutlineProgr
   return { total, coveredCount, partialCount, notStartedCount, completionPct };
 }
 
+function isBriefBackchannelUtterance(utt: {
+  text?: string;
+  startMs?: number;
+  endMs?: number;
+}): boolean {
+  const dur = Math.max(0, (utt.endMs || 0) - (utt.startMs || 0));
+  const cleanLen = (utt.text || '').replace(
+    /[\s，。！？、,.!?；;：“”"''（）()【】\[\]…—\-]/g,
+    ''
+  ).length;
+  return (dur <= 3500 && cleanLen <= 15) || (dur <= 2200 && cleanLen <= 20);
+}
+
 export function computeCurrentSpeakerTiming(
   snap: LiveSessionSnapshot,
   options?: {
@@ -2603,16 +2616,6 @@ export function computeCurrentSpeakerTiming(
     statsById.set(utt.speakerId, prev);
   }
 
-  // 解析当前发言人：优先硬件主导通道映射 -> partial -> 末句发言人
-  let currentSpeakerId: string | null = null;
-  if (typeof options?.dominantChannel === 'number' && snap.trackMappings) {
-    const mapped = snap.trackMappings.find(
-      (tm) => tm.enabled && tm.channelIndex === options.dominantChannel
-    );
-    if (mapped?.speakerId) {
-      currentSpeakerId = mapped.speakerId;
-    }
-  }
   const activePartials =
     Array.isArray(snap.partials) && snap.partials.length > 0
       ? snap.partials
@@ -2621,31 +2624,135 @@ export function computeCurrentSpeakerTiming(
         : [];
   const primaryPartial = activePartials[activePartials.length - 1] ?? snap.partial;
 
-  if (!currentSpeakerId && primaryPartial?.speakerId) {
-    currentSpeakerId = primaryPartial.speakerId;
+  // 从已定稿序列中识别最近的主导发言人（忽略末尾 1~2 句其他人的短暂回应/插话）
+  let recentDominantSpeakerId: string | null = null;
+  let recentDominantEndMs = 0;
+  if (utterances.length > 0) {
+    let idx = utterances.length - 1;
+    let skippedBriefMs = 0;
+    while (idx > 0 && isBriefBackchannelUtterance(utterances[idx])) {
+      const dur = Math.max(0, (utterances[idx].endMs || 0) - (utterances[idx].startMs || 0));
+      if (skippedBriefMs + dur > 4500) break;
+      skippedBriefMs += dur;
+      idx -= 1;
+    }
+    const candidate = utterances[idx];
+    // 若跨过了短暂回应，仅当前一位主讲人确实处于持续/实质性发言中才保留为当前主讲人
+    if (idx < utterances.length - 1) {
+      const latestEndMs = utterances[utterances.length - 1].endMs || 0;
+      const candidateDur = Math.max(0, (candidate.endMs || 0) - (candidate.startMs || 0));
+      const hasPrevSame = idx > 0 && utterances[idx - 1].speakerId === candidate.speakerId;
+      if (
+        latestEndMs - (candidate.endMs || 0) <= 7000 &&
+        (!isBriefBackchannelUtterance(candidate) || candidateDur >= 3500 || hasPrevSame)
+      ) {
+        recentDominantSpeakerId = candidate.speakerId;
+        recentDominantEndMs = candidate.endMs || 0;
+      } else {
+        recentDominantSpeakerId = utterances[utterances.length - 1].speakerId;
+        recentDominantEndMs = utterances[utterances.length - 1].endMs || 0;
+      }
+    } else {
+      recentDominantSpeakerId = candidate.speakerId;
+      recentDominantEndMs = candidate.endMs || 0;
+    }
   }
-  if (!currentSpeakerId && utterances.length > 0) {
-    currentSpeakerId = utterances[utterances.length - 1].speakerId;
+
+  // 解析当前发言人：优先硬件主导通道映射 -> partial -> 末句主导发言人
+  // 当已有近期主讲人且新通道/新 partial 仅处于短暂回应时，不打断当前发言人归属
+  const liveNowMs = Math.max(snap.elapsedMs || 0, options?.nowElapsedMs ?? 0);
+  let dominantChannelSpeakerId: string | null = null;
+  if (typeof options?.dominantChannel === 'number' && snap.trackMappings) {
+    const mapped = snap.trackMappings.find(
+      (tm) => tm.enabled && tm.channelIndex === options.dominantChannel
+    );
+    if (mapped?.speakerId) {
+      dominantChannelSpeakerId = mapped.speakerId;
+    }
+  }
+
+  const isSubstantivePartial = (speakerId: string): boolean => {
+    const p = activePartials.find((item) => item.speakerId === speakerId);
+    if (!p) return false;
+    return !isBriefBackchannelUtterance({
+      text: p.text,
+      startMs: p.startMs,
+      endMs: Math.max(p.endMs || 0, liveNowMs),
+    });
+  };
+
+  let currentSpeakerId: string | null = null;
+  if (dominantChannelSpeakerId) {
+    if (
+      recentDominantSpeakerId &&
+      dominantChannelSpeakerId !== recentDominantSpeakerId &&
+      liveNowMs - recentDominantEndMs <= 7000 &&
+      !isSubstantivePartial(dominantChannelSpeakerId)
+    ) {
+      currentSpeakerId = recentDominantSpeakerId;
+    } else {
+      currentSpeakerId = dominantChannelSpeakerId;
+    }
+  }
+
+  if (!currentSpeakerId && primaryPartial?.speakerId) {
+    if (
+      recentDominantSpeakerId &&
+      primaryPartial.speakerId !== recentDominantSpeakerId &&
+      liveNowMs - recentDominantEndMs <= 7000 &&
+      !isSubstantivePartial(primaryPartial.speakerId)
+    ) {
+      currentSpeakerId = recentDominantSpeakerId;
+    } else {
+      currentSpeakerId = primaryPartial.speakerId;
+    }
+  }
+  if (!currentSpeakerId && recentDominantSpeakerId) {
+    currentSpeakerId = recentDominantSpeakerId;
   }
   if (!currentSpeakerId && snap.speakers.length > 0) {
     currentSpeakerId = snap.speakers[0].id;
   }
 
-  // 计算连续发言时间（向前合并同发言人且间隔 <= 4000ms 的片段）
+  // 计算连续发言时间（向前合并同发言人片段，且允许跳过中间穿插的短暂回应）
   let continuousMs = 0;
-  const liveNowMs = Math.max(snap.elapsedMs || 0, options?.nowElapsedMs ?? 0);
   if (currentSpeakerId) {
-    const lastUtt = utterances[utterances.length - 1];
+    let anchorIdx = -1;
+    let tailBriefMs = 0;
+    for (let i = utterances.length - 1; i >= 0; i -= 1) {
+      const u = utterances[i];
+      if (u.speakerId === currentSpeakerId) {
+        anchorIdx = i;
+        break;
+      }
+      if (!isBriefBackchannelUtterance(u)) break;
+      tailBriefMs += Math.max(0, (u.endMs || 0) - (u.startMs || 0));
+      if (tailBriefMs > 4500) break;
+    }
+
     const matchingPartial = activePartials.find((p) => p.speakerId === currentSpeakerId);
-    if (lastUtt && lastUtt.speakerId === currentSpeakerId) {
-      let blockStart = lastUtt.startMs;
-      let blockEnd = lastUtt.endMs;
-      for (let i = utterances.length - 2; i >= 0; i -= 1) {
+    if (anchorIdx >= 0) {
+      const anchorUtt = utterances[anchorIdx];
+      let blockStart = anchorUtt.startMs;
+      const blockEnd = anchorUtt.endMs;
+      let bridgedBriefMs = 0;
+      let passedBrief = false;
+      for (let i = anchorIdx - 1; i >= 0; i -= 1) {
         const cur = utterances[i];
-        if (cur.speakerId !== currentSpeakerId) break;
-        const gap = blockStart - cur.endMs;
-        if (gap > 4000) break;
-        blockStart = Math.min(blockStart, cur.startMs);
+        if (cur.speakerId === currentSpeakerId) {
+          const gap = blockStart - cur.endMs;
+          const maxGap = passedBrief ? 6500 : 4000;
+          if (gap > maxGap) break;
+          blockStart = Math.min(blockStart, cur.startMs);
+          passedBrief = false;
+        } else if (isBriefBackchannelUtterance(cur)) {
+          const briefDur = Math.max(0, (cur.endMs || 0) - (cur.startMs || 0));
+          if (bridgedBriefMs + briefDur > 5000) break;
+          bridgedBriefMs += briefDur;
+          passedBrief = true;
+        } else {
+          break;
+        }
       }
       const ongoingExtra =
         snap.phase === 'recording' && liveNowMs > blockEnd && liveNowMs - blockEnd <= 6000

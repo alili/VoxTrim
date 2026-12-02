@@ -1,5 +1,8 @@
 import type {
+  EpisodeLifecycleStage,
+  EpisodePlanShareRecord,
   EpisodePlanStatus,
+  EpisodeTitleTemplateItem,
   InterviewMapData,
   PersonProfile,
   PlanInterviewTips,
@@ -341,10 +344,13 @@ export interface ShownotesGuest {
   trackId?: string;
   name: string;
   roleLabel: string;
+  roleTitle?: string;
+  company?: string;
   bio?: string;
   contact: string;
   socialAccount: string;
   socialAccounts?: GuestSocialAccount[];
+  tags?: string[];
   avatarStyle: CartoonAvatarStyle;
   avatarBgColor: string;
   avatarSeed: string;
@@ -406,18 +412,40 @@ export interface ShownotesReferenceItem {
   category: ShownotesReferenceCategory;
   title: string;
   note?: string;
+  imageUrl?: string;
 }
+
+export interface ShownotesSummaryImage {
+  id: string;
+  url: string;
+  caption?: string;
+}
+
+export interface ShownotesOptionalModule {
+  id: string;
+  name: string;
+  content: string;
+}
+
+export type ShownotesStepKey = 'meta' | 'summary' | 'guests' | 'timeline' | 'references';
 
 export interface PodcastShownotes {
   generatedAt?: string;
   episodeTitle: string;
   titleOptions?: ShownotesTitleOption[];
   summary: string;
+  summaryImages?: ShownotesSummaryImage[];
   guests: ShownotesGuest[];
   timeline: ShownotesTimelineItem[];
   references?: ShownotesReferenceItem[];
   activity: ShownotesActivityInfo;
   benefits: ListenerBenefitItem[];
+  optionalModules?: ShownotesOptionalModule[];
+  closingNote?: string;
+  /** 用户在实时预览 MD 模式下手动编辑覆盖的完整 Markdown 文本 */
+  customMarkdown?: string;
+  /** 各步骤手动确认状态（未手动确认的步骤不计入全生命周期 Shownotes 完成度） */
+  confirmedSteps?: Partial<Record<ShownotesStepKey, boolean>>;
 }
 
 export interface MountedSubtitleInfo {
@@ -436,10 +464,23 @@ export interface ProjectPlanningSnapshot {
   showRssUrl?: string;
   showDescription?: string;
   showCoverUrl?: string;
+  showTitleTemplate?: string;
+  showTitleTemplates?: EpisodeTitleTemplateItem[];
   planId?: string;
   planTitle?: string;
+  titleTemplateId?: string | null;
+  seasonNumber?: number | null;
+  episodeNumber?: number | null;
   planStatus?: EpisodePlanStatus;
   plannedRecordDate?: string;
+  plannedPublishDate?: string;
+  lifecycleDates?: Partial<Record<EpisodeLifecycleStage, string>>;
+  lifecycleNotes?: Partial<Record<EpisodeLifecycleStage, string>>;
+  linkedRecordingDir?: string;
+  linkedRecordingFiles?: string[];
+  linkedProjectPath?: string;
+  linkedProjectTitle?: string;
+  shareRecord?: EpisodePlanShareRecord;
   hostIds?: string[];
   guestIds?: string[];
   /** 关联的主持人与嘉宾人物库快照 */
@@ -503,6 +544,8 @@ export interface ProjectPublishConfig {
   lastPublishedUrl?: string;
 }
 
+export type WaveformAutoScrollMode = 'half_page' | 'full_page' | 'continuous' | 'off';
+
 export interface PodcastProjectState {
   projectTitle: string;
   projectFilePath?: string;
@@ -515,6 +558,14 @@ export interface PodcastProjectState {
   publishConfig?: ProjectPublishConfig;
   lastSavedAt?: string;
   savedPlayheadSec?: number;
+  /** 剪辑预览累计收听时长（秒） */
+  previewListenTotalSec?: number;
+  /** 剪辑预览最远收听位置（秒，基于剪辑后时间轴） */
+  previewMaxReachedSec?: number;
+  /** 最近一次预览收听时的游标位置（秒） */
+  previewLastPositionSec?: number;
+  /** 剪辑热力图分桶计数（记录时间轴各区间被监听/回听的次数） */
+  listeningHeatmapBuckets?: number[];
   workDir?: string;
   bgmWavPath?: string;
   subtitleFilePath?: string;
@@ -540,6 +591,14 @@ export interface PodcastProjectState {
   autoCruiseDelaySec?: number;
   /** 自动挡触发后的目标扫听倍速，默认 1.5 */
   autoCruiseTargetRate?: number;
+  /** 波形自动滚动模式：half_page(半屏) / full_page(整屏) / continuous(连续跟随) / off(关闭) */
+  autoScrollMode?: 'half_page' | 'full_page' | 'continuous' | 'off';
+  /** 半屏滚动触发位置百分比（55~95，默认 75） */
+  autoScrollTriggerPct?: number;
+  /** 滚动后游标落点位置百分比（5~45，默认 25） */
+  autoScrollLandingPct?: number;
+  /** 平滑滚动过渡时长（ms，0~600，默认 280） */
+  autoScrollSmoothMs?: number;
   hideDeletedTokens: boolean;
   recordingMode: RecordingMode;
   autoSoloMode: AutoSoloMode;

@@ -1,4 +1,5 @@
 import React, { useState, useMemo, useRef, useEffect, useCallback } from 'react';
+import { requestConfirm } from './ConfirmDialog';
 import {
   DocumentProofreadAnnotation,
   HighlightClip,
@@ -30,9 +31,8 @@ import {
   suggestOutlineTitleFromText,
 } from '../engine/documentEditorHelpers';
 import { buildTimelineItemsFromProject } from '../engine/shownotesGenerator';
-import { useActiveTokenId } from '../engine/playheadStore';
+import { getActiveTokenId, subscribeActiveTarget } from '../engine/playheadStore';
 import { HighlightEditModal } from './HighlightEditModal';
-import { PLAYBACK_RATES } from './TopStudioBar';
 import {
   ListTree,
   MessageSquare,
@@ -41,8 +41,6 @@ import {
   Check,
   X,
   Play,
-  Pause,
-  Gauge,
   Edit3,
   Eye,
   EyeOff,
@@ -221,8 +219,6 @@ export const TextEditorModeWorkspace: React.FC<TextEditorModeWorkspaceProps> = R
   isPlaying = false,
   onTogglePlay,
   onSeekAndPlay,
-  onChangePlaybackRate,
-  onToggleAutoCruise,
   onToggleHideFillerWords,
   onSeekToSec,
   onFocusWaveformBlock,
@@ -247,8 +243,10 @@ export const TextEditorModeWorkspace: React.FC<TextEditorModeWorkspaceProps> = R
   wechatSession: _wechatSession = null,
   onOpenWechatLogin: _onOpenWechatLogin,
 }) => {
-  const storeActiveTokenId = useActiveTokenId();
-  const activeTokenId = activeTokenIdProp ?? storeActiveTokenId;
+  const documentScrollContainerRef = useRef<HTMLDivElement>(null);
+  const documentContainerRef = useRef<HTMLDivElement>(null);
+  const prevPlayingTokenElRef = useRef<HTMLElement | null>(null);
+  const manualScrollLockUntilRef = useRef<number>(0);
   // 配色模式：彩色发言人字体 vs 沉浸纯黑字体
   const [colorMode, setColorMode] = useState<'colored' | 'monochrome'>('colored');
   // 侧边栏折叠状态：大纲与批注
@@ -497,25 +495,34 @@ export const TextEditorModeWorkspace: React.FC<TextEditorModeWorkspaceProps> = R
         /^(对|对的|对对|对对对|没错|是的|是啊|确实|嗯|嗯嗯|好的|好|哈哈|是这样|对啊|原来如此|赞同|理解|原来是这样|OK|ok|yes|yeah|right)$/i;
 
       const ignoredTurnIndices = new Set<number>();
+      const sortedIndices = turns
+        .map((_, idx) => idx)
+        .sort((a, b) => turns[a].startSec - turns[b].startSec);
 
-      for (let i = 0; i < turns.length; i++) {
+      for (let ai = 0; ai < sortedIndices.length; ai++) {
+        const i = sortedIndices[ai];
         const turnA = turns[i];
-        for (let j = 0; j < turns.length; j++) {
-          if (i === j) continue;
+        for (let bi = ai + 1; bi < sortedIndices.length; bi++) {
+          const j = sortedIndices[bi];
           const turnB = turns[j];
+          if (turnB.startSec > turnA.endSec - 0.12) break;
           if (turnA.speakerId === turnB.speakerId) continue;
 
-          // 检查 A 和 B 是否有时间重叠
           const ovStart = Math.max(turnA.startSec, turnB.startSec);
           const ovEnd = Math.min(turnA.endSec, turnB.endSec);
           if (ovEnd - ovStart >= 0.12) {
             const cleanB = turnB.text.replace(/\[[^\]]+\]/g, '').trim();
-            const isBackchannelWord = BACKCHANNEL_SHORT_RE.test(cleanB);
-            const isShortB = cleanB.length <= 8 || (turnB.endSec - turnB.startSec) <= 2.5;
-
-            // 当 B 为短句/附和且 A 发言明显更长或为主发言时，忽略插入的短句 B，只保留主发言 A
-            if (isShortB && (isBackchannelWord || turnA.tokens.length >= turnB.tokens.length * 2)) {
+            const isBackchannelWordB = BACKCHANNEL_SHORT_RE.test(cleanB);
+            const isShortB = cleanB.length <= 8 || turnB.endSec - turnB.startSec <= 2.5;
+            if (isShortB && (isBackchannelWordB || turnA.tokens.length >= turnB.tokens.length * 2)) {
               ignoredTurnIndices.add(j);
+            }
+
+            const cleanA = turnA.text.replace(/\[[^\]]+\]/g, '').trim();
+            const isBackchannelWordA = BACKCHANNEL_SHORT_RE.test(cleanA);
+            const isShortA = cleanA.length <= 8 || turnA.endSec - turnA.startSec <= 2.5;
+            if (isShortA && (isBackchannelWordA || turnB.tokens.length >= turnA.tokens.length * 2)) {
+              ignoredTurnIndices.add(i);
             }
           }
         }
@@ -646,10 +653,79 @@ export const TextEditorModeWorkspace: React.FC<TextEditorModeWorkspaceProps> = R
       baseTimelineItems: timelineItems,
       deletedWordCount: deletedWords,
     };
-  }, [state, timeline, showConfirmedEdits, hideFillerWords, hideOverlapBackchannels, speakerMap]);
+  }, [
+    state.blocks,
+    state.tracks,
+    state.shownotes?.timeline,
+    state.coldOpenEnabled,
+    state.highlights,
+    state.highlightGapSec,
+    state.autoHighlightGap,
+    state.targetTotalHighlightSec,
+    state.recordingMode,
+    timeline,
+    showConfirmedEdits,
+    hideFillerWords,
+    hideOverlapBackchannels,
+    speakerMap,
+  ]);
+
+  useEffect(() => {
+    const syncActiveTokenHighlight = () => {
+      const nextId = activeTokenIdProp ?? getActiveTokenId();
+      const prevEl = prevPlayingTokenElRef.current;
+      if (prevEl) {
+        prevEl.removeAttribute('data-playing');
+        prevPlayingTokenElRef.current = null;
+      }
+      if (!nextId || !documentContainerRef.current) return;
+      const safeId = typeof CSS !== 'undefined' && CSS.escape ? CSS.escape(nextId) : nextId;
+      const nextEl = documentContainerRef.current.querySelector(
+        `[data-token-id="${safeId}"]`
+      ) as HTMLElement | null;
+      if (nextEl) {
+        nextEl.setAttribute('data-playing', '1');
+        prevPlayingTokenElRef.current = nextEl;
+
+        const scrollContainer = documentScrollContainerRef.current;
+        if (
+          scrollContainer &&
+          Date.now() >= manualScrollLockUntilRef.current &&
+          scrollContainer.scrollHeight > scrollContainer.clientHeight + 4
+        ) {
+          const containerRect = scrollContainer.getBoundingClientRect();
+          const tokenRect = nextEl.getBoundingClientRect();
+          const outOfComfortZone =
+            tokenRect.top < containerRect.top + 48 ||
+            tokenRect.bottom > containerRect.bottom - 72;
+          if (outOfComfortZone) {
+            const targetTop = Math.max(
+              0,
+              scrollContainer.scrollTop +
+                (tokenRect.top - containerRect.top) -
+                scrollContainer.clientHeight * 0.35
+            );
+            if (typeof scrollContainer.scrollTo === 'function') {
+              scrollContainer.scrollTo({
+                top: targetTop,
+                behavior: isPlaying ? 'smooth' : 'auto',
+              });
+            } else {
+              scrollContainer.scrollTop = targetTop;
+            }
+          }
+        }
+      }
+    };
+    syncActiveTokenHighlight();
+    return subscribeActiveTarget(syncActiveTokenHighlight);
+  }, [activeTokenIdProp, documentSections, isPlaying]);
 
   // 校对标注 & 剪辑台已确认状态的双向视觉映射
-  const tokenVisualMap = useMemo(() => buildDocumentTokenVisualMap(state), [state]);
+  const tokenVisualMap = useMemo(
+    () => buildDocumentTokenVisualMap(state),
+    [state.blocks, state.documentAnnotations, state.highlights]
+  );
 
   const effectiveAnnotations = useMemo(() => {
     const list = state.documentAnnotations ?? [];
@@ -740,27 +816,6 @@ export const TextEditorModeWorkspace: React.FC<TextEditorModeWorkspaceProps> = R
     flush();
     return items;
   }, [timeline.mappedTokens, tokenVisualMap]);
-
-  // 预计算全部金句的剪辑后时间区间，用于正文金句高亮标识
-  const highlightIntervals = useMemo(() => {
-    return state.highlights.map((hl) => {
-      const range = resolveHighlightEditedRangeSec(timeline, hl);
-      return {
-        id: hl.id,
-        startSec: range.startSec,
-        endSec: range.endSec,
-      };
-    });
-  }, [state.highlights, timeline]);
-
-  const isTokenInHighlight = useCallback(
-    (startSec: number, endSec: number): boolean => {
-      if (highlightIntervals.length === 0) return false;
-      const mid = (startSec + endSec) * 0.5;
-      return highlightIntervals.some((iv) => mid >= iv.startSec - 0.02 && mid <= iv.endSec + 0.02);
-    },
-    [highlightIntervals]
-  );
 
   // 智能解析用户在文稿中划选文本的精准时间段、源码毫秒区间、发言人与 tokenIds（支持跨段划选）
   const resolveSelectionTimeInfo = (
@@ -1147,8 +1202,14 @@ export const TextEditorModeWorkspace: React.FC<TextEditorModeWorkspaceProps> = R
     onNotify?.(`✏️ 已更新大纲标题为「${trimmed}」`);
   };
 
-  const handleRemoveOutlineSplit = (sectionId: string, title: string) => {
+  const handleRemoveOutlineSplit = async (sectionId: string, title: string) => {
     if (!onUpdateState || baseTimelineItems.length <= 1) return;
+    const ok = await requestConfirm({
+      title: '确认合并/删除大纲分段',
+      message: `确定要将大纲「${title}」合并至上一模块吗？`,
+      confirmText: '确认合并',
+    });
+    if (!ok) return;
     const nextTimeline = removeOutlineSection(baseTimelineItems, sectionId);
     onUpdateState((prev) => applyOutlineTimelineToProject(prev, nextTimeline));
     onNotify?.(`🔗 已将大纲「${title}」合并至上一模块`);
@@ -2004,7 +2065,14 @@ export const TextEditorModeWorkspace: React.FC<TextEditorModeWorkspaceProps> = R
                                 label: '移出金句列表',
                                 icon: Trash2,
                                 tone: 'danger',
-                                onSelect: () => onRemoveHighlight(hl.id),
+                                onSelect: async () => {
+                                const ok = await requestConfirm({
+                                  title: '确认移出金句列表',
+                                  message: '确定要从金句列表移除这条金句吗？',
+                                });
+                                if (!ok) return;
+                                onRemoveHighlight(hl.id);
+                              },
                               });
                             }
                             openContextMenuFromEvent(e, items);
@@ -2097,8 +2165,13 @@ export const TextEditorModeWorkspace: React.FC<TextEditorModeWorkspaceProps> = R
                               </button>
                               <button
                                 type="button"
-                                onClick={(e) => {
+                                onClick={async (e) => {
                                   e.stopPropagation();
+                                  const ok = await requestConfirm({
+                                    title: '确认移出金句列表',
+                                    message: '确定要从金句列表移除这条金句吗？',
+                                  });
+                                  if (!ok) return;
                                   if (onRemoveHighlight) {
                                     onRemoveHighlight(hl.id);
                                   } else if (onUpdateState) {
@@ -2193,74 +2266,6 @@ export const TextEditorModeWorkspace: React.FC<TextEditorModeWorkspaceProps> = R
             )}
 
             <div className="h-4 w-px bg-zinc-800 mx-0.5" />
-
-            {(onTogglePlay || onChangePlaybackRate) && (
-              <div className="inline-flex items-center gap-1 bg-zinc-950/90 px-1.5 py-0.5 rounded-lg border border-zinc-800">
-                {onTogglePlay && (
-                  <button
-                    type="button"
-                    onClick={(e) => {
-                      e.currentTarget.blur();
-                      onTogglePlay();
-                    }}
-                    title="播放 / 暂停 (快捷键: Space)"
-                    className={`px-2 py-0.5 rounded text-xs font-semibold flex items-center gap-1 cursor-pointer transition ${
-                      isPlaying
-                        ? 'bg-amber-500 text-zinc-950'
-                        : 'bg-blue-600 hover:bg-blue-500 text-white'
-                    }`}
-                  >
-                    {isPlaying ? <Pause className="w-3 h-3" /> : <Play className="w-3 h-3" />}
-                    <span>{isPlaying ? '暂停' : '播放'}</span>
-                  </button>
-                )}
-                {onChangePlaybackRate && (
-                  <div
-                    title="倍速播放且锁定不变调（快捷键: [ / ]）"
-                    className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-zinc-900 border border-zinc-700/80 text-[11px] text-zinc-200"
-                  >
-                    <Gauge className="w-3 h-3 text-blue-400 shrink-0" />
-                    <select
-                      value={state.playbackRate || 1.0}
-                      disabled={state.tracks.length === 0}
-                      onChange={(e) => onChangePlaybackRate(Number(e.target.value))}
-                      className="bg-transparent font-mono font-semibold text-[11px] text-zinc-100 focus:outline-none cursor-pointer disabled:opacity-40"
-                    >
-                      {PLAYBACK_RATES.map((r) => (
-                        <option key={r} value={r} className="bg-zinc-900 text-zinc-100">
-                          {r}x
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-                )}
-                {onToggleAutoCruise && (
-                  <button
-                    type="button"
-                    disabled={state.tracks.length === 0}
-                    onClick={onToggleAutoCruise}
-                    title={
-                      state.autoCruiseEnabled
-                        ? `自动挡扫听已开启：原速起步与回听，连续播放 ${state.autoCruiseDelaySec ?? 5}s 后自动加速至 ${state.autoCruiseTargetRate ?? 1.5}x（点击关闭）`
-                        : `开启自动挡扫听：原速起步与剪辑回听，连续播放 ${state.autoCruiseDelaySec ?? 5}s 后自动加速至 ${state.autoCruiseTargetRate ?? 1.5}x`
-                    }
-                    className={`inline-flex items-center gap-1 px-2 py-0.5 rounded border text-[11px] font-medium transition cursor-pointer disabled:opacity-40 ${
-                      state.autoCruiseEnabled
-                        ? isPlaying && (state.playbackRate || 1.0) > 1.01
-                          ? 'bg-amber-500/20 border-amber-400/60 text-amber-200 shadow-sm'
-                          : 'bg-emerald-600/20 border-emerald-500/45 text-emerald-200'
-                        : 'bg-zinc-900 border-zinc-700/80 text-zinc-400 hover:text-zinc-200 hover:border-zinc-600'
-                    }`}
-                  >
-                    <span>
-                      {state.autoCruiseEnabled && isPlaying && (state.playbackRate || 1.0) > 1.01
-                        ? `⚡ 自动挡 ${state.playbackRate}x`
-                        : '🚗 自动挡'}
-                    </span>
-                  </button>
-                )}
-              </div>
-            )}
 
             {/* 色彩区分发言人切换 */}
             <button
@@ -2470,10 +2475,20 @@ export const TextEditorModeWorkspace: React.FC<TextEditorModeWorkspaceProps> = R
         </div>
 
         {/* 页面正文滚动区：出版级长文宽幅排版 */}
-        <div className="flex-1 overflow-y-auto p-4 md:p-8 flex justify-center">
+        <div
+          ref={documentScrollContainerRef}
+          onWheel={() => {
+            manualScrollLockUntilRef.current = Date.now() + 3000;
+          }}
+          onTouchStart={() => {
+            manualScrollLockUntilRef.current = Date.now() + 3000;
+          }}
+          className="flex-1 overflow-y-auto p-4 md:p-8 flex justify-center"
+        >
           <div
+            ref={documentContainerRef}
             onMouseUp={handleDocumentMouseUp}
-            className="w-full max-w-5xl xl:max-w-6xl bg-zinc-900/40 border border-zinc-800/80 rounded-2xl shadow-2xl p-6 md:p-12 min-h-full transition-all"
+            className="w-full max-w-5xl xl:max-w-6xl bg-zinc-900/40 border border-zinc-800/80 rounded-2xl shadow-2xl p-6 md:p-12 min-h-full"
           >
             {/* 文章主标题 */}
             <div className="mb-10 pb-6 border-b border-zinc-800">
@@ -2521,7 +2536,12 @@ export const TextEditorModeWorkspace: React.FC<TextEditorModeWorkspaceProps> = R
             {/* 按 Section 渲染自然段长文 */}
             <div className="space-y-12">
               {documentSections.map((sec, sIdx) => (
-                <section key={sec.id} id={sec.id} className="space-y-5">
+                <section
+                  key={sec.id}
+                  id={sec.id}
+                  style={{ contentVisibility: 'auto', containIntrinsicSize: 'auto 600px' }}
+                  className="space-y-5"
+                >
                   {/* Section 标题与时间跳转 */}
                   <div className="flex items-center justify-between border-b border-zinc-800/60 pb-2 group/sec">
                     <div className="flex items-center gap-2.5 min-w-0 flex-1">
@@ -2595,6 +2615,7 @@ export const TextEditorModeWorkspace: React.FC<TextEditorModeWorkspaceProps> = R
                         id={para.id}
                         data-paragraph-id={para.id}
                         data-custom-context-menu="true"
+                        style={{ contentVisibility: 'auto', containIntrinsicSize: 'auto 120px' }}
                         onContextMenu={(e) => {
                           const sel = window.getSelection();
                           const selText = sel && !sel.isCollapsed ? sel.toString().trim() : '';
@@ -2799,8 +2820,6 @@ export const TextEditorModeWorkspace: React.FC<TextEditorModeWorkspaceProps> = R
                                 >
                                   {sp.tokens && sp.tokens.length > 0 ? (
                                     sp.tokens.map((tok, tokIdx) => {
-                                      const isPlayingWord =
-                                        Boolean(activeTokenId && tok.tokenId === activeTokenId);
                                       const vis = tokenVisualMap.get(tok.tokenId);
                                       const nextTok =
                                         tokIdx + 1 < sp.tokens.length ? sp.tokens[tokIdx + 1] : null;
@@ -2846,15 +2865,13 @@ export const TextEditorModeWorkspace: React.FC<TextEditorModeWorkspaceProps> = R
                                         ? 'bg-zinc-800/85 text-zinc-500 line-through decoration-red-500/90 decoration-solid rounded-xs px-0.5'
                                         : vis?.pendingDeleteAnnotation
                                           ? 'bg-rose-500/15 text-rose-100/95 line-through decoration-rose-400/90 decoration-dashed border-b border-dashed border-rose-400/60 rounded-xs hover:bg-rose-500/25'
-                                          : isPlayingWord
-                                            ? 'bg-indigo-500/40 text-white font-medium ring-1 ring-indigo-400/60 rounded-xs'
-                                            : vis?.confirmedHighlight
-                                              ? 'bg-purple-500/22 underline decoration-purple-400 decoration-solid decoration-2 underline-offset-4 hover:bg-purple-500/32 rounded-xs'
-                                              : vis?.pendingHighlightAnnotation
-                                                ? 'bg-amber-400/12 underline decoration-amber-400/85 decoration-dashed decoration-2 underline-offset-4 hover:bg-amber-400/22 rounded-xs'
-                                                : vis?.confirmedBleeped
-                                                  ? 'bg-amber-500/15 border-b border-amber-400/80 text-amber-100 rounded-xs'
-                                                  : colorMarkClass || 'hover:text-white';
+                                          : vis?.confirmedHighlight
+                                            ? 'bg-purple-500/22 underline decoration-purple-400 decoration-solid decoration-2 underline-offset-4 hover:bg-purple-500/32 rounded-xs'
+                                            : vis?.pendingHighlightAnnotation
+                                              ? 'bg-amber-400/12 underline decoration-amber-400/85 decoration-dashed decoration-2 underline-offset-4 hover:bg-amber-400/22 rounded-xs'
+                                              : vis?.confirmedBleeped
+                                                ? 'bg-amber-500/15 border-b border-amber-400/80 text-amber-100 rounded-xs'
+                                                : colorMarkClass || 'hover:text-white';
 
                                       const tokenTitle = vis?.confirmedDeleted
                                         ? `✓ 剪辑台已确认剪除 · 提出人：${vis.confirmedDeletedBy} @${formatSec(tok.startSec)}`

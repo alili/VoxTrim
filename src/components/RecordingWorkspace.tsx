@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { requestConfirm } from './ConfirmDialog';
 import { open as openFileDialog } from '@tauri-apps/plugin-dialog';
 import {
   AlertTriangle,
@@ -86,6 +87,8 @@ import {
 } from '../engine/audioHardwareProfiles';
 import { getLiveScenarioCapabilities } from '../engine/liveScenarioCapabilities';
 import { loadPlanningStudioState } from '../engine/planningStore';
+import { EpisodePlan, PlanningStudioState } from '../types/planningAndPublish';
+import { CustomSelect } from './PlanningCustomControls';
 import { buildLiveSessionMarkdown, formatLiveMmSs } from '../engine/liveMinutesExporter';
 import {
   addAndAssignLivePartialSpeaker,
@@ -254,13 +257,15 @@ interface StoredPrepForm {
   diaryTargetMinutes: number;
   linkedPlanId: string;
   linkedPlanTitle: string;
+  linkedFolderDir: string;
+  linkedFolderUseDirect: boolean;
   aiParticipantEnabled: boolean;
   aiParticipantRoleId: string;
   aiParticipantRoleName: string;
   aiParticipantPersona: string;
 }
 
-const DEFAULT_PREP_FORM: StoredPrepForm = {
+export const DEFAULT_PREP_FORM: StoredPrepForm = {
   scenario: 'dialogue',
   title: '',
   topic: '',
@@ -272,7 +277,7 @@ const DEFAULT_PREP_FORM: StoredPrepForm = {
   chatParticipantNames: ['', ''],
   chatOpenPresetCount: 0,
   chatPinFirstSpeaker: false,
-  selfName: '我',
+  selfName: '',
   speakerCount: 2,
   hasHost: true,
   captureAudience: true,
@@ -294,16 +299,38 @@ const DEFAULT_PREP_FORM: StoredPrepForm = {
   diaryTargetMinutes: 10,
   linkedPlanId: '',
   linkedPlanTitle: '',
+  linkedFolderDir: '',
+  linkedFolderUseDirect: false,
   aiParticipantEnabled: false,
   aiParticipantRoleId: 'brainstormer',
   aiParticipantRoleName: '头脑风暴伙伴',
   aiParticipantPersona: '围绕主题提供发散创意、补充反方视角并帮助沉淀关键结论',
 };
 
-function loadStoredPrep(): StoredPrepForm {
+/**
+ * 清空录制准备表单中的单集内容字段（关联规划、标题、主题、嘉宾、背景、大纲、参考资料等），
+ * 仅保留录音格式、识别引擎、关联保存目录等硬件/环境偏好。
+ */
+export function clearPodcastPrepContent(form: StoredPrepForm): StoredPrepForm {
+  return {
+    ...form,
+    linkedPlanId: '',
+    linkedPlanTitle: '',
+    title: '',
+    topic: '',
+    goals: '',
+    selfName: '',
+    counterpartName: '',
+    counterpartBackground: '',
+    outlineText: '',
+    referenceMaterials: '',
+  };
+}
+
+export function loadStoredPrep(): StoredPrepForm {
   try {
     const raw = localStorage.getItem(PREP_STORAGE_KEY);
-    if (!raw) return DEFAULT_PREP_FORM;
+    if (!raw) return clearPodcastPrepContent(DEFAULT_PREP_FORM);
     const obj = JSON.parse(raw) as Partial<StoredPrepForm>;
     const scenario: LiveScenario =
       obj.scenario === 'dialogue' ||
@@ -320,7 +347,7 @@ function loadStoredPrep(): StoredPrepForm {
       0,
       Math.min(6, Number.isFinite(Number(obj.chatOpenPresetCount)) ? Number(obj.chatOpenPresetCount) : 0)
     );
-    return {
+    return clearPodcastPrepContent({
       ...DEFAULT_PREP_FORM,
       ...obj,
       scenario,
@@ -356,10 +383,12 @@ function loadStoredPrep(): StoredPrepForm {
         typeof obj.diaryTargetMinutes === 'number' && obj.diaryTargetMinutes > 0
           ? obj.diaryTargetMinutes
           : 10,
+      linkedFolderDir: typeof obj.linkedFolderDir === 'string' ? obj.linkedFolderDir : '',
+      linkedFolderUseDirect: Boolean(obj.linkedFolderUseDirect),
       speakerCount: scenario === 'listen' || scenario === 'diary' ? 1 : Math.max(2, rawCount),
-    };
+    });
   } catch {
-    return DEFAULT_PREP_FORM;
+    return clearPodcastPrepContent(DEFAULT_PREP_FORM);
   }
 }
 
@@ -405,6 +434,72 @@ function questionTypeMeta(
   }
 }
 
+function applyEpisodePlanToForm(
+  prev: StoredPrepForm,
+  plan: EpisodePlan,
+  planningStudio: PlanningStudioState
+): StoredPrepForm {
+  const peopleMap = new Map(
+    (planningStudio.people ?? []).map((p) => [p.id, p])
+  );
+  const hostNames = (plan.hostIds ?? [])
+    .map((id) => peopleMap.get(id)?.name?.trim())
+    .filter((n): n is string => Boolean(n));
+  const guestProfiles = (plan.guestIds ?? [])
+    .map((id) => peopleMap.get(id))
+    .filter((p): p is NonNullable<typeof p> => Boolean(p));
+  const guestNames = guestProfiles
+    .map((g) => g.name?.trim())
+    .filter((n): n is string => Boolean(n));
+
+  const outlineLines = (plan.questions ?? [])
+    .map((q) => q.question.trim())
+    .filter(Boolean);
+  if (plan.interviewMap?.tracks) {
+    for (const tr of plan.interviewMap.tracks) {
+      for (const nd of tr.nodes ?? []) {
+        const label = (nd.keyQuestion || nd.title || '').trim();
+        if (label && !outlineLines.includes(label)) {
+          outlineLines.push(label);
+        }
+      }
+    }
+  }
+  const matLines = (plan.materials ?? [])
+    .map((m) => [m.title, m.summary, m.url].filter(Boolean).join(' · ').trim())
+    .filter(Boolean);
+  if (plan.guestNotes?.trim()) {
+    matLines.push(`嘉宾备注：${plan.guestNotes.trim()}`);
+  }
+  const profileGuestBg = guestProfiles
+    .map((g) =>
+      `${g.name}${g.title ? `（${g.title}）` : ''}${
+        g.bio || g.notableWorks ? `：${g.bio || g.notableWorks}` : ''
+      }`
+    )
+    .filter(Boolean)
+    .join('\n');
+  const guestBg = [plan.guestBackground?.trim(), profileGuestBg.trim()]
+    .filter(Boolean)
+    .join('\n');
+
+  return {
+    ...prev,
+    linkedPlanId: plan.id,
+    linkedPlanTitle: plan.title,
+    title: plan.selectedTopicTitle?.trim() || plan.title || '',
+    topic: plan.selectedTopicTitle?.trim() || plan.initialIdea?.trim() || '',
+    goals: plan.targetAudience?.trim()
+      ? `面向听众：${plan.targetAudience.trim()}`
+      : '',
+    selfName: hostNames[0] || '',
+    counterpartName: guestNames.join(', '),
+    counterpartBackground: guestBg,
+    outlineText: outlineLines.join('\n'),
+    referenceMaterials: matLines.join('\n'),
+  };
+}
+
 export const RecordingWorkspace: React.FC<RecordingWorkspaceProps> = ({
   state,
   entitlements = DEFAULT_FREE_ENTITLEMENTS,
@@ -444,15 +539,40 @@ export const RecordingWorkspace: React.FC<RecordingWorkspaceProps> = ({
     lastScenarioSeqRef.current = initialScenarioRequest.seq;
     if (snap.phase === 'idle') {
       const target = initialScenarioRequest.scenario;
-      setForm((f) => ({
-        ...f,
-        scenario: target,
-        speakerCount:
-          target === 'listen' ? 1 : Math.max(2, f.speakerCount <= 1 ? 2 : f.speakerCount),
-      }));
+      setForm((f) => {
+        const nextBase = target === 'dialogue' ? clearPodcastPrepContent(f) : f;
+        return {
+          ...nextBase,
+          scenario: target,
+          speakerCount:
+            target === 'listen' ? 1 : Math.max(2, nextBase.speakerCount <= 1 ? 2 : nextBase.speakerCount),
+        };
+      });
+      if (target === 'dialogue') {
+        setTrackMappings((prev) => prev.map((m) => ({ ...m, speakerName: '' })));
+      }
       setPrepStep('configure');
     }
   }, [initialScenarioRequest, snap.phase]);
+
+  const syncedPlanIdRef = useRef<string | null>(null);
+  useEffect(() => {
+    const targetPlanId = state.linkedPlanId?.trim();
+    if (!targetPlanId || snap.phase !== 'idle') return;
+    if (syncedPlanIdRef.current === targetPlanId) {
+      return;
+    }
+    const studio = loadPlanningStudioState();
+    const matchedPlan = (studio.plans ?? []).find((p) => p.id === targetPlanId);
+    if (!matchedPlan) return;
+    syncedPlanIdRef.current = targetPlanId;
+    setForm((f) => ({
+      ...applyEpisodePlanToForm(f, matchedPlan, studio),
+      scenario: 'dialogue',
+      speakerCount: Math.max(2, f.speakerCount <= 1 ? 2 : f.speakerCount),
+    }));
+    setPrepStep('configure');
+  }, [state.linkedPlanId, snap.phase]);
   const [importingSpeechFile, setImportingSpeechFile] = useState(false);
   const speechFileInputRef = useRef<HTMLInputElement | null>(null);
   const [showAdvanced, setShowAdvanced] = useState(false);
@@ -860,7 +980,7 @@ export const RecordingWorkspace: React.FC<RecordingWorkspaceProps> = ({
 
   useEffect(() => {
     try {
-      localStorage.setItem(PREP_STORAGE_KEY, JSON.stringify(form));
+      localStorage.setItem(PREP_STORAGE_KEY, JSON.stringify(clearPodcastPrepContent(form)));
     } catch {
       // ignore storage errors
     }
@@ -1128,15 +1248,21 @@ export const RecordingWorkspace: React.FC<RecordingWorkspaceProps> = ({
 
   const canUseMultiScenario = canUseModuleFeature(entitlements, 'multi_scenario_record');
 
-  const promptStudioScenarioUpgrade = (scenario: 'chat' | 'listen') => {
-    const msg = `「${scenario === 'listen' ? '演讲模式 (PPT 提词与导图)' : '讨论模式 (信息收集与 AI 参会)'}」为 Ultra 专业版专属功能`;
+  const promptStudioScenarioUpgrade = (scenario: 'chat' | 'listen' | 'diary') => {
+    const label =
+      scenario === 'listen'
+        ? '演讲模式 (PPT 提词与导图)'
+        : scenario === 'diary'
+          ? '声音日记 (今日概要与 AI 搭档)'
+          : '讨论模式 (信息收集与 AI 参会)';
+    const msg = `「${label}」为 Dev 会员专属功能`;
     onNotify(`🔒 ${msg}`);
     onRequestUpgrade?.(msg, 'plans');
   };
 
   const handleStartRecording = async () => {
     if (
-      (form.scenario === 'chat' || form.scenario === 'listen') &&
+      (form.scenario === 'chat' || form.scenario === 'listen' || form.scenario === 'diary') &&
       !canUseMultiScenario
     ) {
       promptStudioScenarioUpgrade(form.scenario);
@@ -1437,9 +1563,13 @@ export const RecordingWorkspace: React.FC<RecordingWorkspaceProps> = ({
       diaryTargetMinutes:
         form.scenario === 'diary' ? Math.max(1, form.diaryTargetMinutes || 10) : undefined,
       linkedPlanId:
-        form.scenario === 'dialogue' && form.linkedPlanId ? form.linkedPlanId : undefined,
+        isPodcastForm && form.linkedPlanId ? form.linkedPlanId : undefined,
       linkedPlanTitle:
-        form.scenario === 'dialogue' && form.linkedPlanTitle ? form.linkedPlanTitle : undefined,
+        isPodcastForm && form.linkedPlanTitle ? form.linkedPlanTitle : undefined,
+      linkedFolderDir: form.linkedFolderDir.trim() || undefined,
+      linkedFolderUseDirect: Boolean(
+        form.linkedFolderDir.trim() && form.linkedFolderUseDirect
+      ),
       aiParticipantEnabled:
         form.scenario === 'chat' ? Boolean(form.aiParticipantEnabled) : undefined,
       aiParticipantRoleId:
@@ -1546,6 +1676,28 @@ export const RecordingWorkspace: React.FC<RecordingWorkspaceProps> = ({
     const ext = file.name.split('.').pop()?.toLowerCase() || '';
     const buf = await file.arrayBuffer();
     await applySpeechMaterialBytes(file.name, ext, new Uint8Array(buf));
+  };
+
+  const handlePickLinkedFolder = async () => {
+    if (isTauriRuntime()) {
+      try {
+        const selected = await openFileDialog({
+          directory: true,
+          multiple: false,
+          title: '选择录制关联文件夹',
+          defaultPath: form.linkedFolderDir.trim() || undefined,
+        });
+        if (typeof selected === 'string' && selected.trim()) {
+          const clean = selected.trim();
+          setForm((f) => ({ ...f, linkedFolderDir: clean }));
+          onNotify(`已关联文件夹：${clean}`);
+        }
+      } catch (err) {
+        onNotify(`选择文件夹失败：${err instanceof Error ? err.message : String(err)}`);
+      }
+    } else {
+      onNotify('浏览器预览模式请在输入框直接填写或粘贴文件夹绝对路径');
+    }
   };
 
   const handleOpenReportFile = async () => {
@@ -1676,6 +1828,14 @@ export const RecordingWorkspace: React.FC<RecordingWorkspaceProps> = ({
     return aggregateLiveUtterances(snap.utterances);
   }, [snap.utterances, aggregateTranscript]);
 
+  const resetForNewRecording = () => {
+    syncedPlanIdRef.current = state.linkedPlanId?.trim() || '__manual_new__';
+    setForm((f) => clearPodcastPrepContent(f));
+    setTrackMappings((prev) => prev.map((m) => ({ ...m, speakerName: '' })));
+    setPrepStep('pick_type');
+    void resetLiveSession();
+  };
+
   // ---------------- 1. IDLE (PREP FORM) ----------------
   if (snap.phase === 'idle') {
     const isListenForm = form.scenario === 'listen';
@@ -1700,18 +1860,24 @@ export const RecordingWorkspace: React.FC<RecordingWorkspaceProps> = ({
         : '例如：前某大厂架构师，目前创业做开源音视频工具';
 
     const selectScenarioAndContinue = (target: 'dialogue' | 'chat' | 'listen' | 'diary') => {
-      if ((target === 'chat' || target === 'listen') && !canUseMultiScenario) {
+      if ((target === 'chat' || target === 'listen' || target === 'diary') && !canUseMultiScenario) {
         promptStudioScenarioUpgrade(target);
         return;
       }
-      setForm((f) => ({
-        ...f,
-        scenario: target,
-        speakerCount:
-          target === 'listen' || target === 'diary'
-            ? 1
-            : Math.max(2, f.speakerCount <= 1 ? 2 : f.speakerCount),
-      }));
+      setForm((f) => {
+        const nextBase = target === 'dialogue' ? clearPodcastPrepContent(f) : f;
+        return {
+          ...nextBase,
+          scenario: target,
+          speakerCount:
+            target === 'listen' || target === 'diary'
+              ? 1
+              : Math.max(2, nextBase.speakerCount <= 1 ? 2 : nextBase.speakerCount),
+        };
+      });
+      if (target === 'dialogue') {
+        setTrackMappings((prev) => prev.map((m) => ({ ...m, speakerName: '' })));
+      }
       setPrepStep('configure');
     };
 
@@ -1783,7 +1949,12 @@ export const RecordingWorkspace: React.FC<RecordingWorkspaceProps> = ({
                 <button
                   type="button"
                   title="从最近列表移除"
-                  onClick={() => {
+                  onClick={async () => {
+                    const ok = await requestConfirm({
+                      title: '确认移除录制记录',
+                      message: `确定要从最近录制记录中移除「${item.title || '未命名录制'}」吗？`,
+                    });
+                    if (!ok) return;
                     setRecentSessions(removeRecentLiveSession(item.reportPath));
                   }}
                   className="p-1 rounded text-zinc-500 hover:text-rose-400 hover:bg-zinc-800 opacity-0 group-hover:opacity-100 transition cursor-pointer shrink-0"
@@ -1904,8 +2075,8 @@ export const RecordingWorkspace: React.FC<RecordingWorkspaceProps> = ({
               {MODE_CARDS.map((card) => {
                 const Icon = card.icon;
                 const isLastSelected = form.scenario === card.id;
-                const isStudioOnly = card.id === 'chat' || card.id === 'listen';
-                const isLocked = isStudioOnly && !canUseMultiScenario;
+                const isDevOnly = card.id === 'chat' || card.id === 'listen' || card.id === 'diary';
+                const isLocked = isDevOnly && !canUseMultiScenario;
                 return (
                   <button
                     key={card.id}
@@ -1932,9 +2103,9 @@ export const RecordingWorkspace: React.FC<RecordingWorkspaceProps> = ({
                       <div>
                         <div className="flex flex-wrap items-center gap-2">
                           <h3 className="text-sm font-bold text-zinc-100">{card.title}</h3>
-                          {isStudioOnly && (
-                            <span className="px-1.5 py-0.5 rounded-full bg-amber-500/15 border border-amber-400/35 text-[10px] font-semibold text-amber-300">
-                              Ultra 专属
+                          {isDevOnly && (
+                            <span className="px-1.5 py-0.5 rounded-full bg-emerald-500/15 border border-emerald-400/35 text-[10px] font-semibold text-emerald-300">
+                              Dev 专属
                             </span>
                           )}
                           {isLastSelected && (
@@ -2134,13 +2305,13 @@ export const RecordingWorkspace: React.FC<RecordingWorkspaceProps> = ({
                   <div className="rounded-lg border border-rose-500/25 bg-rose-950/15 p-2.5 space-y-2">
                     <div className="flex items-center justify-between gap-2">
                       <span className="text-xs text-rose-200 font-medium">
-                        关联节目规划（自动带入大纲、嘉宾与资料）
+                        关联节目规划（可选，选中自动带入大纲、嘉宾与资料）
                       </span>
                       {form.linkedPlanId && (
                         <button
                           type="button"
                           onClick={() =>
-                            setForm((f) => ({ ...f, linkedPlanId: '', linkedPlanTitle: '' }))
+                            setForm((f) => clearPodcastPrepContent(f))
                           }
                           className="text-[11px] text-zinc-400 hover:text-zinc-200 cursor-pointer"
                         >
@@ -2148,70 +2319,28 @@ export const RecordingWorkspace: React.FC<RecordingWorkspaceProps> = ({
                         </button>
                       )}
                     </div>
-                    <select
+                    <CustomSelect
                       value={form.linkedPlanId}
-                      onChange={(e) => {
-                        const pid = e.target.value;
+                      onChange={(pid) => {
                         if (!pid) {
-                          setForm((f) => ({ ...f, linkedPlanId: '', linkedPlanTitle: '' }));
+                          setForm((f) => clearPodcastPrepContent(f));
                           return;
                         }
                         const plan = availablePlans.find((p) => p.id === pid);
                         if (!plan) return;
-                        const peopleMap = new Map(
-                          (planningStudio.people ?? []).map((p) => [p.id, p])
-                        );
-                        const guestNames = (plan.guestIds ?? [])
-                          .map((id) => peopleMap.get(id)?.name?.trim())
-                          .filter((n): n is string => Boolean(n));
-                        const outlineLines = (plan.questions ?? [])
-                          .map((q) => q.question.trim())
-                          .filter(Boolean);
-                        if (plan.interviewMap?.tracks) {
-                          for (const tr of plan.interviewMap.tracks) {
-                            for (const nd of tr.nodes ?? []) {
-                              const label = (nd.keyQuestion || nd.title || '').trim();
-                              if (label && !outlineLines.includes(label)) {
-                                outlineLines.push(label);
-                              }
-                            }
-                          }
-                        }
-                        const matLines = (plan.materials ?? [])
-                          .map((m) =>
-                            [m.title, m.summary, m.url].filter(Boolean).join(' · ').trim()
-                          )
-                          .filter(Boolean);
-                        if (plan.guestNotes?.trim()) {
-                          matLines.push(`嘉宾备注：${plan.guestNotes.trim()}`);
-                        }
-                        setForm((f) => ({
-                          ...f,
-                          linkedPlanId: plan.id,
-                          linkedPlanTitle: plan.title,
-                          title: plan.title || f.title,
-                          topic: plan.selectedTopicTitle || plan.initialIdea || f.topic,
-                          counterpartName:
-                            guestNames.length > 0 ? guestNames.join(', ') : f.counterpartName,
-                          counterpartBackground:
-                            plan.guestBackground?.trim() || f.counterpartBackground,
-                          outlineText:
-                            outlineLines.length > 0 ? outlineLines.join('\n') : f.outlineText,
-                          referenceMaterials:
-                            matLines.length > 0 ? matLines.join('\n') : f.referenceMaterials,
-                        }));
-                        onNotify(`已关联规划「${plan.title}」并自动填充大纲与资料`);
+                        setForm((f) => applyEpisodePlanToForm(f, plan, planningStudio));
+                        onNotify(`已关联规划「${plan.title || '未命名规划'}」并自动填充大纲与资料`);
                       }}
-                      className={FORM_INPUT_CLS}
-                    >
-                      <option value="">不关联规划（手动填写以下信息）</option>
-                      {availablePlans.map((p) => (
-                        <option key={p.id} value={p.id}>
-                          {p.title || '未命名规划'}
-                          {p.plannedRecordDate ? ` (${p.plannedRecordDate})` : ''}
-                        </option>
-                      ))}
-                    </select>
+                      placeholder="不关联规划（直接录制，手动填写以下信息）"
+                      options={[
+                        { value: '', label: '不关联规划（直接录制）' },
+                        ...availablePlans.map((p) => ({
+                          value: p.id,
+                          label: p.title || '未命名规划',
+                          hint: p.plannedRecordDate ? p.plannedRecordDate : undefined,
+                        })),
+                      ]}
+                    />
                   </div>
                 );
               })()}
@@ -2627,7 +2756,8 @@ export const RecordingWorkspace: React.FC<RecordingWorkspaceProps> = ({
                             type="text"
                             value={form.selfName}
                             onChange={(e) => setForm((f) => ({ ...f, selfName: e.target.value }))}
-                            className="w-full min-w-0 h-9 px-2.5 rounded-lg bg-zinc-950 border border-zinc-800 text-xs text-zinc-100 focus:outline-none focus:border-blue-500"
+                            placeholder={isDialogueForm ? '例如：主播 / 我' : '例如：我'}
+                            className="w-full min-w-0 h-9 px-2.5 rounded-lg bg-zinc-950 border border-zinc-800 text-xs text-zinc-100 placeholder:text-zinc-600 focus:outline-none focus:border-blue-500"
                           />
                           {isDialogueForm && (
                             <button
@@ -3016,6 +3146,77 @@ export const RecordingWorkspace: React.FC<RecordingWorkspaceProps> = ({
                           ? 'MP3 实时流式编码，文件体积约为 WAV 的 1/8，跨平台通用兼容'
                           : '16-bit 无损原声 WAV，文件较大（分轨约 5.8 MB/分钟），适合极致无损母带留存'}
                     </p>
+                  </div>
+
+                  {/* 关联文件夹（自定义保存目录） */}
+                  <div className="rounded-lg border border-zinc-800/90 bg-zinc-900/60 p-2.5 space-y-2">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-xs font-medium text-zinc-300">
+                        关联文件夹（保存目录）
+                      </span>
+                      {form.linkedFolderDir.trim() && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setForm((f) => ({
+                              ...f,
+                              linkedFolderDir: '',
+                              linkedFolderUseDirect: false,
+                            }))
+                          }
+                          className="text-[11px] text-zinc-400 hover:text-zinc-200 cursor-pointer"
+                        >
+                          取消关联
+                        </button>
+                      )}
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <input
+                        type="text"
+                        value={form.linkedFolderDir}
+                        onChange={(e) =>
+                          setForm((f) => ({ ...f, linkedFolderDir: e.target.value }))
+                        }
+                        placeholder="默认保存至 ~/TapWave Recordings/日期-标题"
+                        title={form.linkedFolderDir || undefined}
+                        className="flex-1 min-w-0 h-8 px-2.5 rounded-lg bg-zinc-950 border border-zinc-800 text-xs text-zinc-100 font-mono placeholder:font-sans placeholder:text-zinc-600 focus:outline-none focus:border-blue-500"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => void handlePickLinkedFolder()}
+                        className="h-8 px-2.5 rounded-lg border border-zinc-700 bg-zinc-800 hover:bg-zinc-700 text-xs text-zinc-200 inline-flex items-center gap-1.5 cursor-pointer shrink-0 transition"
+                      >
+                        <FolderOpen className="w-3.5 h-3.5 text-blue-400" />
+                        <span>选择文件夹</span>
+                      </button>
+                    </div>
+                    {form.linkedFolderDir.trim() ? (
+                      <div className="space-y-1">
+                        <label className="inline-flex items-center gap-2 text-[11px] text-zinc-300 cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={form.linkedFolderUseDirect}
+                            onChange={(e) =>
+                              setForm((f) => ({
+                                ...f,
+                                linkedFolderUseDirect: e.target.checked,
+                              }))
+                            }
+                            className="rounded border-zinc-700 bg-zinc-900 text-blue-500 focus:ring-0"
+                          />
+                          <span>直接保存在该文件夹根目录（不新建子文件夹）</span>
+                        </label>
+                        <p className="text-[11px] text-zinc-400">
+                          {form.linkedFolderUseDirect
+                            ? '录音音频、转写报告与工程文件将直接写入所选文件夹'
+                            : '将在所选文件夹下自动新建「日期-标题」子文件夹，避免覆盖历史录制'}
+                        </p>
+                      </div>
+                    ) : (
+                      <p className="text-[11px] text-zinc-400">
+                        可关联本地项目或播客专栏文件夹，本次录制的音频、报告与工程文件将集中归档到该目录
+                      </p>
+                    )}
                   </div>
 
                   {hardwareProfile.supportsMultitrack && trackMappings.length > 0 && (
@@ -3480,10 +3681,7 @@ export const RecordingWorkspace: React.FC<RecordingWorkspaceProps> = ({
 
             <button
               type="button"
-              onClick={() => {
-                setPrepStep('pick_type');
-                void resetLiveSession();
-              }}
+              onClick={resetForNewRecording}
               className="px-3.5 py-2 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-xs font-medium text-zinc-200 inline-flex items-center gap-1.5 cursor-pointer shrink-0"
             >
               <RefreshCw className="w-3.5 h-3.5" />
@@ -4312,10 +4510,7 @@ export const RecordingWorkspace: React.FC<RecordingWorkspaceProps> = ({
                   </button>
                   <button
                     type="button"
-                    onClick={() => {
-                      setPrepStep('pick_type');
-                      void resetLiveSession();
-                    }}
+                    onClick={resetForNewRecording}
                     className="px-2.5 py-1.5 rounded-lg bg-zinc-800 hover:bg-zinc-700 border border-zinc-700 text-xs font-medium text-zinc-200 inline-flex items-center gap-1 cursor-pointer"
                   >
                     <RefreshCw className="w-3.5 h-3.5" />
@@ -4326,8 +4521,7 @@ export const RecordingWorkspace: React.FC<RecordingWorkspaceProps> = ({
                       type="button"
                       onClick={() => {
                         setShowCompleteModal(false);
-                        setPrepStep('pick_type');
-                        void resetLiveSession();
+                        resetForNewRecording();
                         onReturnToWelcome();
                       }}
                       className="px-2.5 py-1.5 rounded-lg bg-zinc-800 hover:bg-zinc-700 border border-zinc-700 text-xs font-medium text-zinc-200 inline-flex items-center gap-1 cursor-pointer"
@@ -4373,6 +4567,11 @@ export const RecordingWorkspace: React.FC<RecordingWorkspaceProps> = ({
                 const isDom = liveTrackStatus.dominantChannel === m.channelIndex;
                 const isActive = liveTrackStatus.activeChannels.includes(m.channelIndex);
                 const isBleed = liveTrackStatus.bleedChannels.includes(m.channelIndex);
+                const isLowLevel =
+                  !isActive &&
+                  !isBleed &&
+                  (liveTrackStatus.lowLevelChannels.includes(m.channelIndex) ||
+                    (rms > 0.0015 && rms < 0.015));
                 const isOverlap = !isDom && isActive && liveTrackStatus.activeChannels.length > 1;
                 const isEditing = editingLiveTrackCh === m.channelIndex;
                 const spkName =
@@ -4385,6 +4584,13 @@ export const RecordingWorkspace: React.FC<RecordingWorkspaceProps> = ({
                 return (
                   <div
                     key={m.channelIndex}
+                    title={
+                      isLowLevel
+                        ? '低电平内容已弱化，不进行文字转录'
+                        : isBleed
+                          ? '检测到串音已抑制，不进行文字转录'
+                          : undefined
+                    }
                     className={`relative w-[240px] shrink-0 flex items-center gap-2 px-2 py-1 rounded-lg border text-[11px] transition-colors ${
                       isDom
                         ? 'border-emerald-500/60 bg-emerald-950/40 text-emerald-100'
@@ -4392,7 +4598,9 @@ export const RecordingWorkspace: React.FC<RecordingWorkspaceProps> = ({
                           ? 'border-cyan-500/50 bg-cyan-950/30 text-cyan-100'
                           : isBleed
                             ? 'border-amber-500/40 bg-amber-950/20 text-amber-200'
-                            : 'border-zinc-800 bg-zinc-950/70 text-zinc-300'
+                            : isLowLevel
+                              ? 'border-zinc-800/70 bg-zinc-950/40 text-zinc-400 opacity-75'
+                              : 'border-zinc-800 bg-zinc-950/70 text-zinc-300'
                     }`}
                   >
                     <button
@@ -4411,10 +4619,17 @@ export const RecordingWorkspace: React.FC<RecordingWorkspaceProps> = ({
                     <div className="w-12 h-1.5 rounded-full bg-zinc-800 overflow-hidden shrink-0">
                       <div
                         className={`w-full h-full origin-left transition-transform duration-75 ${
-                          isBleed ? 'bg-amber-400' : 'bg-emerald-400'
+                          isBleed
+                            ? 'bg-amber-400/70'
+                            : isLowLevel
+                              ? 'bg-zinc-500/70'
+                              : 'bg-emerald-400'
                         }`}
                         style={{
-                          transform: `scaleX(${Math.min(1, Math.max(0.02, rms * 4.5)).toFixed(3)})`,
+                          transform: `scaleX(${Math.min(
+                            1,
+                            Math.max(0.02, rms * (isLowLevel ? 1.5 : 4.5))
+                          ).toFixed(3)})`,
                         }}
                       />
                     </div>
@@ -4426,10 +4641,12 @@ export const RecordingWorkspace: React.FC<RecordingWorkspaceProps> = ({
                             ? 'bg-cyan-500/20 text-cyan-200'
                             : isBleed
                               ? 'bg-amber-500/20 text-amber-300'
-                              : 'bg-zinc-900/80 text-zinc-500'
+                              : isLowLevel
+                                ? 'bg-zinc-900/60 text-zinc-500'
+                                : 'bg-zinc-900/80 text-zinc-500'
                       }`}
                     >
-                      {isDom ? '发言中' : isOverlap ? '重叠' : isBleed ? '防串音' : '待机'}
+                      {isDom ? '发言中' : isOverlap ? '重叠' : isBleed ? '防串音' : isLowLevel ? '低电平' : '待机'}
                     </span>
                     {trackFile && (
                       <span
@@ -4489,7 +4706,13 @@ export const RecordingWorkspace: React.FC<RecordingWorkspaceProps> = ({
         <aside className="w-[330px] xl:w-[350px] shrink-0 border-r border-zinc-800 bg-zinc-900/40 flex flex-col overflow-hidden">
           {/* 左上：讲者/发言人基本情况（支持切换不同人 & 按场景控制新增与合并） */}
           {scenarioCaps.showLeftSpeakerCard && (
-          <div className="max-h-[48%] min-h-[190px] overflow-y-auto border-b border-zinc-800 p-3.5 space-y-2.5">
+          <div
+            className={`${
+              scenarioCaps.showLeftQuestionPanel
+                ? 'max-h-[48%] min-h-[190px] border-b border-zinc-800'
+                : 'flex-1 min-h-0'
+            } overflow-y-auto p-3.5 space-y-2.5`}
+          >
             {(() => {
               const primaryCounterpart =
                 snap.speakers.find((s) => s.role === 'counterpart') ?? snap.speakers[0];
@@ -6759,6 +6982,14 @@ export const RecordingWorkspace: React.FC<RecordingWorkspaceProps> = ({
                         SPEAKER_COLORS[(spkInfo?.idx ?? tm.channelIndex) % SPEAKER_COLORS.length];
                       const spkName = spkInfo?.speaker.name ?? tm.speakerName;
                       const chLevel = liveChannelLevels[tm.channelIndex] ?? 0;
+                      const isActive = liveTrackStatus.activeChannels.includes(tm.channelIndex);
+                      const isBleed = !p && liveTrackStatus.bleedChannels.includes(tm.channelIndex);
+                      const isLowLevel =
+                        !p &&
+                        !isActive &&
+                        !isBleed &&
+                        (liveTrackStatus.lowLevelChannels.includes(tm.channelIndex) ||
+                          (chLevel > 0.0015 && chLevel < 0.015));
                       const pKey = p
                         ? getLivePartialKey(p, snap.captureMode)
                         : `ch_${tm.channelIndex}`;
@@ -6777,12 +7008,18 @@ export const RecordingWorkspace: React.FC<RecordingWorkspaceProps> = ({
                           title={
                             p
                               ? '正在实时录入本轨文字（右键可切换发言人）'
-                              : `轨 ${tm.channelIndex + 1} (${tm.channelLabel}) 待机中`
+                              : isLowLevel
+                                ? `轨 ${tm.channelIndex + 1} (${tm.channelLabel}) 低电平内容已弱化，不进行文字转录`
+                                : isBleed
+                                  ? `轨 ${tm.channelIndex + 1} (${tm.channelLabel}) 串音已抑制，不进行文字转录`
+                                  : `轨 ${tm.channelIndex + 1} (${tm.channelLabel}) 待机中`
                           }
                           className={`rounded-xl border p-2 transition ${
                             p
                               ? `${color.border} bg-zinc-900/90 shadow-sm`
-                              : 'border-zinc-800/80 bg-zinc-900/40'
+                              : isLowLevel || isBleed
+                                ? 'border-zinc-800/60 bg-zinc-900/25 opacity-65'
+                                : 'border-zinc-800/80 bg-zinc-900/40'
                           }`}
                         >
                           <div className="flex items-center justify-between gap-2 text-[11px] mb-1">
@@ -6797,12 +7034,21 @@ export const RecordingWorkspace: React.FC<RecordingWorkspaceProps> = ({
                               </span>
                               <span
                                 className="w-8 h-1 rounded-full bg-zinc-800 overflow-hidden shrink-0"
-                                title="当前音轨电平"
+                                title={isLowLevel ? '低电平已弱化' : '当前音轨电平'}
                               >
                                 <span
-                                  className="block h-full bg-emerald-400 transition-all duration-75"
+                                  className={`block h-full transition-all duration-75 ${
+                                    isLowLevel
+                                      ? 'bg-zinc-500/70'
+                                      : isBleed
+                                        ? 'bg-amber-400/70'
+                                        : 'bg-emerald-400'
+                                  }`}
                                   style={{
-                                    width: `${Math.min(100, Math.round(chLevel * 140))}%`,
+                                    width: `${Math.min(
+                                      100,
+                                      Math.round(chLevel * (isLowLevel ? 50 : 140))
+                                    )}%`,
                                   }}
                                 />
                               </span>
@@ -6812,6 +7058,10 @@ export const RecordingWorkspace: React.FC<RecordingWorkspaceProps> = ({
                                 <span className="w-1.5 h-1.5 rounded-full bg-cyan-400 animate-pulse" />
                                 <span>{formatLiveMmSs(p.startMs)} 录入中</span>
                               </span>
+                            ) : isBleed ? (
+                              <span className="text-[10px] text-amber-400/80 shrink-0">防串音</span>
+                            ) : isLowLevel ? (
+                              <span className="text-[10px] text-zinc-500 shrink-0">低电平跳过</span>
                             ) : (
                               <span className="text-[10px] text-zinc-500 shrink-0">待机</span>
                             )}
@@ -6822,7 +7072,13 @@ export const RecordingWorkspace: React.FC<RecordingWorkspaceProps> = ({
                               <span className="inline-block w-1.5 h-3.5 ml-0.5 align-middle bg-cyan-400/80 animate-pulse" />
                             </p>
                           ) : (
-                            <p className="text-[11px] text-zinc-600">等待发言…</p>
+                            <p className="text-[11px] text-zinc-600">
+                              {isBleed
+                                ? '串音已抑制，不进行文字转录'
+                                : isLowLevel
+                                  ? '低电平信号已弱化，不进行文字转录'
+                                  : '等待发言…'}
+                            </p>
                           )}
                         </div>
                       );
@@ -6878,8 +7134,7 @@ export const RecordingWorkspace: React.FC<RecordingWorkspaceProps> = ({
         onSelectTarget={handleImportToWorkspace}
         onClose={() => {
           setShowCompleteModal(false);
-          setPrepStep('pick_type');
-          void resetLiveSession();
+          resetForNewRecording();
           onReturnToWelcome?.();
         }}
       />

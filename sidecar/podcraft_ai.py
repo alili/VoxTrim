@@ -27,6 +27,7 @@ import mimetypes
 import os
 import platform
 import re
+import shutil
 import subprocess
 import sys
 import threading
@@ -4633,47 +4634,125 @@ def handle_generate_shownotes(payload: Dict[str, Any]) -> Dict[str, Any]:
                 + "- **严禁编造**：仅用于纠正文字稿中实际提到或参与对话的人名，切勿将文字稿中未讨论的嘉宾背景强行写入简介或时间轴。\n\n"
             )
 
-        prompt = (
-            f"# Role\n"
-            f"你是一位资深的播客制作人与内容运营专家，擅长从长篇录音转文字稿中提炼核心价值，撰写兼具吸引力与信息密度的 Shownotes（单集介绍）。\n\n"
-            f"# Task\n"
-            f"请仔细阅读下方《{project_title}》的 SRT 格式录音转文字稿，**仅依据该文字稿的实际内容**，生成结构化 Shownotes，严格输出合法 JSON。\n\n"
-            f"{guest_section}"
+        target_section = str(payload.get("targetSection") or "").strip()
+        if target_section not in ("meta", "summary", "timeline", "references"):
+            target_section = ""
+
+        common_rules = (
             f"# 最高铁律（严禁幻想与编造，违者视作完全失败）：\n"
             f"1. **100% 忠于下方 SRT 文字稿原意**：所有标题、简介、时间轴、书影音中出现的人名、地名、产品名、数字、事件与观点，**必须全部真实出自下方 SRT 文字稿**（其中主播/嘉宾姓名可按上方已知标准姓名修正同音错字）！\n"
             f"2. **严禁脑补或套用空话**：绝对禁止编造文稿中未提及的嘉宾背景、行业大词（如“一线实践”“商业闭环”“方法论体系”等文稿没聊过的内容）、虚构案例或不存在的互动福利。\n"
             f"3. **时间戳必须真实对齐**：每条 timeline 的 `timeSec` 必须严格对应下方 SRT 中该话题实际开始的时间点（将 `HH:MM:SS,mmm` 换算为整数秒）。\n"
             f"4. **禁止原话整句照搬**：用简洁准确的书面语概括段落内容，严禁在 summary 或 timeline 中大段摘抄口语原句。\n\n"
-            f"# 各板块输出要求：\n"
-            f"## 1. 备选标题（titleOptions，提供 3 个不同风格，均须紧扣文字稿真实话题）\n"
-            f"- pain_point（悬念/痛点型）：直击文字稿探讨的核心痛点或疑问\n"
-            f"- insight（干货/金句型）：突出文字稿中的核心结论或高光观点\n"
-            f"- narrative（温和/陪伴型）：适合深度对谈、故事分享的叙事感标题\n"
-            f"- 同时将最推荐的一条填入 `episodeTitle`。\n\n"
-            f"## 2. 本期简介（summary，150～420 字，视文稿信息量而定，绝不注水凑字）\n"
-            f"- 第一段（钩子）：1-2 句话点明本期文字稿探讨的核心问题或背景。\n"
-            f"- 第二段（核心内容）：忠实概括对谈的实际脉络、聊到的关键观点与具体事例。\n"
-            f"- 第三段（听众收获）：说明听完这期真实内容能获得什么启发或参考。\n"
-            f"*要求：禁止使用“欢迎收听……”“本期节目我们聊了……”等流水账开头；不使用 `#` 或 `**` 等 Markdown 符号。*\n\n"
-            f"## 3. 时间轴 / Highlights（timeline，按文稿实际话题转折划分）\n"
-            f"- 划分原则：根据文字稿中话题的实质性转折划分（忽略无意义寒暄），按实际话题数量输出（通常 3～15 个节点，文稿较短时切勿为了凑数而强行拆分或编造）。\n"
-            f"- 格式规范：\n"
-            f"  - `timeSec`：整数（秒），严格对应 SRT 中该话题实际开始的秒数。\n"
-            f"  - `title`：6～16 字核心主题短语（必须来自文稿真实议题）。\n"
-            f"  - `summary`：15～45 字具体展开说明（提炼文稿中实际提到的对比、细节、案例或结论）。\n\n"
-            f"## 4. 提及书影音 / 延伸资料（references，仅限文中明确提及）\n"
-            f"- 仅提取 SRT 文字稿中**明确提到**的书籍（book）、电影/纪录片（movie）、文章/论文（article）、工具/产品（tool）或人物（person）。\n"
-            f"- 若未提及任何延伸资料，严格返回空数组 `[]`，切勿编造。\n\n"
-            f"# Output JSON 字段要求：\n"
-            f"1. `episodeTitle`: 最推荐的单集主标题（字符串）\n"
-            f"2. `titleOptions`: 数组（3 项），每项 `{{style: \"pain_point\"|\"insight\"|\"narrative\", label: \"悬念/痛点型\"|\"干货/金句型\"|\"温和/陪伴型\", title: 标题}}`\n"
-            f"3. `summary`: 150-420字左右的中文节目简介（纯正文分段，无 # 或 **）\n"
-            f"4. `timeline`: 数组，每项 `{{timeSec: 整数秒, title: 6~16字核心主题, summary: 15~45字真实内容展开}}`\n"
-            f"5. `references`: 数组（无则 `[]`），每项 `{{category: \"book\"|\"movie\"|\"article\"|\"tool\"|\"person\"|\"other\", title: 名称, note: 简短说明}}`\n"
-            f"6. `activitySuggestion`: 仅当文字稿中明确提到互动/抽奖活动时填写 `{{title, description, posterSlogan}}`，否则返回 `null`\n"
-            f"7. `benefitsSuggestion`: 仅当文字稿中明确提到听友福利时填写数组，否则返回 `[]`\n\n"
-            f"SRT 录音转文字稿：\n{effective_srt}"
         )
+
+        if target_section == "meta":
+            prompt = (
+                f"# Role\n"
+                f"你是一位资深的播客制作人与内容运营专家，擅长从长篇录音转文字稿中提炼高吸引力的单集标题。\n\n"
+                f"# Task\n"
+                f"请仔细阅读下方《{project_title}》的 SRT 格式录音转文字稿，**仅依据该文字稿的实际内容**，仅生成「单集标题与备选标题」，严格输出合法 JSON。\n\n"
+                f"{guest_section}"
+                f"{common_rules}"
+                f"# 本步输出要求（仅输出 titleOptions 与 episodeTitle）：\n"
+                f"- `titleOptions`：提供 3 个不同风格的备选标题，均须紧扣文字稿真实话题：\n"
+                f"  - pain_point（悬念/痛点型）：直击文字稿探讨的核心痛点或疑问\n"
+                f"  - insight（干货/金句型）：突出文字稿中的核心结论或高光观点\n"
+                f"  - narrative（温和/陪伴型）：适合深度对谈、故事分享的叙事感标题\n"
+                f"- `episodeTitle`：将最推荐的一条填入 `episodeTitle`。\n\n"
+                f"# Output JSON 字段要求：\n"
+                f"1. `episodeTitle`: 最推荐的单集主标题（字符串）\n"
+                f"2. `titleOptions`: 数组（3 项），每项 `{{style: \"pain_point\"|\"insight\"|\"narrative\", label: \"悬念/痛点型\"|\"干货/金句型\"|\"温和/陪伴型\", title: 标题}}`\n\n"
+                f"SRT 录音转文字稿：\n{effective_srt}"
+            )
+        elif target_section == "summary":
+            prompt = (
+                f"# Role\n"
+                f"你是一位资深的播客制作人与内容运营专家，擅长从长篇录音转文字稿中提炼高信息密度的节目简介。\n\n"
+                f"# Task\n"
+                f"请仔细阅读下方《{project_title}》的 SRT 格式录音转文字稿，**仅依据该文字稿的实际内容**，仅生成「节目简介（summary）」，严格输出合法 JSON。\n\n"
+                f"{guest_section}"
+                f"{common_rules}"
+                f"# 本步输出要求（仅输出 summary，150～420 字，视文稿信息量而定，绝不注水凑字）：\n"
+                f"- 第一段（钩子）：1-2 句话点明本期文字稿探讨的核心问题或背景。\n"
+                f"- 第二段（核心内容）：忠实概括对谈的实际脉络、聊到的关键观点与具体事例。\n"
+                f"- 第三段（听众收获）：说明听完这期真实内容能获得什么启发或参考。\n"
+                f"*要求：禁止使用“欢迎收听……”“本期节目我们聊了……”等流水账开头；不使用 `#` 或 `**` 等 Markdown 符号。*\n\n"
+                f"# Output JSON 字段要求：\n"
+                f"1. `summary`: 150-420字左右的中文节目简介（纯正文分段，无 # 或 **）\n\n"
+                f"SRT 录音转文字稿：\n{effective_srt}"
+            )
+        elif target_section == "timeline":
+            prompt = (
+                f"# Role\n"
+                f"你是一位资深的播客制作人与内容运营专家，擅长从长篇录音转文字稿中梳理清晰准确的时间轴章节。\n\n"
+                f"# Task\n"
+                f"请仔细阅读下方《{project_title}》的 SRT 格式录音转文字稿，**仅依据该文字稿的实际内容**，仅生成「时间轴 / Highlights（timeline）」，严格输出合法 JSON。\n\n"
+                f"{guest_section}"
+                f"{common_rules}"
+                f"# 本步输出要求（仅输出 timeline，按文稿实际话题转折划分）：\n"
+                f"- 划分原则：根据文字稿中话题的实质性转折划分（忽略无意义寒暄），按实际话题数量输出（通常 3～15 个节点，文稿较短时切勿为了凑数而强行拆分或编造）。\n"
+                f"- 格式规范：\n"
+                f"  - `timeSec`：整数（秒），严格对应 SRT 中该话题实际开始的秒数。\n"
+                f"  - `title`：6～16 字核心主题短语（必须来自文稿真实议题）。\n"
+                f"  - `summary`：15～45 字具体展开说明（提炼文稿中实际提到的对比、细节、案例或结论）。\n\n"
+                f"# Output JSON 字段要求：\n"
+                f"1. `timeline`: 数组，每项 `{{timeSec: 整数秒, title: 6~16字核心主题, summary: 15~45字真实内容展开}}`\n\n"
+                f"SRT 录音转文字稿：\n{effective_srt}"
+            )
+        elif target_section == "references":
+            prompt = (
+                f"# Role\n"
+                f"你是一位严谨的播客内容编辑，擅长从录音转文字稿中准确提取实际提及的书影音、工具与延伸资料。\n\n"
+                f"# Task\n"
+                f"请仔细阅读下方《{project_title}》的 SRT 格式录音转文字稿，**仅依据该文字稿的实际内容**，仅提取「提及书影音 / 延伸资料（references）」，严格输出合法 JSON。\n\n"
+                f"{guest_section}"
+                f"{common_rules}"
+                f"# 本步输出要求（仅输出 references，仅限文中明确提及）：\n"
+                f"- 仅提取 SRT 文字稿中**明确提到**的书籍（book）、电影/纪录片（movie）、文章/论文（article）、工具/产品（tool）或人物（person）。\n"
+                f"- 若未提及任何延伸资料，严格返回空数组 `[]`，切勿编造。\n\n"
+                f"# Output JSON 字段要求：\n"
+                f"1. `references`: 数组（无则 `[]`），每项 `{{category: \"book\"|\"movie\"|\"article\"|\"tool\"|\"person\"|\"other\", title: 名称, note: 简短说明}}`\n\n"
+                f"SRT 录音转文字稿：\n{effective_srt}"
+            )
+        else:
+            prompt = (
+                f"# Role\n"
+                f"你是一位资深的播客制作人与内容运营专家，擅长从长篇录音转文字稿中提炼核心价值，撰写兼具吸引力与信息密度的 Shownotes（单集介绍）。\n\n"
+                f"# Task\n"
+                f"请仔细阅读下方《{project_title}》的 SRT 格式录音转文字稿，**仅依据该文字稿的实际内容**，生成结构化 Shownotes，严格输出合法 JSON。\n\n"
+                f"{guest_section}"
+                f"{common_rules}"
+                f"# 各板块输出要求：\n"
+                f"## 1. 备选标题（titleOptions，提供 3 个不同风格，均须紧扣文字稿真实话题）\n"
+                f"- pain_point（悬念/痛点型）：直击文字稿探讨的核心痛点或疑问\n"
+                f"- insight（干货/金句型）：突出文字稿中的核心结论或高光观点\n"
+                f"- narrative（温和/陪伴型）：适合深度对谈、故事分享的叙事感标题\n"
+                f"- 同时将最推荐的一条填入 `episodeTitle`。\n\n"
+                f"## 2. 本期简介（summary，150～420 字，视文稿信息量而定，绝不注水凑字）\n"
+                f"- 第一段（钩子）：1-2 句话点明本期文字稿探讨的核心问题或背景。\n"
+                f"- 第二段（核心内容）：忠实概括对谈的实际脉络、聊到的关键观点与具体事例。\n"
+                f"- 第三段（听众收获）：说明听完这期真实内容能获得什么启发或参考。\n"
+                f"*要求：禁止使用“欢迎收听……”“本期节目我们聊了……”等流水账开头；不使用 `#` 或 `**` 等 Markdown 符号。*\n\n"
+                f"## 3. 时间轴 / Highlights（timeline，按文稿实际话题转折划分）\n"
+                f"- 划分原则：根据文字稿中话题的实质性转折划分（忽略无意义寒暄），按实际话题数量输出（通常 3～15 个节点，文稿较短时切勿为了凑数而强行拆分或编造）。\n"
+                f"- 格式规范：\n"
+                f"  - `timeSec`：整数（秒），严格对应 SRT 中该话题实际开始的秒数。\n"
+                f"  - `title`：6～16 字核心主题短语（必须来自文稿真实议题）。\n"
+                f"  - `summary`：15～45 字具体展开说明（提炼文稿中实际提到的对比、细节、案例或结论）。\n\n"
+                f"## 4. 提及书影音 / 延伸资料（references，仅限文中明确提及）\n"
+                f"- 仅提取 SRT 文字稿中**明确提到**的书籍（book）、电影/纪录片（movie）、文章/论文（article）、工具/产品（tool）或人物（person）。\n"
+                f"- 若未提及任何延伸资料，严格返回空数组 `[]`，切勿编造。\n\n"
+                f"# Output JSON 字段要求：\n"
+                f"1. `episodeTitle`: 最推荐的单集主标题（字符串）\n"
+                f"2. `titleOptions`: 数组（3 项），每项 `{{style: \"pain_point\"|\"insight\"|\"narrative\", label: \"悬念/痛点型\"|\"干货/金句型\"|\"温和/陪伴型\", title: 标题}}`\n"
+                f"3. `summary`: 150-420字左右的中文节目简介（纯正文分段，无 # 或 **）\n"
+                f"4. `timeline`: 数组，每项 `{{timeSec: 整数秒, title: 6~16字核心主题, summary: 15~45字真实内容展开}}`\n"
+                f"5. `references`: 数组（无则 `[]`），每项 `{{category: \"book\"|\"movie\"|\"article\"|\"tool\"|\"person\"|\"other\", title: 名称, note: 简短说明}}`\n"
+                f"6. `activitySuggestion`: 仅当文字稿中明确提到互动/抽奖活动时填写 `{{title, description, posterSlogan}}`，否则返回 `null`\n"
+                f"7. `benefitsSuggestion`: 仅当文字稿中明确提到听友福利时填写数组，否则返回 `[]`\n\n"
+                f"SRT 录音转文字稿：\n{effective_srt}"
+            )
         llm_raw = call_cloud_llm(
             prompt,
             llm_cfg,
@@ -5102,29 +5181,227 @@ def _build_wavpub_headers(config: Dict[str, Any]) -> Dict[str, str]:
         "Accept": "application/json, text/plain, */*",
     }
     auth_mode = config.get("authMode") or "bearer_api_key"
+    api_key = (config.get("apiKey") or "").strip()
+    cookie = (config.get("cookie") or "").strip()
+
     if auth_mode == "bearer_api_key":
-        api_key = (config.get("apiKey") or "").strip()
         if api_key:
             headers["Authorization"] = f"Bearer {api_key}"
-    elif auth_mode == "cookie_session":
-        cookie = (config.get("cookie") or "").strip()
         if cookie:
             headers["Cookie"] = cookie
+    elif auth_mode == "cookie_session":
+        if cookie:
+            headers["Cookie"] = cookie
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
     elif auth_mode == "custom_header":
         h_name = (config.get("customHeaderName") or "").strip()
         h_val = (config.get("customHeaderValue") or "").strip()
         if h_name and h_val:
             headers[h_name] = h_val
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
+        if cookie:
+            headers["Cookie"] = cookie
     return headers
+
+
+def _resolve_wavpub_url(base_url: str, path: str, podcast_id: str) -> str:
+    clean_base = (base_url or "https://wav.pub").strip().rstrip("/")
+    clean_path = (path or "").strip()
+    if podcast_id:
+        clean_path = clean_path.replace("{podcastId}", podcast_id)
+    elif "{podcastId}" in clean_path:
+        clean_path = "/api/creator/podcasts"
+    if clean_path and not clean_path.startswith("/"):
+        clean_path = "/" + clean_path
+    return f"{clean_base}{clean_path}" if clean_path else clean_base
+
+
+def _http_json_request(
+    url: str,
+    method: str,
+    headers: Dict[str, str],
+    body_obj: Optional[Dict[str, Any]] = None,
+    timeout: int = 30,
+) -> Tuple[int, Dict[str, Any], str]:
+    req_headers = dict(headers)
+    data_bytes = None
+    if body_obj is not None:
+        data_bytes = json.dumps(body_obj, ensure_ascii=False).encode("utf-8")
+        req_headers["Content-Type"] = "application/json; charset=utf-8"
+    req = urllib.request.Request(url, data=data_bytes, headers=req_headers, method=method)
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        status_code = resp.getcode() or 200
+        raw_text = resp.read(65536).decode("utf-8", errors="replace")
+        parsed: Dict[str, Any] = {}
+        try:
+            parsed = json.loads(raw_text)
+        except Exception:
+            parsed = {}
+        return status_code, parsed, raw_text
+
+
+def _put_binary_with_fallback(urls: List[str], chunk: bytes, extra_headers: Optional[Dict[str, str]] = None) -> None:
+    last_err: Optional[Exception] = None
+    # 优先尝试公网可用线路（wav.pub 签名数组末尾通常为 public 线路），并过滤空 URL
+    raw_valid = [u for u in (urls or []) if u]
+    valid_urls = list(dict.fromkeys(list(reversed(raw_valid)) + raw_valid))
+    curl_bin = shutil.which("curl")
+
+    for put_url in valid_urls:
+        for attempt in range(3):
+            if curl_bin:
+                try:
+                    cmd = [
+                        curl_bin,
+                        "-sS",
+                        "--http1.1",
+                        "--connect-timeout",
+                        "20",
+                        "--max-time",
+                        "120",
+                        "-X",
+                        "PUT",
+                        "--data-binary",
+                        "@-",
+                        "-w",
+                        "\n__HTTP_CODE__:%{http_code}",
+                    ]
+                    for hk, hv in (extra_headers or {}).items():
+                        if hk.lower() != "content-length":
+                            cmd.extend(["-H", f"{hk}: {hv}"])
+                    # 浏览器 File.slice() 上传不带 Content-Type，移除 curl 默认的 application/x-www-form-urlencoded 以匹配 OSS 签名
+                    if not any(hk.lower() == "content-type" for hk in (extra_headers or {})):
+                        cmd.extend(["-H", "Content-Type:"])
+                    cmd.append(put_url)
+                    proc = subprocess.run(
+                        cmd,
+                        input=chunk,
+                        capture_output=True,
+                        timeout=130,
+                    )
+                    out_text = (proc.stdout or b"").decode("utf-8", errors="replace")
+                    code_match = re.search(r"__HTTP_CODE__:(\d{3})\s*$", out_text)
+                    status_code = int(code_match.group(1)) if code_match else 0
+                    if proc.returncode == 0 and 200 <= status_code < 300:
+                        return
+                    err_detail = (proc.stderr or b"").decode("utf-8", errors="replace").strip()
+                    body_detail = re.sub(r"__HTTP_CODE__:\d{3}\s*$", "", out_text).strip()[:240]
+                    last_err = RuntimeError(
+                        f"HTTP {status_code or proc.returncode}: {err_detail or body_detail or '上传失败'}"
+                    )
+                    if 400 <= status_code < 500 and status_code not in (408, 429):
+                        break
+                except Exception as exc:
+                    last_err = exc
+            else:
+                try:
+                    req_headers = dict(extra_headers or {})
+                    req_headers.pop("Content-Length", None)
+                    req_headers["Connection"] = "close"
+                    req = urllib.request.Request(put_url, data=chunk, headers=req_headers, method="PUT")
+                    with urllib.request.urlopen(req, timeout=120) as resp:
+                        code = resp.getcode() or 200
+                        if 200 <= code < 300:
+                            return
+                        last_err = RuntimeError(f"HTTP {code}")
+                except urllib.error.HTTPError as he:
+                    err_body = he.read(512).decode("utf-8", errors="replace")
+                    last_err = RuntimeError(f"HTTP {he.code}: {err_body}")
+                    if 400 <= he.code < 500 and he.code not in (408, 429):
+                        break
+                except Exception as exc:
+                    last_err = exc
+            if attempt < 2:
+                time.sleep(0.5 * (attempt + 1))
+    raise RuntimeError(f"OSS 分片上传失败: {last_err or '无可用上传地址'}")
+
+
+def _upload_audio_to_wavpub(
+    base_url: str,
+    podcast_id: str,
+    audio_path: str,
+    headers: Dict[str, str],
+    duration_sec: Optional[int] = None,
+) -> str:
+    if not audio_path or not os.path.isfile(audio_path):
+        raise FileNotFoundError(f"找不到音频文件: {audio_path}")
+    file_size = os.path.getsize(audio_path)
+    filename = os.path.basename(audio_path)
+    init_url = f"{base_url}/api/creator/podcasts/{podcast_id}/hosted/uploads"
+    emit_progress(8, f"正在初始化 wav.pub 音频上传 ({filename})...")
+    init_payload: Dict[str, Any] = {
+        "filename": filename,
+        "size_bytes": file_size,
+        "has_video": False,
+        "role": "main",
+    }
+    if isinstance(duration_sec, (int, float)) and duration_sec > 0:
+        init_payload["duration_sec"] = int(round(duration_sec))
+    _, init_res, _ = _http_json_request(
+        init_url,
+        "POST",
+        headers,
+        init_payload,
+        timeout=30,
+    )
+    upload_id = str(init_res.get("id") or "").strip()
+    if not upload_id:
+        raise RuntimeError(f"初始化音频上传未返回 upload_id: {init_res}")
+
+    status = str(init_res.get("status") or "")
+    if status == "uploading":
+        part_size = int(init_res.get("part_size") or (5 * 1024 * 1024))
+        total_parts = int(init_res.get("total_parts") or max(1, (file_size + part_size - 1) // part_size))
+        sign_url = f"{base_url}/api/creator/podcasts/{podcast_id}/hosted/uploads/{upload_id}/parts"
+        emit_progress(12, f"开始分片上传音频（共 {total_parts} 片）...")
+        with open(audio_path, "rb") as fp:
+            batch_start = 1
+            while batch_start <= total_parts:
+                batch_end = min(total_parts, batch_start + 11)
+                part_nums = list(range(batch_start, batch_end + 1))
+                _, sign_res, _ = _http_json_request(
+                    sign_url,
+                    "POST",
+                    headers,
+                    {"parts": part_nums},
+                    timeout=30,
+                )
+                signed_items = sign_res.get("parts") or []
+                urls_by_part = {int(item["part"]): (item.get("urls") or []) for item in signed_items if "part" in item}
+                for pnum in part_nums:
+                    pct = 12 + int((pnum / max(1, total_parts)) * 73)
+                    emit_progress(pct, f"正在上传音频分片 ({pnum}/{total_parts})...")
+                    offset = (pnum - 1) * part_size
+                    fp.seek(offset)
+                    chunk = fp.read(part_size)
+                    put_urls = urls_by_part.get(pnum) or []
+                    _put_binary_with_fallback(put_urls, chunk)
+                batch_start = batch_end + 1
+
+        emit_progress(88, "音频分片上传完成，正在合并文件...")
+        complete_url = f"{base_url}/api/creator/podcasts/{podcast_id}/hosted/uploads/{upload_id}/complete"
+        _http_json_request(complete_url, "POST", headers, {}, timeout=30)
+
+    return upload_id
 
 
 def handle_wavpub_test(payload: Dict[str, Any]) -> Dict[str, Any]:
     config = payload.get("config") or {}
     base_url = (config.get("baseUrl") or "https://wav.pub").strip().rstrip("/")
-    path = (config.get("testEndpointPath") or "").strip()
-    if path and not path.startswith("/"):
-        path = "/" + path
-    target_url = f"{base_url}{path}" if path else base_url
+    podcast_id = (config.get("podcastId") or "").strip()
+    default_test_path = (
+        f"/api/creator/podcasts/{podcast_id}/hosted/context"
+        if podcast_id
+        else "/api/creator/podcasts"
+    )
+    raw_path = (config.get("testEndpointPath") or "").strip()
+    if not raw_path or (raw_path == "/api/v1/podcasts" and "wav.pub" in base_url):
+        path = default_test_path
+    else:
+        path = raw_path
+    target_url = _resolve_wavpub_url(base_url, path, podcast_id)
     headers = _build_wavpub_headers(config)
     req = urllib.request.Request(target_url, headers=headers, method="GET")
     try:
@@ -5144,7 +5421,7 @@ def handle_wavpub_test(payload: Dict[str, Any]) -> Dict[str, Any]:
             "ok": False,
             "statusCode": he.code,
             "url": target_url,
-            "message": f"服务器返回 HTTP {he.code}（请检查接口路径或认证凭证）",
+            "message": f"服务器返回 HTTP {he.code}（{target_url}）",
             "responseSnippet": err_body[:300],
         }
     except Exception as exc:
@@ -5186,13 +5463,107 @@ def handle_wavpub_publish(payload: Dict[str, Any]) -> Dict[str, Any]:
     config = payload.get("config") or {}
     episode = payload.get("episode") or {}
     base_url = (config.get("baseUrl") or "https://wav.pub").strip().rstrip("/")
-    path = (config.get("publishEndpointPath") or "/api/v1/episodes").strip()
-    if path and not path.startswith("/"):
-        path = "/" + path
-    target_url = f"{base_url}{path}"
+    raw_pid = (config.get("podcastId") or episode.get("podcastId") or "").strip()
+    pid_match = re.search(r"/creator/([0-9a-f-]{8,})(?:/|$|\?)", raw_pid, re.I)
+    podcast_id = pid_match.group(1) if pid_match else raw_pid
+    if "wav.pub" in base_url.lower() and not podcast_id:
+        return {
+            "ok": False,
+            "statusCode": 400,
+            "url": base_url,
+            "message": "缺少 Podcast ID，请在「接口认证配置」中填写节目 ID（或粘贴 wav.pub/creator/... 链接）",
+            "rawSnippet": "",
+        }
+    default_pub_path = (
+        f"/api/creator/podcasts/{podcast_id}/hosted/episodes"
+        if podcast_id
+        else "/api/v1/episodes"
+    )
+    raw_pub_path = (config.get("publishEndpointPath") or "").strip()
+    if not raw_pub_path or (raw_pub_path == "/api/v1/episodes" and "wav.pub" in base_url and podcast_id):
+        path = default_pub_path
+    else:
+        path = raw_pub_path
+    target_url = _resolve_wavpub_url(base_url, path, podcast_id)
 
     headers = _build_wavpub_headers(config)
     audio_path = (episode.get("audioFilePath") or "").strip()
+
+    # 若命中 wav.pub 创作者托管单集接口，执行真实分片直传 + 创建单集协议
+    is_wavpub_hosted = bool(podcast_id) and "/hosted/episodes" in target_url
+    if is_wavpub_hosted:
+        try:
+            upload_id = None
+            if audio_path:
+                upload_id = _upload_audio_to_wavpub(base_url, podcast_id, audio_path, headers)
+
+            raw_mode = str(episode.get("publishMode") or "draft").strip()
+            wavpub_mode = "scheduled" if raw_mode == "schedule" else ("now" if raw_mode == "publish" else "draft")
+            publish_at = episode.get("scheduledAt") if wavpub_mode == "scheduled" else None
+            description = (
+                episode.get("description")
+                or episode.get("shownotes")
+                or episode.get("summary")
+                or ""
+            )
+
+            hosted_body: Dict[str, Any] = {
+                "title": (episode.get("title") or "未命名播客单集").strip(),
+                "description": description,
+                "episode_type": episode.get("episodeType") or "full",
+                "episode_number": episode.get("episodeNumber"),
+                "season": episode.get("seasonNumber"),
+                "explicit": bool(episode.get("explicit")) if episode.get("explicit") is not None else None,
+                "keywords": episode.get("tags") or [],
+                "publish_mode": wavpub_mode,
+                "publish_at": publish_at,
+            }
+            if upload_id:
+                hosted_body["upload_id"] = upload_id
+
+            emit_progress(93, "正在向 wav.pub 提交单集元数据与 Shownotes...")
+            status_code, parsed_json, raw_text = _http_json_request(
+                target_url,
+                "POST",
+                headers,
+                hosted_body,
+                timeout=60,
+            )
+            emit_progress(100, "wav.pub 发布提交完成！")
+            ep_id = parsed_json.get("id") or parsed_json.get("episodeId")
+            ep_url = (
+                f"{base_url}/creator/{podcast_id}/episodes/{ep_id}"
+                if ep_id
+                else None
+            )
+            return {
+                "ok": 200 <= status_code < 300,
+                "statusCode": status_code,
+                "url": target_url,
+                "episodeId": ep_id,
+                "episodeUrl": ep_url,
+                "message": f"单集提交成功 (HTTP {status_code})",
+                "rawSnippet": raw_text[:400],
+            }
+        except urllib.error.HTTPError as he:
+            err_body = he.read(2048).decode("utf-8", errors="replace")
+            failed_url = getattr(he, "url", None) or target_url
+            return {
+                "ok": False,
+                "statusCode": he.code,
+                "url": failed_url,
+                "message": f"发布失败 (HTTP {he.code}) · {failed_url}",
+                "rawSnippet": err_body[:400],
+            }
+        except Exception as exc:
+            return {
+                "ok": False,
+                "statusCode": 0,
+                "url": target_url,
+                "message": f"发布请求异常: {exc}",
+                "rawSnippet": "",
+            }
+
     use_multipart = bool(episode.get("useMultipart")) and bool(audio_path) and os.path.isfile(audio_path)
 
     if use_multipart:

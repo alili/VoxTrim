@@ -1411,6 +1411,36 @@ class TestTrackEnergyTracker(unittest.TestCase):
         )
         self.assertEqual(norm_spk["reassignments"], [])
 
+    def test_low_level_multitrack_is_gated_to_zero_and_blocked_from_transcription(self):
+        tracker = live_session.TrackEnergyTracker(
+            [
+                {"channelIndex": 0, "channelLabel": "Mic 1", "speakerId": "spk_self", "enabled": True},
+                {"channelIndex": 1, "channelLabel": "Mic 2", "speakerId": "spk_other", "enabled": True},
+            ],
+            sample_rate=16000,
+        )
+        t = np.arange(1600, dtype=np.float64) / 16000.0
+        # Ch0 正常音量说话 (~0.12 RMS)，Ch1 仅为低电平背景/杂音 (~0.008 RMS < 0.015 门限)
+        normal_speech = (np.sin(2 * np.pi * 320.0 * t) * 5500.0).astype("<i2")
+        low_level_noise = (np.sin(2 * np.pi * 240.0 * t) * 360.0).astype("<i2")
+
+        res = tracker.process_frame({0: normal_speech, 1: low_level_noise})
+        self.assertEqual(res["activeChannels"], [0])
+        self.assertIn(1, res["lowLevelChannels"])
+        self.assertEqual(int(np.max(np.abs(res["gatedChannels"][1]))), 0)
+        self.assertGreater(int(np.max(np.abs(res["gatedChannels"][0]))), 1000)
+
+        has_ch0, _ = tracker.has_channel_speech_activity(0, 0, 100)
+        has_ch1, _ = tracker.has_channel_speech_activity(1, 0, 100)
+        self.assertTrue(has_ch0)
+        self.assertFalse(has_ch1)
+
+        # 验证本地多轨 ASR 能量门槛拦截低电平段落、放行正常语音段落
+        low_f32 = low_level_noise.astype(np.float32) / 32768.0
+        normal_f32 = normal_speech.astype(np.float32) / 32768.0
+        self.assertFalse(live_session.MultitrackLocalStreamingAsr._has_sufficient_speech_energy(low_f32))
+        self.assertTrue(live_session.MultitrackLocalStreamingAsr._has_sufficient_speech_energy(normal_f32))
+
     def test_normalize_live_insight_resolves_speaker_id(self):
         raw = {
             "profile": {

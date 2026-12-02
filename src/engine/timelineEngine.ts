@@ -14,6 +14,11 @@ import {
 } from '../types/podcast';
 import { sampleTrackEnvelopeAtMs, buildAcousticProfileMap, hasAudibleVoiceInInterval } from './waveformAligner';
 import { HiResWaveformEnvelope } from './waveformEnvelopeLoader';
+import {
+  computeTrackWaveformSimilarityInRange,
+  hasStrongSecondaryVocalLevel,
+  OverlapSpeechClassification,
+} from './waveformSimilarity';
 
 export interface MappedTokenTimeline {
   tokenId: string;
@@ -34,6 +39,12 @@ export interface PlaybackSpan {
   sourceEndSec: number;
 }
 
+export type OverlapDecisionStatus =
+  | 'pending_decision'
+  | 'kept_both'
+  | 'muted_secondary'
+  | 'auto_bleed_suppressed';
+
 export interface OverlapTimelineRegion {
   id: string;
   blockId: string;
@@ -48,6 +59,9 @@ export interface OverlapTimelineRegion {
   text?: string;
   muted: boolean;
   keepFullVolume: boolean;
+  waveformSimilarity?: number;
+  classification?: OverlapSpeechClassification;
+  decisionStatus?: OverlapDecisionStatus;
 }
 
 export interface TimelineComputation {
@@ -654,6 +668,81 @@ function computeOverlapTimelineRegions(
   const regions: OverlapTimelineRegion[] = [];
   const regionsByKey = new Map<string, OverlapTimelineRegion[]>();
 
+  const decisionPriority = (status?: OverlapDecisionStatus): number => {
+    if (status === 'muted_secondary' || status === 'kept_both') return 3;
+    if (status === 'pending_decision') return 2;
+    return 1;
+  };
+
+  const classifyOverlapCandidate = (
+    priTrack: SpeakerTrack | undefined,
+    secTr: SpeakerTrack | undefined,
+    sourceStartMs: number,
+    sourceEndMs: number,
+    muted: boolean,
+    keepFullVolume: boolean
+  ): {
+    waveformSimilarity?: number;
+    classification?: OverlapSpeechClassification;
+    decisionStatus: OverlapDecisionStatus;
+    isLoudSimilarBleed: boolean;
+  } => {
+    const sim = computeTrackWaveformSimilarityInRange(
+      priTrack,
+      secTr,
+      sourceStartMs,
+      sourceEndMs,
+      state.recordingMode
+    );
+    const priPeakFallback = priTrack
+      ? sampleTrackMaxPeakInRange(
+          priTrack.peaks,
+          priTrack.durationMs,
+          sameRoom ? 0 : priTrack.syncOffsetMs || 0,
+          sourceStartMs,
+          sourceEndMs
+        )
+      : null;
+    const secPeakFallback = secTr
+      ? sampleTrackMaxPeakInRange(
+          secTr.peaks,
+          secTr.durationMs,
+          sameRoom ? 0 : secTr.syncOffsetMs || 0,
+          sourceStartMs,
+          sourceEndMs
+        )
+      : null;
+    const strongSecondaryVocal = hasStrongSecondaryVocalLevel({
+      priPeak: sim.hasEnvelopeData ? sim.trackAMaxPeak : priPeakFallback,
+      secPeak: sim.hasEnvelopeData ? sim.trackBMaxPeak : secPeakFallback,
+      priRms: sim.trackARms,
+      secRms: sim.trackBRms,
+      hasEnvelopeData: sim.hasEnvelopeData,
+    });
+    const isLoudSimilarBleed =
+      state.autoSoloMode === 'hard_mute' &&
+      sim.sufficientData &&
+      sim.classification === 'bleed_crosstalk';
+
+    let decisionStatus: OverlapDecisionStatus;
+    if (muted) {
+      decisionStatus = 'muted_secondary';
+    } else if (keepFullVolume) {
+      decisionStatus = 'kept_both';
+    } else if (isLoudSimilarBleed || !strongSecondaryVocal) {
+      decisionStatus = 'auto_bleed_suppressed';
+    } else {
+      decisionStatus = 'pending_decision';
+    }
+
+    return {
+      waveformSimilarity: sim.sufficientData ? sim.similarity : undefined,
+      classification: sim.sufficientData ? sim.classification : undefined,
+      decisionStatus,
+      isLoudSimilarBleed,
+    };
+  };
+
   const pushOrMergeRegion = (cand: OverlapTimelineRegion) => {
     const key = `${cand.blockId}|${cand.secondarySpeakerId}`;
     const bucket = regionsByKey.get(key);
@@ -669,6 +758,17 @@ function computeOverlapTimelineRegions(
         existing.sourceStartMs = Math.min(existing.sourceStartMs, cand.sourceStartMs);
         existing.sourceEndMs = Math.max(existing.sourceEndMs, cand.sourceEndMs);
         if (!existing.text && cand.text) existing.text = cand.text;
+        if (decisionPriority(cand.decisionStatus) > decisionPriority(existing.decisionStatus)) {
+          existing.decisionStatus = cand.decisionStatus;
+        }
+        if (
+          typeof cand.waveformSimilarity === 'number' &&
+          (existing.waveformSimilarity === undefined ||
+            cand.waveformSimilarity < existing.waveformSimilarity)
+        ) {
+          existing.waveformSimilarity = cand.waveformSimilarity;
+          existing.classification = cand.classification;
+        }
         return;
       }
       bucket.push(cand);
@@ -700,6 +800,16 @@ function computeOverlapTimelineRegions(
       );
       if (mapped) {
         const secTr = trackById.get(ov.speakerId);
+        const ovMuted = Boolean(ov.muted);
+        const ovKeepFull = Boolean(ov.keepFullVolume);
+        const cls = classifyOverlapCandidate(
+          priTrack,
+          secTr,
+          ov.sourceStartMs,
+          ov.sourceEndMs,
+          ovMuted,
+          ovKeepFull
+        );
         pushOrMergeRegion({
           id: ov.id || `ov_${blk.blockId}`,
           blockId: blk.blockId,
@@ -712,8 +822,11 @@ function computeOverlapTimelineRegions(
           secondarySpeakerId: ov.speakerId,
           secondarySpeakerName: secTr?.name || ov.speakerName,
           text: ov.text,
-          muted: Boolean(ov.muted),
-          keepFullVolume: Boolean(ov.keepFullVolume),
+          muted: ovMuted,
+          keepFullVolume: ovKeepFull,
+          waveformSimilarity: cls.waveformSimilarity,
+          classification: cls.classification,
+          decisionStatus: cls.decisionStatus,
         });
       }
     }
@@ -745,6 +858,16 @@ function computeOverlapTimelineRegions(
               blk.overlapNote && blk.overlapNote.speakerId === other.speakerId
                 ? blk.overlapNote
                 : undefined;
+            const ovMuted = Boolean(matchNote?.muted);
+            const ovKeepFull = Boolean(matchNote?.keepFullVolume);
+            const cls = classifyOverlapCandidate(
+              priTrack,
+              secTr,
+              ovStartMs,
+              ovEndMs,
+              ovMuted,
+              ovKeepFull
+            );
             pushOrMergeRegion({
               id: matchNote?.id || `ov_xturn_${blk.blockId}_${other.blockId}`,
               blockId: blk.blockId,
@@ -757,8 +880,11 @@ function computeOverlapTimelineRegions(
               secondarySpeakerId: other.speakerId,
               secondarySpeakerName: secTr?.name || other.speakerId,
               text: overlappedToks.map((t) => t.text).join('').trim(),
-              muted: Boolean(matchNote?.muted),
-              keepFullVolume: Boolean(matchNote?.keepFullVolume),
+              muted: ovMuted,
+              keepFullVolume: ovKeepFull,
+              waveformSimilarity: cls.waveformSimilarity,
+              classification: cls.classification,
+              decisionStatus: cls.decisionStatus,
             });
           }
         }
@@ -794,7 +920,19 @@ function computeOverlapTimelineRegions(
           if (segSrcStart >= blkEndMs - 120) break;
 
           // Verify overlap against actual voiced word tokens (not inside a long pause capsule!)
-          for (const vt of vocalTokens) {
+          let vtLo = 0;
+          let vtHi = vocalTokens.length;
+          while (vtLo < vtHi) {
+            const vtMid = (vtLo + vtHi) >>> 1;
+            if (vocalTokens[vtMid].sourceEndMs <= segSrcStart) {
+              vtLo = vtMid + 1;
+            } else {
+              vtHi = vtMid;
+            }
+          }
+          for (let vtIdx = vtLo; vtIdx < vocalTokens.length; vtIdx++) {
+            const vt = vocalTokens[vtIdx];
+            if (vt.sourceStartMs >= segSrcEnd) break;
             const ovS = Math.max(vt.sourceStartMs, segSrcStart);
             const ovE = Math.min(vt.sourceEndMs, segSrcEnd);
             if (ovE - ovS < 180) continue;
@@ -810,8 +948,11 @@ function computeOverlapTimelineRegions(
               ovE
             );
             // Filter out room mic bleed: secondary track peak must be genuinely loud vocal energy
+            const isVeryLoudSecVad =
+              secPeak !== null && secPeak >= 0.42 && (priPeak === null || secPeak >= priPeak * 0.38);
             if (
               secPeak !== null &&
+              !isVeryLoudSecVad &&
               (secPeak < 0.16 || (priPeak !== null && secPeak < priPeak * 0.52))
             ) {
               continue;
@@ -823,6 +964,19 @@ function computeOverlapTimelineRegions(
                 blk.overlapNote && blk.overlapNote.speakerId === secTr.id
                   ? blk.overlapNote
                   : undefined;
+              const ovMuted = Boolean(matchNote?.muted);
+              const ovKeepFull = Boolean(matchNote?.keepFullVolume);
+              const cls = classifyOverlapCandidate(
+                priTrack,
+                secTr,
+                ovS,
+                ovE,
+                ovMuted,
+                ovKeepFull
+              );
+              if (cls.isLoudSimilarBleed && !ovKeepFull && !ovMuted) {
+                continue;
+              }
               pushOrMergeRegion({
                 id: matchNote?.id || `ov_vad_${blk.blockId}_${secTr.id}_${ovS}`,
                 blockId: blk.blockId,
@@ -835,8 +989,11 @@ function computeOverlapTimelineRegions(
                 secondarySpeakerId: secTr.id,
                 secondarySpeakerName: secTr.name,
                 text: matchNote?.text,
-                muted: Boolean(matchNote?.muted),
-                keepFullVolume: Boolean(matchNote?.keepFullVolume),
+                muted: ovMuted,
+                keepFullVolume: ovKeepFull,
+                waveformSimilarity: cls.waveformSimilarity,
+                classification: cls.classification,
+                decisionStatus: cls.decisionStatus,
               });
             }
           }
@@ -973,6 +1130,7 @@ export interface CoalescedTurnGroup {
 export function coalesceChronologicalBlocks(blocks: TranscriptBlock[]): CoalescedTurnGroup[] {
   const groups: CoalescedTurnGroup[] = [];
   let sawFullyDeletedIntervening = false;
+  let lastActiveGroupIdx = -1;
 
   for (const block of blocks) {
     const isAllDeleted = block.tokens.every((t) => t.deleted);
@@ -987,23 +1145,15 @@ export function coalesceChronologicalBlocks(blocks: TranscriptBlock[]): Coalesce
       continue;
     }
 
-    // Find last active group
-    let prevActiveIdx = -1;
-    for (let i = groups.length - 1; i >= 0; i--) {
-      if (!groups[i].blocks.every((b) => b.tokens.every((t) => t.deleted))) {
-        prevActiveIdx = i;
-        break;
-      }
-    }
-
     if (
       sawFullyDeletedIntervening &&
-      prevActiveIdx >= 0 &&
-      groups[prevActiveIdx].speakerId === block.speakerId
+      lastActiveGroupIdx >= 0 &&
+      groups[lastActiveGroupIdx].speakerId === block.speakerId
     ) {
-      groups[prevActiveIdx].blocks.push(block);
-      groups[prevActiveIdx].coalescedAcrossCut = true;
+      groups[lastActiveGroupIdx].blocks.push(block);
+      groups[lastActiveGroupIdx].coalescedAcrossCut = true;
     } else {
+      lastActiveGroupIdx = groups.length;
       groups.push({
         groupKey: block.blockId,
         speakerId: block.speakerId,
@@ -1329,10 +1479,17 @@ export function snapRangeToWordGaps(
 
   if (hi - lo >= minSpanSec && Math.abs(snappedHi - snappedLo) < 0.004) {
     const mid = (lo + hi) * 0.5;
-    let upperIdx = 0;
-    while (upperIdx < snapPoints.length && snapPoints[upperIdx] <= mid) {
-      upperIdx++;
+    let sLo = 0;
+    let sHi = snapPoints.length;
+    while (sLo < sHi) {
+      const sMid = (sLo + sHi) >>> 1;
+      if (snapPoints[sMid] <= mid) {
+        sLo = sMid + 1;
+      } else {
+        sHi = sMid;
+      }
     }
+    const upperIdx = sLo;
     const lowerIdx = Math.max(0, upperIdx - 1);
     const clampedUpper = Math.min(snapPoints.length - 1, Math.max(lowerIdx + 1, upperIdx));
     snappedLo = snapPoints[lowerIdx];
@@ -1394,6 +1551,23 @@ export function computeResizedSelectionRange(
  * - `mode === 'free'`: Strictly cuts the exact [rangeStartSec, rangeEndSec] selection without
  *   55% whole-token expansion or waveform valley snapping.
  */
+function findFirstSpanIndexByEditedEnd(
+  spans: PlaybackSpan[],
+  targetSec: number
+): number {
+  let lo = 0;
+  let hi = spans.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (spans[mid].editedEndSec <= targetSec) {
+      lo = mid + 1;
+    } else {
+      hi = mid;
+    }
+  }
+  return lo;
+}
+
 export function applyWaveformSelectionToBlocks(
   state: PodcastProjectState,
   rangeStartSec: number,
@@ -1403,13 +1577,14 @@ export function applyWaveformSelectionToBlocks(
   options?: { mode?: WaveformSelectionMode }
 ): WaveformCutOutcome {
   const isFreeMode = options?.mode === 'free';
-  const timeline = computeEditedTimeline(state);
+  const timeline = getCachedEditedTimeline(state);
   const start = Math.min(rangeStartSec, rangeEndSec);
   const end = Math.max(rangeStartSec, rangeEndSec);
 
-  const mappedById = new Map(timeline.mappedTokens.map((m) => [m.tokenId, m]));
+  const mappedById = new Map<string, MappedTokenTimeline>();
   const oldPosById = new Map<string, { editedStartSec: number; editedEndSec: number }>();
   for (const m of timeline.mappedTokens) {
+    mappedById.set(m.tokenId, m);
     if (!m.token.deleted) {
       oldPosById.set(m.tokenId, {
         editedStartSec: m.editedStartSec,
@@ -1427,9 +1602,8 @@ export function applyWaveformSelectionToBlocks(
   const leadingTrimmedIds = new Set<string>();
   let splitSeq = 0;
 
-  const nextBlocks: TranscriptBlock[] = state.blocks.map((b) => ({
-    ...b,
-    tokens: b.tokens.flatMap((tok): TranscriptToken[] => {
+  const nextBlocks: TranscriptBlock[] = state.blocks.map((b) => {
+    const nextTokens = b.tokens.flatMap((tok): TranscriptToken[] => {
       if (tok.deleted) return [tok];
       const mapped = mappedById.get(tok.id);
       if (!mapped) return [tok];
@@ -1789,8 +1963,18 @@ export function applyWaveformSelectionToBlocks(
         }
         return [tok];
       }
-    }),
-  }));
+    });
+    if (
+      nextTokens.length === b.tokens.length &&
+      nextTokens.every((t, idx) => t === b.tokens[idx])
+    ) {
+      return b;
+    }
+    return {
+      ...b,
+      tokens: nextTokens,
+    };
+  });
 
   if (action === 'ripple_all') {
     const rawRemoved: Array<{ s: number; e: number }> = end > start + 0.002 ? [{ s: start, e: end }] : [];
@@ -1825,8 +2009,10 @@ export function applyWaveformSelectionToBlocks(
       b: number
     ): Array<{ srcStartMs: number; durSec: number }> => {
       const out: Array<{ srcStartMs: number; durSec: number }> = [];
-      for (const sp of timeline.playbackSpans) {
-        if (sp.editedEndSec <= a) continue;
+      const spans = timeline.playbackSpans;
+      const startIdx = findFirstSpanIndexByEditedEnd(spans, a);
+      for (let i = startIdx; i < spans.length; i++) {
+        const sp = spans[i];
         if (sp.editedStartSec >= b) break;
         const s = Math.max(a, sp.editedStartSec);
         const e = Math.min(b, sp.editedEndSec);
@@ -2063,9 +2249,9 @@ export function computeWaveformFocusViewport(
 }
 
 export const PLAYHEAD_AUTO_SCROLL_ANCHOR = 1 / 3;
-export const PAGE_SCROLL_TRIGGER_RIGHT = 0.90;
+export const PAGE_SCROLL_TRIGGER_RIGHT = 0.75;
 export const PAGE_SCROLL_TRIGGER_LEFT = 0.02;
-export const PAGE_SCROLL_LANDING_ANCHOR = 0.12;
+export const PAGE_SCROLL_LANDING_ANCHOR = 0.25;
 
 export interface WaveformAutoScrollInput {
   playheadSec: number;
@@ -2075,15 +2261,16 @@ export interface WaveformAutoScrollInput {
   isPlaying: boolean;
   viewportWidthPx?: number;
   anchorFraction?: number;
-  mode?: 'page' | 'continuous';
+  triggerRightFraction?: number;
+  mode?: 'page' | 'continuous' | 'off';
 }
 
 /**
  * 计算多轨波形自动滚动时的视窗起点比例：
- * 采用“一段一段跳过（Page/Chunk Jump）”模式，避免随播放每一帧实时滚动导致视觉眼花。
- * 播放过程中，视窗保持静止，仅当游标接近右边缘（>=90%）或跑出左边界（<2%）时，
- * 视窗向前跳过一段，并将游标置于新视窗舒适的前段位置（约 12%）；
- * 暂停状态下当游标落出可视安全区（<4% 或 >94%）时，同样跳跃定位至舒适位置。
+ * 采用“半屏平滑推进”模式，避免随播放每一帧实时滚动导致视觉眼花。
+ * 播放过程中，视窗保持静止，仅当游标到达右半屏触发线（>=75%）或跑出左边界（<2%）时，
+ * 视窗向前推进半屏，并将游标置于新视窗左侧 25% 位置；
+ * 暂停状态下当游标落出可视安全区（<4% 或 >94%）时，同样定位至 25% 位置。
  */
 export function computeAutoScrollViewStartRatio(input: WaveformAutoScrollInput): number {
   if (!Number.isFinite(input.zoom) || input.zoom <= 1.005 || input.totalSec <= 0) {
@@ -2117,10 +2304,20 @@ export function computeAutoScrollViewStartRatio(input: WaveformAutoScrollInput):
     return curStart;
   }
 
-  // 默认 'page' 模式：一段一段跳过（波形静止，触边翻页）
+  // 默认 'page' 模式：一段一段推进
+  const triggerRight = Math.max(
+    0.5,
+    Math.min(0.96, input.triggerRightFraction ?? PAGE_SCROLL_TRIGGER_RIGHT)
+  );
+  if (input.mode === 'off') {
+    if (!input.isPlaying && (playRatio < curStart + span * 0.04 || playRatio > curStart + span * 0.94)) {
+      return desiredStart;
+    }
+    return curStart;
+  }
+
   if (input.isPlaying) {
-    // 游标在当前视窗 [2%, 90%] 安全范围内时，视窗完全静止不动
-    if (playRatio >= curStart + span * PAGE_SCROLL_TRIGGER_RIGHT || playRatio < curStart + span * PAGE_SCROLL_TRIGGER_LEFT) {
+    if (playRatio >= curStart + span * triggerRight || playRatio < curStart + span * PAGE_SCROLL_TRIGGER_LEFT) {
       return desiredStart;
     }
     return curStart;
@@ -2661,7 +2858,11 @@ export function projectEditedRangeToSourceRangesMs(
       : Number.MAX_SAFE_INTEGER;
 
   const rawRanges: Array<{ sourceStartMs: number; sourceEndMs: number }> = [];
-  for (const span of timeline.playbackSpans) {
+  const spans = timeline.playbackSpans;
+  const startSpanIdx = findFirstSpanIndexByEditedEnd(spans, start);
+  for (let i = startSpanIdx; i < spans.length; i++) {
+    const span = spans[i];
+    if (span.editedStartSec >= end) break;
     const ovStart = Math.max(start, span.editedStartSec);
     const ovEnd = Math.min(end, span.editedEndSec);
     if (ovEnd - ovStart <= 0.004) continue;
@@ -2707,21 +2908,68 @@ export function projectSourceRangesMsToEditedRatios(
   const totalDur = Math.max(0, totalSecOverride ?? timeline.totalEditedDurationSec);
   if (totalDur <= 0.01) return [];
 
+  const spans = timeline.playbackSpans;
+  if (spans.length === 0) return [];
+
   const ratios: Array<{ startRatio: number; endRatio: number }> = [];
-  for (const r of ranges) {
-    const rStartSec = r.sourceStartMs / 1000;
-    const rEndSec = r.sourceEndMs / 1000;
-    if (rEndSec <= rStartSec) continue;
-    for (const span of timeline.playbackSpans) {
-      const ovSrcStart = Math.max(rStartSec, span.sourceStartSec);
-      const ovSrcEnd = Math.min(rEndSec, span.sourceEndSec);
-      if (ovSrcEnd - ovSrcStart <= 0.004) continue;
-      const edStart = span.editedStartSec + (ovSrcStart - span.sourceStartSec);
-      const edEnd = span.editedStartSec + (ovSrcEnd - span.sourceStartSec);
-      const startRatio = Math.max(0, Math.min(1, edStart / totalDur));
-      const endRatio = Math.max(startRatio, Math.min(1, edEnd / totalDur));
-      if (endRatio - startRatio > 0.0001) {
-        ratios.push({ startRatio, endRatio });
+  if (ranges.length <= 1 || spans.length <= 16) {
+    for (const r of ranges) {
+      const rStartSec = r.sourceStartMs / 1000;
+      const rEndSec = r.sourceEndMs / 1000;
+      if (rEndSec <= rStartSec) continue;
+      for (const span of spans) {
+        const ovSrcStart = Math.max(rStartSec, span.sourceStartSec);
+        const ovSrcEnd = Math.min(rEndSec, span.sourceEndSec);
+        if (ovSrcEnd - ovSrcStart <= 0.004) continue;
+        const edStart = span.editedStartSec + (ovSrcStart - span.sourceStartSec);
+        const edEnd = span.editedStartSec + (ovSrcEnd - span.sourceStartSec);
+        const startRatio = Math.max(0, Math.min(1, edStart / totalDur));
+        const endRatio = Math.max(startRatio, Math.min(1, edEnd / totalDur));
+        if (endRatio - startRatio > 0.0001) {
+          ratios.push({ startRatio, endRatio });
+        }
+      }
+    }
+  } else {
+    const spansBySource = [...spans].sort((a, b) => a.sourceStartSec - b.sourceStartSec);
+    const prefixMaxSourceEnd = new Float64Array(spansBySource.length);
+    let maxEnd = -Infinity;
+    for (let i = 0; i < spansBySource.length; i++) {
+      if (spansBySource[i].sourceEndSec > maxEnd) {
+        maxEnd = spansBySource[i].sourceEndSec;
+      }
+      prefixMaxSourceEnd[i] = maxEnd;
+    }
+
+    for (const r of ranges) {
+      const rStartSec = r.sourceStartMs / 1000;
+      const rEndSec = r.sourceEndMs / 1000;
+      if (rEndSec <= rStartSec) continue;
+
+      let lo = 0;
+      let hi = spansBySource.length;
+      while (lo < hi) {
+        const mid = (lo + hi) >>> 1;
+        if (prefixMaxSourceEnd[mid] <= rStartSec) {
+          lo = mid + 1;
+        } else {
+          hi = mid;
+        }
+      }
+
+      for (let i = lo; i < spansBySource.length; i++) {
+        const span = spansBySource[i];
+        if (span.sourceStartSec >= rEndSec) break;
+        const ovSrcStart = Math.max(rStartSec, span.sourceStartSec);
+        const ovSrcEnd = Math.min(rEndSec, span.sourceEndSec);
+        if (ovSrcEnd - ovSrcStart <= 0.004) continue;
+        const edStart = span.editedStartSec + (ovSrcStart - span.sourceStartSec);
+        const edEnd = span.editedStartSec + (ovSrcEnd - span.sourceStartSec);
+        const startRatio = Math.max(0, Math.min(1, edStart / totalDur));
+        const endRatio = Math.max(startRatio, Math.min(1, edEnd / totalDur));
+        if (endRatio - startRatio > 0.0001) {
+          ratios.push({ startRatio, endRatio });
+        }
       }
     }
   }
@@ -2758,7 +3006,7 @@ export function applyTrackMuteSelectionToProject(
   rangeEndSec: number,
   targetTrackId: string
 ): TrackMuteOutcome {
-  const timeline = computeEditedTimeline(state);
+  const timeline = getCachedEditedTimeline(state);
   const start = Math.min(rangeStartSec, rangeEndSec);
   const end = Math.max(rangeStartSec, rangeEndSec);
   const mappedRanges = projectEditedRangeToSourceRangesMs(
@@ -2885,35 +3133,40 @@ export function applyStripSilenceToBlocks(
   jitterSec: number
 ): TranscriptBlock[] {
   const profiles = enabled ? buildAcousticProfileMap(tracks) : null;
-  return blocks.map((b) => ({
-    ...b,
-    tokens: b.tokens.map((t) => {
+  return blocks.map((b) => {
+    let blockChanged = false;
+    const nextTokens = b.tokens.map((t) => {
       if (t.type !== 'silence') return t;
-      if (
+      const nextDur =
         enabled &&
         profiles &&
         !hasAudibleVoiceInInterval(tracks, profiles, t.sourceStartMs, t.sourceEndMs, recordingMode)
-      ) {
-        return {
-          ...t,
-          durationSec: computeStripSilenceDurationSec(t.id, t.origDurationSec, avgTargetSec, jitterSec),
-        };
-      }
-      return { ...t, durationSec: t.origDurationSec };
-    }),
-  }));
+          ? computeStripSilenceDurationSec(t.id, t.origDurationSec, avgTargetSec, jitterSec)
+          : t.origDurationSec;
+      if (nextDur === t.durationSec) return t;
+      blockChanged = true;
+      return {
+        ...t,
+        durationSec: nextDur,
+      };
+    });
+    return blockChanged ? { ...b, tokens: nextTokens } : b;
+  });
 }
 
 /**
  * 判定剪辑后是否跳过自动回跳审听：
+ * - 单轨删除/静音（'mute_lane'）：不触发剪辑自动回听（始终返回 true）
  * - 吸附剪辑（'snap'）：默认均要回跳（返回 false）
  * - 自由剪辑（'free'）：当剪辑对象为有效空白且未开启「自由剪辑空白回跳」时跳过（返回 true）
  */
 export function shouldSkipCutPreroll(
   state: Pick<PodcastProjectState, 'freeCutBlankPrerollEnabled'>,
   isSilentCut: boolean,
-  selectionMode: WaveformSelectionMode
+  selectionMode: WaveformSelectionMode,
+  action?: 'ripple_all' | 'mute_lane'
 ): boolean {
+  if (action === 'mute_lane') return true;
   if (selectionMode === 'snap') return false;
   return isSilentCut && !(state.freeCutBlankPrerollEnabled ?? false);
 }
@@ -2933,7 +3186,7 @@ export function applyBleepSelectionToProject(
   rangeStartSec: number,
   rangeEndSec: number
 ): BleepSelectionOutcome {
-  const timeline = computeEditedTimeline(state);
+  const timeline = getCachedEditedTimeline(state);
   const start = Math.max(0, Math.min(rangeStartSec, rangeEndSec));
   const end = Math.max(start, Math.max(rangeStartSec, rangeEndSec));
   if (end - start <= 0.005) {
@@ -2949,7 +3202,11 @@ export function applyBleepSelectionToProject(
   const maxAllowedMs = maxDurationMs > 0 ? maxDurationMs : Number.MAX_SAFE_INTEGER;
 
   const rawRanges: Array<{ sourceStartMs: number; sourceEndMs: number }> = [];
-  for (const span of timeline.playbackSpans) {
+  const spans = timeline.playbackSpans;
+  const startSpanIdx = findFirstSpanIndexByEditedEnd(spans, start);
+  for (let i = startSpanIdx; i < spans.length; i++) {
+    const span = spans[i];
+    if (span.editedStartSec >= end) break;
     const ovStart = Math.max(start, span.editedStartSec);
     const ovEnd = Math.min(end, span.editedEndSec);
     if (ovEnd - ovStart <= 0.004) continue;
@@ -3160,7 +3417,8 @@ export function mapEditedSecToSourceMs(
 ): number | null {
   const spans = timeline.playbackSpans;
   if (!spans || spans.length === 0) return null;
-  for (let i = 0; i < spans.length; i++) {
+  const startIdx = findFirstSpanIndexByEditedEnd(spans, editedSec - 0.001);
+  for (let i = startIdx; i < spans.length; i++) {
     const s = spans[i];
     if (editedSec >= s.editedStartSec - 0.001 && editedSec <= s.editedEndSec + 0.001) {
       const offset = Math.max(0, Math.min(s.editedEndSec - s.editedStartSec, editedSec - s.editedStartSec));
@@ -3219,6 +3477,47 @@ export interface IntroBgmVoiceWindow {
   endSec: number;
 }
 
+export interface BgmVoiceWindowParams {
+  coldOpenEnabled: boolean;
+  coldClipWindows: Array<{ startSec: number; endSec: number }>;
+  introVoiceoverEnabled: boolean;
+  introVoiceoverStartSec: number;
+  introVoiceoverDurationSec: number;
+  prefixDurationSec: number;
+  editedBodyDurationSec: number;
+}
+
+/**
+ * 构建 BGM 避让人声时间窗列表：
+ * - 片头金句逐段避让（金句之间的间隙允许 BGM 音量浮起）
+ * - 固定片头口播整体避让
+ * - 正式内容（正片）作为单一连续整体 `[prefixDurationSec, prefixDurationSec + editedBodyDurationSec]` 避让，
+ *   内部哪怕存在静止/停顿也不会触发 BGM 音量抬升（不会被 ducking 填充）
+ */
+export function buildBgmVoiceWindows(params: BgmVoiceWindowParams): IntroBgmVoiceWindow[] {
+  const wins: IntroBgmVoiceWindow[] = [];
+  if (params.coldOpenEnabled && params.coldClipWindows.length > 0) {
+    for (const w of params.coldClipWindows) {
+      if (w.endSec > w.startSec) {
+        wins.push({ startSec: w.startSec, endSec: w.endSec });
+      }
+    }
+  }
+  if (params.introVoiceoverEnabled && params.introVoiceoverDurationSec > 0) {
+    wins.push({
+      startSec: params.introVoiceoverStartSec,
+      endSec: params.introVoiceoverStartSec + params.introVoiceoverDurationSec,
+    });
+  }
+  if (params.editedBodyDurationSec > 0) {
+    wins.push({
+      startSec: params.prefixDurationSec,
+      endSec: params.prefixDurationSec + params.editedBodyDurationSec,
+    });
+  }
+  return wins;
+}
+
 /**
  * Computes the intro BGM ducking multiplier (between `duckRatio` and `1.0`) at `tSec`.
  * Ducks BEFORE each voice window begins over `fadeOutSec`, holds at `duckRatio` during the window,
@@ -3269,7 +3568,7 @@ export function insertSilenceAtPlayhead(
   const safeDur = Number(Math.max(0.1, Math.min(60, durationSec)).toFixed(2));
   if (state.blocks.length === 0) return state;
 
-  const timeline = computeEditedTimeline(state);
+  const timeline = getCachedEditedTimeline(state);
   const clampedPlayhead = Math.max(
     timeline.prefixDurationSec,
     Math.min(timeline.totalEditedDurationSec, playheadSec)

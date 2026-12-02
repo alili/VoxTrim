@@ -94,7 +94,7 @@ export type AiFeatureId =
   | 'wechat_article_generate'
   | 'live_speaker_analysis';
 
-export type SubscriptionTier = 'free' | 'pro' | 'studio';
+export type SubscriptionTier = 'free' | 'pro' | 'studio' | 'dev';
 
 export interface UserEntitlements {
   tier: SubscriptionTier;

@@ -524,4 +524,59 @@ describe('cutAnalysisEngine', () => {
     expect(bands[0].endRatio).toBeLessThan(0.1);
     expect(bands[1].startRatio).toBeGreaterThan(0.6);
   });
+
+  it('summarizes preview listen progress and total duration in cut analysis report', () => {
+    const base = createEmptyProjectState();
+    const state: PodcastProjectState = {
+      ...base,
+      projectTitle: '预览进度汇总测试',
+      previewListenTotalSec: 95.5,
+      previewMaxReachedSec: 3,
+      previewLastPositionSec: 2,
+      tracks: [
+        {
+          id: 'sp1',
+          name: '主播',
+          role: 'host',
+          roleLabel: '主播',
+          color: '#10b981',
+          filePath: '/tmp/a.wav',
+          audioUrl: '',
+          durationMs: 6000,
+          rawLufs: -18,
+          autoGainDb: 0,
+          syncOffsetMs: 0,
+          roomToneStartMs: 0,
+          roomToneEndMs: 0,
+          peaks: [],
+          solo: false,
+          muted: false,
+        },
+      ],
+      blocks: [
+        {
+          blockId: 'b1',
+          speakerId: 'sp1',
+          chapterTitle: '正题',
+          tokens: [
+            {
+              id: 'w1',
+              type: 'word',
+              text: '第一句',
+              sourceStartMs: 0,
+              sourceEndMs: 6000,
+              durationSec: 6.0,
+              origDurationSec: 6.0,
+            },
+          ],
+        },
+      ],
+    };
+    const timeline = computeEditedTimeline(state);
+    const report = generateCutAnalysisReport(state, timeline);
+    expect(report.previewListenProgress.totalListenSec).toBe(95.5);
+    expect(report.previewListenProgress.maxReachedSec).toBe(3);
+    expect(report.previewListenProgress.lastPositionSec).toBe(2);
+    expect(report.previewListenProgress.coveragePct).toBe(50);
+  });
 });

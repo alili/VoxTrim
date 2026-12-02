@@ -1,7 +1,7 @@
 import { getCloudBaseUrl } from './cloudSyncClient';
 import type { UserSubscriptionInfo, UserWallet } from './accountAuth';
 
-export type SubscriptionTier = 'free' | 'pro' | 'studio';
+export type SubscriptionTier = 'free' | 'pro' | 'studio' | 'dev';
 
 export interface UserEntitlements {
   tier: SubscriptionTier;
@@ -63,6 +63,39 @@ export function getEntitlementsForTier(
   tier: SubscriptionTier,
   periodEnd = ''
 ): UserEntitlements {
+  if (tier === 'dev') {
+    return {
+      tier: 'dev',
+      periodEnd,
+      maxShows: 9999,
+      maxGuests: 9999,
+      maxPlans: 9999,
+      allowCloudOutlineShare: true,
+      allowAiInterviewMap: true,
+      maxRecordingDurationMin: 0,
+      maxRecordingTracks: 9999,
+      allowMultiScenarioRecord: true,
+      allowHybridLiveAsr: true,
+      allowMergedTrackAsr: true,
+      allowAiLogicMap: true,
+      maxEditTracks: 9999,
+      allowMultiDeviceAlign: true,
+      maxActiveDocShares: 9999,
+      allowWatermarkFreeReport: true,
+      allowStyleProfileExport: true,
+      allowBroadcastLoudnessMaster: true,
+      allowReaperExport: true,
+      allowWavpubPublish: true,
+      allowFlagshipModels: true,
+      allowVolcengineAsr: true,
+      allowByok: true,
+      allowWechatArticle: true,
+      maxVoiceprints: 9999,
+      monthlyGrantAsrMinutes: 9999,
+      monthlyGrantPoints: 100_000,
+      pointsDiscount: 0.9,
+    };
+  }
   if (tier === 'studio') {
     return {
       tier: 'studio',
@@ -74,7 +107,7 @@ export function getEntitlementsForTier(
       allowAiInterviewMap: true,
       maxRecordingDurationMin: 0,
       maxRecordingTracks: 9999,
-      allowMultiScenarioRecord: true,
+      allowMultiScenarioRecord: false,
       allowHybridLiveAsr: true,
       allowMergedTrackAsr: true,
       allowAiLogicMap: true,
@@ -208,9 +241,10 @@ export function saveCachedUserEntitlements(
   }
 }
 
-export function getRequiredTierForGate(key: ModuleGateKey): 'pro' | 'studio' {
+export function getRequiredTierForGate(key: ModuleGateKey): 'pro' | 'studio' | 'dev' {
   switch (key) {
     case 'multi_scenario_record':
+      return 'dev';
     case 'byok':
     case 'wechat_article':
     case 'style_profile_export':
@@ -225,12 +259,13 @@ export function normalizeUserEntitlements(
   fallbackTier?: SubscriptionTier,
   fallbackPeriodEnd?: string
 ): UserEntitlements {
-  const tier: SubscriptionTier =
-    rawEnt?.tier === 'studio' || rawEnt?.tier === 'pro' || rawEnt?.tier === 'free'
-      ? rawEnt.tier
-      : fallbackTier === 'studio' || fallbackTier === 'pro' || fallbackTier === 'free'
-        ? fallbackTier
-        : 'free';
+  const isValidTier = (t: unknown): t is SubscriptionTier =>
+    t === 'dev' || t === 'studio' || t === 'pro' || t === 'free';
+  const tier: SubscriptionTier = isValidTier(rawEnt?.tier)
+    ? rawEnt.tier
+    : isValidTier(fallbackTier)
+      ? fallbackTier
+      : 'free';
   const periodEnd = rawEnt?.periodEnd || fallbackPeriodEnd || '';
   const base = getEntitlementsForTier(tier, periodEnd);
   if (!rawEnt) return base;
@@ -254,12 +289,13 @@ export function canUseModuleFeature(
     case 'ai_interview_map':
       return normalized.allowAiInterviewMap;
     case 'multi_scenario_record':
-      return normalized.allowMultiScenarioRecord;
+      return normalized.allowMultiScenarioRecord || normalized.tier === 'dev';
     case 'hybrid_live_asr':
       return (
         normalized.allowHybridLiveAsr ||
         normalized.tier === 'pro' ||
-        normalized.tier === 'studio'
+        normalized.tier === 'studio' ||
+        normalized.tier === 'dev'
       );
     case 'merged_track_asr':
       return normalized.allowMergedTrackAsr;
@@ -573,7 +609,7 @@ export function estimatePointsWorkload(
 }
 
 export interface SubscriptionDisplayInfo {
-  tierBadgeText: 'FREE' | 'PRO' | 'ULTRA';
+  tierBadgeText: 'FREE' | 'PRO' | 'ULTRA' | 'DEV';
   tierNameCn: string;
   expiryDate: string | null;
   expiryLabel: string | null;
@@ -593,9 +629,16 @@ export function formatSubscriptionDisplay(params: {
   nowMs?: number;
 }): SubscriptionDisplayInfo {
   const { tier, periodEnd, status, nowMs = Date.now() } = params;
-  const tierBadgeText = tier === 'studio' ? 'ULTRA' : tier === 'pro' ? 'PRO' : 'FREE';
+  const tierBadgeText =
+    tier === 'dev' ? 'DEV' : tier === 'studio' ? 'ULTRA' : tier === 'pro' ? 'PRO' : 'FREE';
   const tierNameCn =
-    tier === 'studio' ? 'Ultra 专业版' : tier === 'pro' ? 'Pro 创作版' : 'Free 免费版';
+    tier === 'dev'
+      ? 'Dev 会员'
+      : tier === 'studio'
+        ? 'Ultra 专业版'
+        : tier === 'pro'
+          ? 'Pro 创作版'
+          : 'Free 免费版';
 
   const clean = typeof periodEnd === 'string' ? periodEnd.trim() : '';
   let expiryDate: string | null = null;

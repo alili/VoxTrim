@@ -142,7 +142,12 @@ export async function renderCutAnalysisReportImageDataUrl(
   const dateStr = new Date(report.generatedAt).toLocaleString('zh-CN', {
     hour12: false,
   });
-  ctx.fillText(`生成时间：${dateStr}`, PAD, y);
+  const listenSuffix = report.previewListenProgress
+    ? `  ·  预览收听 ${report.previewListenProgress.coveragePct}%（累计 ${formatMmSs(
+        report.previewListenProgress.totalListenSec
+      )}）`
+    : '';
+  ctx.fillText(`生成时间：${dateStr}${listenSuffix}`, PAD, y);
   y += 42;
 
   // 4 KPI Cards

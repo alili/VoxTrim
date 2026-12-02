@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from 'react';
+import { requestConfirm } from './ConfirmDialog';
 import {
   CheckCircle2,
   Cloud,
@@ -754,7 +755,12 @@ export const AiConfigPlatformModal: React.FC<AiConfigPlatformModalProps> = ({
                   </div>
                   <button
                     type="button"
-                    onClick={() => {
+                    onClick={async () => {
+                      const ok = await requestConfirm({
+                        title: '确认删除自定义网关',
+                        message: `确定要删除自定义网关「${activeCustomGateway.name || activeCustomGateway.id}」吗？`,
+                      });
+                      if (!ok) return;
                       const gwId = activeCustomGateway.id;
                       setDraft((prev) => removeCustomGateway(prev, gwId));
                       setSelectedProvider('deepseek');

@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from 'react';
+import { requestConfirm } from './ConfirmDialog';
 import {
   Check,
   FolderPlus,
@@ -251,7 +252,14 @@ export const GlobalAuxLibraryModal: React.FC<GlobalAuxLibraryModalProps> = ({
 
                       <button
                         type="button"
-                        onClick={() => onRemoveItem(item)}
+                        onClick={async () => {
+                          const ok = await requestConfirm({
+                            title: '确认移除全局音频素材',
+                            message: `确定要从全局音频库移除「${item.name || item.fileName}」吗？`,
+                          });
+                          if (!ok) return;
+                          onRemoveItem(item);
+                        }}
                         title="从全局库移除"
                         className="p-1.5 rounded-lg text-zinc-500 hover:text-red-400 hover:bg-zinc-800 cursor-pointer transition"
                       >

@@ -3,6 +3,7 @@ import {
   buildEdlKeepSegments,
   computeBgmClipDurationSec,
   computeEditedTimeline,
+  resolveColdOpenClipWindows,
   resolveEffectiveHighlightGapSec,
 } from './timelineEngine';
 import {
@@ -783,7 +784,8 @@ export interface SidecarShownotesGuestInput {
 export async function runPythonSidecarShownotes(
   state: PodcastProjectState,
   srtTranscript: string,
-  guests?: SidecarShownotesGuestInput[]
+  guests?: SidecarShownotesGuestInput[],
+  targetSection?: 'meta' | 'summary' | 'timeline' | 'references'
 ): Promise<SidecarShownotesResponse | null> {
   const effectiveLlm = resolveSidecarLlmConfig('shownotes_generate', state.llmConfig);
   const effectiveGuests: SidecarShownotesGuestInput[] =
@@ -811,6 +813,7 @@ export async function runPythonSidecarShownotes(
     projectTitle: state.projectTitle,
     srtTranscript,
     guests: effectiveGuests,
+    ...(targetSection ? { targetSection } : {}),
     llmConfig: effectiveLlm,
   };
   const payloadJson = JSON.stringify(payload);
@@ -1597,6 +1600,34 @@ export async function loadPodcraftProjectFromPath(filePath: string): Promise<Pod
 }
 
 /**
+ * 轻量读取并解析本地或云端 .podcraft 工程文件（仅解析文稿、音轨元数据、剪辑进度与 Shownotes，不加载音频流），
+ * 用于节目策划单切换单集时实时计算全生命周期状态。
+ */
+export async function peekPodcraftProjectFromPathOrUrl(
+  pathOrUrl: string
+): Promise<PodcastProjectState | null> {
+  const target = (pathOrUrl || '').trim();
+  if (!target) return null;
+
+  if (/^https?:\/\//i.test(target)) {
+    const resp = await fetch(target);
+    if (!resp.ok) {
+      throw new Error(`加载云端工程失败 (HTTP ${resp.status})`);
+    }
+    const rawJson = await resp.text();
+    return parsePodcraftProjectJson(rawJson, target, false);
+  }
+
+  if (!isTauriRuntime()) {
+    return null;
+  }
+  const rawJson = await invoke<string>('load_project_file', {
+    filePath: target,
+  });
+  return parsePodcraftProjectJson(rawJson, target, true);
+}
+
+/**
  * Retrieves pending file to open from application cold start if launched via double-clicking a .podcraft file.
  */
 export async function getPendingOpenFileNative(): Promise<string | null> {
@@ -1911,6 +1942,10 @@ export async function exportMasteredPodcastAudio(
       redactions.push(...mergedRedactions);
     }
 
+    const exportTimeline = computeEditedTimeline(state);
+    const effectiveGapSec = resolveEffectiveHighlightGapSec(state);
+    const coldWindows = resolveColdOpenClipWindows(state.highlights, effectiveGapSec);
+
     const res = await invoke<{ outputPath: string; durationMs: number }>('render_podcast_export', {
       req: {
         outputPath: finalOutPath,
@@ -1943,10 +1978,11 @@ export async function exportMasteredPodcastAudio(
         keepSegments,
         coldOpen: {
           enabled: state.coldOpenEnabled,
-          clips: state.highlights.map((h) => ({
+          clips: state.highlights.map((h, idx) => ({
             sourceStartMs: h.sourceStartMs,
             sourceEndMs: h.sourceEndMs,
             mutedTrackIds: h.mutedTrackIds ?? [],
+            introStartMs: Math.round((coldWindows[idx]?.startSec ?? 0) * 1000),
           })),
           bgmWavPath:
             Array.isArray(state.bgmClips)
@@ -1956,11 +1992,12 @@ export async function exportMasteredPodcastAudio(
           outroTailMs: 2000,
           normalGainDb: -6.0,
           duckedGainDb: state.bgmDuckDb,
-          gapMs: Math.round(resolveEffectiveHighlightGapSec(state) * 1000),
+          gapMs: Math.round(effectiveGapSec * 1000),
           introVoWavPath: state.introVoiceover?.enabled ? state.introVoiceover.filePath : null,
-          introVoStartOffsetMs: typeof state.introVoiceover?.startOffsetSec === 'number'
-            ? Math.round(state.introVoiceover.startOffsetSec * 1000)
+          introVoStartOffsetMs: state.introVoiceover?.enabled
+            ? Math.round(exportTimeline.introVoiceoverStartSec * 1000)
             : null,
+          prefixDurationMs: Math.round(exportTimeline.prefixDurationSec * 1000),
           introBgmDurationMs: state.introBgm?.enabled
             ? Math.round(
                 (typeof state.introBgm.customDurationSec === 'number' && state.introBgm.customDurationSec > 0
@@ -2622,3 +2659,26 @@ export async function copyTextToClipboard(text: string): Promise<boolean> {
   }
   return false;
 }
+
+export interface RecordingFolderScanResult {
+  dirPath: string;
+  audioFiles: string[];
+  projectFiles: string[];
+}
+
+/**
+ * 扫描指定录制文件夹中的音频录制文件与 .podcraft 工程文件。
+ */
+export async function scanRecordingFolder(
+  dirPath: string
+): Promise<RecordingFolderScanResult> {
+  const cleanDir = dirPath.trim();
+  if (!cleanDir || !isTauriRuntime()) {
+    return { dirPath: cleanDir, audioFiles: [], projectFiles: [] };
+  }
+  const { invoke } = await import('@tauri-apps/api/core');
+  return await invoke<RecordingFolderScanResult>('scan_recording_folder', {
+    dirPath: cleanDir,
+  });
+}
+

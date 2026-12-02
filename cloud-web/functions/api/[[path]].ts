@@ -165,6 +165,33 @@ async function ensureXfyunVoiceprintTable(db: D1Database): Promise<void> {
     .run();
 }
 
+async function ensurePlanningStudioTable(db: D1Database): Promise<void> {
+  await db
+    .prepare(
+      `CREATE TABLE IF NOT EXISTS planning_studios (
+        user_id TEXT PRIMARY KEY,
+        state_json TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      )`
+    )
+    .run();
+}
+
+async function ensureMediaAssetsTable(db: D1Database): Promise<void> {
+  await db
+    .prepare(
+      `CREATE TABLE IF NOT EXISTS media_assets (
+        id TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL,
+        mime_type TEXT NOT NULL,
+        data_base64 TEXT NOT NULL,
+        byte_size INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL
+      )`
+    )
+    .run();
+}
+
 async function ensureAppReleasesTable(db: D1Database): Promise<void> {
   await db
     .prepare(
@@ -1241,6 +1268,163 @@ export const onRequest: PagesFunction<Env> = async (context) => {
 
       return jsonResponse({ status: row.status || 'pending' });
     }
+
+    // 节目规划云端存储（按用户账号存储完整 PlanningStudioState）
+    if (path === '/api/planning/studio' && (request.method === 'GET' || request.method === 'PUT')) {
+      await ensureAuthTables(db);
+      await ensurePlanningStudioTable(db);
+      const auth = request.headers.get('Authorization') || '';
+      const token = auth.startsWith('Bearer ') ? auth.slice(7).trim() : '';
+      if (!token) {
+        return errorResponse('未登录或登录已过期', 401);
+      }
+      const secret = env.ADMIN_JWT_SECRET || 'tapwave-dev-secret-change-me';
+      const payload = await verifyAdminToken(token, secret);
+      if (!payload?.sub) {
+        return errorResponse('登录凭证无效或已过期', 401);
+      }
+      const userId = String(payload.sub);
+
+      if (request.method === 'GET') {
+        const row = await db
+          .prepare('SELECT state_json, updated_at FROM planning_studios WHERE user_id = ?')
+          .bind(userId)
+          .first<{ state_json?: string; updated_at?: string }>();
+        if (!row?.state_json) {
+          return jsonResponse({ state: null, updatedAt: null });
+        }
+        try {
+          return jsonResponse({
+            state: JSON.parse(row.state_json),
+            updatedAt: row.updated_at || null,
+          });
+        } catch {
+          return jsonResponse({ state: null, updatedAt: null });
+        }
+      }
+
+      const body = (await request.json().catch(() => ({}))) as {
+        state?: unknown;
+      };
+      if (!body.state || typeof body.state !== 'object') {
+        return errorResponse('缺少有效的规划数据 state', 400);
+      }
+      const now = new Date().toISOString();
+      const serialized = JSON.stringify(body.state);
+      if (serialized.length > 950_000) {
+        return errorResponse('节目规划或嘉宾库数据（含内嵌图片）过大，请压缩或移除大图后重试', 413);
+      }
+      await db
+        .prepare(
+          `INSERT INTO planning_studios (user_id, state_json, updated_at)
+           VALUES (?, ?, ?)
+           ON CONFLICT(user_id) DO UPDATE SET
+             state_json = excluded.state_json,
+             updated_at = excluded.updated_at`
+        )
+        .bind(userId, serialized, now)
+        .run();
+      return jsonResponse({ ok: true, updatedAt: now });
+    }
+
+    // 图片资源上传与读取（避免前端状态与工程文件内嵌 base64 大图）
+    if (path === '/api/media/upload' && request.method === 'POST') {
+      await ensureMediaAssetsTable(db);
+      let userId = 'desktop';
+      const auth = request.headers.get('Authorization') || '';
+      const token = auth.startsWith('Bearer ') ? auth.slice(7).trim() : '';
+      if (token) {
+        const secret = env.ADMIN_JWT_SECRET || 'tapwave-dev-secret-change-me';
+        const payload = await verifyAdminToken(token, secret).catch(() => null);
+        if (payload?.sub) {
+          userId = String(payload.sub);
+        }
+      }
+
+      let mimeType = 'image/jpeg';
+      let dataBase64 = '';
+      let byteSize = 0;
+
+      const contentType = request.headers.get('Content-Type') || '';
+      if (contentType.includes('multipart/form-data')) {
+        const form = await request.formData();
+        const fileEntry = form.get('file');
+        if (!(fileEntry instanceof File)) {
+          return errorResponse('缺少图片文件 file', 400);
+        }
+        mimeType = fileEntry.type || 'image/jpeg';
+        if (!mimeType.startsWith('image/')) {
+          return errorResponse('仅支持上传图片文件 (image/*)', 400);
+        }
+        const buf = await fileEntry.arrayBuffer();
+        byteSize = buf.byteLength;
+        if (byteSize > 700_000) {
+          return errorResponse('压缩后图片仍超过 700KB，请更换更小的图片', 413);
+        }
+        const bytes = new Uint8Array(buf);
+        let binary = '';
+        for (let i = 0; i < bytes.length; i += 8192) {
+          binary += String.fromCharCode(...bytes.subarray(i, i + 8192));
+        }
+        dataBase64 = btoa(binary);
+      } else {
+        const body = (await request.json().catch(() => ({}))) as {
+          mimeType?: string;
+          dataBase64?: string;
+        };
+        mimeType = (body.mimeType || 'image/jpeg').trim();
+        dataBase64 = (body.dataBase64 || '').replace(/^data:[^;]+;base64,/, '').trim();
+        if (!mimeType.startsWith('image/') || !dataBase64) {
+          return errorResponse('缺少有效的图片数据', 400);
+        }
+        byteSize = Math.floor((dataBase64.length * 3) / 4);
+        if (byteSize > 700_000) {
+          return errorResponse('图片体积超过 700KB 上限', 413);
+        }
+      }
+
+      const id = `img_${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}`;
+      const now = new Date().toISOString();
+      await db
+        .prepare(
+          `INSERT INTO media_assets (id, user_id, mime_type, data_base64, byte_size, created_at)
+           VALUES (?, ?, ?, ?, ?, ?)`
+        )
+        .bind(id, userId, mimeType, dataBase64, byteSize, now)
+        .run();
+
+      const imageUrl = `${url.origin}/api/media/${id}`;
+      return jsonResponse({ ok: true, id, url: imageUrl, mimeType, byteSize });
+    }
+
+    if (path.startsWith('/api/media/') && request.method === 'GET') {
+      await ensureMediaAssetsTable(db);
+      const mediaId = path.slice('/api/media/'.length).trim();
+      if (!mediaId) {
+        return errorResponse('缺少图片 ID', 400);
+      }
+      const row = await db
+        .prepare('SELECT mime_type, data_base64 FROM media_assets WHERE id = ?')
+        .bind(mediaId)
+        .first<{ mime_type?: string; data_base64?: string }>();
+      if (!row?.data_base64) {
+        return errorResponse('图片不存在', 404);
+      }
+      const binary = atob(row.data_base64);
+      const bytes = new Uint8Array(binary.length);
+      for (let i = 0; i < binary.length; i++) {
+        bytes[i] = binary.charCodeAt(i);
+      }
+      return new Response(bytes, {
+        status: 200,
+        headers: {
+          'Content-Type': row.mime_type || 'image/jpeg',
+          'Cache-Control': 'public, max-age=31536000, immutable',
+          'Access-Control-Allow-Origin': '*',
+        },
+      });
+    }
+
     // 1. 创建/更新文稿分享
     if (path === '/api/shares' && request.method === 'POST') {
       await ensureShareAccessColumns(db);
@@ -3476,6 +3660,104 @@ export const onRequest: PagesFunction<Env> = async (context) => {
       return jsonResponse({ ok: true, updatedAt: now });
     }
 
+    // 图片资源上传与读取（避免前端状态与工程文件内嵌 base64 大图）
+    if (path === '/api/media/upload' && request.method === 'POST') {
+      await ensureMediaAssetsTable(db);
+      let userId = 'desktop';
+      const auth = request.headers.get('Authorization') || '';
+      const token = auth.startsWith('Bearer ') ? auth.slice(7).trim() : '';
+      if (token) {
+        const secret = env.ADMIN_JWT_SECRET || 'tapwave-dev-secret-change-me';
+        const payload = await verifyAdminToken(token, secret).catch(() => null);
+        if (payload?.sub) {
+          userId = String(payload.sub);
+        }
+      }
+
+      let mimeType = 'image/jpeg';
+      let dataBase64 = '';
+      let byteSize = 0;
+
+      const contentType = request.headers.get('Content-Type') || '';
+      if (contentType.includes('multipart/form-data')) {
+        const form = await request.formData();
+        const fileEntry = form.get('file');
+        if (!(fileEntry instanceof File)) {
+          return errorResponse('缺少图片文件 file', 400);
+        }
+        mimeType = fileEntry.type || 'image/jpeg';
+        if (!mimeType.startsWith('image/')) {
+          return errorResponse('仅支持上传图片文件 (image/*)', 400);
+        }
+        const buf = await fileEntry.arrayBuffer();
+        byteSize = buf.byteLength;
+        if (byteSize > 700_000) {
+          return errorResponse('压缩后图片仍超过 700KB，请更换更小的图片', 413);
+        }
+        const bytes = new Uint8Array(buf);
+        let binary = '';
+        for (let i = 0; i < bytes.length; i += 8192) {
+          binary += String.fromCharCode(...bytes.subarray(i, i + 8192));
+        }
+        dataBase64 = btoa(binary);
+      } else {
+        const body = (await request.json().catch(() => ({}))) as {
+          mimeType?: string;
+          dataBase64?: string;
+        };
+        mimeType = (body.mimeType || 'image/jpeg').trim();
+        dataBase64 = (body.dataBase64 || '').replace(/^data:[^;]+;base64,/, '').trim();
+        if (!mimeType.startsWith('image/') || !dataBase64) {
+          return errorResponse('缺少有效的图片数据', 400);
+        }
+        byteSize = Math.floor((dataBase64.length * 3) / 4);
+        if (byteSize > 700_000) {
+          return errorResponse('图片体积超过 700KB 上限', 413);
+        }
+      }
+
+      const id = `img_${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}`;
+      const now = new Date().toISOString();
+      await db
+        .prepare(
+          `INSERT INTO media_assets (id, user_id, mime_type, data_base64, byte_size, created_at)
+           VALUES (?, ?, ?, ?, ?, ?)`
+        )
+        .bind(id, userId, mimeType, dataBase64, byteSize, now)
+        .run();
+
+      const imageUrl = `${url.origin}/api/media/${id}`;
+      return jsonResponse({ ok: true, id, url: imageUrl, mimeType, byteSize });
+    }
+
+    if (path.startsWith('/api/media/') && request.method === 'GET') {
+      await ensureMediaAssetsTable(db);
+      const mediaId = path.slice('/api/media/'.length).trim();
+      if (!mediaId) {
+        return errorResponse('缺少图片 ID', 400);
+      }
+      const row = await db
+        .prepare('SELECT mime_type, data_base64 FROM media_assets WHERE id = ?')
+        .bind(mediaId)
+        .first<{ mime_type?: string; data_base64?: string }>();
+      if (!row?.data_base64) {
+        return errorResponse('图片不存在', 404);
+      }
+      const binary = atob(row.data_base64);
+      const bytes = new Uint8Array(binary.length);
+      for (let i = 0; i < binary.length; i++) {
+        bytes[i] = binary.charCodeAt(i);
+      }
+      return new Response(bytes, {
+        status: 200,
+        headers: {
+          'Content-Type': row.mime_type || 'image/jpeg',
+          'Cache-Control': 'public, max-age=31536000, immutable',
+          'Access-Control-Allow-Origin': '*',
+        },
+      });
+    }
+
     // 11. 管理员 AI Key 读取、更新与连通性测试
     if (path === '/api/admin/ai-keys' && request.method === 'GET') {
       const user = await requireAdmin(request, env);
@@ -3571,6 +3853,104 @@ export const onRequest: PagesFunction<Env> = async (context) => {
       }
 
       return jsonResponse({ ok: true, updatedAt: now });
+    }
+
+    // 图片资源上传与读取（避免前端状态与工程文件内嵌 base64 大图）
+    if (path === '/api/media/upload' && request.method === 'POST') {
+      await ensureMediaAssetsTable(db);
+      let userId = 'desktop';
+      const auth = request.headers.get('Authorization') || '';
+      const token = auth.startsWith('Bearer ') ? auth.slice(7).trim() : '';
+      if (token) {
+        const secret = env.ADMIN_JWT_SECRET || 'tapwave-dev-secret-change-me';
+        const payload = await verifyAdminToken(token, secret).catch(() => null);
+        if (payload?.sub) {
+          userId = String(payload.sub);
+        }
+      }
+
+      let mimeType = 'image/jpeg';
+      let dataBase64 = '';
+      let byteSize = 0;
+
+      const contentType = request.headers.get('Content-Type') || '';
+      if (contentType.includes('multipart/form-data')) {
+        const form = await request.formData();
+        const fileEntry = form.get('file');
+        if (!(fileEntry instanceof File)) {
+          return errorResponse('缺少图片文件 file', 400);
+        }
+        mimeType = fileEntry.type || 'image/jpeg';
+        if (!mimeType.startsWith('image/')) {
+          return errorResponse('仅支持上传图片文件 (image/*)', 400);
+        }
+        const buf = await fileEntry.arrayBuffer();
+        byteSize = buf.byteLength;
+        if (byteSize > 700_000) {
+          return errorResponse('压缩后图片仍超过 700KB，请更换更小的图片', 413);
+        }
+        const bytes = new Uint8Array(buf);
+        let binary = '';
+        for (let i = 0; i < bytes.length; i += 8192) {
+          binary += String.fromCharCode(...bytes.subarray(i, i + 8192));
+        }
+        dataBase64 = btoa(binary);
+      } else {
+        const body = (await request.json().catch(() => ({}))) as {
+          mimeType?: string;
+          dataBase64?: string;
+        };
+        mimeType = (body.mimeType || 'image/jpeg').trim();
+        dataBase64 = (body.dataBase64 || '').replace(/^data:[^;]+;base64,/, '').trim();
+        if (!mimeType.startsWith('image/') || !dataBase64) {
+          return errorResponse('缺少有效的图片数据', 400);
+        }
+        byteSize = Math.floor((dataBase64.length * 3) / 4);
+        if (byteSize > 700_000) {
+          return errorResponse('图片体积超过 700KB 上限', 413);
+        }
+      }
+
+      const id = `img_${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}`;
+      const now = new Date().toISOString();
+      await db
+        .prepare(
+          `INSERT INTO media_assets (id, user_id, mime_type, data_base64, byte_size, created_at)
+           VALUES (?, ?, ?, ?, ?, ?)`
+        )
+        .bind(id, userId, mimeType, dataBase64, byteSize, now)
+        .run();
+
+      const imageUrl = `${url.origin}/api/media/${id}`;
+      return jsonResponse({ ok: true, id, url: imageUrl, mimeType, byteSize });
+    }
+
+    if (path.startsWith('/api/media/') && request.method === 'GET') {
+      await ensureMediaAssetsTable(db);
+      const mediaId = path.slice('/api/media/'.length).trim();
+      if (!mediaId) {
+        return errorResponse('缺少图片 ID', 400);
+      }
+      const row = await db
+        .prepare('SELECT mime_type, data_base64 FROM media_assets WHERE id = ?')
+        .bind(mediaId)
+        .first<{ mime_type?: string; data_base64?: string }>();
+      if (!row?.data_base64) {
+        return errorResponse('图片不存在', 404);
+      }
+      const binary = atob(row.data_base64);
+      const bytes = new Uint8Array(binary.length);
+      for (let i = 0; i < binary.length; i++) {
+        bytes[i] = binary.charCodeAt(i);
+      }
+      return new Response(bytes, {
+        status: 200,
+        headers: {
+          'Content-Type': row.mime_type || 'image/jpeg',
+          'Cache-Control': 'public, max-age=31536000, immutable',
+          'Access-Control-Allow-Origin': '*',
+        },
+      });
     }
 
     if (path === '/api/admin/ai-keys/test' && request.method === 'POST') {
@@ -4076,6 +4456,10 @@ export const onRequest: PagesFunction<Env> = async (context) => {
 
       const userIdFilter = (url.searchParams.get('userId') || '').trim();
       const typeFilter = (url.searchParams.get('type') || '').trim();
+      const pageRaw = Number(url.searchParams.get('page') || 1);
+      const pageSizeRaw = Number(url.searchParams.get('pageSize') || 20);
+      const pageSize = Math.min(100, Math.max(1, Number.isFinite(pageSizeRaw) ? Math.trunc(pageSizeRaw) : 20));
+      const requestedPage = Math.max(1, Number.isFinite(pageRaw) ? Math.trunc(pageRaw) : 1);
 
       const conditions: string[] = [];
       const bindings: unknown[] = [];
@@ -4090,6 +4474,15 @@ export const onRequest: PagesFunction<Env> = async (context) => {
       }
 
       const whereSql = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
+      const countRow = await db
+        .prepare(`SELECT COUNT(*) as total FROM point_transactions pt ${whereSql}`)
+        .bind(...bindings)
+        .first<{ total: number }>();
+      const total = Number(countRow?.total || 0);
+      const totalPages = Math.max(1, Math.ceil(total / pageSize));
+      const page = Math.min(requestedPage, totalPages);
+      const offset = (page - 1) * pageSize;
+
       const { results } = await db
         .prepare(
           `SELECT
@@ -4101,9 +4494,9 @@ export const onRequest: PagesFunction<Env> = async (context) => {
            LEFT JOIN users u ON pt.user_id = u.id
            ${whereSql}
            ORDER BY pt.created_at DESC
-           LIMIT 200`
+           LIMIT ? OFFSET ?`
         )
-        .bind(...bindings)
+        .bind(...bindings, pageSize, offset)
         .all<Record<string, unknown>>();
 
       return jsonResponse({
@@ -4113,6 +4506,10 @@ export const onRequest: PagesFunction<Env> = async (context) => {
           userEmail: String(r.user_email || ''),
           userGithubLogin: String(r.user_github_login || ''),
         })),
+        total,
+        page,
+        pageSize,
+        totalPages,
       });
     }
 
@@ -4704,13 +5101,13 @@ export const onRequest: PagesFunction<Env> = async (context) => {
       await ensurePointsTables(db);
       const body = (await request.json()) as {
         userId?: string;
-        tier?: 'free' | 'pro' | 'studio';
+        tier?: 'free' | 'pro' | 'studio' | 'dev';
         durationDays?: number;
       };
       const userId = (body.userId || '').trim();
       const tier = body.tier || 'free';
-      if (!userId || !['free', 'pro', 'studio'].includes(tier)) {
-        return errorResponse('请提供有效的 userId 与 tier (free/pro/studio)', 400);
+      if (!userId || !['free', 'pro', 'studio', 'dev'].includes(tier)) {
+        return errorResponse('请提供有效的 userId 与 tier (free/pro/studio/dev)', 400);
       }
       const sub = await activateUserSubscription(db, {
         userId,

@@ -509,13 +509,21 @@ export async function ensureUserWallet(db: D1Database, userId: string): Promise<
     }
   }
 
-  // 检查是否需要为有效 Pro / Studio 订阅发放当月转录时长与 AI 声望
+  // 检查是否需要为有效 Pro / Studio / Dev 订阅发放周期（Dev 为每日 100,000 声望，其余为每月）转录时长与 AI 声望
   const sub = await getUserSubscription(db, userId);
   if (sub.tier !== 'free' && sub.status === 'active') {
-    const { monthKey, expiresAtIso } = getMonthKeyAndEndIso();
-    if (sub.lastGrantMonth !== monthKey) {
+    const isDevDaily = sub.tier === 'dev';
+    const { monthKey, expiresAtIso: monthExpiresAtIso } = getMonthKeyAndEndIso();
+    const bjNow = new Date(Date.now() + 8 * 3600 * 1000);
+    const dayKey = bjNow.toISOString().slice(0, 10);
+    const dayExpiresAtIso = new Date(
+      Date.UTC(bjNow.getUTCFullYear(), bjNow.getUTCMonth(), bjNow.getUTCDate(), 15, 59, 59, 999)
+    ).toISOString();
+    const grantKey = isDevDaily ? dayKey : monthKey;
+    const expiresAtIso = isDevDaily ? dayExpiresAtIso : monthExpiresAtIso;
+    if (sub.lastGrantMonth !== grantKey) {
       const ent = buildEntitlementsForTier(sub.tier);
-      const grantPoints = ent.monthlyGrantPoints;
+      const grantPoints = isDevDaily ? 100_000 : ent.monthlyGrantPoints;
       const grantMinutes = ent.monthlyGrantAsrMinutes;
       if (grantPoints > 0 || grantMinutes > 0) {
         const curRow = await db
@@ -533,7 +541,7 @@ export async function ensureUserWallet(db: D1Database, userId: string): Promise<
             .prepare(
               `UPDATE user_subscriptions SET last_grant_month = ?, updated_at = ? WHERE user_id = ?`
             )
-            .bind(monthKey, nowIso, userId),
+            .bind(grantKey, nowIso, userId),
           db
             .prepare(
               `UPDATE user_wallets
@@ -558,8 +566,10 @@ export async function ensureUserWallet(db: D1Database, userId: string): Promise<
               grantPoints,
               grantMinutes,
               Math.max(0, nextBalance),
-              monthKey,
-              `${sub.tier === 'studio' ? 'Ultra' : 'Pro'} 会员 ${monthKey} 月度赠送：${grantMinutes} 分钟转录 + ${grantPoints} 声望`,
+              grantKey,
+              isDevDaily
+                ? `Dev 会员 ${dayKey} 每日赠送：${grantPoints.toLocaleString()} AI 声望`
+                : `${sub.tier === 'studio' ? 'Ultra' : 'Pro'} 会员 ${monthKey} 月度赠送：${grantMinutes} 分钟转录 + ${grantPoints} 声望`,
               nowIso
             ),
         ]);

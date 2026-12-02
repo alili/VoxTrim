@@ -278,10 +278,17 @@ export function createEmptyProjectState(): PodcastProjectState {
     projectFilePath: undefined,
     lastSavedAt: undefined,
     savedPlayheadSec: 0,
+    previewListenTotalSec: 0,
+    previewMaxReachedSec: 0,
+    previewLastPositionSec: 0,
     playbackRate: 1.0,
     autoCruiseEnabled: false,
     autoCruiseDelaySec: 5,
     autoCruiseTargetRate: 1.5,
+    autoScrollMode: 'half_page',
+    autoScrollTriggerPct: 75,
+    autoScrollLandingPct: 25,
+    autoScrollSmoothMs: 280,
     hideDeletedTokens: true,
     recordingMode: 'same_room_sync',
     autoSoloMode: 'natural_ducking',
@@ -416,10 +423,27 @@ export function buildPlanningSnapshotFromStudio(
     showRssUrl: activeShow?.rssUrl ?? (studio.rssUrl || studio.show?.rssUrl),
     showDescription: activeShow?.description ?? studio.show?.description,
     showCoverUrl: activeShow?.coverUrl ?? studio.show?.imageUrl,
+    showTitleTemplate: activeShow?.episodeTitleTemplate,
+    showTitleTemplates: activeShow?.episodeTitleTemplates
+      ? activeShow.episodeTitleTemplates.map((t) => ({ ...t }))
+      : undefined,
     planId: activePlan?.id,
     planTitle: activePlan?.title,
+    titleTemplateId: activePlan?.titleTemplateId ?? null,
+    seasonNumber: activePlan?.seasonNumber ?? null,
+    episodeNumber: activePlan?.episodeNumber ?? null,
     planStatus: activePlan?.status,
     plannedRecordDate: activePlan?.plannedRecordDate,
+    plannedPublishDate: activePlan?.plannedPublishDate,
+    lifecycleDates: activePlan?.lifecycleDates ? { ...activePlan.lifecycleDates } : undefined,
+    lifecycleNotes: activePlan?.lifecycleNotes ? { ...activePlan.lifecycleNotes } : undefined,
+    linkedRecordingDir: activePlan?.linkedRecordingDir,
+    linkedRecordingFiles: activePlan?.linkedRecordingFiles
+      ? [...activePlan.linkedRecordingFiles]
+      : undefined,
+    linkedProjectPath: activePlan?.linkedProjectPath,
+    linkedProjectTitle: activePlan?.linkedProjectTitle,
+    shareRecord: activePlan?.shareRecord ? { ...activePlan.shareRecord } : undefined,
     hostIds: activePlan?.hostIds ? [...activePlan.hostIds] : [],
     guestIds: activePlan?.guestIds ? [...activePlan.guestIds] : [],
     people: relevantPeople.map((p) => ({ ...p })),
@@ -476,6 +500,11 @@ export function mergePlanningSnapshotIntoStudio(
         description: snapshot.showDescription ?? existing.description,
         coverUrl: snapshot.showCoverUrl ?? existing.coverUrl,
         rssUrl: snapshot.showRssUrl ?? existing.rssUrl,
+        episodeTitleTemplate: snapshot.showTitleTemplate ?? existing.episodeTitleTemplate,
+        episodeTitleTemplates:
+          snapshot.showTitleTemplates && snapshot.showTitleTemplates.length > 0
+            ? snapshot.showTitleTemplates.map((t) => ({ ...t }))
+            : existing.episodeTitleTemplates,
         updatedAt: snapshot.updatedAt || existing.updatedAt,
       };
     } else {
@@ -489,6 +518,10 @@ export function mergePlanningSnapshotIntoStudio(
         source: snapshot.showRssUrl ? 'rss' : 'scratch',
         hostIds: snapshot.hostIds ?? [],
         pastEpisodes: [],
+        episodeTitleTemplate: snapshot.showTitleTemplate,
+        episodeTitleTemplates: snapshot.showTitleTemplates
+          ? snapshot.showTitleTemplates.map((t) => ({ ...t }))
+          : undefined,
         createdAt: snapshot.updatedAt || now,
         updatedAt: snapshot.updatedAt || now,
       });
@@ -549,6 +582,12 @@ export function mergePlanningSnapshotIntoStudio(
       ...basePlan,
       showId: targetShowId ?? basePlan.showId,
       title: snapshot.planTitle ?? basePlan.title,
+      titleTemplateId:
+        snapshot.titleTemplateId !== undefined ? snapshot.titleTemplateId : basePlan.titleTemplateId,
+      seasonNumber:
+        snapshot.seasonNumber !== undefined ? snapshot.seasonNumber : basePlan.seasonNumber,
+      episodeNumber:
+        snapshot.episodeNumber !== undefined ? snapshot.episodeNumber : basePlan.episodeNumber,
       status: snapshot.planStatus ?? basePlan.status,
       hostIds: snapshot.hostIds ?? basePlan.hostIds,
       guestIds: snapshot.guestIds ?? basePlan.guestIds,
@@ -557,6 +596,14 @@ export function mergePlanningSnapshotIntoStudio(
       targetAudience: snapshot.targetAudience ?? basePlan.targetAudience,
       estimatedDurationMin: snapshot.estimatedDurationMin ?? basePlan.estimatedDurationMin,
       plannedRecordDate: snapshot.plannedRecordDate ?? basePlan.plannedRecordDate,
+      plannedPublishDate: snapshot.plannedPublishDate ?? basePlan.plannedPublishDate,
+      lifecycleDates: snapshot.lifecycleDates ?? basePlan.lifecycleDates,
+      lifecycleNotes: snapshot.lifecycleNotes ?? basePlan.lifecycleNotes,
+      linkedRecordingDir: snapshot.linkedRecordingDir ?? basePlan.linkedRecordingDir,
+      linkedRecordingFiles: snapshot.linkedRecordingFiles ?? basePlan.linkedRecordingFiles,
+      linkedProjectPath: snapshot.linkedProjectPath ?? basePlan.linkedProjectPath,
+      linkedProjectTitle: snapshot.linkedProjectTitle ?? basePlan.linkedProjectTitle,
+      shareRecord: snapshot.shareRecord ?? basePlan.shareRecord,
       selectedTopicTitle: snapshot.selectedTopicTitle ?? basePlan.selectedTopicTitle,
       topicSuggestions: snapshot.topicSuggestions ?? basePlan.topicSuggestions,
       questions: snapshot.questions ?? basePlan.questions,
@@ -796,6 +843,26 @@ export function parsePodcraftProjectJson(
       typeof rawProject.freeCutBlankPrerollEnabled === 'boolean'
         ? rawProject.freeCutBlankPrerollEnabled
         : base.freeCutBlankPrerollEnabled ?? false,
+    previewListenTotalSec:
+      typeof rawProject.previewListenTotalSec === 'number' &&
+      Number.isFinite(rawProject.previewListenTotalSec)
+        ? Math.max(0, rawProject.previewListenTotalSec)
+        : base.previewListenTotalSec ?? 0,
+    previewMaxReachedSec:
+      typeof rawProject.previewMaxReachedSec === 'number' &&
+      Number.isFinite(rawProject.previewMaxReachedSec)
+        ? Math.max(0, rawProject.previewMaxReachedSec)
+        : base.previewMaxReachedSec ?? 0,
+    previewLastPositionSec:
+      typeof rawProject.previewLastPositionSec === 'number' &&
+      Number.isFinite(rawProject.previewLastPositionSec)
+        ? Math.max(0, rawProject.previewLastPositionSec)
+        : base.previewLastPositionSec ?? 0,
+    listeningHeatmapBuckets: Array.isArray(rawProject.listeningHeatmapBuckets)
+      ? rawProject.listeningHeatmapBuckets.map((n) =>
+          typeof n === 'number' && Number.isFinite(n) && n > 0 ? Math.floor(n) : 0
+        )
+      : base.listeningHeatmapBuckets,
     autoCruiseEnabled:
       typeof rawProject.autoCruiseEnabled === 'boolean'
         ? rawProject.autoCruiseEnabled
@@ -810,6 +877,27 @@ export function parsePodcraftProjectJson(
       Number.isFinite(rawProject.autoCruiseTargetRate)
         ? Math.max(1.1, Math.min(3.5, rawProject.autoCruiseTargetRate))
         : base.autoCruiseTargetRate ?? 1.5,
+    autoScrollMode:
+      rawProject.autoScrollMode === 'full_page' ||
+      rawProject.autoScrollMode === 'continuous' ||
+      rawProject.autoScrollMode === 'off'
+        ? rawProject.autoScrollMode
+        : 'half_page',
+    autoScrollTriggerPct:
+      typeof rawProject.autoScrollTriggerPct === 'number' &&
+      Number.isFinite(rawProject.autoScrollTriggerPct)
+        ? Math.max(55, Math.min(95, Math.round(rawProject.autoScrollTriggerPct)))
+        : base.autoScrollTriggerPct ?? 75,
+    autoScrollLandingPct:
+      typeof rawProject.autoScrollLandingPct === 'number' &&
+      Number.isFinite(rawProject.autoScrollLandingPct)
+        ? Math.max(5, Math.min(45, Math.round(rawProject.autoScrollLandingPct)))
+        : base.autoScrollLandingPct ?? 25,
+    autoScrollSmoothMs:
+      typeof rawProject.autoScrollSmoothMs === 'number' &&
+      Number.isFinite(rawProject.autoScrollSmoothMs)
+        ? Math.max(0, Math.min(600, Math.round(rawProject.autoScrollSmoothMs)))
+        : base.autoScrollSmoothMs ?? 280,
     projectFilePath: loadedFilePath ?? rawProject.projectFilePath,
     linkedPlanId: rawProject.linkedPlanId ?? rawProject.planningSnapshot?.planId,
     planningSnapshot: rawProject.planningSnapshot,

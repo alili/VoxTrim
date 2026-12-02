@@ -1640,7 +1640,9 @@ function podcraftLocalSidecarPlugin(): Plugin {
           const outputDir =
             typeof parsed.outputDir === 'string' && parsed.outputDir.trim()
               ? parsed.outputDir.trim()
-              : path.join(os.homedir(), 'TapWave Recordings', `${stamp}-${safeTitle}`);
+              : typeof parsed.baseOutputDir === 'string' && parsed.baseOutputDir.trim()
+                ? path.join(parsed.baseOutputDir.trim(), `${stamp}-${safeTitle}`)
+                : path.join(os.homedir(), 'TapWave Recordings', `${stamp}-${safeTitle}`);
 
           fs.mkdirSync(outputDir, { recursive: true });
           const startLine = JSON.stringify({ ...parsed, sessionId: sid, outputDir });

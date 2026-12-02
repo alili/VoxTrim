@@ -1,5 +1,9 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { formatLiveMmSs } from '../engine/liveMinutesExporter';
+import {
+  computeEditingHeatmapStats,
+  formatListeningDuration,
+} from '../engine/editingHeatmap';
 import { useLiveSession } from '../engine/liveSessionStore';
 import {
   Activity,
@@ -39,8 +43,20 @@ import {
   Sparkles,
   User,
   Volume2,
+  Zap,
 } from 'lucide-react';
-import { AuxAudioSlot, PodcastProjectState, WorkspaceLayoutMode } from '../types/podcast';
+import {
+  AuxAudioSlot,
+  PodcastProjectState,
+  WaveformAutoScrollMode,
+  WorkspaceLayoutMode,
+} from '../types/podcast';
+import {
+  AUTO_CRUISE_DELAY_OPTIONS,
+  AUTO_CRUISE_TARGET_RATE_OPTIONS,
+  DEFAULT_AUTO_CRUISE_DELAY_SEC,
+  DEFAULT_AUTO_CRUISE_TARGET_RATE,
+} from '../engine/autoCruise';
 import { AccountAuthSession, PointTransaction } from '../engine/accountAuth';
 import { formatSubscriptionDisplay } from '../engine/billingClient';
 import { AuxBgmConfigMenu } from './AuxBgmConfigMenu';
@@ -95,6 +111,9 @@ interface TopStudioBarProps {
   onTogglePauseCutJumpEnabled?: () => void;
   onToggleFreeCutBlankPrerollEnabled?: () => void;
   onChangeCutPrerollSec?: (sec: number) => void;
+  onToggleAutoCruise?: () => void;
+  onChangeAutoCruiseDelaySec?: (sec: number) => void;
+  onChangeAutoCruiseTargetRate?: (rate: number) => void;
   onTogglePlay: () => void;
   onChangePlaybackRate?: (rate: number) => void;
   onOpenImportModal: () => void;
@@ -124,7 +143,7 @@ interface TopStudioBarProps {
   walletBalancePoints?: number | null;
   pointsDiscount?: number;
   walletTransactions?: PointTransaction[];
-  subscriptionTier?: 'free' | 'pro' | 'studio';
+  subscriptionTier?: 'free' | 'pro' | 'studio' | 'dev';
   subscriptionPeriodEnd?: string;
   subscriptionStatus?: 'active' | 'expired';
   onOpenAccountLogin?: () => void;
@@ -167,6 +186,9 @@ export const TopStudioBar: React.FC<TopStudioBarProps> = React.memo(({
   onTogglePauseCutJumpEnabled,
   onToggleFreeCutBlankPrerollEnabled,
   onChangeCutPrerollSec,
+  onToggleAutoCruise,
+  onChangeAutoCruiseDelaySec,
+  onChangeAutoCruiseTargetRate,
   onTogglePlay,
   onOpenImportModal,
   onQuickExportAudio,
@@ -233,6 +255,7 @@ export const TopStudioBar: React.FC<TopStudioBarProps> = React.memo(({
 
   const hasContent = state.tracks.length > 0;
   const layoutMode = state.workspaceLayout ?? 'multitrack';
+  const isPlanView = layoutMode === 'plan';
   const liveSnap = useLiveSession();
   const isLiveActive = liveSnap.phase === 'recording' || liveSnap.phase === 'paused';
   const subDisplay = formatSubscriptionDisplay({
@@ -245,7 +268,7 @@ export const TopStudioBar: React.FC<TopStudioBarProps> = React.memo(({
     state.autoSoloMode === 'natural_ducking'
       ? `非主讲抑回声降噪 (${state.duckAttenuationDb}dB)`
       : state.autoSoloMode === 'hard_mute'
-      ? '非主讲: 强力抑制'
+      ? '主发言强力避让'
       : '抑回声降噪: 关';
 
   const commitTitle = () => {
@@ -452,6 +475,7 @@ export const TopStudioBar: React.FC<TopStudioBarProps> = React.memo(({
                       <Download className="w-3.5 h-3.5 text-emerald-400" />
                       <span>导出 MP3 成片 (-16 LUFS)</span>
                     </span>
+                    <span className="text-[10px] font-mono text-zinc-500">⌘E</span>
                   </button>
 
                   {onRegisterFileAssociation && (
@@ -733,6 +757,256 @@ export const TopStudioBar: React.FC<TopStudioBarProps> = React.memo(({
                         </div>
                       );
                     })()}
+
+                    {/* 波形选区模式 + N 快捷键 */}
+                    {onUpdateState && (() => {
+                      const selMode = state.waveformSelectionMode ?? 'snap';
+                      return (
+                        <div className="w-full px-2 py-1.5 rounded-lg bg-zinc-950/40 border border-zinc-800/80 text-xs text-zinc-200 flex items-center justify-between gap-2">
+                          <span className="flex items-center gap-1.5">
+                            <Sliders className="w-3.5 h-3.5 text-sky-400" />
+                            <span>波形选区模式</span>
+                            <kbd className="px-1 py-0.2 rounded bg-zinc-800 border border-zinc-700 text-[10px] font-mono text-zinc-400">
+                              N
+                            </kbd>
+                          </span>
+                          <div className="flex items-center gap-1">
+                            {(
+                              [
+                                { id: 'snap', label: '吸附文字' },
+                                { id: 'free', label: '自由选区' },
+                              ] as const
+                            ).map((opt) => (
+                              <button
+                                key={opt.id}
+                                type="button"
+                                onClick={() =>
+                                  onUpdateState((p) => ({ ...p, waveformSelectionMode: opt.id }))
+                                }
+                                className={`px-1.5 py-0.5 rounded border text-[10px] cursor-pointer transition ${
+                                  selMode === opt.id
+                                    ? 'border-sky-500/50 bg-sky-500/20 text-sky-200 font-medium'
+                                    : 'border-zinc-700 bg-zinc-800 text-zinc-400 hover:text-zinc-200'
+                                }`}
+                              >
+                                {opt.label}
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+                      );
+                    })()}
+
+                    {/* 自动挡扫听 + \ 快捷键 */}
+                    {onToggleAutoCruise && (() => {
+                      const enabled = Boolean(state.autoCruiseEnabled);
+                      const delaySec = state.autoCruiseDelaySec ?? DEFAULT_AUTO_CRUISE_DELAY_SEC;
+                      const targetRate =
+                        state.autoCruiseTargetRate ?? DEFAULT_AUTO_CRUISE_TARGET_RATE;
+                      return (
+                        <div className="w-full px-2 py-1.5 rounded-lg bg-zinc-950/40 border border-zinc-800/80 text-xs text-zinc-200 space-y-1.5">
+                          <div className="flex items-center justify-between gap-2">
+                            <button
+                              type="button"
+                              onClick={onToggleAutoCruise}
+                              className="flex items-center gap-2 cursor-pointer flex-1 text-left"
+                            >
+                              <Zap
+                                className={`w-3.5 h-3.5 ${
+                                  enabled ? 'text-emerald-400' : 'text-zinc-500'
+                                }`}
+                              />
+                              <span>自动挡扫听</span>
+                              <kbd className="px-1 py-0.2 rounded bg-zinc-800 border border-zinc-700 text-[10px] font-mono text-zinc-400">
+                                \
+                              </kbd>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={onToggleAutoCruise}
+                              className={`px-1.5 py-0.5 rounded border text-[10px] cursor-pointer transition ${
+                                enabled
+                                  ? 'border-emerald-500/45 bg-emerald-500/15 text-emerald-300'
+                                  : 'border-zinc-700 bg-zinc-800 text-zinc-400'
+                              }`}
+                            >
+                              {enabled ? `${delaySec}s→${targetRate}x` : '已关闭'}
+                            </button>
+                          </div>
+                          {onChangeAutoCruiseDelaySec && (
+                            <div className="flex items-center justify-between text-[10px] text-zinc-400 pt-1 border-t border-zinc-800/60">
+                              <span>触发时长:</span>
+                              <div className="flex items-center gap-1">
+                                {AUTO_CRUISE_DELAY_OPTIONS.map((sec) => (
+                                  <button
+                                    key={sec}
+                                    type="button"
+                                    onClick={() => onChangeAutoCruiseDelaySec(sec)}
+                                    className={`px-1.5 py-0.5 rounded cursor-pointer transition ${
+                                      Math.abs(delaySec - sec) < 0.05
+                                        ? 'bg-emerald-500/25 border border-emerald-500/60 text-emerald-200 font-medium'
+                                        : 'bg-zinc-800 border border-zinc-700 text-zinc-400 hover:text-zinc-200'
+                                    }`}
+                                  >
+                                    {sec}s
+                                  </button>
+                                ))}
+                              </div>
+                            </div>
+                          )}
+                          {onChangeAutoCruiseTargetRate && (
+                            <div className="flex items-center justify-between text-[10px] text-zinc-400 pt-1 border-t border-zinc-800/60">
+                              <span>目标倍速:</span>
+                              <div className="flex items-center gap-1">
+                                {AUTO_CRUISE_TARGET_RATE_OPTIONS.map((rate) => (
+                                  <button
+                                    key={rate}
+                                    type="button"
+                                    onClick={() => onChangeAutoCruiseTargetRate(rate)}
+                                    className={`px-1.5 py-0.5 rounded cursor-pointer transition ${
+                                      Math.abs(targetRate - rate) < 0.02
+                                        ? 'bg-amber-500/25 border border-amber-500/60 text-amber-200 font-medium'
+                                        : 'bg-zinc-800 border border-zinc-700 text-zinc-400 hover:text-zinc-200'
+                                    }`}
+                                  >
+                                    {rate}x
+                                  </button>
+                                ))}
+                              </div>
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })()}
+
+                    {/* 播放自动滚动参数设置 */}
+                    {onUpdateState && (() => {
+                      const scrollMode: WaveformAutoScrollMode =
+                        state.autoScrollMode ?? 'half_page';
+                      const triggerPct = state.autoScrollTriggerPct ?? 75;
+                      const landingPct = state.autoScrollLandingPct ?? 25;
+                      const smoothMs = state.autoScrollSmoothMs ?? 280;
+                      return (
+                        <div className="w-full px-2 py-1.5 rounded-lg bg-zinc-950/40 border border-zinc-800/80 text-xs text-zinc-200 space-y-1.5">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="flex items-center gap-1.5">
+                              <LocateFixed className="w-3.5 h-3.5 text-indigo-400" />
+                              <span>播放自动滚动</span>
+                            </span>
+                            <div className="flex items-center gap-1">
+                              {(
+                                [
+                                  { id: 'half_page', label: '半屏' },
+                                  { id: 'full_page', label: '整屏' },
+                                  { id: 'continuous', label: '连续' },
+                                  { id: 'off', label: '关' },
+                                ] as const
+                              ).map((m) => (
+                                <button
+                                  key={m.id}
+                                  type="button"
+                                  onClick={() =>
+                                    onUpdateState((p) => ({ ...p, autoScrollMode: m.id }))
+                                  }
+                                  className={`px-1.5 py-0.5 rounded border text-[10px] cursor-pointer transition ${
+                                    scrollMode === m.id
+                                      ? 'border-indigo-500/60 bg-indigo-500/25 text-indigo-200 font-medium'
+                                      : 'border-zinc-700 bg-zinc-800 text-zinc-400 hover:text-zinc-200'
+                                  }`}
+                                >
+                                  {m.label}
+                                </button>
+                              ))}
+                            </div>
+                          </div>
+
+                          {scrollMode === 'half_page' && (
+                            <>
+                              <div className="flex items-center justify-between text-[10px] text-zinc-400 pt-1 border-t border-zinc-800/60">
+                                <span>触发位置:</span>
+                                <div className="flex items-center gap-1">
+                                  {[65, 75, 85].map((pct) => (
+                                    <button
+                                      key={pct}
+                                      type="button"
+                                      onClick={() =>
+                                        onUpdateState((p) => ({
+                                          ...p,
+                                          autoScrollTriggerPct: pct,
+                                        }))
+                                      }
+                                      className={`px-1.5 py-0.5 rounded cursor-pointer transition ${
+                                        triggerPct === pct
+                                          ? 'bg-indigo-500/25 border border-indigo-500/60 text-indigo-200 font-medium'
+                                          : 'bg-zinc-800 border border-zinc-700 text-zinc-400 hover:text-zinc-200'
+                                      }`}
+                                    >
+                                      {pct}%
+                                    </button>
+                                  ))}
+                                </div>
+                              </div>
+                              <div className="flex items-center justify-between text-[10px] text-zinc-400 pt-1 border-t border-zinc-800/60">
+                                <span>滚动落点:</span>
+                                <div className="flex items-center gap-1">
+                                  {[15, 25, 35].map((pct) => (
+                                    <button
+                                      key={pct}
+                                      type="button"
+                                      onClick={() =>
+                                        onUpdateState((p) => ({
+                                          ...p,
+                                          autoScrollLandingPct: pct,
+                                        }))
+                                      }
+                                      className={`px-1.5 py-0.5 rounded cursor-pointer transition ${
+                                        landingPct === pct
+                                          ? 'bg-indigo-500/25 border border-indigo-500/60 text-indigo-200 font-medium'
+                                          : 'bg-zinc-800 border border-zinc-700 text-zinc-400 hover:text-zinc-200'
+                                      }`}
+                                    >
+                                      {pct}%
+                                    </button>
+                                  ))}
+                                </div>
+                              </div>
+                            </>
+                          )}
+
+                          {(scrollMode === 'half_page' || scrollMode === 'full_page') && (
+                            <div className="flex items-center justify-between text-[10px] text-zinc-400 pt-1 border-t border-zinc-800/60">
+                              <span>平滑时长:</span>
+                              <div className="flex items-center gap-1">
+                                {[
+                                  { ms: 0, label: '瞬切' },
+                                  { ms: 180, label: '180ms' },
+                                  { ms: 280, label: '280ms' },
+                                  { ms: 420, label: '420ms' },
+                                ].map((opt) => (
+                                  <button
+                                    key={opt.ms}
+                                    type="button"
+                                    onClick={() =>
+                                      onUpdateState((p) => ({
+                                        ...p,
+                                        autoScrollSmoothMs: opt.ms,
+                                      }))
+                                    }
+                                    className={`px-1.5 py-0.5 rounded cursor-pointer transition ${
+                                      smoothMs === opt.ms
+                                        ? 'bg-indigo-500/25 border border-indigo-500/60 text-indigo-200 font-medium'
+                                        : 'bg-zinc-800 border border-zinc-700 text-zinc-400 hover:text-zinc-200'
+                                    }`}
+                                  >
+                                    {opt.label}
+                                  </button>
+                                ))}
+                              </div>
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })()}
                   </div>
 
                   <div className="border-t border-zinc-800/80 my-1" />
@@ -766,7 +1040,7 @@ export const TopStudioBar: React.FC<TopStudioBarProps> = React.memo(({
                     <button
                       type="button"
                       onClick={onCycleAutoSolo}
-                      title="一人发言时自动抑制其余麦位房间回声、桌振串音与环境底噪"
+                      title="主发言避让：强力模式下，波形相似的大音量串音仅保留单人，不同发言保留并标记待决策"
                       className="w-full px-2 py-1.5 rounded-lg hover:bg-zinc-800/90 flex items-center justify-between gap-2 text-xs text-zinc-200 cursor-pointer transition"
                     >
                       <span className="flex items-center gap-2">
@@ -851,6 +1125,54 @@ export const TopStudioBar: React.FC<TopStudioBarProps> = React.memo(({
                       </button>
                     </>
                   )}
+                  {/* 分组三：剪辑快捷键速查 */}
+                  <div className="border-t border-zinc-800/80 my-1" />
+                  <div className="space-y-1 px-2 py-1">
+                    <div className="flex items-center justify-between text-[10px] font-bold uppercase tracking-wider text-zinc-400">
+                      <span className="flex items-center gap-1">
+                        <Keyboard className="w-3 h-3 text-zinc-400" />
+                        <span>剪辑快捷键速查</span>
+                      </span>
+                      {onOpenShortcuts && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setOpenMenu(null);
+                            onOpenShortcuts();
+                          }}
+                          className="text-[10px] font-normal normal-case text-blue-400 hover:text-blue-300 cursor-pointer"
+                        >
+                          全部 (?)
+                        </button>
+                      )}
+                    </div>
+                    <div className="grid grid-cols-2 gap-x-2 gap-y-1 text-[10px] text-zinc-400">
+                      <div className="flex items-center justify-between">
+                        <span>播放 / 暂停</span>
+                        <kbd className="px-1 rounded bg-zinc-800 border border-zinc-700 font-mono text-zinc-300">Space / K</kbd>
+                      </div>
+                      <div className="flex items-center justify-between">
+                        <span>单轨静音 / 删词</span>
+                        <kbd className="px-1 rounded bg-zinc-800 border border-zinc-700 font-mono text-zinc-300">Delete</kbd>
+                      </div>
+                      <div className="flex items-center justify-between">
+                        <span>全轨波纹切除</span>
+                        <kbd className="px-1 rounded bg-zinc-800 border border-zinc-700 font-mono text-zinc-300">⌘⇧Del</kbd>
+                      </div>
+                      <div className="flex items-center justify-between">
+                        <span>哔声消音</span>
+                        <kbd className="px-1 rounded bg-zinc-800 border border-zinc-700 font-mono text-zinc-300">B</kbd>
+                      </div>
+                      <div className="flex items-center justify-between">
+                        <span>减速 / 加速</span>
+                        <kbd className="px-1 rounded bg-zinc-800 border border-zinc-700 font-mono text-zinc-300">[ / ]</kbd>
+                      </div>
+                      <div className="flex items-center justify-between">
+                        <span>撤销编辑</span>
+                        <kbd className="px-1 rounded bg-zinc-800 border border-zinc-700 font-mono text-zinc-300">⌘Z</kbd>
+                      </div>
+                    </div>
+                  </div>
                 </div>
               )}
             </div>
@@ -1438,36 +1760,9 @@ export const TopStudioBar: React.FC<TopStudioBarProps> = React.memo(({
             </div>
           </nav>
 
-          {!isHomeScreen && !isNewProjectLanding && (
+          {!isHomeScreen && !isNewProjectLanding && !isPlanView && (
             <>
               <div className="h-3.5 w-px bg-zinc-800 mx-1 shrink-0" />
-
-              {editingTitle ? (
-                <input
-                  type="text"
-                  value={titleDraft}
-                  autoFocus
-                  onChange={(e) => setTitleDraft(e.target.value)}
-                  onBlur={commitTitle}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter') commitTitle();
-                    if (e.key === 'Escape') setEditingTitle(false);
-                  }}
-                  className="px-2 py-0.5 rounded border border-blue-500 bg-zinc-950 text-xs font-semibold text-zinc-100 w-48 focus:outline-none"
-                />
-              ) : (
-                <button
-                  onClick={() => {
-                    setTitleDraft(state.projectTitle);
-                    setEditingTitle(true);
-                  }}
-                  title="点击修改工程名称"
-                  className="font-semibold text-sm text-zinc-100 hover:text-blue-300 flex items-center gap-1 truncate max-w-[210px] cursor-pointer"
-                >
-                  <span className="truncate">{state.projectTitle}</span>
-                  <Edit2 className="w-3 h-3 text-zinc-500 shrink-0" />
-                </button>
-              )}
 
               {isDirty ? (
                 <span
@@ -1524,17 +1819,13 @@ export const TopStudioBar: React.FC<TopStudioBarProps> = React.memo(({
         </div>
 
         {/* 顶部展开的视图控制工具组：规划 / 录制 / 文稿 / 音轨 / 发布主视图直接切换与侧边栏开关 */}
-        {!isHomeScreen && !isNewProjectLanding && (
+        {!isHomeScreen && !isNewProjectLanding && !isPlanView && (
           <div className="flex items-center gap-1.5 bg-zinc-950/80 p-0.5 rounded-lg border border-zinc-800 shadow-xs">
           <div className="flex items-center p-0.5 rounded-md bg-zinc-900 border border-zinc-700/60 shadow-inner">
             <button
               type="button"
               onClick={() => onSetWorkspaceLayout('plan')}
-              className={`px-2 py-1 rounded text-xs font-semibold flex items-center gap-1 transition cursor-pointer ${
-                layoutMode === 'plan'
-                  ? 'bg-indigo-600 text-white shadow-sm'
-                  : 'text-zinc-400 hover:text-zinc-200 hover:bg-zinc-800/60'
-              }`}
+              className="px-2 py-1 rounded text-xs font-semibold flex items-center gap-1 transition cursor-pointer text-zinc-400 hover:text-zinc-200 hover:bg-zinc-800/60"
               title="规划视图：加载 RSS、管理人物库、AI 选题与嘉宾大纲 (快捷键: ⌥6)"
             >
               <span>📋</span>
@@ -1612,28 +1903,6 @@ export const TopStudioBar: React.FC<TopStudioBarProps> = React.memo(({
       </div>
 
       <div className="flex flex-wrap items-center gap-1.5">
-        {!isHomeScreen && (
-          <div className="flex items-center rounded-lg border border-emerald-500/35 bg-emerald-500/10 overflow-hidden">
-            <button
-              type="button"
-              onClick={() => onSaveProjectFile(false)}
-              title="保存 .podcraft 工程文件（包含规划、录制、文稿、剪辑与发布全周期信息，快捷键 ⌘S）"
-              className="px-2.5 py-1.5 hover:bg-emerald-500/20 text-emerald-200 text-xs font-medium flex items-center gap-1.5 transition cursor-pointer"
-            >
-              <Save className="w-3.5 h-3.5 text-emerald-400" />
-              <span>保存工程</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => onSaveProjectFile(true)}
-              title="另存为新的 .podcraft 工程文件 (⇧⌘S)"
-              className="px-1.5 py-1.5 border-l border-emerald-500/25 hover:bg-emerald-500/20 text-emerald-300/90 text-[11px] font-medium transition cursor-pointer"
-            >
-              另存为
-            </button>
-          </div>
-        )}
-
         {availableUpdateVersion && onOpenAppUpdate && (
           <button
             type="button"
@@ -1655,7 +1924,7 @@ export const TopStudioBar: React.FC<TopStudioBarProps> = React.memo(({
             walletBalancePoints={walletBalancePoints}
             pointsDiscount={pointsDiscount}
             cloudTransactions={walletTransactions}
-            currentProjectName={!isHomeScreen ? state.projectTitle : undefined}
+            currentProjectName={!isHomeScreen && !isPlanView ? state.projectTitle : undefined}
             onOpenAiUsagePage={onOpenAiUsagePage}
             onOpenAccountLogin={onOpenAccountLogin}
           />

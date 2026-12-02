@@ -1,3 +1,4 @@
+use crate::audio_dsp::compute_pcm_bleed_similarity;
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::f32::consts::FRAC_PI_2;
@@ -494,7 +495,7 @@ pub struct PreparedLiveMix {
     bgm_duck_linear: f32,
     intro_end_frame: u64,
     outro_start_frame: u64,
-    cold_quotes_range: Option<(u64, u64)>,
+    bgm_voice_ranges: Vec<(u64, u64)>,
     tracks: Vec<PreparedTrack>,
     intro_vo: Option<PreparedAuxAsset>,
     intro_bgm: Option<PreparedAuxAsset>,
@@ -830,7 +831,7 @@ pub fn build_prepared_live_mix(spec: LiveMixSpec, rev: u64) -> Result<PreparedLi
     let intro_vo_start_frame = (intro_vo_start_sec.max(0.0) * MIX_SAMPLE_RATE_F64).round() as u64;
     let intro_vo_frames = (spec.intro_voiceover_duration_sec.max(0.0) * MIX_SAMPLE_RATE_F64).round() as u64;
     let prefix_end_frame = cold_end_frame.max(intro_vo_start_frame + intro_vo_frames);
-    let mut cold_quotes_range: Option<(u64, u64)> = None;
+    let mut bgm_voice_ranges: Vec<(u64, u64)> = Vec::new();
 
     if spec.cold_open_enabled && !spec.highlights.is_empty() && cold_end_frame > 0 {
         let gap_sec = spec.highlight_gap_sec.max(0.2).min(3.0);
@@ -846,9 +847,14 @@ pub fn build_prepared_live_mix(spec: LiveMixSpec, rev: u64) -> Result<PreparedLi
             let end_f = ((cursor_sec + hl.duration_sec.max(0.0)) * MIX_SAMPLE_RATE_F64).round() as u64;
             let src_start_f = ((hl.source_start_ms.max(0) as f64) * MIX_SAMPLE_RATE_F64 / 1000.0).round() as u64;
             if end_f > start_f {
+                let s_f = start_f.min(cold_end_frame);
+                let e_f = end_f.min(cold_end_frame);
+                if e_f > s_f {
+                    bgm_voice_ranges.push((s_f, e_f));
+                }
                 regions.push(TimelineRegion {
-                    edit_start_frame: start_f.min(cold_end_frame),
-                    edit_end_frame: end_f.min(cold_end_frame),
+                    edit_start_frame: s_f,
+                    edit_end_frame: e_f,
                     kind: TimelineRegionKind::HighlightSlice {
                         source_start_frame: src_start_f,
                         slice_frames: end_f - start_f,
@@ -870,7 +876,6 @@ pub fn build_prepared_live_mix(spec: LiveMixSpec, rev: u64) -> Result<PreparedLi
             }
         }
         let tail_start = ((cursor_sec * MIX_SAMPLE_RATE_F64).round() as u64).min(cold_end_frame);
-        cold_quotes_range = Some((quotes_start_f, tail_start));
         if cold_end_frame > tail_start {
             regions.push(TimelineRegion {
                 edit_start_frame: tail_start,
@@ -881,6 +886,7 @@ pub fn build_prepared_live_mix(spec: LiveMixSpec, rev: u64) -> Result<PreparedLi
     }
 
     if intro_vo_frames > 0 {
+        bgm_voice_ranges.push((intro_vo_start_frame, intro_vo_start_frame + intro_vo_frames));
         regions.push(TimelineRegion {
             edit_start_frame: intro_vo_start_frame,
             edit_end_frame: intro_vo_start_frame + intro_vo_frames,
@@ -889,12 +895,18 @@ pub fn build_prepared_live_mix(spec: LiveMixSpec, rev: u64) -> Result<PreparedLi
     }
 
     let mut last_span_end_frame = prefix_end_frame;
+    let mut body_start_frame: Option<u64> = None;
+    let mut body_end_frame: u64 = 0;
     for (idx, sp) in spec.playback_spans.iter().enumerate() {
         let es = (sp.edited_start_sec.max(0.0) * MIX_SAMPLE_RATE_F64).round() as u64;
         let ee = (sp.edited_end_sec.max(sp.edited_start_sec) * MIX_SAMPLE_RATE_F64).round() as u64;
         if ee <= es {
             continue;
         }
+        if body_start_frame.is_none() {
+            body_start_frame = Some(es);
+        }
+        body_end_frame = body_end_frame.max(ee);
         if es > last_span_end_frame {
             regions.push(TimelineRegion {
                 edit_start_frame: last_span_end_frame,
@@ -929,6 +941,11 @@ pub fn build_prepared_live_mix(spec: LiveMixSpec, rev: u64) -> Result<PreparedLi
             },
         });
         last_span_end_frame = last_span_end_frame.max(ee);
+    }
+    if let Some(bs) = body_start_frame {
+        if body_end_frame > bs {
+            bgm_voice_ranges.push((bs, body_end_frame));
+        }
     }
 
     let total_sec_frames = (spec.total_edited_duration_sec.max(0.0) * MIX_SAMPLE_RATE_F64).round() as u64;
@@ -978,7 +995,7 @@ pub fn build_prepared_live_mix(spec: LiveMixSpec, rev: u64) -> Result<PreparedLi
         bgm_duck_linear: db_to_linear(spec.bgm_duck_db).clamp(0.04, 0.85),
         intro_end_frame: (intro_end_sec * MIX_SAMPLE_RATE_F64).round() as u64,
         outro_start_frame: (outro_start_sec * MIX_SAMPLE_RATE_F64).round() as u64,
-        cold_quotes_range,
+        bgm_voice_ranges,
         tracks: prepared_tracks,
         intro_vo,
         intro_bgm,
@@ -1040,6 +1057,7 @@ struct LiveMixRenderSession<'a> {
     hp_y1: Vec<f32>,
     noise_floor: Vec<f32>,
     hold_frames_rem: Vec<usize>,
+    prev_tail: Vec<Vec<f32>>,
 }
 
 impl<'a> LiveMixRenderSession<'a> {
@@ -1085,6 +1103,7 @@ impl<'a> LiveMixRenderSession<'a> {
             hp_y1: vec![0.0_f32; n_tr],
             noise_floor: vec![0.0025_f32; n_tr],
             hold_frames_rem: vec![0usize; n_tr],
+            prev_tail: vec![Vec::new(); n_tr],
         }
     }
 
@@ -1171,6 +1190,7 @@ impl<'a> LiveMixRenderSession<'a> {
             let mut is_primary = [false; 16];
             let mut any_primary = false;
             let mut max_rms = 0.0_f32;
+            let mut dom_ti = 0usize;
             let bounded_tracks = num_tracks.min(16);
 
             if use_automix {
@@ -1202,6 +1222,7 @@ impl<'a> LiveMixRenderSession<'a> {
                     rms_look_list[ti] = rms_eff;
                     if rms_eff > max_rms {
                         max_rms = rms_eff;
+                        dom_ti = ti;
                     }
 
                     // Adaptive minimum-statistics noise floor estimator (clamped to <= -42 dBFS)
@@ -1217,6 +1238,22 @@ impl<'a> LiveMixRenderSession<'a> {
                     if range_contains_with_margin(&tr.primary_intervals, track_ms, 120, 260) {
                         is_primary[ti] = true;
                         any_primary = true;
+                    }
+                }
+                if any_primary {
+                    let mut pri_best_ti: Option<usize> = None;
+                    let mut pri_best_rms = -1.0_f32;
+                    for ti in 0..bounded_tracks {
+                        if is_primary[ti]
+                            && rms_look_list[ti] >= max_rms * 0.80
+                            && rms_look_list[ti] > pri_best_rms
+                        {
+                            pri_best_rms = rms_look_list[ti];
+                            pri_best_ti = Some(ti);
+                        }
+                    }
+                    if let Some(pti) = pri_best_ti {
+                        dom_ti = pti;
                     }
                 }
             }
@@ -1301,6 +1338,42 @@ impl<'a> LiveMixRenderSession<'a> {
                             idle_noise_gain
                         };
                     }
+
+                    if self.mix.auto_solo_mode == "hard_mute"
+                        && max_rms >= 0.014
+                        && ti != dom_ti
+                        && targets[ti] > single_bleed_gain + 0.05
+                        && eff_rms >= floor_thr * 0.8
+                    {
+                        let sim = if pos >= 960 {
+                            let ws = pos - 960;
+                            compute_pcm_bleed_similarity(
+                                &self.track_bufs[dom_ti][ws..sub_end],
+                                &self.track_bufs[ti][ws..sub_end],
+                            )
+                        } else if !self.prev_tail[dom_ti].is_empty() && !self.prev_tail[ti].is_empty() {
+                            let need_prev = 960 - pos;
+                            let tail_a = &self.prev_tail[dom_ti];
+                            let tail_b = &self.prev_tail[ti];
+                            let take = need_prev.min(tail_a.len()).min(tail_b.len());
+                            let mut win_a = Vec::with_capacity(take + sub_end);
+                            let mut win_b = Vec::with_capacity(take + sub_end);
+                            win_a.extend_from_slice(&tail_a[tail_a.len() - take..]);
+                            win_a.extend_from_slice(&self.track_bufs[dom_ti][..sub_end]);
+                            win_b.extend_from_slice(&tail_b[tail_b.len() - take..]);
+                            win_b.extend_from_slice(&self.track_bufs[ti][..sub_end]);
+                            compute_pcm_bleed_similarity(&win_a, &win_b)
+                        } else {
+                            compute_pcm_bleed_similarity(
+                                &self.track_bufs[dom_ti][..sub_end],
+                                &self.track_bufs[ti][..sub_end],
+                            )
+                        };
+                        if sim.is_similar_bleed {
+                            self.hold_frames_rem[ti] = 0;
+                            targets[ti] = single_bleed_gain;
+                        }
+                    }
                 }
             }
 
@@ -1369,6 +1442,16 @@ impl<'a> LiveMixRenderSession<'a> {
 
             pos = sub_end;
         }
+
+        for ti in 0..num_tracks {
+            if self.mix.tracks[ti].muted_or_unsoloed {
+                self.prev_tail[ti].clear();
+                continue;
+            }
+            let keep_start = len.saturating_sub(960);
+            self.prev_tail[ti].clear();
+            self.prev_tail[ti].extend_from_slice(&self.track_bufs[ti][keep_start..len]);
+        }
     }
 
     fn render_chunk_s16le(&mut self, start_frame: u64, frame_count: usize, out_pcm: &mut Vec<u8>) {
@@ -1395,6 +1478,9 @@ impl<'a> LiveMixRenderSession<'a> {
         self.hp_y1.fill(0.0);
         self.noise_floor.fill(0.0025);
         self.hold_frames_rem.fill(0);
+        for pt in &mut self.prev_tail {
+            pt.clear();
+        }
 
         let mut gate_g = vec![-1.0_f32; self.mix.tracks.len()];
         let mut xfade_gate_g = vec![1.0_f32; self.mix.tracks.len()];
@@ -1632,12 +1718,15 @@ impl<'a> LiveMixRenderSession<'a> {
                 }
             }
 
-            // Apply BGM sidechain envelope driven by voice signal envelope
-            // 片头金句整段闪避（不考虑段内的音量连续）：在金句播放区间持续闪避
+            // Apply BGM sidechain envelope:
+            // 仅金句间隙与正片结束后的区域保持未避让；每段金句、固定口播以及整段正式内容均作为整体持续避让
             for i in 0..total_eval {
                 let frame_idx = eval_start + i as u64;
-                let in_quotes = self.mix.cold_quotes_range.map_or(false, |(qs, qe)| frame_idx >= qs && frame_idx <= qe);
-                let voice_present = in_quotes || (voice_active_eval[i] && voice_eval[i].abs() > 0.012);
+                let voice_present = self
+                    .mix
+                    .bgm_voice_ranges
+                    .iter()
+                    .any(|&(vs, ve)| frame_idx >= vs && frame_idx <= ve);
                 let tgt = if voice_present {
                     self.mix.bgm_duck_linear
                 } else {

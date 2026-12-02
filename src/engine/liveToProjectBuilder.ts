@@ -657,6 +657,7 @@ export function buildCompletePodcastProjectStateFromLiveSession(
 
   return {
     ...base,
+    linkedPlanId: snap.prep?.linkedPlanId || undefined,
     projectTitle: built.projectTitle,
     projectFilePath: projectFilePath || snap.projectFilePath || undefined,
     liveRecordingMeta: buildLiveRecordingMetaFromSnapshot(snap),
@@ -667,7 +668,7 @@ export function buildCompletePodcastProjectStateFromLiveSession(
     highlights: built.highlights,
     emotionCurve: built.emotionCurve,
     glossary,
-    coldOpenEnabled: built.highlights.length > 0,
+    coldOpenEnabled: false,
     aiEpisodeSummary: snap.finalSummary?.overview || undefined,
     mergedAudioPath,
     mergedAudioRelativePath,

@@ -1,4 +1,5 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { requestConfirm } from './ConfirmDialog';
 import {
   ArrowDown,
   ArrowUp,
@@ -324,6 +325,23 @@ export const LeftTrackAndChapterPane: React.FC<LeftTrackAndChapterPaneProps> = R
   onDismissProofreadAnnotation,
 }) => {
   const { openContextMenuFromEvent } = useContextMenu();
+  const pendingHls = useMemo(
+    () =>
+      (state.documentAnnotations ?? []).filter(
+        (ann) =>
+          ann.kind === 'suggest_highlight' &&
+          resolveEffectiveAnnotationStatus(ann, state.blocks, state.highlights) === 'pending'
+      ),
+    [state.documentAnnotations, state.blocks, state.highlights]
+  );
+  const totalHighlightsDurationSec = useMemo(
+    () =>
+      state.highlights.reduce(
+        (sum, hl) => sum + Math.max(0, hl.durationSec || 0),
+        0
+      ),
+    [state.highlights]
+  );
   const [openSections, setOpenSections] = useState<{
     files: boolean;
     bgm: boolean;
@@ -1108,7 +1126,14 @@ export const LeftTrackAndChapterPane: React.FC<LeftTrackAndChapterPaneProps> = R
                           label: '删除该段 BGM',
                           icon: Trash2,
                           tone: 'danger',
-                          onSelect: () => removeBgmClip(clip.id),
+                          onSelect: async () => {
+                            const ok = await requestConfirm({
+                              title: '确认删除 BGM 片段',
+                              message: `确定要删除 BGM「${clip.fileName || '未命名 BGM'}」吗？`,
+                            });
+                            if (!ok) return;
+                            removeBgmClip(clip.id);
+                          },
                         }
                       );
                       openContextMenuFromEvent(e, items);
@@ -1148,7 +1173,14 @@ export const LeftTrackAndChapterPane: React.FC<LeftTrackAndChapterPaneProps> = R
                         </button>
                         <button
                           type="button"
-                          onClick={() => removeBgmClip(clip.id)}
+                          onClick={async () => {
+                            const ok = await requestConfirm({
+                              title: '确认删除 BGM 片段',
+                              message: `确定要删除 BGM「${clip.fileName || '未命名 BGM'}」吗？`,
+                            });
+                            if (!ok) return;
+                            removeBgmClip(clip.id);
+                          }}
                           title="删除该段 BGM"
                           className="p-1 text-zinc-500 hover:text-red-400 cursor-pointer"
                         >
@@ -1283,6 +1315,14 @@ export const LeftTrackAndChapterPane: React.FC<LeftTrackAndChapterPaneProps> = R
               <ChevronRight className="w-3.5 h-3.5 text-zinc-400" />
             )}
             <span>高光片头与金句 ({state.highlights.length})</span>
+            {state.highlights.length > 0 && (
+              <span
+                className="ml-1 px-1.5 py-0.2 rounded font-mono text-[10px] font-semibold bg-purple-500/15 text-purple-300 border border-purple-500/30 normal-case tracking-normal"
+                title="所有金句片段加和总长度"
+              >
+                共 {totalHighlightsDurationSec.toFixed(1)}s
+              </span>
+            )}
           </button>
 
           <div className="flex items-center gap-1.5">
@@ -1609,7 +1649,14 @@ export const LeftTrackAndChapterPane: React.FC<LeftTrackAndChapterPaneProps> = R
                                 label: '移除固定片头',
                                 icon: Trash2,
                                 tone: 'danger',
-                                onSelect: () => onRemoveBgm('intro_vo'),
+                                onSelect: async () => {
+                                  const ok = await requestConfirm({
+                                    title: '确认移除固定片头',
+                                    message: `确定要移除固定片头「${state.introVoiceover?.fileName || '片头语音'}」吗？`,
+                                  });
+                                  if (!ok) return;
+                                  onRemoveBgm('intro_vo');
+                                },
                               }
                             );
                             openContextMenuFromEvent(e, items);
@@ -1765,7 +1812,14 @@ export const LeftTrackAndChapterPane: React.FC<LeftTrackAndChapterPaneProps> = R
                               label: '移出金句篮',
                               icon: Trash2,
                               tone: 'danger',
-                              onSelect: () => onRemoveHighlight(hl.id),
+                              onSelect: async () => {
+                                const ok = await requestConfirm({
+                                  title: '确认移出金句篮',
+                                  message: '确定要从片头金句列表移除这条金句吗？',
+                                });
+                                if (!ok) return;
+                                onRemoveHighlight(hl.id);
+                              },
                             },
                           ];
                           openContextMenuFromEvent(e, items);
@@ -1790,9 +1844,9 @@ export const LeftTrackAndChapterPane: React.FC<LeftTrackAndChapterPaneProps> = R
                             </span>
                             <span
                               className="px-1.5 py-0.2 rounded font-mono text-[10px] bg-purple-500/15 text-purple-300 font-semibold shrink-0"
-                              title="片头起始位置与时长"
+                              title="金句时长"
                             >
-                              @{item.sortStart.toFixed(1)}s · {startFormatted}~{endFormatted} ({hl.durationSec.toFixed(1)}s)
+                              {hl.durationSec.toFixed(1)}s
                             </span>
                           </div>
 
@@ -1862,8 +1916,13 @@ export const LeftTrackAndChapterPane: React.FC<LeftTrackAndChapterPaneProps> = R
                             </button>
                             <button
                               type="button"
-                              onClick={(e) => {
+                              onClick={async (e) => {
                                 e.stopPropagation();
+                                const ok = await requestConfirm({
+                                  title: '确认移出金句列表',
+                                  message: '确定要从片头金句列表移除这条金句吗？',
+                                });
+                                if (!ok) return;
                                 onRemoveHighlight(hl.id);
                               }}
                               title="从金句列表移除"
@@ -2247,14 +2306,7 @@ export const LeftTrackAndChapterPane: React.FC<LeftTrackAndChapterPaneProps> = R
               )}
 
               {/* 文稿模式待确认金句建议（虚线提示，需剪辑台确认采纳） */}
-              {(() => {
-                const pendingHls = (state.documentAnnotations ?? []).filter(
-                  (ann) =>
-                    ann.kind === 'suggest_highlight' &&
-                    resolveEffectiveAnnotationStatus(ann, state.blocks, state.highlights) === 'pending'
-                );
-                if (pendingHls.length === 0) return null;
-                return (
+              {pendingHls.length > 0 && (
                   <div className="mt-2 pt-2 border-t border-zinc-800/80 space-y-1.5">
                     <div className="text-[10px] font-semibold text-amber-300 flex items-center justify-between px-0.5">
                       <span>文稿待确认金句建议 ({pendingHls.length})</span>
@@ -2270,7 +2322,7 @@ export const LeftTrackAndChapterPane: React.FC<LeftTrackAndChapterPaneProps> = R
                             提出人：{ann.authorName}
                           </span>
                           <span className="font-mono text-zinc-400">
-                            {formatMmSs(ann.sourceStartMs / 1000)}
+                            {Math.max(0.1, (ann.sourceEndMs - ann.sourceStartMs) / 1000).toFixed(1)}s
                           </span>
                         </div>
                         <p className="text-[11px] text-amber-100/90 line-clamp-2 leading-snug">
@@ -2299,8 +2351,7 @@ export const LeftTrackAndChapterPane: React.FC<LeftTrackAndChapterPaneProps> = R
                       </div>
                     ))}
                   </div>
-                );
-              })()}
+              )}
             </div>
           );
         })()}

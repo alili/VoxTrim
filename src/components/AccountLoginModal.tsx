@@ -424,9 +424,19 @@ export const AccountLoginModal: React.FC<AccountLoginModalProps> = ({
     }
   };
 
-  const activeTier = (subscription?.tier || entitlements?.tier || 'free') as 'free' | 'pro' | 'studio';
+  const activeTier = (subscription?.tier || entitlements?.tier || 'free') as
+    | 'free'
+    | 'pro'
+    | 'studio'
+    | 'dev';
   const activeTierLabel =
-    activeTier === 'studio' ? 'Ultra 专业版' : activeTier === 'pro' ? 'Pro 创作版' : 'Free 免费版';
+    activeTier === 'dev'
+      ? 'Dev 会员'
+      : activeTier === 'studio'
+        ? 'Ultra 专业版'
+        : activeTier === 'pro'
+          ? 'Pro 创作版'
+          : 'Free 免费版';
 
   return (
     <div className="fixed inset-0 z-50 bg-black/70 backdrop-blur-xs flex items-center justify-center p-4">

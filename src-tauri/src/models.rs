@@ -106,6 +106,8 @@ pub struct HighlightClipSpec {
     pub source_end_ms: i64,
     #[serde(default)]
     pub muted_track_ids: Vec<String>,
+    #[serde(default)]
+    pub intro_start_ms: Option<i64>,
 }
 
 fn default_gap_ms() -> i64 {
@@ -140,6 +142,8 @@ pub struct ColdOpenRenderSpec {
     pub intro_bgm_source_start_ms: Option<i64>,
     #[serde(default)]
     pub intro_bgm_source_end_ms: Option<i64>,
+    #[serde(default)]
+    pub prefix_duration_ms: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

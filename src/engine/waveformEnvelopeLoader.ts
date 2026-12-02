@@ -8,12 +8,21 @@ export interface TrackAcousticCalibration {
   p992Peak: number;
 }
 
+export interface WaveformLodLevel {
+  factor: number;
+  numBins: number;
+  /** Interleaved [posPeak16, negPeak16, rms16] per bin, length = numBins * 3 */
+  triples: Uint16Array;
+}
+
 export interface HiResWaveformEnvelope extends TrackAcousticCalibration {
   binMs: number;
   numBins: number;
   durationMs: number;
   /** Interleaved [posPeak16, negPeak16, rms16] per bin, length = numBins * 3 */
   triples: Uint16Array;
+  /** Multi-level 4x mipmap pyramid for O(1)-per-pixel overview/mid-zoom sampling */
+  lodLevels?: WaveformLodLevel[];
 }
 
 export interface SampledBipolarPoint {
@@ -24,8 +33,70 @@ export interface SampledBipolarPoint {
 }
 
 const INV_U16_MAX = 1 / 65535;
+const MAX_ENVELOPE_CACHE_ENTRIES = 16;
+const IS_LITTLE_ENDIAN = new Uint8Array(new Uint16Array([1]).buffer)[0] === 1;
 const envelopeCache = new Map<string, HiResWaveformEnvelope>();
 const inFlightMap = new Map<string, Promise<HiResWaveformEnvelope | null>>();
+
+function setEnvelopeCacheEntry(key: string, value: HiResWaveformEnvelope): void {
+  if (envelopeCache.has(key)) {
+    envelopeCache.delete(key);
+  }
+  envelopeCache.set(key, value);
+  while (envelopeCache.size > MAX_ENVELOPE_CACHE_ENTRIES) {
+    const oldestKey = envelopeCache.keys().next().value;
+    if (oldestKey === undefined) break;
+    envelopeCache.delete(oldestKey);
+  }
+}
+
+export function buildWaveformLodPyramid(
+  triples: Uint16Array,
+  numBins: number
+): WaveformLodLevel[] {
+  const levels: WaveformLodLevel[] = [];
+  let prevTriples = triples;
+  let prevBins = numBins;
+  let factor = 1;
+
+  for (let depth = 0; depth < 5; depth++) {
+    if (prevBins < 64) break;
+    factor *= 4;
+    const nextBins = Math.ceil(prevBins / 4);
+    const nextTriples = new Uint16Array(nextBins * 3);
+
+    for (let i = 0; i < nextBins; i++) {
+      const start = i * 4;
+      const end = Math.min(prevBins, start + 4);
+      let posMax = 0;
+      let negMax = 0;
+      let sumRmsSq = 0;
+      const count = end - start;
+      for (let j = start; j < end; j++) {
+        const b = j * 3;
+        const p = prevTriples[b];
+        const n = prevTriples[b + 1];
+        const r = prevTriples[b + 2];
+        if (p > posMax) posMax = p;
+        if (n > negMax) negMax = n;
+        sumRmsSq += r * r;
+      }
+      const outBase = i * 3;
+      nextTriples[outBase] = posMax;
+      nextTriples[outBase + 1] = negMax;
+      nextTriples[outBase + 2] = Math.min(
+        65535,
+        Math.round(Math.sqrt(sumRmsSq / Math.max(1, count)))
+      );
+    }
+
+    levels.push({ factor, numBins: nextBins, triples: nextTriples });
+    prevTriples = nextTriples;
+    prevBins = nextBins;
+  }
+
+  return levels;
+}
 
 function sortedPercentile(sorted: number[], p: number): number {
   if (sorted.length === 0) return 0;
@@ -95,29 +166,44 @@ export function parseWaveformEnvelopeBinary(buffer: ArrayBuffer): HiResWaveformE
   const peakSamples: number[] = [];
   const rmsSamples: number[] = [];
 
-  for (let i = 0; i < numBins; i++) {
-    const byteOff = 16 + i * 6;
-    const posU16 = view.getUint16(byteOff, true);
-    const negU16 = view.getUint16(byteOff + 2, true);
-    const rmsU16 = view.getUint16(byteOff + 4, true);
-    const base = i * 3;
-    triples[base] = posU16;
-    triples[base + 1] = negU16;
-    triples[base + 2] = rmsU16;
-
-    if (i % sampleStride === 0) {
+  if (IS_LITTLE_ENDIAN) {
+    const srcView = new Uint16Array(buffer, 16, numBins * 3);
+    triples.set(srcView);
+    for (let i = 0; i < numBins; i += sampleStride) {
+      const base = i * 3;
+      const posU16 = triples[base];
+      const negU16 = triples[base + 1];
+      const rmsU16 = triples[base + 2];
       peakSamples.push(Math.max(posU16, negU16) * INV_U16_MAX);
       rmsSamples.push(rmsU16 * INV_U16_MAX);
+    }
+  } else {
+    for (let i = 0; i < numBins; i++) {
+      const byteOff = 16 + i * 6;
+      const posU16 = view.getUint16(byteOff, true);
+      const negU16 = view.getUint16(byteOff + 2, true);
+      const rmsU16 = view.getUint16(byteOff + 4, true);
+      const base = i * 3;
+      triples[base] = posU16;
+      triples[base + 1] = negU16;
+      triples[base + 2] = rmsU16;
+
+      if (i % sampleStride === 0) {
+        peakSamples.push(Math.max(posU16, negU16) * INV_U16_MAX);
+        rmsSamples.push(rmsU16 * INV_U16_MAX);
+      }
     }
   }
 
   const cal = calibrateBins(peakSamples, rmsSamples);
+  const lodLevels = buildWaveformLodPyramid(triples, numBins);
   return {
     ...cal,
     binMs,
     numBins,
     durationMs: numBins * binMs,
     triples,
+    lodLevels,
   };
 }
 
@@ -206,12 +292,14 @@ async function decodeBlobToHiResEnvelope(
     }
 
     const cal = calibrateBins(peakSamples, rmsSamples);
+    const lodLevels = buildWaveformLodPyramid(triples, numBins);
     return {
       ...cal,
       binMs,
       numBins,
       durationMs: Math.round(audioBuf.duration * 1000),
       triples,
+      lodLevels,
     };
   } finally {
     if (ctx.state !== 'closed') {
@@ -226,7 +314,11 @@ export function getCachedTrackHiResEnvelope(
   const localPath = track.filePath || extractFilePathFromPodAudioUrl(track.audioUrl);
   const cacheKey = localPath || track.audioUrl;
   if (!cacheKey) return null;
-  return envelopeCache.get(cacheKey) ?? null;
+  const cached = envelopeCache.get(cacheKey);
+  if (!cached) return null;
+  envelopeCache.delete(cacheKey);
+  envelopeCache.set(cacheKey, cached);
+  return cached;
 }
 
 export async function loadTrackHiResEnvelope(
@@ -237,7 +329,11 @@ export async function loadTrackHiResEnvelope(
   if (!cacheKey) return null;
 
   const cached = envelopeCache.get(cacheKey);
-  if (cached) return cached;
+  if (cached) {
+    envelopeCache.delete(cacheKey);
+    envelopeCache.set(cacheKey, cached);
+    return cached;
+  }
 
   const pending = inFlightMap.get(cacheKey);
   if (pending) return pending;
@@ -254,7 +350,7 @@ export async function loadTrackHiResEnvelope(
             if (parsed.durationMs <= 0 && track.durationMs && track.durationMs > 0) {
               parsed.durationMs = track.durationMs;
             }
-            envelopeCache.set(cacheKey, parsed);
+            setEnvelopeCacheEntry(cacheKey, parsed);
             return parsed;
           }
         }
@@ -262,7 +358,7 @@ export async function loadTrackHiResEnvelope(
       if (track.audioUrl?.startsWith('blob:')) {
         const env = await decodeBlobToHiResEnvelope(track.audioUrl, 5);
         if (env) {
-          envelopeCache.set(cacheKey, env);
+          setEnvelopeCacheEntry(cacheKey, env);
           return env;
         }
       }
@@ -335,12 +431,18 @@ export function sampleCalibratedWaveformPoint(
   halfWindowRatio: number,
   gainLinear: number,
   calibration: TrackAcousticCalibration,
-  sharedRefCeiling: number
+  sharedRefCeiling: number,
+  out?: SampledBipolarPoint
 ): SampledBipolarPoint {
+  const target = out ?? { posPeak: 0, negPeak: 0, rms: 0, rawPeak: 0 };
   const useHiRes = Boolean(hiRes && hiRes.numBins > 0);
   const numBins = useHiRes ? hiRes!.numBins : legacyPeaks.length;
   if (numBins === 0) {
-    return { posPeak: 0, negPeak: 0, rms: 0, rawPeak: 0 };
+    target.posPeak = 0;
+    target.negPeak = 0;
+    target.rms = 0;
+    target.rawPeak = 0;
+    return target;
   }
 
   const maxIdx = numBins - 1;
@@ -381,18 +483,48 @@ export function sampleCalibratedWaveformPoint(
     let cnt = 0;
 
     if (useHiRes) {
-      const t = hiRes!.triples;
-      for (let b = b0; b <= b1; b++) {
-        const base = b * 3;
-        const p = t[base] * INV_U16_MAX;
-        const n = t[base + 1] * INV_U16_MAX;
-        const r = t[base + 2] * INV_U16_MAX;
-        if (p > rawPos) rawPos = p;
-        if (n > rawNeg) rawNeg = n;
-        const binPk = p > n ? p : n;
-        if (binPk < minPeak) minPeak = binPk;
-        sumRmsSq += r * r;
-        cnt++;
+      const lodLevels = hiRes!.lodLevels;
+      let selectedLod: WaveformLodLevel | undefined;
+      if (halfBins > 5.5 && lodLevels && lodLevels.length > 0) {
+        for (let l = lodLevels.length - 1; l >= 0; l--) {
+          if (lodLevels[l].factor <= halfBins) {
+            selectedLod = lodLevels[l];
+            break;
+          }
+        }
+      }
+
+      if (selectedLod) {
+        const t = selectedLod.triples;
+        const l0 = Math.max(0, Math.min(selectedLod.numBins - 1, Math.floor(b0 / selectedLod.factor)));
+        const l1 = Math.max(
+          l0,
+          Math.min(selectedLod.numBins - 1, Math.floor(b1 / selectedLod.factor))
+        );
+        for (let b = l0; b <= l1; b++) {
+          const base = b * 3;
+          const p = t[base] * INV_U16_MAX;
+          const n = t[base + 1] * INV_U16_MAX;
+          const r = t[base + 2] * INV_U16_MAX;
+          if (p > rawPos) rawPos = p;
+          if (n > rawNeg) rawNeg = n;
+          sumRmsSq += r * r;
+          cnt++;
+        }
+      } else {
+        const t = hiRes!.triples;
+        for (let b = b0; b <= b1; b++) {
+          const base = b * 3;
+          const p = t[base] * INV_U16_MAX;
+          const n = t[base + 1] * INV_U16_MAX;
+          const r = t[base + 2] * INV_U16_MAX;
+          if (p > rawPos) rawPos = p;
+          if (n > rawNeg) rawNeg = n;
+          const binPk = p > n ? p : n;
+          if (binPk < minPeak) minPeak = binPk;
+          sumRmsSq += r * r;
+          cnt++;
+        }
       }
     } else {
       for (let b = b0; b <= b1; b++) {
@@ -443,5 +575,9 @@ export function sampleCalibratedWaveformPoint(
   );
   const rms = Math.min(rmsMapped, Math.max(posPeak, negPeak) * 0.92);
 
-  return { posPeak, negPeak, rms, rawPeak };
+  target.posPeak = posPeak;
+  target.negPeak = negPeak;
+  target.rms = rms;
+  target.rawPeak = rawPeak;
+  return target;
 }

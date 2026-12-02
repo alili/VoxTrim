@@ -21,6 +21,7 @@ import {
   removeLiveSpeaker,
   renameLiveSpeaker,
   resetLiveSession,
+  resolveLiveStartFolderPayload,
   setLivePinnedSpeaker,
   switchLiveAsrEngine,
   updateLiveLlmService,
@@ -1658,6 +1659,7 @@ describe('liveSession report persistence, reopen & speaker merge', () => {
     expect(dialogueCaps.label).toBe('播客模式');
     expect(dialogueCaps.supportsPlanningLink).toBe(true);
     expect(dialogueCaps.allowAddSpeakerInLive).toBe(false);
+    expect(dialogueCaps.showLeftQuestionPanel).toBe(false);
     expect(dialogueCaps.supportsEditAssist).toBe(true);
     expect(dialogueCaps.centerTabs.map((t) => t.key)).toEqual([
       'workspace',
@@ -1876,5 +1878,28 @@ describe('liveSession report persistence, reopen & speaker merge', () => {
     });
     expect(snap.partials).toHaveLength(0);
     expect(snap.partial).toBeNull();
+  });
+});
+
+describe('resolveLiveStartFolderPayload', () => {
+  it('returns empty payload when linkedFolderDir is empty or whitespace', () => {
+    expect(resolveLiveStartFolderPayload()).toEqual({});
+    expect(resolveLiveStartFolderPayload('   ', false)).toEqual({});
+    expect(resolveLiveStartFolderPayload('   ', true)).toEqual({});
+  });
+
+  it('returns baseOutputDir by default so a timestamped subfolder is created inside linked folder', () => {
+    expect(resolveLiveStartFolderPayload(' /Users/nemo/Podcasts/ShowA ', false)).toEqual({
+      baseOutputDir: '/Users/nemo/Podcasts/ShowA',
+    });
+    expect(resolveLiveStartFolderPayload('/Users/nemo/Podcasts/ShowA')).toEqual({
+      baseOutputDir: '/Users/nemo/Podcasts/ShowA',
+    });
+  });
+
+  it('returns outputDir directly when linkedFolderUseDirect is true', () => {
+    expect(resolveLiveStartFolderPayload(' /Users/nemo/Podcasts/Ep12 ', true)).toEqual({
+      outputDir: '/Users/nemo/Podcasts/Ep12',
+    });
   });
 });

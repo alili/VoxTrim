@@ -388,6 +388,98 @@ describe('liveSpeechAnalytics', () => {
     expect(progress.completionPct).toBe(50);
   });
 
+  it('keeps current speaker timing uninterrupted by brief backchannel responses', () => {
+    const base = buildSampleSnapshot();
+    const snap: LiveSessionSnapshot = {
+      ...base,
+      elapsedMs: 31_000,
+      trackMappings: [
+        {
+          channelIndex: 0,
+          channelLabel: 'Ch 1',
+          speakerId: 'spk_host',
+          speakerName: '主持人',
+          role: 'self',
+          enabled: true,
+        },
+        {
+          channelIndex: 1,
+          channelLabel: 'Ch 2',
+          speakerId: 'spk_guest',
+          speakerName: '嘉宾',
+          role: 'counterpart',
+          enabled: true,
+        },
+      ],
+      utterances: [
+        {
+          id: 'u1',
+          text: '嘉宾开始深入分享这次架构重构背后的核心原因与团队演进历程',
+          startMs: 5000,
+          endMs: 14_000,
+          speakerId: 'spk_guest',
+          speakerSource: 'voiceprint',
+        },
+        {
+          id: 'u2_backchannel',
+          text: '嗯对，确实是这样。',
+          startMs: 14_500,
+          endMs: 16_000,
+          speakerId: 'spk_host',
+          speakerSource: 'voiceprint',
+        },
+        {
+          id: 'u3',
+          text: '然后我们在实际压测阶段又发现延迟主要集中在跨节点同步这里',
+          startMs: 16_300,
+          endMs: 28_000,
+          speakerId: 'spk_guest',
+          speakerSource: 'voiceprint',
+        },
+        {
+          id: 'u4_backchannel',
+          text: '明白！',
+          startMs: 28_500,
+          endMs: 29_500,
+          speakerId: 'spk_host',
+          speakerSource: 'voiceprint',
+        },
+      ],
+    };
+
+    // 即使实时主导通道瞬时切到主持人（仅短暂回应），当前发言人仍保持为嘉宾，且连续计时不中断
+    const timing = computeCurrentSpeakerTiming(snap, {
+      dominantChannel: 0,
+      nowElapsedMs: 31_000,
+    });
+    expect(timing.currentSpeakerId).toBe('spk_guest');
+    expect(timing.continuousMs).toBe(26_000); // 28000 - 5000 + (31000 - 28000)
+
+    // 当主持人发表实质性长回应后，才正式切换当前发言人并重新计时
+    const switchedSnap: LiveSessionSnapshot = {
+      ...snap,
+      elapsedMs: 42_000,
+      utterances: [
+        ...snap.utterances,
+        {
+          id: 'u5_host_turn',
+          text: '我接着刚才这一点补充一个关键问题，当时你们在迁移数据库时是怎么保证零停机的？',
+          startMs: 32_000,
+          endMs: 40_000,
+          speakerId: 'spk_host',
+          speakerSource: 'voiceprint',
+        },
+      ],
+    };
+    const switched = computeCurrentSpeakerTiming(switchedSnap, {
+      dominantChannel: 0,
+      nowElapsedMs: 42_000,
+    });
+    expect(switched.currentSpeakerId).toBe('spk_host');
+    // 主持人 28500ms 起的“明白！”与 32000ms 起的正式发言间隔 <= 4000ms，合并计为 42000 - 28500 = 13500ms
+    expect(switched.continuousMs).toBe(13_500);
+  });
+
   it('generates speech coach summary and actionable advice for listen mode', () => {
     const base = buildSampleSnapshot();
     const snap: LiveSessionSnapshot = {

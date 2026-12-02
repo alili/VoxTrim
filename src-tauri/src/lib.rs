@@ -8,7 +8,8 @@ pub mod video_export;
 pub mod wechat_auth;
 
 use audio_dsp::{
-    find_ffmpeg_bin, inspect_and_align_project_with_progress, render_master_podcast_mix,
+    find_ffmpeg_bin, inspect_and_align_project_with_progress,
+    render_master_podcast_mix_with_progress,
 };
 use live_mix_stream::{get_live_mix, register_live_mix, stream_live_mix_range, LiveMixSpec, MIX_SAMPLE_RATE};
 use models::{
@@ -265,7 +266,16 @@ async fn render_podcast_export(
                 message: "正在多轨合并合成、应用门限防串音与全局二次音量标准化 (-16.0 LUFS)...".into(),
             },
         );
-        let res = render_master_podcast_mix(&req)?;
+        let res = render_master_podcast_mix_with_progress(&req, |percent, stage, message| {
+            let _ = app.emit(
+                "load-progress",
+                UiLoadProgressEvent {
+                    percent,
+                    stage: stage.into(),
+                    message: message.into(),
+                },
+            );
+        })?;
         let _ = app.emit(
             "load-progress",
             UiLoadProgressEvent {
@@ -410,6 +420,64 @@ async fn resolve_existing_file_paths(
             })
             .collect();
         Ok(out)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RecordingFolderScanResult {
+    dir_path: String,
+    audio_files: Vec<String>,
+    project_files: Vec<String>,
+}
+
+#[tauri::command]
+async fn scan_recording_folder(dir_path: String) -> Result<RecordingFolderScanResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let clean_dir = dir_path.trim().to_string();
+        if clean_dir.is_empty() {
+            return Err("文件夹路径不能为空".to_string());
+        }
+        let dir = Path::new(&clean_dir);
+        if !dir.is_dir() {
+            return Err(format!("所选路径不是有效文件夹: {}", clean_dir));
+        }
+
+        let audio_exts = [
+            "wav", "mp3", "m4a", "flac", "ogg", "aac", "opus", "wma", "aiff", "aif",
+        ];
+        let mut audio_files = Vec::new();
+        let mut project_files = Vec::new();
+
+        let entries = fs::read_dir(dir)
+            .map_err(|e| format!("读取文件夹失败: {}", e))?;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let Some(ext) = path.extension().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            let ext_lower = ext.to_lowercase();
+            let full_path = path.to_string_lossy().to_string();
+            if audio_exts.contains(&ext_lower.as_str()) {
+                audio_files.push(full_path);
+            } else if ext_lower == "podcraft" {
+                project_files.push(full_path);
+            }
+        }
+
+        audio_files.sort();
+        project_files.sort();
+
+        Ok(RecordingFolderScanResult {
+            dir_path: clean_dir,
+            audio_files,
+            project_files,
+        })
     })
     .await
     .map_err(|e| e.to_string())?
@@ -954,6 +1022,17 @@ pub(crate) fn needs_wav_transcode(file_path: &str) -> bool {
         || lower.ends_with(".aac")
 }
 
+static TRANSCODE_LOCKS: OnceLock<std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<std::sync::Mutex<()>>>>> = OnceLock::new();
+static TRANSCODE_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn acquire_transcode_lock(key: &str) -> std::sync::Arc<std::sync::Mutex<()>> {
+    let map_mutex = TRANSCODE_LOCKS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    let mut map = map_mutex.lock().unwrap_or_else(|e| e.into_inner());
+    map.entry(key.to_string())
+        .or_insert_with(|| std::sync::Arc::new(std::sync::Mutex::new(())))
+        .clone()
+}
+
 pub(crate) fn transcode_to_cached_proxy_wav(input_path: &str, gain_db: f64) -> Result<String, String> {
     let meta = fs::metadata(input_path).map_err(|e| e.to_string())?;
     let mtime = meta
@@ -984,7 +1063,15 @@ pub(crate) fn transcode_to_cached_proxy_wav(input_path: &str, gain_db: f64) -> R
         return Ok(out_str);
     }
 
-    let tmp_wav = cache_dir.join(format!("px_{:016x}_{}.tmp.wav", hasher.finish(), std::process::id()));
+    let lock = acquire_transcode_lock(&out_str);
+    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+
+    if out_wav.exists() && fs::metadata(&out_wav).map(|m| m.len() > 44).unwrap_or(false) {
+        return Ok(out_str);
+    }
+
+    let seq = TRANSCODE_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp_wav = cache_dir.join(format!("px_{:016x}_{}_{}.tmp.wav", hasher.finish(), std::process::id(), seq));
     let tmp_str = tmp_wav.to_string_lossy().to_string();
 
     let mut args: Vec<String> = vec![
@@ -1115,7 +1202,15 @@ pub(crate) fn transcode_to_cached_wav_with_gain(input_path: &str, gain_db: f64) 
         return Ok(out_str);
     }
 
-    let tmp_wav = cache_dir.join(format!("pb_{:016x}_{}.tmp.wav", hasher.finish(), std::process::id()));
+    let lock = acquire_transcode_lock(&out_str);
+    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+
+    if out_wav.exists() && fs::metadata(&out_wav).map(|m| m.len() > 44).unwrap_or(false) {
+        return Ok(out_str);
+    }
+
+    let seq = TRANSCODE_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp_wav = cache_dir.join(format!("pb_{:016x}_{}_{}.tmp.wav", hasher.finish(), std::process::id(), seq));
     let tmp_str = tmp_wav.to_string_lossy().to_string();
 
     let mut args: Vec<String> = vec![
@@ -1912,7 +2007,23 @@ pub fn run() {
                     true,
                     Some("CmdOrCtrl+W"),
                 )?;
-                let file_menu = Submenu::with_items(app, "文件", true, &[&close_project_item])?;
+                let export_mp3_item = MenuItem::with_id(
+                    app,
+                    "export_mp3",
+                    "导出 MP3 成片",
+                    true,
+                    Some("CmdOrCtrl+E"),
+                )?;
+                let file_menu = Submenu::with_items(
+                    app,
+                    "文件",
+                    true,
+                    &[
+                        &export_mp3_item,
+                        &PredefinedMenuItem::separator(app)?,
+                        &close_project_item,
+                    ],
+                )?;
                 let edit_menu = Submenu::with_items(
                     app,
                     "编辑",
@@ -1944,14 +2055,20 @@ pub fn run() {
             Ok(())
         })
         .on_menu_event(|app, event| {
-            if event.id().as_ref() == "close_project" {
+            let event_id = event.id().as_ref();
+            if event_id == "close_project" || event_id == "export_mp3" {
                 let target_win = app
                     .webview_windows()
                     .into_values()
                     .find(|w| w.is_focused().unwrap_or(false))
                     .or_else(|| app.get_webview_window("main"));
                 if let Some(win) = target_win {
-                    let _ = win.emit("close-project", ());
+                    let emit_name = if event_id == "export_mp3" {
+                        "export-mp3"
+                    } else {
+                        "close-project"
+                    };
+                    let _ = win.emit(emit_name, ());
                 }
             }
         })
@@ -2048,6 +2165,7 @@ pub fn run() {
             read_subtitle_bytes,
             read_companion_subtitle,
             resolve_existing_file_paths,
+            scan_recording_folder,
             run_ai_sidecar,
             cancel_ai_sidecar,
             get_dependencies_status,
@@ -2658,6 +2776,111 @@ mod tests {
             max_step < 2500,
             "expected smooth phase-aligned crossfade across cut seam without click/jump, max_step={}",
             max_step
+        );
+    }
+
+    #[test]
+    fn test_hard_mute_suppresses_loud_similar_bleed_and_preserves_distinct_speech() {
+        let p_pri = "/tmp/podcraft_hm_pri.wav";
+        let p_bleed = "/tmp/podcraft_hm_bleed.wav";
+        let p_distinct = "/tmp/podcraft_hm_distinct.wav";
+
+        let total_src = 48_000usize; // 1.0s @ 48kHz
+        let mut s_pri = vec![0i16; total_src];
+        let mut s_bleed = vec![0i16; total_src];
+        let mut s_distinct = vec![0i16; total_src];
+        let delay = 24usize; // 0.5ms acoustic delay (in-phase at 260Hz)
+
+        for i in 0..total_src {
+            let t = i as f32 / 48000.0;
+            let sig = (2.0 * std::f32::consts::PI * 260.0 * t).sin() * 14000.0;
+            s_pri[i] = sig as i16;
+            s_distinct[i] = ((2.0 * std::f32::consts::PI * 733.0 * t + 0.9).sin() * 11500.0) as i16;
+        }
+        for i in delay..total_src {
+            s_bleed[i] = ((s_pri[i - delay] as f32) * 0.65) as i16;
+        }
+
+        write_test_wav_with_list_metadata(p_pri, &s_pri);
+        write_test_wav_with_list_metadata(p_bleed, &s_bleed);
+        write_test_wav_with_list_metadata(p_distinct, &s_distinct);
+
+        let port = ensure_local_audio_http_server();
+
+        let post_and_peak = |sec_path: &str, auto_solo_mode: &str| -> i16 {
+            let body = format!(
+                r#"{{
+                    "recordingMode": "same_room_sync",
+                    "loudnessAligned": false,
+                    "autoSoloMode": "{}",
+                    "duckAttenuationDb": -16,
+                    "deClickEnabled": false,
+                    "deClickStrength": "medium",
+                    "bgmDuckDb": -18,
+                    "coldOpenEnabled": false,
+                    "coldOpenDurationSec": 0,
+                    "introVoiceoverDurationSec": 0,
+                    "totalEditedDurationSec": 1.0,
+                    "tracks": [
+                        {{"id":"sp_1","filePath":"{}","syncOffsetMs":0,"autoGainDb":0,"muted":false,"solo":false}},
+                        {{"id":"sp_2","filePath":"{}","syncOffsetMs":0,"autoGainDb":0,"muted":false,"solo":false}}
+                    ],
+                    "playbackSpans": [
+                        {{"editedStartSec":0.0,"editedEndSec":1.0,"sourceStartSec":0.0,"sourceEndSec":1.0}}
+                    ],
+                    "highlights": [],
+                    "activeIntervals": [
+                        {{"trackId":"sp_1","startMs":0,"endMs":1000}},
+                        {{"trackId":"sp_2","startMs":0,"endMs":1000}}
+                    ],
+                    "primaryIntervals": [
+                        {{"trackId":"sp_1","startMs":0,"endMs":1000}}
+                    ],
+                    "laughterRanges": [],
+                    "trackMutes": [],
+                    "mouthClickRanges": [],
+                    "bleepRanges": []
+                }}"#,
+                auto_solo_mode, p_pri, sec_path
+            );
+            let mut conn = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            let req = format!(
+                "POST /audio-mix-config HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            conn.write_all(req.as_bytes()).unwrap();
+            let mut resp = Vec::new();
+            conn.read_to_end(&mut resp).unwrap();
+            let split = resp.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+            let val: serde_json::Value = serde_json::from_slice(&resp[split + 4..]).unwrap();
+            let rev = val["rev"].as_u64().unwrap();
+
+            let (_h, pcm) =
+                http_get_range(port, &format!("/audio-mix?rev={}", rev), "bytes=24044-48043");
+            pcm.chunks_exact(2)
+                .map(|c| i16::from_le_bytes([c[0], c[1]]).saturating_abs())
+                .max()
+                .unwrap_or(0)
+        };
+
+        // 1. Loud similar bleed (0.65x, 2ms delayed): in hard_mute, mix peak stays ~pri (<= 15200),
+        //    whereas in off mode pri + bleed sums to > 18000.
+        let bleed_off = post_and_peak(p_bleed, "off");
+        let bleed_hard = post_and_peak(p_bleed, "hard_mute");
+        assert!(bleed_off > 18000, "expected bleed_off > 18000, got {}", bleed_off);
+        assert!(
+            bleed_hard < 15500,
+            "expected hard_mute to suppress loud similar bleed to single speaker, got {}",
+            bleed_hard
+        );
+
+        // 2. Distinct speech (733Hz): in hard_mute, both speakers stay preserved (> 19000)
+        let distinct_hard = post_and_peak(p_distinct, "hard_mute");
+        assert!(
+            distinct_hard > 19000,
+            "expected hard_mute to preserve distinct simultaneous speech, got {}",
+            distinct_hard
         );
     }
 }

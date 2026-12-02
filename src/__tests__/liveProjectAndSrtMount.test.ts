@@ -315,12 +315,28 @@ describe('Podcast recording project & companion SRT auto-mount', () => {
     const dialogueSnap = makeDialogueSnapshot({
       title: '播客测试工程',
       outputDir: '/tmp/rec_dialogue',
+      prep: {
+        scenario: 'dialogue',
+        title: '播客测试工程',
+        topic: '',
+        goals: '',
+        counterpartName: '嘉宾B',
+        counterpartBackground: '',
+        selfName: '主播A',
+        speakerCount: 2,
+        firstSpeakerId: 'spk_host',
+        asrEngine: 'local',
+        outline: [],
+        linkedPlanId: 'plan-rec-auto-1',
+      },
     });
     const resDialogue = await saveLiveReportAndMinutes(dialogueSnap);
 
     expect(resDialogue.projectFilePath).toBe('/tmp/rec_dialogue/播客测试工程.podcraft');
     expect(resDialogue.srtPath).toBe('/tmp/rec_dialogue/播客测试工程.srt');
     expect(writtenFiles.has('/tmp/rec_dialogue/播客测试工程.podcraft')).toBe(true);
+    const savedPodcraftJson = writtenFiles.get('/tmp/rec_dialogue/播客测试工程.podcraft') || '';
+    expect(JSON.parse(savedPodcraftJson).project?.linkedPlanId).toBe('plan-rec-auto-1');
     expect(writtenFiles.has('/tmp/rec_dialogue/播客测试工程.srt')).toBe(true);
     expect(writtenFiles.has('/tmp/rec_dialogue/纪要.md')).toBe(true);
     expect(writtenFiles.has('/tmp/rec_dialogue/analysis-report.json')).toBe(true);

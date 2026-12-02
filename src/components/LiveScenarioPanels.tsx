@@ -15,7 +15,6 @@ import {
   GitBranch,
   Lightbulb,
   MessageSquare,
-  Mic,
   Presentation,
   Quote,
   RefreshCw,
@@ -62,12 +61,6 @@ const SPEAKER_DOT_COLORS = [
   'bg-cyan-400',
   'bg-rose-400',
 ];
-
-function rmsToDbLabel(rms: number): string {
-  if (!rms || rms <= 0.0005) return '-60 dB';
-  const db = Math.max(-60, Math.min(0, Math.round(20 * Math.log10(rms))));
-  return `${db} dB`;
-}
 
 function nextOutlineStatus(cur: LiveOutlineItem['status']): LiveOutlineItem['status'] {
   if (cur === 'not_started') return 'partial';
@@ -135,8 +128,8 @@ export const PodcastLivePanel: React.FC<PodcastLivePanelProps> = React.memo(
   ({
     snap,
     nowMs,
-    micLevel,
-    liveChannelLevels,
+    micLevel: _micLevel,
+    liveChannelLevels: _liveChannelLevels,
     liveTrackStatus,
     onJumpToMs,
     onOverrideOutline,
@@ -160,11 +153,6 @@ export const PodcastLivePanel: React.FC<PodcastLivePanelProps> = React.memo(
       [snap.outline]
     );
 
-    const activeTrackMappings = useMemo(
-      () => (snap.trackMappings ?? []).filter((m) => m.enabled),
-      [snap.trackMappings]
-    );
-
     const pendingQuestions = useMemo(
       () => snap.questions.filter((q) => q.status === 'new').slice(0, 4),
       [snap.questions]
@@ -179,236 +167,59 @@ export const PodcastLivePanel: React.FC<PodcastLivePanelProps> = React.memo(
 
     return (
       <div className="space-y-4">
-        {/* 1.1 多麦克风与角色稳定电平区（零宽度跳动） */}
-        <section className="rounded-xl border border-zinc-800 bg-zinc-900/70 p-3.5 space-y-3">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-2">
-              <Mic className="w-4 h-4 text-rose-400 shrink-0" />
-              <h3 className="text-xs font-bold text-zinc-100">
-                {activeTrackMappings.length > 0 ? '多麦克风通道与角色电平' : '录制输入电平'}
-              </h3>
-              {snap.prep?.topic && (
-                <span className="px-2 py-0.5 rounded bg-rose-500/10 border border-rose-500/30 text-[10.5px] text-rose-200 truncate max-w-[260px]">
-                  核心主题：{snap.prep.topic}
-                </span>
-              )}
-            </div>
-            {refText && (
-              <button
-                type="button"
-                onClick={() => setShowRefMaterials((v) => !v)}
-                className="px-2 py-0.5 rounded-md border border-emerald-500/35 bg-emerald-500/10 hover:bg-emerald-500/20 text-[11px] text-emerald-200 inline-flex items-center gap-1 cursor-pointer transition"
-              >
-                <BookOpen className="w-3 h-3" />
-                <span>{showRefMaterials ? '收起参考资料' : '查看参考资料'}</span>
-              </button>
-            )}
+        {/* 1.1 顶部：不同发言人发言比例 */}
+        <section className="rounded-xl border border-zinc-800 bg-zinc-900/60 p-3.5 space-y-3">
+          <div className="flex items-center justify-between gap-2">
+            <h3 className="text-xs font-bold text-zinc-100 flex items-center gap-1.5">
+              <Users className="w-3.5 h-3.5 text-blue-400" />
+              <span>不同发言人发言比例</span>
+            </h3>
+            <span className="text-[11px] font-mono tabular-nums text-zinc-400">
+              累计有效发言 {formatLiveMmSs(timing.totalActiveMs)}
+            </span>
           </div>
 
-          {showRefMaterials && refText && (
-            <div className="rounded-lg border border-emerald-500/30 bg-emerald-950/20 p-2.5 text-xs text-zinc-200 whitespace-pre-wrap leading-relaxed max-h-40 overflow-y-auto">
-              {refText}
-            </div>
-          )}
-
-          {activeTrackMappings.length > 0 ? (
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
-              {activeTrackMappings.map((m) => {
-                const rms = liveChannelLevels[m.channelIndex] ?? 0;
-                const ratio = Math.min(1, Math.max(0.015, rms * 4.5));
-                const isDom = liveTrackStatus.dominantChannel === m.channelIndex;
-                const isActive = liveTrackStatus.activeChannels.includes(m.channelIndex);
-                const isBleed = liveTrackStatus.bleedChannels.includes(m.channelIndex);
-                const isOverlap = !isDom && isActive && liveTrackStatus.activeChannels.length > 1;
-                const spkName =
-                  snap.speakers.find((s) => s.id === m.speakerId)?.name ||
-                  m.speakerName ||
-                  m.channelLabel;
-                const barCls =
-                  ratio > 0.85
-                    ? 'bg-rose-500'
-                    : ratio > 0.62
-                      ? 'bg-amber-400'
-                      : isBleed
-                        ? 'bg-amber-400/80'
-                        : 'bg-emerald-400';
-
-                return (
-                  <div
-                    key={m.channelIndex}
-                    className={`rounded-lg border px-3 py-2 space-y-1.5 transition-colors ${
-                      isDom
-                        ? 'border-emerald-500/55 bg-emerald-950/25'
-                        : 'border-zinc-800 bg-zinc-950/75'
-                    }`}
-                  >
-                    <div className="flex items-center justify-between gap-2">
-                      <div className="flex items-center gap-1.5 min-w-0 flex-1">
-                        <span className="px-1.5 py-0.5 rounded bg-zinc-800 text-[10px] font-mono text-zinc-300 shrink-0">
-                          {m.channelLabel}
-                        </span>
-                        <span className="text-xs font-semibold text-zinc-100 truncate">
-                          {spkName}
-                        </span>
-                        <span className="text-[10px] text-zinc-500 shrink-0">
-                          {m.role === 'self' ? '主持' : '嘉宾'}
-                        </span>
-                      </div>
-                      <div className="flex items-center gap-2 shrink-0">
-                        <span className="w-14 text-right font-mono tabular-nums text-[10.5px] text-zinc-400">
-                          {rmsToDbLabel(rms)}
-                        </span>
-                        <span
-                          className={`w-14 text-center py-0.5 rounded text-[10px] font-medium border shrink-0 ${
-                            isDom
-                              ? 'bg-emerald-500/20 text-emerald-200 border-emerald-500/40'
-                              : isOverlap
-                                ? 'bg-cyan-500/20 text-cyan-200 border-cyan-500/40'
-                                : isBleed
-                                  ? 'bg-amber-500/15 text-amber-300 border-amber-500/35'
-                                  : 'bg-zinc-900 text-zinc-500 border-zinc-800'
-                          }`}
-                        >
-                          {isDom ? '发言中' : isOverlap ? '重叠' : isBleed ? '防串音' : '静音'}
-                        </span>
-                      </div>
-                    </div>
-                    <div className="w-full h-2 rounded-full bg-zinc-800 overflow-hidden">
-                      <div
-                        className={`w-full h-full origin-left transition-transform duration-75 ${barCls}`}
-                        style={{ transform: `scaleX(${ratio.toFixed(3)})` }}
-                      />
-                    </div>
-                  </div>
-                );
-              })}
+          {timing.totalActiveMs === 0 ? (
+            <div className="h-14 rounded-lg border border-dashed border-zinc-800 bg-zinc-950/50 flex items-center justify-center text-xs text-zinc-500">
+              发言开始后将实时统计各位角色发言占比…
             </div>
           ) : (
-            <div className="rounded-lg border border-zinc-800 bg-zinc-950/75 px-3 py-2.5 flex items-center gap-3">
-              <span className="text-xs text-zinc-300 shrink-0">主麦克风</span>
-              <div className="flex-1 h-2.5 rounded-full bg-zinc-800 overflow-hidden">
-                <div
-                  className={`w-full h-full origin-left transition-transform duration-75 ${
-                    micLevel * 4.5 > 0.85
-                      ? 'bg-rose-500'
-                      : micLevel * 4.5 > 0.62
-                        ? 'bg-amber-400'
-                        : 'bg-emerald-400'
-                  }`}
-                  style={{
-                    transform: `scaleX(${Math.min(1, Math.max(0.015, micLevel * 4.5)).toFixed(3)})`,
-                  }}
-                />
+            <>
+              <div className="h-3.5 rounded-full bg-zinc-800 overflow-hidden flex">
+                {timing.speakers.map((sp, idx) => (
+                  <div
+                    key={sp.speakerId}
+                    style={{ width: `${Math.max(2, sp.sharePct)}%` }}
+                    className={`${SPEAKER_BAR_COLORS[idx % SPEAKER_BAR_COLORS.length]} h-full transition-all duration-300`}
+                    title={`${sp.speakerName}：${sp.sharePct}% (${formatLiveMmSs(sp.cumulativeMs)})`}
+                  />
+                ))}
               </div>
-              <span className="w-14 text-right font-mono tabular-nums text-[11px] text-zinc-400 shrink-0">
-                {rmsToDbLabel(micLevel)}
-              </span>
-              <span className="w-14 text-center py-0.5 rounded text-[10px] font-medium border bg-zinc-900 text-zinc-300 border-zinc-800 shrink-0">
-                {snap.phase === 'recording' ? '采集中' : '待机'}
-              </span>
-            </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
+                {timing.speakers.map((sp, idx) => (
+                  <div
+                    key={sp.speakerId}
+                    className="flex items-center justify-between gap-2 rounded-lg border border-zinc-800/80 bg-zinc-950/60 px-2.5 py-1.5 text-xs"
+                  >
+                    <span className="inline-flex items-center gap-1.5 min-w-0">
+                      <span
+                        className={`w-2 h-2 rounded-full shrink-0 ${
+                          SPEAKER_DOT_COLORS[idx % SPEAKER_DOT_COLORS.length]
+                        }`}
+                      />
+                      <span className="text-zinc-200 font-medium truncate">{sp.speakerName}</span>
+                    </span>
+                    <span className="font-mono tabular-nums text-[11px] text-zinc-300 shrink-0">
+                      {sp.sharePct}% · {formatLiveMmSs(sp.cumulativeMs)}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            </>
           )}
         </section>
 
-        {/* 1.2 发言比例 + 当前发言人连续/累计发言时间 */}
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
-          <section className="lg:col-span-7 rounded-xl border border-zinc-800 bg-zinc-900/60 p-3.5 space-y-3">
-            <div className="flex items-center justify-between gap-2">
-              <h3 className="text-xs font-bold text-zinc-100 flex items-center gap-1.5">
-                <Users className="w-3.5 h-3.5 text-blue-400" />
-                <span>不同发言人发言比例</span>
-              </h3>
-              <span className="text-[11px] font-mono tabular-nums text-zinc-400">
-                累计有效发言 {formatLiveMmSs(timing.totalActiveMs)}
-              </span>
-            </div>
-
-            {timing.totalActiveMs === 0 ? (
-              <div className="h-14 rounded-lg border border-dashed border-zinc-800 bg-zinc-950/50 flex items-center justify-center text-xs text-zinc-500">
-                发言开始后将实时统计各位角色发言占比…
-              </div>
-            ) : (
-              <>
-                <div className="h-3.5 rounded-full bg-zinc-800 overflow-hidden flex">
-                  {timing.speakers.map((sp, idx) => (
-                    <div
-                      key={sp.speakerId}
-                      style={{ width: `${Math.max(2, sp.sharePct)}%` }}
-                      className={`${SPEAKER_BAR_COLORS[idx % SPEAKER_BAR_COLORS.length]} h-full transition-all duration-300`}
-                      title={`${sp.speakerName}：${sp.sharePct}% (${formatLiveMmSs(sp.cumulativeMs)})`}
-                    />
-                  ))}
-                </div>
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                  {timing.speakers.map((sp, idx) => (
-                    <div
-                      key={sp.speakerId}
-                      className="flex items-center justify-between gap-2 rounded-lg border border-zinc-800/80 bg-zinc-950/60 px-2.5 py-1.5 text-xs"
-                    >
-                      <span className="inline-flex items-center gap-1.5 min-w-0">
-                        <span
-                          className={`w-2 h-2 rounded-full shrink-0 ${
-                            SPEAKER_DOT_COLORS[idx % SPEAKER_DOT_COLORS.length]
-                          }`}
-                        />
-                        <span className="text-zinc-200 font-medium truncate">{sp.speakerName}</span>
-                      </span>
-                      <span className="font-mono tabular-nums text-[11px] text-zinc-300 shrink-0">
-                        {sp.sharePct}% · {formatLiveMmSs(sp.cumulativeMs)}
-                      </span>
-                    </div>
-                  ))}
-                </div>
-              </>
-            )}
-          </section>
-
-          <section
-            className={`lg:col-span-5 rounded-xl border p-3.5 space-y-2.5 ${
-              timing.isLongTurn
-                ? 'border-amber-500/45 bg-amber-950/20'
-                : 'border-zinc-800 bg-zinc-900/60'
-            }`}
-          >
-            <div className="flex items-center justify-between gap-2">
-              <h3 className="text-xs font-bold text-zinc-100 flex items-center gap-1.5">
-                <Clock className="w-3.5 h-3.5 text-emerald-400" />
-                <span>当前发言人计时</span>
-              </h3>
-              {timing.isLongTurn && (
-                <span className="px-1.5 py-0.5 rounded bg-amber-500/20 border border-amber-500/40 text-[10px] text-amber-200">
-                  连续较长，可适时互动
-                </span>
-              )}
-            </div>
-
-            <div className="flex items-center justify-between gap-2 rounded-lg border border-zinc-800/80 bg-zinc-950/70 px-3 py-2">
-              <span className="text-sm font-semibold text-zinc-100 truncate">
-                {timing.currentSpeakerName}
-              </span>
-              <span className="px-1.5 py-0.5 rounded bg-zinc-800 text-[10px] text-zinc-300 shrink-0">
-                {timing.currentSpeakerRole === 'self' ? '主持' : '嘉宾'}
-              </span>
-            </div>
-
-            <div className="grid grid-cols-2 gap-2">
-              <div className="rounded-lg border border-zinc-800 bg-zinc-950/70 px-3 py-2">
-                <div className="text-[10px] text-zinc-400">当前连续发言</div>
-                <div className="text-lg font-bold font-mono tabular-nums text-emerald-300">
-                  {formatLiveMmSs(timing.continuousMs)}
-                </div>
-              </div>
-              <div className="rounded-lg border border-zinc-800 bg-zinc-950/70 px-3 py-2">
-                <div className="text-[10px] text-zinc-400">本场累计发言</div>
-                <div className="text-lg font-bold font-mono tabular-nums text-blue-300">
-                  {formatLiveMmSs(timing.cumulativeMs)}
-                </div>
-              </div>
-            </div>
-          </section>
-        </div>
-
-        {/* 1.3 当前内容提问/总结建议 + 采访大纲完成度 */}
+        {/* 1.2 当前内容提问/总结建议 + 采访大纲完成度 */}
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
           {/* 左：当前内容的提问或总结建议 */}
           <section className="lg:col-span-7 rounded-xl border border-zinc-800 bg-zinc-900/60 p-3.5 space-y-3">
@@ -436,13 +247,13 @@ export const PodcastLivePanel: React.FC<PodcastLivePanelProps> = React.memo(
             )}
 
             {pendingQuestions.length > 0 ? (
-              <div className="space-y-2">
+              <div className="space-y-2.5">
                 {pendingQuestions.map((q) => {
                   const meta = questionTypeMeta(q.type);
                   return (
                     <div
                       key={q.id}
-                      className="rounded-lg border border-zinc-800 bg-zinc-950/75 p-2.5 space-y-1.5"
+                      className="rounded-lg border border-zinc-800 bg-zinc-950/75 p-3 space-y-2"
                     >
                       <div className="flex items-center justify-between gap-2">
                         <div className="flex items-center gap-1.5 min-w-0">
@@ -491,8 +302,8 @@ export const PodcastLivePanel: React.FC<PodcastLivePanelProps> = React.memo(
                           )}
                         </div>
                       </div>
-                      <p className="text-xs font-medium text-zinc-100 leading-snug">{q.text}</p>
-                      {q.why && <p className="text-[11px] text-zinc-400">{q.why}</p>}
+                      <p className="text-[15px] font-semibold text-zinc-50 leading-relaxed">{q.text}</p>
+                      {q.why && <p className="text-xs text-zinc-400">{q.why}</p>}
                     </div>
                   );
                 })}
@@ -530,7 +341,7 @@ export const PodcastLivePanel: React.FC<PodcastLivePanelProps> = React.memo(
           </section>
 
           {/* 右：采访大纲完成度 */}
-          <section className="lg:col-span-5 rounded-xl border border-zinc-800 bg-zinc-900/60 p-3.5 space-y-3">
+          <section className="lg:col-span-5 rounded-xl border border-zinc-800 bg-zinc-900/60 p-3.5 flex flex-col gap-3 min-h-[380px]">
             <div className="flex items-center justify-between gap-2">
               <h3 className="text-xs font-bold text-zinc-100 flex items-center gap-1.5">
                 <Target className="w-3.5 h-3.5 text-emerald-400" />
@@ -545,13 +356,13 @@ export const PodcastLivePanel: React.FC<PodcastLivePanelProps> = React.memo(
 
             {outlineProgress.total > 0 ? (
               <>
-                <div className="h-2 rounded-full bg-zinc-800 overflow-hidden">
+                <div className="h-2 rounded-full bg-zinc-800 overflow-hidden shrink-0">
                   <div
                     className="h-full rounded-full bg-gradient-to-r from-blue-500 to-emerald-400 transition-all duration-300"
                     style={{ width: `${outlineProgress.completionPct}%` }}
                   />
                 </div>
-                <div className="space-y-1.5 max-h-64 overflow-y-auto pr-0.5">
+                <div className="space-y-1.5 flex-1 min-h-[300px] max-h-[540px] overflow-y-auto pr-0.5">
                   {snap.outline.map((item) => {
                     const badge = outlineBadge(item.status);
                     return (
@@ -559,17 +370,17 @@ export const PodcastLivePanel: React.FC<PodcastLivePanelProps> = React.memo(
                         key={item.id}
                         onClick={() => onOverrideOutline(item.id, nextOutlineStatus(item.status))}
                         title="点击手动切换大纲覆盖状态"
-                        className="rounded-lg border border-zinc-800 bg-zinc-950/70 hover:bg-zinc-800/70 p-2 space-y-1 cursor-pointer transition"
+                        className="rounded-lg border border-zinc-800 bg-zinc-950/70 hover:bg-zinc-800/70 p-2.5 space-y-1 cursor-pointer transition"
                       >
                         <div className="flex items-start justify-between gap-2">
-                          <span className="text-xs text-zinc-200 leading-snug">{item.text}</span>
+                          <span className="text-sm font-medium text-zinc-100 leading-relaxed">{item.text}</span>
                           <span
                             className={`px-1.5 py-0.5 rounded border text-[10px] shrink-0 ${badge.cls}`}
                           >
                             {badge.label}
                           </span>
                         </div>
-                        {item.note && <p className="text-[10.5px] text-zinc-400">{item.note}</p>}
+                        {item.note && <p className="text-[11px] text-zinc-400">{item.note}</p>}
                       </div>
                     );
                   })}
@@ -582,6 +393,80 @@ export const PodcastLivePanel: React.FC<PodcastLivePanelProps> = React.memo(
             )}
           </section>
         </div>
+
+        {/* 1.3 当前发言人连续/累计发言时间 + 主题与参考资料 */}
+        <section
+          className={`rounded-xl border p-3.5 space-y-2.5 ${
+            timing.isLongTurn
+              ? 'border-amber-500/45 bg-amber-950/20'
+              : 'border-zinc-800 bg-zinc-900/60'
+          }`}
+        >
+          <div className="flex items-center justify-between gap-2">
+            <h3 className="text-xs font-bold text-zinc-100 flex items-center gap-1.5">
+              <Clock className="w-3.5 h-3.5 text-emerald-400" />
+              <span>当前发言人计时</span>
+            </h3>
+            {timing.isLongTurn && (
+              <span className="px-1.5 py-0.5 rounded bg-amber-500/20 border border-amber-500/40 text-[10px] text-amber-200">
+                连续较长，可适时互动
+              </span>
+            )}
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-2">
+            <div className="flex items-center justify-between gap-2 rounded-lg border border-zinc-800/80 bg-zinc-950/70 px-3 py-2">
+              <span className="text-sm font-semibold text-zinc-100 truncate">
+                {timing.currentSpeakerName}
+              </span>
+              <span className="px-1.5 py-0.5 rounded bg-zinc-800 text-[10px] text-zinc-300 shrink-0">
+                {timing.currentSpeakerRole === 'self' ? '主持' : '嘉宾'}
+              </span>
+            </div>
+            <div className="rounded-lg border border-zinc-800 bg-zinc-950/70 px-3 py-2 flex items-center justify-between">
+              <span className="text-[11px] text-zinc-400">当前连续发言</span>
+              <span className="text-lg font-bold font-mono tabular-nums text-emerald-300">
+                {formatLiveMmSs(timing.continuousMs)}
+              </span>
+            </div>
+            <div className="rounded-lg border border-zinc-800 bg-zinc-950/70 px-3 py-2 flex items-center justify-between">
+              <span className="text-[11px] text-zinc-400">本场累计发言</span>
+              <span className="text-lg font-bold font-mono tabular-nums text-blue-300">
+                {formatLiveMmSs(timing.cumulativeMs)}
+              </span>
+            </div>
+          </div>
+        </section>
+
+        {(snap.prep?.topic || refText) && (
+          <section className="rounded-xl border border-zinc-800 bg-zinc-900/70 px-3.5 py-2.5 space-y-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2 min-w-0">
+                {snap.prep?.topic && (
+                  <span className="px-2 py-0.5 rounded bg-rose-500/10 border border-rose-500/30 text-[11px] text-rose-200 truncate max-w-[360px]">
+                    核心主题：{snap.prep.topic}
+                  </span>
+                )}
+              </div>
+              {refText && (
+                <button
+                  type="button"
+                  onClick={() => setShowRefMaterials((v) => !v)}
+                  className="px-2 py-0.5 rounded-md border border-emerald-500/35 bg-emerald-500/10 hover:bg-emerald-500/20 text-[11px] text-emerald-200 inline-flex items-center gap-1 cursor-pointer transition"
+                >
+                  <BookOpen className="w-3 h-3" />
+                  <span>{showRefMaterials ? '收起参考资料' : '查看参考资料'}</span>
+                </button>
+              )}
+            </div>
+
+            {showRefMaterials && refText && (
+              <div className="rounded-lg border border-emerald-500/30 bg-emerald-950/20 p-2.5 text-xs text-zinc-200 whitespace-pre-wrap leading-relaxed max-h-40 overflow-y-auto">
+                {refText}
+              </div>
+            )}
+          </section>
+        )}
       </div>
     );
   }

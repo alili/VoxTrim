@@ -168,6 +168,39 @@ export function buildEntitlementsForTier(
   tier: SubscriptionTier,
   periodEnd = ''
 ): UserEntitlements {
+  if (tier === 'dev') {
+    return {
+      tier: 'dev',
+      periodEnd,
+      maxShows: 9999,
+      maxGuests: 9999,
+      maxPlans: 9999,
+      allowCloudOutlineShare: true,
+      allowAiInterviewMap: true,
+      maxRecordingDurationMin: 0,
+      maxRecordingTracks: 9999,
+      allowMultiScenarioRecord: true,
+      allowHybridLiveAsr: true,
+      allowMergedTrackAsr: true,
+      allowAiLogicMap: true,
+      maxEditTracks: 9999,
+      allowMultiDeviceAlign: true,
+      maxActiveDocShares: 9999,
+      allowWatermarkFreeReport: true,
+      allowStyleProfileExport: true,
+      allowBroadcastLoudnessMaster: true,
+      allowReaperExport: true,
+      allowWavpubPublish: true,
+      allowFlagshipModels: true,
+      allowVolcengineAsr: true,
+      allowByok: true,
+      allowWechatArticle: true,
+      maxVoiceprints: 9999,
+      monthlyGrantAsrMinutes: 9999,
+      monthlyGrantPoints: 100_000,
+      pointsDiscount: 0.9,
+    };
+  }
   if (tier === 'studio') {
     return {
       tier: 'studio',
@@ -179,7 +212,7 @@ export function buildEntitlementsForTier(
       allowAiInterviewMap: true,
       maxRecordingDurationMin: 0,
       maxRecordingTracks: 9999,
-      allowMultiScenarioRecord: true,
+      allowMultiScenarioRecord: false,
       allowHybridLiveAsr: true,
       allowMergedTrackAsr: true,
       allowAiLogicMap: true,
@@ -272,7 +305,7 @@ export function isModelAllowedForTier(
   provider: string,
   model: string
 ): boolean {
-  if (tier === 'pro' || tier === 'studio') return true;
+  if (tier === 'pro' || tier === 'studio' || tier === 'dev') return true;
   if (provider === 'local_sensevoice' || provider === 'local_only' || provider === 'xfyun') return true;
   if (provider === 'volcengine_doubao') return false;
   const allowed = ECONOMY_MODELS_BY_PROVIDER[provider] || [];

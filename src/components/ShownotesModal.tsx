@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { requestConfirm } from './ConfirmDialog';
 import {
   ArrowDown,
   ArrowUp,
@@ -56,11 +57,13 @@ import {
   POSTER_THEME_OPTIONS,
   renderActivityPosterDataUrl,
 } from '../engine/posterRenderer';
+import { uploadImageToCloud } from '../engine/cloudSyncClient';
 
 type ShownotesSection = 'summary' | 'guests' | 'timeline' | 'activity' | 'benefits';
 
 interface ShownotesModalProps {
   open: boolean;
+  asPage?: boolean;
   initialTab?: ShownotesSection;
   state: PodcastProjectState;
   timeline: TimelineComputation;
@@ -72,6 +75,7 @@ interface ShownotesModalProps {
 
 export const ShownotesModal: React.FC<ShownotesModalProps> = ({
   open,
+  asPage = false,
   initialTab,
   state,
   timeline,
@@ -81,6 +85,7 @@ export const ShownotesModal: React.FC<ShownotesModalProps> = ({
   onClose,
 }) => {
   const [activeSection, setActiveSection] = useState<ShownotesSection>(() => initialTab || 'summary');
+  const [transcriptPromptDismissed, setTranscriptPromptDismissed] = useState(false);
 
   useEffect(() => {
     if (open && initialTab) {
@@ -188,10 +193,11 @@ export const ShownotesModal: React.FC<ShownotesModalProps> = ({
     }
   }, [state, timeline, cloudAvailability, onUpdateState, onNotify]);
 
-  // 首次打开时如果工程中尚未持久化 shownotes：写入初始草稿，若已配置云端 AI 则自动把文字稿发给 AI 生成
+  // 首次打开时如果工程中尚未持久化 shownotes：写入初始草稿（是否从文字稿生成由顶部询问条触发，避免静默覆盖）
   useEffect(() => {
     if (!open) {
       autoTriggeredRef.current = false;
+      setTranscriptPromptDismissed(false);
       return;
     }
     if (!state.shownotes) {
@@ -200,12 +206,8 @@ export const ShownotesModal: React.FC<ShownotesModalProps> = ({
         ...prev,
         shownotes: prev.shownotes ?? initial,
       }));
-      if (cloudAvailability.canUseCloud && !autoTriggeredRef.current) {
-        autoTriggeredRef.current = true;
-        void handleOneClickGenerate();
-      }
     }
-  }, [open, state, timeline, cloudAvailability.canUseCloud, onUpdateState, handleOneClickGenerate]);
+  }, [open, state, timeline, onUpdateState]);
 
   // 生成 / 刷新海报
   const handleRenderPoster = useCallback(
@@ -278,33 +280,33 @@ export const ShownotesModal: React.FC<ShownotesModalProps> = ({
   };
 
   const handleAvatarUpload = (guestId: string, file: File) => {
-    const reader = new FileReader();
-    reader.onload = () => {
-      const dataUrl = typeof reader.result === 'string' ? reader.result : undefined;
-      if (!dataUrl) return;
-      updateShownotes((sn) => ({
-        ...sn,
-        guests: sn.guests.map((g) =>
-          g.id === guestId ? { ...g, customAvatarUrl: dataUrl } : g
-        ),
-      }));
-    };
-    reader.readAsDataURL(file);
+    void uploadImageToCloud(file, { maxDim: 1200, quality: 0.84 })
+      .then((url) => {
+        updateShownotes((sn) => ({
+          ...sn,
+          guests: sn.guests.map((g) =>
+            g.id === guestId ? { ...g, customAvatarUrl: url } : g
+          ),
+        }));
+      })
+      .catch((err) => {
+        onNotify(`⚠️ 图片上传失败：${err instanceof Error ? err.message : '请重试'}`);
+      });
   };
 
   const handleBenefitImageUpload = (benefitId: string, file: File) => {
-    const reader = new FileReader();
-    reader.onload = () => {
-      const dataUrl = typeof reader.result === 'string' ? reader.result : undefined;
-      if (!dataUrl) return;
-      updateShownotes((sn) => ({
-        ...sn,
-        benefits: sn.benefits.map((b) =>
-          b.id === benefitId ? { ...b, imageUrl: dataUrl } : b
-        ),
-      }));
-    };
-    reader.readAsDataURL(file);
+    void uploadImageToCloud(file, { maxDim: 1200, quality: 0.84 })
+      .then((url) => {
+        updateShownotes((sn) => ({
+          ...sn,
+          benefits: sn.benefits.map((b) =>
+            b.id === benefitId ? { ...b, imageUrl: url } : b
+          ),
+        }));
+      })
+      .catch((err) => {
+        onNotify(`⚠️ 图片上传失败：${err instanceof Error ? err.message : '请重试'}`);
+      });
   };
 
   const navTabs: Array<{ id: ShownotesSection; label: string; icon: React.ReactNode }> = [
@@ -315,24 +317,66 @@ export const ShownotesModal: React.FC<ShownotesModalProps> = ({
     { id: 'benefits', label: `听友福利 (${shownotes.benefits.length})`, icon: <Gift className="w-3.5 h-3.5" /> },
   ];
 
-  return (
-    <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4">
-      <div className="w-full max-w-7xl h-[90vh] rounded-2xl border border-zinc-800 bg-zinc-950 text-zinc-100 shadow-2xl flex flex-col overflow-hidden">
+  const hasTranscriptBlocks = (state.blocks?.length || 0) > 0;
+  const needsTranscriptSummaryOrTimeline =
+    !shownotes.summary?.trim() || (shownotes.timeline?.length || 0) === 0;
+  const showTranscriptGenPrompt =
+    !transcriptPromptDismissed && hasTranscriptBlocks && needsTranscriptSummaryOrTimeline;
+
+  const content = (
+      <div
+        className={
+          asPage
+            ? 'flex-1 min-h-0 w-full bg-zinc-950 text-zinc-100 flex flex-col overflow-hidden'
+            : 'w-full max-w-7xl h-[90vh] rounded-2xl border border-zinc-800 bg-zinc-950 text-zinc-100 shadow-2xl flex flex-col overflow-hidden'
+        }
+      >
         {/* 顶部栏 */}
         <div className="shrink-0 px-5 py-3.5 border-b border-zinc-800 bg-zinc-900/90 flex items-center justify-between gap-3 flex-wrap">
-          <div className="flex items-center gap-2.5">
-            <div className="w-8 h-8 rounded-lg bg-amber-500/20 border border-amber-500/40 flex items-center justify-center text-amber-400">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <div className="w-8 h-8 rounded-lg bg-amber-500/20 border border-amber-500/40 flex items-center justify-center text-amber-400 shrink-0">
               <Sparkles className="w-4 h-4" />
             </div>
-            <div>
-              <h2 className="text-sm font-bold text-zinc-100">
-                一键生成 Shownotes 与活动抽奖海报
-              </h2>
-              <p className="text-[11px] text-zinc-400">
+            <div className="min-w-0">
+              <div className="flex items-center gap-2 flex-wrap">
+                <h2 className="text-sm font-bold text-zinc-100 truncate">
+                  {shownotes.episodeTitle?.trim() && shownotes.episodeTitle.trim() !== '未命名播客'
+                    ? `Shownotes · ${shownotes.episodeTitle.trim()}`
+                    : state.projectTitle?.trim()
+                    ? `Shownotes · ${state.projectTitle.trim()}`
+                    : 'Shownotes 与活动抽奖海报'}
+                </h2>
+                {(() => {
+                  const seasonVal =
+                    state.publishConfig?.episodeMeta?.seasonNumber?.trim() ||
+                    (state.planningSnapshot?.seasonNumber != null
+                      ? String(state.planningSnapshot.seasonNumber)
+                      : '');
+                  const episodeVal =
+                    state.publishConfig?.episodeMeta?.episodeNumber?.trim() ||
+                    (state.planningSnapshot?.episodeNumber != null
+                      ? String(state.planningSnapshot.episodeNumber)
+                      : '');
+                  if (!seasonVal && !episodeVal) return null;
+                  return (
+                    <span className="px-2 py-0.5 rounded-full bg-sky-500/15 border border-sky-500/30 text-[10.5px] font-mono text-sky-200 shrink-0">
+                      {[seasonVal ? `S${seasonVal}` : '', episodeVal ? `E${episodeVal}` : '']
+                        .filter(Boolean)
+                        .join(' · ')}
+                    </span>
+                  );
+                })()}
+                {shownotes.guests.length > 0 && (
+                  <span className="px-2 py-0.5 rounded-full bg-indigo-500/15 border border-indigo-500/30 text-[10.5px] text-indigo-200 truncate max-w-[260px]">
+                    嘉宾：{shownotes.guests.map((g) => g.name).filter(Boolean).join('、')}
+                  </span>
+                )}
+              </div>
+              <p className="text-[11px] text-zinc-400 truncate">
                 {lastEngineLabel ||
                   (cloudAvailability.canUseCloud
-                    ? `将发送精剪文字稿至 ${cloudAvailability.provider} AI 生成，支持随工程保存`
-                    : '基于当前精剪文稿、动态章节与音轨在本地生成，支持随工程保存')}
+                    ? `支持将精剪文字稿发送至 ${cloudAvailability.provider} AI 生成概要与时间轴，并随工程保存`
+                    : '支持基于当前精剪文稿、动态章节与音轨在本地生成，并随工程保存')}
               </p>
             </div>
           </div>
@@ -387,15 +431,58 @@ export const ShownotesModal: React.FC<ShownotesModalProps> = ({
               <span>导出 .md</span>
             </button>
 
-            <button
-              onClick={onClose}
-              className="p-1.5 rounded-lg text-zinc-400 hover:text-zinc-100 hover:bg-zinc-800 cursor-pointer"
-              title="关闭"
-            >
-              <X className="w-4 h-4" />
-            </button>
+            {asPage ? (
+              <button
+                onClick={onClose}
+                className="px-2.5 py-1.5 rounded-lg border border-zinc-700 bg-zinc-900 hover:bg-zinc-800 text-xs font-medium text-zinc-200 cursor-pointer"
+                title="返回上一视图"
+              >
+                返回
+              </button>
+            ) : (
+              <button
+                onClick={onClose}
+                className="p-1.5 rounded-lg text-zinc-400 hover:text-zinc-100 hover:bg-zinc-800 cursor-pointer"
+                title="关闭"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            )}
           </div>
         </div>
+
+        {/* 询问是否从文字稿生成概要与时间轴 */}
+        {showTranscriptGenPrompt && (
+          <div className="shrink-0 px-5 py-2.5 border-b border-amber-500/30 bg-amber-500/10 flex items-center justify-between gap-3 flex-wrap">
+            <div className="flex items-center gap-2 text-xs text-amber-100">
+              <Sparkles className="w-4 h-4 text-amber-400 shrink-0" />
+              <span>
+                检测到当前工程已包含文字稿（共 {state.blocks.length} 段），是否立即从文字稿生成
+                <strong>「节目概要」</strong>与<strong>「时间轴」</strong>？
+              </span>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => {
+                  setTranscriptPromptDismissed(true);
+                  void handleOneClickGenerate();
+                }}
+                disabled={generating}
+                className="px-3 py-1 rounded-lg bg-amber-600 hover:bg-amber-500 disabled:opacity-50 text-white text-xs font-semibold cursor-pointer"
+              >
+                {generating ? '生成中...' : '立即从文字稿生成'}
+              </button>
+              <button
+                type="button"
+                onClick={() => setTranscriptPromptDismissed(true)}
+                className="px-2.5 py-1 rounded-lg border border-zinc-700 bg-zinc-900/80 hover:bg-zinc-800 text-xs text-zinc-300 cursor-pointer"
+              >
+                暂不生成
+              </button>
+            </div>
+          </div>
+        )}
 
         {/* 二级导航 Tab */}
         <div className="shrink-0 px-5 py-2 border-b border-zinc-800 bg-zinc-900/50 flex items-center gap-1.5 overflow-x-auto">
@@ -584,12 +671,17 @@ export const ShownotesModal: React.FC<ShownotesModalProps> = ({
                           />
                           <button
                             type="button"
-                            onClick={() =>
+                            onClick={async () => {
+                              const ok = await requestConfirm({
+                                title: '确认删除参考资料',
+                                message: '确定要删除该条参考资料吗？',
+                              });
+                              if (!ok) return;
                               updateShownotes((sn) => ({
                                 ...sn,
                                 references: (sn.references ?? []).filter((_, i) => i !== idx),
-                              }))
-                            }
+                              }));
+                            }}
                             className="p-1 rounded text-zinc-500 hover:text-red-400 hover:bg-zinc-800 cursor-pointer"
                             title="删除"
                           >
@@ -608,7 +700,7 @@ export const ShownotesModal: React.FC<ShownotesModalProps> = ({
               <div className="space-y-3">
                 <div className="flex items-center justify-between">
                   <span className="text-xs text-zinc-400">
-                    支持配置每位嘉宾的名字、联系方式、社交账户与头像
+                    支持配置每位嘉宾的名字、联系方式、社交账户与个人海报
                   </span>
                   <div className="flex items-center gap-2">
                     <button
@@ -687,17 +779,17 @@ export const ShownotesModal: React.FC<ShownotesModalProps> = ({
                         {guest.customAvatarUrl ? (
                           <img
                             src={guest.customAvatarUrl}
-                            alt={guest.name}
-                            className="w-[60px] h-[60px] rounded-full object-cover border border-zinc-700"
+                            alt={`${guest.name} 海报`}
+                            className="w-[54px] h-[72px] rounded-lg object-cover border border-zinc-700"
                           />
                         ) : (
-                          <div className="w-[60px] h-[60px] rounded-full bg-zinc-800 border border-dashed border-zinc-600 flex items-center justify-center text-zinc-300 text-lg font-semibold select-none">
-                            {guest.name.trim().slice(0, 1) || <Users className="w-5 h-5 text-zinc-500" />}
+                          <div className="w-[54px] h-[72px] rounded-lg bg-zinc-800/60 border border-dashed border-zinc-600 flex items-center justify-center text-zinc-500 text-[10px] select-none">
+                            海报
                           </div>
                         )}
                         <label className="text-[10px] text-blue-400 hover:text-blue-300 cursor-pointer flex items-center gap-0.5">
                           <Upload className="w-2.5 h-2.5" />
-                          <span>{guest.customAvatarUrl ? '更换头像' : '上传头像'}</span>
+                          <span>{guest.customAvatarUrl ? '更换海报' : '上传海报'}</span>
                           <input
                             type="file"
                             accept="image/*"
@@ -878,9 +970,14 @@ export const ShownotesModal: React.FC<ShownotesModalProps> = ({
                                   />
                                   <button
                                     type="button"
-                                    onClick={() =>
-                                      updateSocialList(socialList.filter((_, idx) => idx !== sIdx))
-                                    }
+                                    onClick={async () => {
+                                      const ok = await requestConfirm({
+                                        title: '确认删除社交账号',
+                                        message: '确定要删除该社交账户吗？',
+                                      });
+                                      if (!ok) return;
+                                      updateSocialList(socialList.filter((_, idx) => idx !== sIdx));
+                                    }}
                                     title="删除该社交账户"
                                     className="col-span-1 p-1 text-zinc-500 hover:text-red-400 cursor-pointer flex justify-center"
                                   >
@@ -933,12 +1030,17 @@ export const ShownotesModal: React.FC<ShownotesModalProps> = ({
                           <ArrowDown className="w-3.5 h-3.5" />
                         </button>
                         <button
-                          onClick={() =>
+                          onClick={async () => {
+                            const ok = await requestConfirm({
+                              title: '确认移除嘉宾',
+                              message: `确定要移除嘉宾「${guest.name || '未命名嘉宾'}」吗？`,
+                            });
+                            if (!ok) return;
                             updateShownotes((sn) => ({
                               ...sn,
                               guests: sn.guests.filter((g) => g.id !== guest.id),
-                            }))
-                          }
+                            }));
+                          }}
                           className="p-1 text-zinc-500 hover:text-red-400 cursor-pointer"
                           title="移除嘉宾"
                         >
@@ -1096,12 +1198,17 @@ export const ShownotesModal: React.FC<ShownotesModalProps> = ({
                     </div>
 
                     <button
-                      onClick={() =>
+                      onClick={async () => {
+                        const ok = await requestConfirm({
+                          title: '确认删除章节',
+                          message: `确定要删除章节「${item.title || '未命名章节'}」吗？`,
+                        });
+                        if (!ok) return;
                         updateShownotes((sn) => ({
                           ...sn,
                           timeline: sn.timeline.filter((t) => t.id !== item.id),
-                        }))
-                      }
+                        }));
+                      }}
                       className="p-1 text-zinc-500 hover:text-red-400 cursor-pointer"
                     >
                       <Trash2 className="w-4 h-4" />
@@ -1464,12 +1571,17 @@ export const ShownotesModal: React.FC<ShownotesModalProps> = ({
                         className="flex-1 px-2.5 py-1.5 rounded border border-zinc-700 bg-zinc-950 text-zinc-100 font-semibold"
                       />
                       <button
-                        onClick={() =>
+                        onClick={async () => {
+                          const ok = await requestConfirm({
+                            title: '确认删除福利项',
+                            message: `确定要删除福利「${ben.title || '未命名福利'}」吗？`,
+                          });
+                          if (!ok) return;
                           updateShownotes((sn) => ({
                             ...sn,
                             benefits: sn.benefits.filter((b) => b.id !== ben.id),
-                          }))
-                        }
+                          }));
+                        }}
                         className="p-1 text-zinc-500 hover:text-red-400 cursor-pointer"
                       >
                         <Trash2 className="w-4 h-4" />
@@ -1532,14 +1644,19 @@ export const ShownotesModal: React.FC<ShownotesModalProps> = ({
                             </label>
                             <button
                               type="button"
-                              onClick={() =>
+                              onClick={async () => {
+                                const ok = await requestConfirm({
+                                  title: '确认移除图片',
+                                  message: '确定要移除该福利图片吗？',
+                                });
+                                if (!ok) return;
                                 updateShownotes((sn) => ({
                                   ...sn,
                                   benefits: sn.benefits.map((b) =>
                                     b.id === ben.id ? { ...b, imageUrl: undefined } : b
                                   ),
-                                }))
-                              }
+                                }));
+                              }}
                               className="px-2.5 py-1 rounded border border-zinc-800 hover:border-red-500/40 text-[11px] text-zinc-400 hover:text-red-400 cursor-pointer inline-flex items-center gap-1"
                             >
                               <Trash2 className="w-3 h-3" />
@@ -1633,16 +1750,12 @@ export const ShownotesModal: React.FC<ShownotesModalProps> = ({
                           key={g.id}
                           className="flex items-center gap-2.5 p-2 rounded-lg bg-zinc-900 border border-zinc-800/80"
                         >
-                          {g.customAvatarUrl ? (
+                          {g.customAvatarUrl && (
                             <img
                               src={g.customAvatarUrl}
-                              alt={g.name}
-                              className="w-[34px] h-[34px] rounded-full object-cover border border-zinc-700 shrink-0"
+                              alt={`${g.name} 海报`}
+                              className="w-9 h-12 rounded-md object-cover border border-zinc-700 shrink-0"
                             />
-                          ) : (
-                            <div className="w-[34px] h-[34px] rounded-full bg-zinc-800 border border-zinc-700 flex items-center justify-center text-zinc-300 text-xs font-semibold shrink-0">
-                              {g.name.trim().slice(0, 1) || '?'}
-                            </div>
                           )}
                           <div className="min-w-0 flex-1">
                             <div className="font-semibold text-zinc-100 truncate">
@@ -1738,6 +1851,15 @@ export const ShownotesModal: React.FC<ShownotesModalProps> = ({
           </div>
         </div>
       </div>
+  );
+
+  if (asPage) {
+    return content;
+  }
+
+  return (
+    <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4">
+      {content}
     </div>
   );
 };

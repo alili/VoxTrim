@@ -386,3 +386,269 @@ export async function shareEpisodeOutlineToCloud(params: {
     wordCount: 0,
   });
 }
+
+export async function fetchPlanningStudioFromCloud(token: string): Promise<{
+  state: unknown | null;
+  updatedAt: string | null;
+}> {
+  const baseUrl = getCloudBaseUrl();
+  if (!baseUrl) {
+    throw new Error('尚未配置云端服务地址');
+  }
+  const resp = await fetch(`${baseUrl}/api/planning/studio`, {
+    method: 'GET',
+    headers: {
+      Authorization: `Bearer ${token}`,
+    },
+  });
+  const data = (await resp.json().catch(() => ({}))) as {
+    state?: unknown | null;
+    updatedAt?: string | null;
+    error?: string;
+  };
+  if (!resp.ok) {
+    throw new Error(data.error || `拉取云端节目规划失败 (HTTP ${resp.status})`);
+  }
+  return {
+    state: data.state ?? null,
+    updatedAt: data.updatedAt ?? null,
+  };
+}
+
+function compactPlanningStudioForCloud(state: unknown): unknown {
+  if (!state || typeof state !== 'object') return state;
+  const raw = JSON.stringify({ state });
+  // Cloudflare D1 单条 SQL 参数上限约 1MB，预留安全余量
+  if (raw.length <= 850_000) return state;
+
+  const clone = JSON.parse(JSON.stringify(state)) as Record<string, unknown>;
+
+  // 1. 优先裁剪往期节目的富文本 HTML 与过长摘要
+  const trimEpisodes = (eps: unknown) => {
+    if (!Array.isArray(eps)) return;
+    for (const ep of eps) {
+      if (ep && typeof ep === 'object') {
+        const item = ep as Record<string, unknown>;
+        if (typeof item.descriptionHtml === 'string' && item.descriptionHtml.length > 300) {
+          delete item.descriptionHtml;
+        }
+        if (typeof item.summary === 'string' && item.summary.length > 400) {
+          item.summary = `${item.summary.slice(0, 400)}…`;
+        }
+      }
+    }
+  };
+  trimEpisodes(clone.pastEpisodes);
+  if (Array.isArray(clone.shows)) {
+    for (const s of clone.shows) {
+      if (s && typeof s === 'object') {
+        trimEpisodes((s as Record<string, unknown>).pastEpisodes);
+      }
+    }
+  }
+  if (JSON.stringify({ state: clone }).length <= 850_000) return clone;
+
+  // 2. 若仍超限，清理单张超过 120KB 的内嵌 base64 大图，确保嘉宾库主体数据可正常同步
+  const stripLargeDataUrl = (obj: Record<string, unknown>, key: string) => {
+    const val = obj[key];
+    if (typeof val === 'string' && val.startsWith('data:image/') && val.length > 120_000) {
+      obj[key] = '';
+    }
+  };
+  if (Array.isArray(clone.people)) {
+    for (const p of clone.people) {
+      if (p && typeof p === 'object') {
+        stripLargeDataUrl(p as Record<string, unknown>, 'posterUrl');
+        stripLargeDataUrl(p as Record<string, unknown>, 'avatarUrl');
+      }
+    }
+  }
+  if (Array.isArray(clone.shows)) {
+    for (const s of clone.shows) {
+      if (s && typeof s === 'object') {
+        stripLargeDataUrl(s as Record<string, unknown>, 'coverUrl');
+      }
+    }
+  }
+  return clone;
+}
+
+export async function savePlanningStudioToCloud(
+  token: string,
+  state: unknown
+): Promise<{ updatedAt: string }> {
+  const baseUrl = getCloudBaseUrl();
+  if (!baseUrl) {
+    throw new Error('尚未配置云端服务地址');
+  }
+  const safeState = compactPlanningStudioForCloud(state);
+  const resp = await fetch(`${baseUrl}/api/planning/studio`, {
+    method: 'PUT',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify({ state: safeState }),
+  });
+  const data = (await resp.json().catch(() => ({}))) as {
+    updatedAt?: string;
+    error?: string;
+  };
+  if (!resp.ok) {
+    if (resp.status === 401) {
+      throw new Error(data.error || '登录凭证已过期，请重新登录声裁账号');
+    }
+    throw new Error(data.error || `保存节目规划到云端失败 (HTTP ${resp.status})`);
+  }
+  return {
+    updatedAt: data.updatedAt || new Date().toISOString(),
+  };
+}
+
+async function compressImageFileToBlob(
+  file: File,
+  maxDim = 1200,
+  quality = 0.84
+): Promise<{ blob: Blob; mimeType: string; fileName: string }> {
+  if (typeof Image === 'undefined' || typeof document === 'undefined') {
+    return { blob: file, mimeType: file.type || 'image/jpeg', fileName: file.name || 'image.jpg' };
+  }
+  const dataUrl = await new Promise<string>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(typeof reader.result === 'string' ? reader.result : '');
+    reader.onerror = () => reject(new Error('读取本地图片失败'));
+    reader.readAsDataURL(file);
+  });
+  if (!dataUrl) {
+    return { blob: file, mimeType: file.type || 'image/jpeg', fileName: file.name || 'image.jpg' };
+  }
+  return await new Promise((resolve) => {
+    const img = new Image();
+    img.onload = () => {
+      try {
+        const ratio = Math.min(1, maxDim / Math.max(img.width || 1, img.height || 1));
+        const w = Math.max(1, Math.round(img.width * ratio));
+        const h = Math.max(1, Math.round(img.height * ratio));
+        const canvas = document.createElement('canvas');
+        canvas.width = w;
+        canvas.height = h;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) {
+          resolve({ blob: file, mimeType: file.type || 'image/jpeg', fileName: file.name || 'image.jpg' });
+          return;
+        }
+        ctx.drawImage(img, 0, 0, w, h);
+        canvas.toBlob(
+          (blob) => {
+            if (blob && blob.size > 0) {
+              resolve({ blob, mimeType: 'image/jpeg', fileName: 'upload.jpg' });
+            } else {
+              resolve({ blob: file, mimeType: file.type || 'image/jpeg', fileName: file.name || 'image.jpg' });
+            }
+          },
+          'image/jpeg',
+          quality
+        );
+      } catch {
+        resolve({ blob: file, mimeType: file.type || 'image/jpeg', fileName: file.name || 'image.jpg' });
+      }
+    };
+    img.onerror = () =>
+      resolve({ blob: file, mimeType: file.type || 'image/jpeg', fileName: file.name || 'image.jpg' });
+    img.src = dataUrl;
+  });
+}
+
+/**
+ * 将本地图片压缩并上传到云端对象存储接口，返回可直接访问的 HTTP 图片 URL（避免内嵌 base64）。
+ */
+export async function uploadImageToCloud(
+  file: File,
+  options?: { maxDim?: number; quality?: number; token?: string | null }
+): Promise<string> {
+  const baseUrl = getCloudBaseUrl();
+  if (!baseUrl) {
+    throw new Error('尚未配置云端服务地址');
+  }
+  const { blob, fileName } = await compressImageFileToBlob(
+    file,
+    options?.maxDim ?? 1200,
+    options?.quality ?? 0.84
+  );
+  const form = new FormData();
+  form.append('file', blob, fileName);
+
+  const headers: Record<string, string> = {};
+  if (options?.token?.trim()) {
+    headers.Authorization = `Bearer ${options.token.trim()}`;
+  }
+
+  const resp = await fetch(`${baseUrl}/api/media/upload`, {
+    method: 'POST',
+    headers,
+    body: form,
+  });
+  const data = (await resp.json().catch(() => ({}))) as {
+    url?: string;
+    error?: string;
+  };
+  if (!resp.ok || !data.url) {
+    throw new Error(data.error || `图片上传失败 (HTTP ${resp.status})`);
+  }
+  return data.url;
+}
+
+const DATA_IMAGE_URI_RE = /data:image\/([a-zA-Z0-9.+-]+);base64,([A-Za-z0-9+/=\s]+)/g;
+
+/**
+ * 将 data:image/...;base64,... 字符串转为 File 并上传到云端图床，返回 HTTP URL；
+ * 若非 data:image 格式则原样返回。
+ */
+export async function uploadDataUrlToCloud(
+  maybeDataUrl: string,
+  options?: { maxDim?: number; quality?: number; token?: string | null }
+): Promise<string> {
+  const trimmed = (maybeDataUrl || '').trim();
+  if (!trimmed.startsWith('data:image/')) {
+    return maybeDataUrl;
+  }
+  const match = trimmed.match(/^data:image\/([a-zA-Z0-9.+-]+);base64,([\s\S]+)$/);
+  if (!match) {
+    return maybeDataUrl;
+  }
+  const subtype = match[1].toLowerCase();
+  const base64Body = match[2].replace(/\s+/g, '');
+  const binary = atob(base64Body);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  const ext = subtype === 'jpeg' ? 'jpg' : subtype.replace(/[^a-z0-9]/g, '') || 'png';
+  const mime = `image/${subtype}`;
+  const file = new File([bytes], `inline-image.${ext}`, { type: mime });
+  return uploadImageToCloud(file, options);
+}
+
+/**
+ * 扫描文本（如 Markdown / HTML）中内嵌的 data:image/...;base64,... 图片，
+ * 批量上传到云端图床并替换为短 HTTP URL（相同 data URI 自动去重复用）。
+ */
+export async function replaceInlineDataImagesInText(
+  text: string,
+  options?: { maxDim?: number; quality?: number; token?: string | null }
+): Promise<string> {
+  if (!text || !text.includes('data:image/')) {
+    return text;
+  }
+  const matches = Array.from(text.matchAll(DATA_IMAGE_URI_RE));
+  if (matches.length === 0) {
+    return text;
+  }
+  const uniqueUris = Array.from(new Set(matches.map((m) => m[0])));
+  const urlMap = new Map<string, string>();
+  for (const uri of uniqueUris) {
+    const uploaded = await uploadDataUrlToCloud(uri, options);
+    urlMap.set(uri, uploaded);
+  }
+  return text.replace(DATA_IMAGE_URI_RE, (full) => urlMap.get(full) || full);
+}

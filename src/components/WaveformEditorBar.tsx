@@ -1,6 +1,10 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
+  computeEditingHeatmapStats,
+  formatListeningDuration,
+} from '../engine/editingHeatmap';
+import {
   ArrowDown,
   ArrowUp,
   BarChart3,
@@ -72,6 +76,7 @@ import {
 } from '../engine/cutAnalysisEngine';
 import {
   getPlayheadSec,
+  setActivePlaybackTarget,
   setPlayheadSec as setGlobalPlayheadSec,
   subscribePlayhead,
   useActiveBlockId,
@@ -87,6 +92,8 @@ import {
   computeHorizontalDeckCardWidthPx,
   computeResizedSelectionRange,
   computeWaveformFocusViewport,
+  buildBgmVoiceWindows,
+  computeIntroBgmDuckMultiplier,
   computeWordGapSnapPointsSec,
   findParagraphHintAtSec,
   formatMmSs,
@@ -96,6 +103,7 @@ import {
   MappedTokenTimeline,
   resolveWaveformZoomShortcutAction,
   mergeCompactDeckTurnGroups,
+  OverlapDecisionStatus,
   OverlapTimelineRegion,
   ParagraphHintSegment,
   PLAYHEAD_AUTO_SCROLL_ANCHOR,
@@ -185,6 +193,7 @@ import { PLAYBACK_RATES } from './TopStudioBar';
 import {
   audioPreview,
   resolveEditedPlayheadToSource,
+  resolveUiPlaybackTarget,
   type AudioOutputDeviceOption,
 } from '../engine/audioPreviewEngine';
 import { computeHoverScrubRate, TimelineScrubSample } from '../engine/timelineScrubSpeed';
@@ -234,7 +243,7 @@ interface WaveformEditorBarProps {
   onWaveformCutAction: (
     startSec: number,
     endSec: number,
-    action: 'ripple_all' | 'mute_lane' | 'bleep_range' | 'add_highlight' | 'cancel_ducking',
+    action: 'ripple_all' | 'mute_lane' | 'mute_other_lanes' | 'bleep_range' | 'add_highlight' | 'cancel_ducking',
     targetSpeakerId?: string
   ) => void;
   onToggleTrackSolo?: (trackId: string) => void;
@@ -304,6 +313,8 @@ interface WaveformEditorBarProps {
   cutCategoryFilter?: CutCategory | 'all';
   inspectedCutId?: string | null;
   onInspectCutPoint?: (cut: CutPointItem, anchorPos?: { x: number; y: number }) => void;
+  onUndoCut?: (cut: CutPointItem) => void;
+  onAuditionCut?: (cut: CutPointItem) => void;
   onOpenCutReportModal?: (tab?: 'cuts' | 'report' | 'profile') => void;
   onConfirmProofreadDelete?: (annotation: DocumentProofreadAnnotation) => void;
   onConfirmProofreadHighlight?: (annotation: DocumentProofreadAnnotation) => void;
@@ -978,7 +989,7 @@ const DeckTurnCard: React.FC<DeckTurnCardProps> = React.memo(
     turn,
     idx,
     relOffset,
-    actionsAlwaysVisible,
+    actionsAlwaysVisible: _actionsAlwaysVisible,
     isRangeHit,
     showChapter,
     deckFlowMode,
@@ -992,8 +1003,8 @@ const DeckTurnCard: React.FC<DeckTurnCardProps> = React.memo(
     draftHintTextInTurn,
     saveHintToGlossaryInTurn,
     renderInteractiveTokens,
-    canDelete,
-    canMute,
+    canDelete: _canDelete,
+    canMute: _canMute,
     canEditHint,
     canToggleOverlapMute,
     canToggleOverlapKeepFull,
@@ -1003,7 +1014,6 @@ const DeckTurnCard: React.FC<DeckTurnCardProps> = React.memo(
     const isNeighbor = relOffset !== null && relOffset !== 0;
     const isHorizontal = deckFlowMode === 'horizontal';
     const isNarrowHorizontal = isHorizontal && turn.horizontalWidthPx < 210;
-    const isCompactActions = isHorizontal && turn.horizontalWidthPx < 190;
 
     const cardRef = useCallback(
       (el: HTMLDivElement | null) => {
@@ -1018,10 +1028,11 @@ const DeckTurnCard: React.FC<DeckTurnCardProps> = React.memo(
             width: `${turn.horizontalWidthPx}px`,
             contentVisibility: 'auto',
             containIntrinsicSize: `${turn.horizontalWidthPx}px 158px`,
+            contain: 'layout style',
           }
         : { width: `${turn.horizontalWidthPx}px` }
       : !isCurrent && !isNeighbor
-      ? { contentVisibility: 'auto', containIntrinsicSize: '0 104px' }
+      ? { contentVisibility: 'auto', containIntrinsicSize: '0 104px', contain: 'layout style' }
       : undefined;
 
     return (
@@ -1120,95 +1131,7 @@ const DeckTurnCard: React.FC<DeckTurnCardProps> = React.memo(
               </span>
             )}
           </div>
-
-          {!isHorizontal && (
-            <div
-              className={`flex items-center gap-1 shrink-0 transition-opacity ${
-                actionsAlwaysVisible ? 'opacity-100' : 'opacity-0 group-hover/turn:opacity-100'
-              }`}
-            >
-              <button
-                type="button"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  callbacks.onFocusTurnWaveform(turn);
-                }}
-                title="缩放并居中聚焦此发言段的下方波形"
-                className="px-1.5 py-0.5 rounded bg-zinc-800 hover:bg-zinc-700 border border-zinc-700 text-zinc-200 text-[10px] inline-flex items-center gap-0.5 cursor-pointer"
-              >
-                <Search className="w-2.5 h-2.5 text-blue-400" />
-                <span>聚焦</span>
-              </button>
-              {canDelete && (
-                <button
-                  type="button"
-                  onClick={() => callbacks.onDeleteTurn(turn.allWordTokenIds)}
-                  title="一键波纹切除整段发言"
-                  className="px-1.5 py-0.5 rounded bg-red-500/15 hover:bg-red-500/30 border border-red-500/35 text-red-300 text-[10px] inline-flex items-center gap-0.5 cursor-pointer"
-                >
-                  <Scissors className="w-2.5 h-2.5" />
-                  <span>切段</span>
-                </button>
-              )}
-              {canMute && (
-                <button
-                  type="button"
-                  onClick={() => callbacks.onMuteTurn(turn.allWordTokenIds)}
-                  title="仅静音本发言人此段声音（不改变总时长）"
-                  className="px-1.5 py-0.5 rounded bg-zinc-800 hover:bg-zinc-700 border border-zinc-700 text-zinc-300 text-[10px] inline-flex items-center gap-0.5 cursor-pointer"
-                >
-                  <VolumeX className="w-2.5 h-2.5" />
-                  <span>静音</span>
-                </button>
-              )}
-            </div>
-          )}
         </div>
-
-        {isHorizontal && (
-          <div className="absolute top-1 right-1 z-10 flex items-center gap-0.5 px-1 py-0.5 rounded bg-zinc-900/95 backdrop-blur-xs border border-zinc-700/80 shadow-sm opacity-0 pointer-events-none group-hover/turn:opacity-100 group-hover/turn:pointer-events-auto transition-opacity">
-            <button
-              type="button"
-              onClick={(e) => {
-                e.stopPropagation();
-                callbacks.onFocusTurnWaveform(turn);
-              }}
-              title="缩放并居中聚焦此发言段的下方波形"
-              className="px-1 py-0.5 rounded hover:bg-zinc-800 text-zinc-200 text-[10px] inline-flex items-center gap-0.5 cursor-pointer"
-            >
-              <Search className="w-2.5 h-2.5 text-blue-400" />
-              {!isCompactActions && <span>聚焦</span>}
-            </button>
-            {canDelete && (
-              <button
-                type="button"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  callbacks.onDeleteTurn(turn.allWordTokenIds);
-                }}
-                title="一键波纹切除整段发言"
-                className="px-1 py-0.5 rounded hover:bg-red-500/25 text-red-300 text-[10px] inline-flex items-center gap-0.5 cursor-pointer"
-              >
-                <Scissors className="w-2.5 h-2.5" />
-                {!isCompactActions && <span>切段</span>}
-              </button>
-            )}
-            {canMute && (
-              <button
-                type="button"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  callbacks.onMuteTurn(turn.allWordTokenIds);
-                }}
-                title="仅静音本发言人此段声音（不改变总时长）"
-                className="px-1 py-0.5 rounded hover:bg-zinc-800 text-zinc-300 text-[10px] inline-flex items-center gap-0.5 cursor-pointer"
-              >
-                <VolumeX className="w-2.5 h-2.5" />
-                {!isCompactActions && <span>静音</span>}
-              </button>
-            )}
-          </div>
-        )}
 
         <div
           data-token-stream="1"
@@ -1294,7 +1217,8 @@ const DeckTurnCard: React.FC<DeckTurnCardProps> = React.memo(
                         callbacks.onShortenSilence(m.token.id);
                       }}
                       title="单击跳转游标定位停顿（不缩放） · 双击压缩气口至 0.45s"
-                      className={`inline-block py-0 rounded leading-5 align-baseline cursor-pointer transition-colors select-none ${
+                      data-token-flat-idx={flatIndex}
+                      className={`inline-block py-0 rounded leading-5 align-baseline cursor-pointer select-none ${
                         isHorizontal ? 'px-1 mx-0.5 text-[10.5px]' : 'px-1.5 mx-1 text-[11px]'
                       } ${
                         isWaveRangeToken
@@ -1360,7 +1284,7 @@ const DeckTurnCard: React.FC<DeckTurnCardProps> = React.memo(
                   : '';
 
                 const tokenCls = [
-                  'inline p-0 m-0 cursor-pointer transition-colors select-none',
+                  'inline p-0 m-0 cursor-pointer select-none',
                   isWaveRangeToken
                     ? 'bg-rose-500/85 text-white rounded-[3px] shadow-[0_0_0_1.5px_rgba(253,164,175,0.85)]'
                     : isSelected
@@ -1431,8 +1355,41 @@ const DeckTurnCard: React.FC<DeckTurnCardProps> = React.memo(
           >
             {turn.overlaps.slice(0, 1).map((ov) => (
               <React.Fragment key={ov.id}>
-                <span className="text-purple-200 truncate">
-                  🔀 副轨重合：{ov.secondarySpeakerName}
+                <span className="inline-flex items-center gap-1 min-w-0">
+                  <span className="text-purple-200 truncate">
+                    🔀 副轨：{ov.secondarySpeakerName}
+                  </span>
+                  {ov.decisionStatus === 'muted_secondary' || ov.muted ? (
+                    <span className="px-1 py-0.2 rounded bg-zinc-800 text-zinc-400 text-[9.5px] shrink-0">
+                      ✓ 仅保主讲
+                    </span>
+                  ) : ov.decisionStatus === 'kept_both' || ov.keepFullVolume ? (
+                    <span className="px-1 py-0.2 rounded bg-emerald-500/20 border border-emerald-500/40 text-emerald-300 text-[9.5px] shrink-0">
+                      ✓ 保留双人
+                    </span>
+                  ) : ov.decisionStatus === 'auto_bleed_suppressed' ? (
+                    <span
+                      className="px-1 py-0.2 rounded bg-cyan-500/15 border border-cyan-500/35 text-cyan-300 text-[9.5px] shrink-0"
+                      title={
+                        typeof ov.waveformSimilarity === 'number'
+                          ? `波形相似度 ${(ov.waveformSimilarity * 100).toFixed(0)}%，已自动压制串音只保主讲`
+                          : '已自动压制串音只保主讲'
+                      }
+                    >
+                      🔇 串音已抑
+                    </span>
+                  ) : (
+                    <span
+                      className="px-1 py-0.2 rounded bg-amber-500/20 border border-amber-500/45 text-amber-200 text-[9.5px] shrink-0"
+                      title={
+                        typeof ov.waveformSimilarity === 'number'
+                          ? `波形相似度 ${(ov.waveformSimilarity * 100).toFixed(0)}%，识别为不同发言人，等待决策`
+                          : '识别为不同发言人，等待决策'
+                      }
+                    >
+                      ⚡ 待决策
+                    </span>
+                  )}
                 </span>
                 <span className="inline-flex items-center gap-1 shrink-0">
                   <button
@@ -1490,7 +1447,7 @@ const DeckTurnCard: React.FC<DeckTurnCardProps> = React.memo(
                           : 'bg-zinc-800 border-zinc-600 text-zinc-200 hover:bg-zinc-700'
                       }`}
                     >
-                      {ov.keepFullVolume ? '原声中' : '切换原声'}
+                      {ov.keepFullVolume ? '已保留双人' : '保留双人'}
                     </button>
                   )}
                 </span>
@@ -1571,6 +1528,8 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
   cutCategoryFilter = 'all',
   inspectedCutId = null,
   onInspectCutPoint,
+  onUndoCut,
+  onAuditionCut,
   onOpenCutReportModal,
   onConfirmProofreadDelete,
   onConfirmProofreadHighlight,
@@ -1839,17 +1798,24 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
 
   const seekDuringDrag = (bodySec: number) => {
     const clampedBody = Math.max(0, Math.min(timeline.totalEditedDurationSec, bodySec));
-    setGlobalPlayheadSec(bodyOffsetSec + clampedBody);
+    const absSec = bodyOffsetSec + clampedBody;
+    setGlobalPlayheadSec(absSec);
+    const { activeBlockId: dragBlk, activeTokenId: dragTok } = resolveUiPlaybackTarget(
+      state,
+      timeline,
+      absSec
+    );
+    setActivePlaybackTarget(dragBlk, dragTok);
     const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
     if (now - lastDragAudioSeekPerfRef.current >= 80) {
       lastDragAudioSeekPerfRef.current = now;
-      onRawSeekToSec(bodyOffsetSec + clampedBody);
+      onRawSeekToSec(absSec);
     }
   };
   const onWaveformCutAction = (
     startBodySec: number,
     endBodySec: number,
-    op: 'ripple_all' | 'mute_lane' | 'bleep_range' | 'add_highlight' | 'cancel_ducking',
+    op: 'ripple_all' | 'mute_lane' | 'mute_other_lanes' | 'bleep_range' | 'add_highlight' | 'cancel_ducking',
     trackId?: string
   ) => onRawWaveformCutAction(bodyOffsetSec + startBodySec, bodyOffsetSec + endBodySec, op, trackId);
 
@@ -1870,6 +1836,29 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
   const containerRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const baseCacheCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const baseCacheMetaRef = useRef({
+    viewStartRatio: 0,
+    zoom: 1,
+    viewportW: 0,
+    cacheW: 0,
+    dpr: 1,
+  });
+  const visualViewStartRatioRef = useRef(0);
+  const smoothScrollAnimRef = useRef<{
+    active: boolean;
+    fromRatio: number;
+    toRatio: number;
+    startPerfMs: number;
+    durationMs: number;
+    rafId: number | null;
+  }>({
+    active: false,
+    fromRatio: 0,
+    toRatio: 0,
+    startPerfMs: 0,
+    durationMs: 280,
+    rafId: null,
+  });
   const scrubberRef = useRef<HTMLDivElement | null>(null);
   const deckScrollRef = useRef<HTMLDivElement | null>(null);
   const turnItemRefs = useRef<Map<string, HTMLDivElement>>(new Map());
@@ -1884,8 +1873,19 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
     active: boolean;
     moved: boolean;
     anchorIdx: number;
+    lastEndIdx: number;
     additive: boolean;
-  }>({ active: false, moved: false, anchorIdx: 0, additive: false });
+    startX: number;
+    startY: number;
+  }>({
+    active: false,
+    moved: false,
+    anchorIdx: 0,
+    lastEndIdx: -1,
+    additive: false,
+    startX: 0,
+    startY: 0,
+  });
   const deckLastClickedIdxRef = useRef<number | null>(null);
 
   const [dockHeight, setDockHeight] = useState<number>(DEFAULT_DOCK_HEIGHT);
@@ -1920,6 +1920,7 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
     durationSec: number;
   } | null>(null);
   const [draftMainContentStartSec, setDraftMainContentStartSec] = useState<number | null>(null);
+  const [mainContentStartInput, setMainContentStartInput] = useState<string | null>(null);
   const [draftIntroVoStartSec, setDraftIntroVoStartSec] = useState<number | null>(null);
   const outroTrimActiveRef = useRef<boolean>(false);
   const bgmClipHitBoxesRef = useRef<
@@ -2055,6 +2056,29 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
   const coldHighlightEdgeHitBoxesRef = useRef<Array<{ highlightId: string; x0: number; x1: number }>>([]);
   const coldHighlightBadgeHitBoxesRef = useRef<Array<{ highlightId: string; x1: number; y1: number; x2: number; y2: number }>>([]);
   const coldGroupGrabHitBoxRef = useRef<{ x1: number; y1: number; x2: number; y2: number } | null>(null);
+  const introVoGrabHitBoxRef = useRef<{ x1: number; y1: number; x2: number; y2: number } | null>(null);
+  const introVoFallbackPeaksRef = useRef<{ key: string; peaks: number[] } | null>(null);
+  const [introVoPeaksRev, setIntroVoPeaksRev] = useState(0);
+
+  useEffect(() => {
+    const vo = state.introVoiceover;
+    if (!vo?.enabled) return;
+    if (Array.isArray(vo.peaks) && vo.peaks.length >= 16) return;
+    const key = `${vo.filePath || ''}|${vo.audioUrl || ''}`;
+    if (!key || key === '|') return;
+    if (introVoFallbackPeaksRef.current?.key === key && introVoFallbackPeaksRef.current.peaks.length >= 16) {
+      return;
+    }
+    let cancelled = false;
+    void audioPreview.getOrComputeAuxPeaks(vo.audioUrl, vo.filePath, 240).then((peaks) => {
+      if (cancelled || !peaks || peaks.length < 16) return;
+      introVoFallbackPeaksRef.current = { key, peaks };
+      setIntroVoPeaksRev((r) => r + 1);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [state.introVoiceover?.enabled, state.introVoiceover?.audioUrl, state.introVoiceover?.filePath, state.introVoiceover?.peaks]);
   const hoveredHighlightIdRef = useRef<string | null>(null);
   const coldGroupDragRef = useRef<{
     origItems: Array<{ highlight: HighlightClip; origStartSec: number }>;
@@ -2114,6 +2138,7 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
     canHoverMuteSelectedTokens: boolean;
     cutSelection: () => void;
     muteHoveredSelection: () => void;
+    muteOtherLanesSelection: () => void;
     muteHoveredSelectedTokens: () => void;
     bleepSelection: () => void;
     clearSelection: () => void;
@@ -2125,6 +2150,7 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
     canHoverMuteSelectedTokens: false,
     cutSelection: () => {},
     muteHoveredSelection: () => {},
+    muteOtherLanesSelection: () => {},
     muteHoveredSelectedTokens: () => {},
     bleepSelection: () => {},
     clearSelection: () => {},
@@ -2154,11 +2180,15 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
     }
   }, [canHoverScrubAtZoom, stopHoverScrub]);
   const [viewStartRatio, setViewStartRatio] = useState<number>(0);
+  if (!smoothScrollAnimRef.current.active) {
+    visualViewStartRatioRef.current = viewStartRatio;
+  }
   const [dragging, setDragging] = useState(false);
   const dragRawStartRatioRef = useRef<number | null>(null);
   const rawSelRangeRef = useRef<[number, number] | null>(null);
   const [selStartRatio, setSelStartRatio] = useState<number | null>(null);
   const [selEndRatio, setSelEndRatio] = useState<number | null>(null);
+  const draftSelRangeRef = useRef<[number, number] | null>(null);
   const [selLaneIdx, setSelLaneIdx] = useState<number>(0);
   const [hoverLaneIdx, setHoverLaneIdx] = useState<number | null>(null);
   const [overlapJumpIdx, setOverlapJumpIdx] = useState<number>(0);
@@ -2180,6 +2210,33 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
       return next;
     });
   }, []);
+  const resolveCutPointAtCanvasPos = useCallback(
+    (localX: number, localY: number): CutPointItem | null => {
+      if (!showCutMarkers || cutPoints.length === 0) return null;
+      const hitBox = cutBadgeHitBoxesRef.current.find(
+        (b) => localX >= b.x1 && localX <= b.x2 && localY >= b.y1 && localY <= b.y2
+      );
+      if (!hitBox) return null;
+      const candidateCuts =
+        cutOverviewActive && cutCategoryFilter !== 'all'
+          ? cutPoints.filter((c) => c.category === cutCategoryFilter)
+          : cutPoints;
+      const pool = candidateCuts.length > 0 ? candidateCuts : cutPoints;
+      const exactMatch = hitBox.cutId ? pool.find((c) => c.id === hitBox.cutId) : undefined;
+      if (exactMatch) return exactMatch;
+      let best = pool[0];
+      let bestDiff = Math.abs((best.editedSec - bodyOffsetSec) - hitBox.editedSec);
+      for (const c of pool) {
+        const diff = Math.abs((c.editedSec - bodyOffsetSec) - hitBox.editedSec);
+        if (diff < bestDiff) {
+          best = c;
+          bestDiff = diff;
+        }
+      }
+      return best;
+    },
+    [showCutMarkers, cutPoints, cutOverviewActive, cutCategoryFilter, bodyOffsetSec]
+  );
   const [showHighlightZones, setShowHighlightZones] = useState<boolean>(() => {
     try {
       return localStorage.getItem('podcraft_show_highlight_zones') !== 'false';
@@ -2215,7 +2272,7 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
       resolveEffectiveBgmClips(state, bodyEndSec).filter(
         (c) => c.enabled && hasBgmAssetAudio(c)
       ),
-    [state, bodyEndSec]
+    [state.bgmClips, state.introBgm, state.outroBgm, bodyEndSec]
   );
   const hasIntroBgm = Boolean(
     state.introBgm?.enabled &&
@@ -2287,6 +2344,15 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
   }, [speakerTracks, state.loudnessAligned, hiResEnvelopeRev]);
 
   const totalSec = Math.max(0.01, timeline.totalEditedDurationSec);
+
+  const heatmapStats = useMemo(
+    () =>
+      computeEditingHeatmapStats(
+        state.listeningHeatmapBuckets,
+        state.previewListenTotalSec ?? 0
+      ),
+    [state.listeningHeatmapBuckets, state.previewListenTotalSec]
+  );
 
   // BGM 轨紧凑化高度（不用那么高，固定约 34px）
   const BGM_LANE_COMPACT_H = 34;
@@ -2366,12 +2432,13 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
   const visibleWordAnnotations = useMemo<TimelineWordAnnotation[]>(() => {
     if (!wordTimelineMode || canvasMetrics.width <= 0) return [];
     const span = 1 / Math.max(1, zoom);
+    const overscan = zoom > 1.005 ? 1.9 : 1;
     const viewStartSec = viewStartRatio * totalSec;
-    const viewEndSec = Math.min(totalSec, (viewStartRatio + span) * totalSec);
+    const viewEndSec = Math.min(totalSec, (viewStartRatio + span * overscan) * totalSec);
     return buildVisibleWordTimelineAnnotations(timeline, {
       viewStartSec,
       viewEndSec,
-      viewportWidthPx: canvasMetrics.width,
+      viewportWidthPx: canvasMetrics.width * overscan,
       totalSec,
       coldOpenEnabled: state.coldOpenEnabled,
       highlights: state.highlights,
@@ -2422,7 +2489,20 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
   const zoomViewRef = useRef({ zoom, viewStartRatio, maxZoom, totalSec, bodyOffsetSec });
   zoomViewRef.current = { zoom, viewStartRatio, maxZoom, totalSec, bodyOffsetSec };
 
+  const cancelSmoothScrollAnim = useCallback(() => {
+    const anim = smoothScrollAnimRef.current;
+    if (anim.rafId !== null) {
+      window.cancelAnimationFrame(anim.rafId);
+      anim.rafId = null;
+    }
+    if (anim.active) {
+      anim.active = false;
+      visualViewStartRatioRef.current = viewStartRatioRef.current;
+    }
+  }, []);
+
   const applyZoomAtAnchor = (targetZoom: number, customAnchorRatio?: number) => {
+    cancelSmoothScrollAnim();
     const {
       zoom: curZoom,
       viewStartRatio: curStart,
@@ -2550,13 +2630,113 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
   };
 
   useEffect(() => {
+    let dragRafId: number | null = null;
+    let pendingClientX = 0;
+    let pendingClientY = 0;
+
+    const resolveTokenIdxAtPoint = (clientX: number, clientY: number): number | null => {
+      const el = document.elementFromPoint(clientX, clientY) as HTMLElement | null;
+      const directToken = el?.closest<HTMLElement>('[data-token-flat-idx]');
+      if (directToken?.dataset.tokenFlatIdx !== undefined) {
+        const idx = Number(directToken.dataset.tokenFlatIdx);
+        if (Number.isFinite(idx)) return idx;
+      }
+      const container = deckScrollRef.current;
+      if (!container) return null;
+      const rect = container.getBoundingClientRect();
+      if (
+        clientX < rect.left - 12 ||
+        clientX > rect.right + 12 ||
+        clientY < rect.top - 12 ||
+        clientY > rect.bottom + 12
+      ) {
+        return null;
+      }
+      const clampedX = Math.max(rect.left + 4, Math.min(rect.right - 4, clientX));
+      const clampedY = Math.max(rect.top + 4, Math.min(rect.bottom - 4, clientY));
+      const tokenEls = container.querySelectorAll<HTMLElement>('[data-token-flat-idx]');
+      let bestIdx: number | null = null;
+      let bestDist = Infinity;
+      for (let i = 0; i < tokenEls.length; i++) {
+        const tEl = tokenEls[i];
+        const r = tEl.getBoundingClientRect();
+        if (r.width === 0 || r.height === 0) continue;
+        const dx = clampedX < r.left ? r.left - clampedX : clampedX > r.right ? clampedX - r.right : 0;
+        const dy = clampedY < r.top ? r.top - clampedY : clampedY > r.bottom ? clampedY - r.bottom : 0;
+        const dist = dy * 4 + dx;
+        if (dist < bestDist) {
+          bestDist = dist;
+          const idx = Number(tEl.dataset.tokenFlatIdx);
+          if (Number.isFinite(idx)) bestIdx = idx;
+          if (dist === 0) break;
+        }
+      }
+      return bestIdx;
+    };
+
+    const handleGlobalMouseMove = (e: MouseEvent) => {
+      const drag = deckDragSelectRef.current;
+      if (!drag.active) return;
+      if (!drag.moved && Math.hypot(e.clientX - drag.startX, e.clientY - drag.startY) < 4) {
+        return;
+      }
+      pendingClientX = e.clientX;
+      pendingClientY = e.clientY;
+      if (dragRafId !== null) return;
+      dragRafId = window.requestAnimationFrame(() => {
+        dragRafId = null;
+        const curDrag = deckDragSelectRef.current;
+        if (!curDrag.active) return;
+
+        // 边缘自动滚动：拖到文本区边缘时平滑推进滚动条
+        const container = deckScrollRef.current;
+        if (container) {
+          const rect = container.getBoundingClientRect();
+          const edge = 28;
+          if (container.scrollWidth > container.clientWidth) {
+            if (pendingClientX < rect.left + edge) {
+              container.scrollLeft -= Math.max(8, Math.round((rect.left + edge - pendingClientX) * 0.6));
+            } else if (pendingClientX > rect.right - edge) {
+              container.scrollLeft += Math.max(8, Math.round((pendingClientX - (rect.right - edge)) * 0.6));
+            }
+          }
+          if (container.scrollHeight > container.clientHeight) {
+            if (pendingClientY < rect.top + edge) {
+              container.scrollTop -= Math.max(6, Math.round((rect.top + edge - pendingClientY) * 0.5));
+            } else if (pendingClientY > rect.bottom - edge) {
+              container.scrollTop += Math.max(6, Math.round((pendingClientY - (rect.bottom - edge)) * 0.5));
+            }
+          }
+        }
+
+        const idx = resolveTokenIdxAtPoint(pendingClientX, pendingClientY);
+        if (idx !== null && (idx !== curDrag.lastEndIdx || !curDrag.moved)) {
+          curDrag.moved = true;
+          curDrag.lastEndIdx = idx;
+          deckActionHandlersRef.current.onSelectRange?.(curDrag.anchorIdx, idx, curDrag.additive);
+        }
+      });
+    };
+
     const handleGlobalMouseUp = () => {
+      if (dragRafId !== null) {
+        window.cancelAnimationFrame(dragRafId);
+        dragRafId = null;
+      }
       if (deckDragSelectRef.current.active) {
         deckDragSelectRef.current.active = false;
+        if (deckDragSelectRef.current.moved) {
+          window.requestAnimationFrame(() => {
+            deckDragSelectRef.current.moved = false;
+          });
+        }
       }
     };
+    window.addEventListener('mousemove', handleGlobalMouseMove);
     window.addEventListener('mouseup', handleGlobalMouseUp);
     return () => {
+      if (dragRafId !== null) window.cancelAnimationFrame(dragRafId);
+      window.removeEventListener('mousemove', handleGlobalMouseMove);
       window.removeEventListener('mouseup', handleGlobalMouseUp);
       if (focusPulseTimerRef.current !== null) {
         window.clearTimeout(focusPulseTimerRef.current);
@@ -2636,6 +2816,7 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
               pendingPanDeltaPx = 0;
               const latestZ = zoomViewRef.current.zoom;
               const maxStart = Math.max(0, 1 - 1 / latestZ);
+              cancelSmoothScrollAnim();
               setViewStartRatio((prev) =>
                 Math.max(0, Math.min(maxStart, prev + delta / 750 / latestZ))
               );
@@ -2675,6 +2856,16 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
           e.stopPropagation();
           e.stopImmediatePropagation();
           waveformKeyActionsRef.current.cutSelection();
+        }
+        return;
+      }
+
+      if (isDeleteKey && (e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey) {
+        if (waveformKeyActionsRef.current.hasValidRange) {
+          e.preventDefault();
+          e.stopPropagation();
+          e.stopImmediatePropagation();
+          waveformKeyActionsRef.current.muteOtherLanesSelection();
         }
         return;
       }
@@ -2736,10 +2927,78 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
     return () => window.removeEventListener('keydown', onKeyDown, true);
   }, []);
 
-  // Keep playhead anchored at left 1/3 during auto-scrolling (playback / scrubbing / out-of-view jump)
+  // Keep playhead anchored at left 25% via smooth half-screen scrolling
+  const viewStartRatioRef = useRef(viewStartRatio);
+  viewStartRatioRef.current = viewStartRatio;
   const lastAutoFollowCommitPerfRef = useRef<number>(0);
+
+  const autoScrollSmoothMs = Math.max(0, Math.min(600, state.autoScrollSmoothMs ?? 280));
+  const autoScrollMode = state.autoScrollMode ?? 'half_page';
+  const autoScrollTriggerPct = Math.max(55, Math.min(95, state.autoScrollTriggerPct ?? 75));
+  const autoScrollLandingPct = Math.max(5, Math.min(45, state.autoScrollLandingPct ?? 25));
+
+  const startSmoothScrollTo = useCallback(
+    (targetRatio: number) => {
+      const baseMeta = baseCacheMetaRef.current;
+      const span = 1 / Math.max(1, zoom);
+      const maxStart = Math.max(0, 1 - span);
+      const clampedTarget = Math.max(0, Math.min(maxStart, targetRatio));
+      const sameZoom = Math.abs(baseMeta.zoom - zoom) < 1e-4;
+      const withinOverscan =
+        autoScrollSmoothMs > 0 &&
+        sameZoom &&
+        baseMeta.cacheW > baseMeta.viewportW &&
+        clampedTarget > baseMeta.viewStartRatio + 1e-6 &&
+        clampedTarget - baseMeta.viewStartRatio <= span * 0.88;
+
+      if (!withinOverscan) {
+        cancelSmoothScrollAnim();
+        setViewStartRatio(clampedTarget);
+        return;
+      }
+
+      const anim = smoothScrollAnimRef.current;
+      if (anim.rafId !== null) {
+        window.cancelAnimationFrame(anim.rafId);
+        anim.rafId = null;
+      }
+      anim.active = true;
+      anim.fromRatio = visualViewStartRatioRef.current;
+      anim.toRatio = clampedTarget;
+      anim.startPerfMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
+      anim.durationMs = autoScrollSmoothMs;
+
+      const step = (nowMs: number) => {
+        if (!anim.active) return;
+        const elapsed = Math.max(0, nowMs - anim.startPerfMs);
+        const t = Math.min(1, elapsed / anim.durationMs);
+        const eased = 1 - Math.pow(1 - t, 3); // easeOutCubic
+        visualViewStartRatioRef.current =
+          anim.fromRatio + (anim.toRatio - anim.fromRatio) * eased;
+        drawOverlayRef.current();
+
+        if (t < 1) {
+          anim.rafId = window.requestAnimationFrame(step);
+        } else {
+          anim.active = false;
+          anim.rafId = null;
+          visualViewStartRatioRef.current = clampedTarget;
+          viewStartRatioRef.current = clampedTarget;
+          setViewStartRatio(clampedTarget);
+        }
+      };
+
+      anim.rafId = window.requestAnimationFrame(step);
+    },
+    [zoom, autoScrollSmoothMs, cancelSmoothScrollAnim]
+  );
+
+  useEffect(() => () => cancelSmoothScrollAnim(), [cancelSmoothScrollAnim]);
+
   useEffect(() => {
     const checkAutoFollow = () => {
+      if (smoothScrollAnimRef.current.active) return;
+      const curViewStart = viewStartRatioRef.current;
       const wasPlaying = prevIsPlayingRef.current;
       prevIsPlayingRef.current = isPlaying;
       if (!wasPlaying && isPlaying) {
@@ -2751,7 +3010,10 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
         if (!isPlaying) return;
       }
       if (zoom <= 1.005) {
-        if (viewStartRatio !== 0) setViewStartRatio(0);
+        if (curViewStart !== 0) {
+          cancelSmoothScrollAnim();
+          setViewStartRatio(0);
+        }
         return;
       }
       if (dragging || playheadDragging) return;
@@ -2763,17 +3025,41 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
       }
 
       const curPlayhead = getEffectivePlayheadSec();
+      const scrollInputMode =
+        autoScrollMode === 'off'
+          ? 'off'
+          : autoScrollMode === 'continuous'
+          ? 'continuous'
+          : 'page';
+      const triggerRightFraction =
+        autoScrollMode === 'full_page' ? 0.9 : autoScrollTriggerPct / 100;
+      const anchorFraction =
+        autoScrollMode === 'full_page' ? 0.12 : autoScrollLandingPct / 100;
+
       const nextStart = computeAutoScrollViewStartRatio({
         playheadSec: curPlayhead,
         totalSec,
         zoom,
-        currentViewStartRatio: viewStartRatio,
+        currentViewStartRatio: curViewStart,
         isPlaying: isPlaying || scrubbing,
         viewportWidthPx: canvasMetrics.width,
+        mode: scrollInputMode,
+        triggerRightFraction,
+        anchorFraction,
       });
-      if (Math.abs(nextStart - viewStartRatio) > 0.0005) {
+      if (Math.abs(nextStart - curViewStart) > 0.0005) {
         lastAutoFollowCommitPerfRef.current = nowPerf;
-        setViewStartRatio(nextStart);
+        if (
+          isPlaying &&
+          !scrubbing &&
+          nextStart > curViewStart &&
+          (autoScrollMode === 'half_page' || autoScrollMode === 'full_page')
+        ) {
+          startSmoothScrollTo(nextStart);
+        } else {
+          cancelSmoothScrollAnim();
+          setViewStartRatio(nextStart);
+        }
       }
     };
 
@@ -2788,7 +3074,11 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
     dragging,
     playheadDragging,
     canvasMetrics.width,
-    viewStartRatio,
+    autoScrollMode,
+    autoScrollTriggerPct,
+    autoScrollLandingPct,
+    startSmoothScrollTo,
+    cancelSmoothScrollAnim,
   ]);
 
   // Observe exact CSS dimensions + Retina devicePixelRatio (including monitor DPI switches)
@@ -2897,6 +3187,8 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
       muted: boolean;
       keepFullVolume: boolean;
       text?: string;
+      waveformSimilarity?: number;
+      decisionStatus?: OverlapDecisionStatus;
     }> = [];
     const secondaryOverlapsBySpeaker: Record<
       string,
@@ -2907,6 +3199,8 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
         keepFullVolume: boolean;
         primarySpeakerName: string;
         text?: string;
+        waveformSimilarity?: number;
+        decisionStatus?: OverlapDecisionStatus;
       }>
     > = {};
 
@@ -2924,6 +3218,8 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
         muted: ov.muted,
         keepFullVolume: ov.keepFullVolume,
         text: ov.text,
+        waveformSimilarity: ov.waveformSimilarity,
+        decisionStatus: ov.decisionStatus,
       });
       if (!secondaryOverlapsBySpeaker[ov.secondarySpeakerId]) {
         secondaryOverlapsBySpeaker[ov.secondarySpeakerId] = [];
@@ -2935,6 +3231,8 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
         keepFullVolume: ov.keepFullVolume,
         primarySpeakerName: ov.primarySpeakerName,
         text: ov.text,
+        waveformSimilarity: ov.waveformSimilarity,
+        decisionStatus: ov.decisionStatus,
       });
     });
 
@@ -3132,14 +3430,29 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
       highlightZones,
       proofreadZones,
     };
-  }, [state, state.coldOpenEnabled, state.highlights, state.documentAnnotations, state.trackMuteRanges, state.bleepRanges, timeline, totalSec]);
+  }, [
+    state.coldOpenEnabled,
+    state.highlights,
+    state.highlightGapSec,
+    state.autoHighlightGap,
+    state.targetTotalHighlightSec,
+    state.documentAnnotations,
+    state.trackMuteRanges,
+    state.bleepRanges,
+    state.blocks,
+    state.tracks,
+    state.recordingMode,
+    timeline,
+    totalSec,
+  ]);
 
   // Layer 1: Cache Static HiDPI Multi-Track Waveform Layer onto Offscreen Canvas (0% CPU on playhead ticks!)
   useEffect(() => {
     if (typeof document === 'undefined') return;
     if (canvasMetrics.width === 0 || canvasMetrics.height === 0) return;
 
-    const { width: W, height: H, dpr } = canvasMetrics;
+    const { width: viewportW, height: H, dpr } = canvasMetrics;
+    const W = zoom > 1.005 ? Math.round(viewportW * 1.9) : viewportW;
     const targetPhysW = Math.round(W * dpr);
     const targetPhysH = Math.round(H * dpr);
 
@@ -3185,10 +3498,10 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
     const laneH = speakerLaneH;
     const laneCount = Math.max(1, speakerTracks.length + (hasBgmTrack ? 1 : 0));
     const visibleSpan = 1 / zoom;
-    const viewEndRatio = Math.min(1, viewStartRatio + visibleSpan);
+    const viewEndRatio = Math.min(1, viewStartRatio + (W / viewportW) * visibleSpan);
 
-    const ratioToX = (r: number) => (r - viewStartRatio) * zoom * W;
-    const xToRatio = (x: number) => viewStartRatio + (x / W) / zoom;
+    const ratioToX = (r: number) => (r - viewStartRatio) * zoom * viewportW;
+    const xToRatio = (x: number) => viewStartRatio + (x / viewportW) / zoom;
 
     // 1. Studio Canvas Background
     ctx.fillStyle = '#09090b';
@@ -3577,6 +3890,7 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
 
       const waveSamples: WaveSamplePt[] = [];
       const gatePoints: Array<{ x: number; open: number }> = [];
+      const sampledOut: SampledBipolarPoint = { posPeak: 0, negPeak: 0, rms: 0, rawPeak: 0 };
       const laughRanges = timelineZones.laughRanges;
       const bleepZones = timelineZones.bleepRanges;
       const cutSeams = timelineZones.cutSeams;
@@ -3722,7 +4036,8 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
                 halfSourceWindowRatio,
                 gainLinear,
                 calibration,
-                sharedRefCeiling
+                sharedRefCeiling,
+                sampledOut
               );
               posNorm = pt.posPeak;
               negNorm = pt.negPeak;
@@ -3769,8 +4084,12 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
           voicedByAcousticOrWord = activeSynth;
         }
 
-        // Visually reflect Manual Single-Track Mutes & Bleep Redactions (overlapping speech from other speakers stays full-height for editor handling)
-        const secOvMuted = Boolean(activeSecOv?.muted);
+        // Visually reflect Manual Single-Track Mutes, Bleep Redactions & Auto-Suppressed Bleed
+        const secOvMuted =
+          Boolean(activeSecOv?.muted) ||
+          (state.autoSoloMode === 'hard_mute' &&
+            activeSecOv?.decisionStatus === 'auto_bleed_suppressed' &&
+            !activeSecOv?.keepFullVolume);
 
         if (secOvMuted || inManualMuteZone || inBleepZone) {
           posNorm *= 0.08;
@@ -3986,6 +4305,53 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
           ctx.restore();
         });
       }
+
+      // Overlap speech decision markers on secondary tracks (distinct speech vs kept_both)
+      if (!panoramaCutMode && secOverlaps.length > 0) {
+        for (const ov of secOverlaps) {
+          if (ov.r2 < viewStartRatio || ov.r1 > viewEndRatio) continue;
+          if (ov.decisionStatus !== 'pending_decision' && ov.decisionStatus !== 'kept_both') {
+            continue;
+          }
+          const ox0 = Math.max(0, ratioToX(ov.r1));
+          const ox1 = Math.min(W, ratioToX(ov.r2));
+          const ow = Math.max(4, ox1 - ox0);
+          const padY = 3;
+          const oh = Math.max(8, laneH - padY * 2);
+          const isPending = ov.decisionStatus === 'pending_decision';
+
+          ctx.save();
+          ctx.fillStyle = isPending
+            ? 'rgba(245, 158, 11, 0.14)'
+            : 'rgba(16, 185, 129, 0.10)';
+          ctx.beginPath();
+          ctx.roundRect(ox0, yTop + padY, ow, oh, 3.5);
+          ctx.fill();
+          ctx.setLineDash([3, 2]);
+          ctx.strokeStyle = isPending
+            ? 'rgba(251, 191, 36, 0.65)'
+            : 'rgba(52, 211, 153, 0.55)';
+          ctx.lineWidth = 1;
+          ctx.stroke();
+
+          if (ow >= 56 && laneH >= 28) {
+            ctx.setLineDash([]);
+            ctx.font = '600 9px -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif';
+            ctx.textBaseline = 'middle';
+            const badgeTxt = isPending ? '⚡ 不同发言·待决策' : '✓ 保留双人';
+            const btw = Math.min(ow - 6, ctx.measureText(badgeTxt).width + 8);
+            ctx.fillStyle = isPending
+              ? 'rgba(120, 53, 15, 0.90)'
+              : 'rgba(6, 78, 59, 0.90)';
+            ctx.beginPath();
+            ctx.roundRect(ox0 + 3, yTop + padY + 2, btw, 13, 2.5);
+            ctx.fill();
+            ctx.fillStyle = isPending ? '#fde68a' : '#a7f3d0';
+            ctx.fillText(badgeTxt, ox0 + 6, yTop + padY + 8.5, Math.max(8, btw - 6));
+          }
+          ctx.restore();
+        }
+      }
     });
 
     // 4a-bgm. 统一等价 BGM 轨道（所有 BGM 片段均可拖动位置、前后拖动截取、超出片尾自动延长）
@@ -4019,18 +4385,21 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
       const clipPadY = 2;
       const clipH = Math.max(6, bgmH - clipPadY * 2);
 
-      const isVoiceActiveAt = (tSec: number): boolean => {
-        if (state.coldOpenEnabled && timeline.coldOpenDurationSec > 0 && tSec < timeline.coldOpenDurationSec) {
-          return tSec >= 2.0;
-        }
-        if (!timeline.playbackSpans || timeline.playbackSpans.length === 0) return false;
-        for (let si = 0; si < timeline.playbackSpans.length; si++) {
-          const sp = timeline.playbackSpans[si];
-          if (tSec >= sp.editedStartSec - 0.05 && tSec <= sp.editedEndSec + 0.05) return true;
-          if (sp.editedStartSec > tSec + 0.5) break;
-        }
-        return false;
-      };
+      const coldClipWindows =
+        state.coldOpenEnabled && state.highlights.length > 0
+          ? resolveColdOpenClipWindows(state.highlights, resolveEffectiveHighlightGapSec(state))
+          : [];
+      const bgmVoiceWindows = buildBgmVoiceWindows({
+        coldOpenEnabled: Boolean(state.coldOpenEnabled),
+        coldClipWindows,
+        introVoiceoverEnabled:
+          Boolean(state.introVoiceover?.enabled) &&
+          Boolean(state.introVoiceover?.audioUrl || state.introVoiceover?.filePath),
+        introVoiceoverStartSec: timeline.introVoiceoverStartSec ?? timeline.coldOpenDurationSec,
+        introVoiceoverDurationSec: timeline.introVoiceoverDurationSec,
+        prefixDurationSec: timeline.prefixDurationSec,
+        editedBodyDurationSec: timeline.editedBodyDurationSec,
+      });
 
       const clipPalette = ['#06b6d4', '#10b981', '#8b5cf6', '#f59e0b'];
       effectiveBgmClips.forEach((clip, idx) => {
@@ -4111,10 +4480,16 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
             typeof clip.duckDb === 'number' && Number.isFinite(clip.duckDb)
               ? clip.duckDb
               : state.bgmDuckDb ?? -18;
-          const duckFactor =
-            duckEnabled && isVoiceActiveAt(tSec)
-              ? Math.max(0.05, Math.pow(10, clipDuckDb / 20))
-              : 1.0;
+          const duckRatio = Math.max(0.05, Math.pow(10, clipDuckDb / 20));
+          const duckFactor = duckEnabled
+            ? computeIntroBgmDuckMultiplier(
+                tSec,
+                bgmVoiceWindows,
+                fadeInSec,
+                fadeOutSec,
+                duckRatio
+              )
+            : 1.0;
           const gain = fadeFactor * duckFactor;
           let ampNorm = 0;
           if (hasPeaks) {
@@ -4782,6 +5157,14 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
     });
 
     ctx.restore();
+    baseCacheMetaRef.current = {
+      viewStartRatio,
+      zoom,
+      viewportW,
+      cacheW: W,
+      dpr,
+    };
+    drawOverlayRef.current();
   }, [
     canvasMetrics,
     speakerTracks,
@@ -4858,7 +5241,7 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
     hoverLaneIdx !== null && Boolean(speakerTracks[hoverLaneIdx]) && Boolean(selectedTokensSpanSec);
 
   const triggerRangeOp = (
-    op: 'ripple_all' | 'mute_lane' | 'bleep_range' | 'add_highlight' | 'cancel_ducking',
+    op: 'ripple_all' | 'mute_lane' | 'mute_other_lanes' | 'bleep_range' | 'add_highlight' | 'cancel_ducking',
     trackIdOverride?: string
   ) => {
     if (!hasValidRange) return;
@@ -4872,7 +5255,7 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
       }
     }
     onWaveformCutAction(opStartSec, opEndSec, op, trackIdOverride ?? targetTrack?.id);
-    if (op !== 'mute_lane') {
+    if (op !== 'mute_lane' && op !== 'mute_other_lanes') {
       rawSelRangeRef.current = null;
       setSelStartRatio(null);
       setSelEndRatio(null);
@@ -4883,27 +5266,39 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
     if (!hasValidRange) return false;
     const selStart = Math.min(rangeStartSec, rangeEndSec);
     const selEnd = Math.max(rangeStartSec, rangeEndSec);
-    const matchedOverlaps = timeline.overlapRegions.filter(
-      (ov) => ov.editedEndSec > selStart + 0.01 && ov.editedStartSec < selEnd - 0.01
-    );
-    const overlappingTokens = timeline.mappedTokens.filter(
-      (m) =>
-        !m.token.deleted &&
-        m.editedEndSec > selStart + 0.01 &&
-        m.editedStartSec < selEnd - 0.01
-    );
-    const overlappingBlockIds = new Set(
-      overlappingTokens.map((m) => m.blockId).filter(Boolean)
-    );
-    const relevantBlocks = state.blocks.filter(
-      (b) =>
-        overlappingBlockIds.has(b.blockId) ||
-        matchedOverlaps.some((ov) => ov.blockId === b.blockId)
-    );
-    return (
-      relevantBlocks.length > 0 &&
-      relevantBlocks.every((b) => Boolean(b.overlapNote?.keepFullVolume))
-    );
+    const overlappingBlockIds = new Set<string>();
+    for (const ov of timeline.overlapRegions) {
+      if (ov.editedEndSec > selStart + 0.01 && ov.editedStartSec < selEnd - 0.01) {
+        overlappingBlockIds.add(ov.blockId);
+      }
+    }
+    const mapped = timeline.mappedTokens;
+    let lo = 0;
+    let hi = mapped.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (mapped[mid].editedEndSec <= selStart + 0.01) {
+        lo = mid + 1;
+      } else {
+        hi = mid;
+      }
+    }
+    for (let i = lo; i < mapped.length; i++) {
+      const m = mapped[i];
+      if (m.editedStartSec >= selEnd - 0.01) break;
+      if (!m.token.deleted && m.blockId) {
+        overlappingBlockIds.add(m.blockId);
+      }
+    }
+    if (overlappingBlockIds.size === 0) return false;
+    let matchedCount = 0;
+    for (const b of state.blocks) {
+      if (overlappingBlockIds.has(b.blockId)) {
+        matchedCount++;
+        if (!b.overlapNote?.keepFullVolume) return false;
+      }
+    }
+    return matchedCount > 0;
   }, [hasValidRange, rangeStartSec, rangeEndSec, timeline.overlapRegions, timeline.mappedTokens, state.blocks]);
 
   const isSelectedTokensAllFullVolume = useMemo(() => {
@@ -4927,6 +5322,7 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
     canHoverMuteSelectedTokens,
     cutSelection: () => triggerRangeOp('ripple_all'),
     muteHoveredSelection: () => triggerRangeOp('mute_lane', targetTrack?.id),
+    muteOtherLanesSelection: () => triggerRangeOp('mute_other_lanes', targetTrack?.id),
     muteHoveredSelectedTokens: () => {
       if (hoverLaneIdx === null || !selectedTokensSpanSec) return;
       const hoverTrack = speakerTracks[hoverLaneIdx];
@@ -4986,6 +5382,15 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
     });
 
     const tokIdxMap = new Map<string, number>();
+    const overlapsByBlockId = new Map<string, OverlapTimelineRegion[]>();
+    for (const ov of timeline.overlapRegions) {
+      let arr = overlapsByBlockId.get(ov.blockId);
+      if (!arr) {
+        arr = [];
+        overlapsByBlockId.set(ov.blockId, arr);
+      }
+      arr.push(ov);
+    }
     const blkIdxMap = new Map<string, number>();
 
     if (!isMainStage) {
@@ -5064,11 +5469,37 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
       const chapterTitle = grp.blocks[0]?.chapterTitle ?? '';
       const previewText = previewParts.join('');
 
-      const overlaps = overlapRegions.filter(
-        (ov) =>
-          blockIdSet.has(ov.blockId) ||
-          (ov.editedEndSec > editedStartSec + 0.02 && ov.editedStartSec < editedEndSec - 0.02)
-      );
+      let loOv = 0;
+      let hiOv = overlapRegions.length;
+      while (loOv < hiOv) {
+        const midOv = (loOv + hiOv) >>> 1;
+        if (overlapRegions[midOv].editedEndSec <= editedStartSec + 0.02) {
+          loOv = midOv + 1;
+        } else {
+          hiOv = midOv;
+        }
+      }
+      const overlaps: OverlapTimelineRegion[] = [];
+      const seenOvIds = new Set<string>();
+      for (const bid of blockIdSet) {
+        const arr = overlapsByBlockId.get(bid);
+        if (arr) {
+          for (const ov of arr) {
+            if (!seenOvIds.has(ov.id)) {
+              seenOvIds.add(ov.id);
+              overlaps.push(ov);
+            }
+          }
+        }
+      }
+      for (let oi = loOv; oi < overlapRegions.length; oi++) {
+        const ov = overlapRegions[oi];
+        if (ov.editedStartSec >= editedEndSec - 0.02) break;
+        if (!seenOvIds.has(ov.id)) {
+          seenOvIds.add(ov.id);
+          overlaps.push(ov);
+        }
+      }
 
       const horizontalWidthPx = computeHorizontalDeckCardWidthPx(
         previewText,
@@ -5230,11 +5661,17 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
       return -1;
     }
 
-    if (activeTokenTurnIdx >= 0) {
+    const activeIdx = findTurnIndexAtSec(speakerDeckTurns, curPlayhead, 0.04, turnsAreMonotonic);
+    if (playheadDragging || scrubbing) {
+      if (activeIdx >= 0) return activeIdx;
+      if (activeTokenTurnIdx >= 0) return activeTokenTurnIdx;
+      return findNearestTurnIndex(speakerDeckTurns, curPlayhead, turnsAreMonotonic);
+    }
+
+    if (activeTokenTurnIdx >= 0 && (activeIdx < 0 || activeTokenTurnIdx === activeIdx)) {
       return activeTokenTurnIdx;
     }
 
-    const activeIdx = findTurnIndexAtSec(speakerDeckTurns, curPlayhead, 0.04, turnsAreMonotonic);
     if (activeIdx >= 0) return activeIdx;
 
     if (activeBlockId) {
@@ -5300,9 +5737,23 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
     const ctx = canvas.getContext('2d', { alpha: false }) ?? canvas.getContext('2d');
     if (!ctx) return;
 
+    const effViewStart = smoothScrollAnimRef.current.active
+      ? visualViewStartRatioRef.current
+      : viewStartRatio;
+    const baseMeta = baseCacheMetaRef.current;
+    const sameZoomForCache =
+      Math.abs(baseMeta.zoom - zoom) < 1e-4 &&
+      baseMeta.viewportW === W &&
+      baseMeta.dpr === dpr;
+    const shiftPhysPx = sameZoomForCache
+      ? Math.round((baseMeta.viewStartRatio - effViewStart) * zoom * W * dpr)
+      : 0;
+
     ctx.save();
     ctx.setTransform(1, 0, 0, 1, 0, 0);
-    ctx.drawImage(offCanvas, 0, 0);
+    ctx.fillStyle = '#09090b';
+    ctx.fillRect(0, 0, targetPhysW, targetPhysH);
+    ctx.drawImage(offCanvas, shiftPhysPx, 0);
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 
     const RULER_H = rulerHeightPx;
@@ -5331,8 +5782,8 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
     const laneH = speakerLaneH;
     const laneCount = Math.max(1, speakerTracks.length + (hasBgmTrack ? 1 : 0));
     const visibleSpan = 1 / zoom;
-    const viewEndRatio = Math.min(1, viewStartRatio + visibleSpan);
-    const ratioToX = (r: number) => (r - viewStartRatio) * zoom * W;
+    const viewEndRatio = Math.min(1, effViewStart + visibleSpan);
+    const ratioToX = (r: number) => (r - effViewStart) * zoom * W;
 
     if (hoverLaneIdx !== null && hoverLaneIdx >= 0 && hoverLaneIdx < laneCount) {
       const { yTop: hoverYTop, laneH: hoverH } = getLaneBounds(hoverLaneIdx);
@@ -5353,13 +5804,13 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
 
         const rawX0 = ratioToX(r1);
         const rawX1 = ratioToX(r2);
-        if (r1 >= viewStartRatio - 0.01 && r2 <= viewEndRatio + 0.01) {
+        if (r1 >= effViewStart - 0.01 && r2 <= viewEndRatio + 0.01) {
           highlightEdgeHitBoxesRef.current.push({
             highlightId: hz.highlight.id,
             x0: rawX0,
             x1: rawX1,
           });
-        } else if (r2 >= viewStartRatio && r1 <= viewEndRatio) {
+        } else if (r2 >= effViewStart && r1 <= viewEndRatio) {
           highlightEdgeHitBoxesRef.current.push({
             highlightId: hz.highlight.id,
             x0: rawX0,
@@ -5367,7 +5818,7 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
           });
         }
 
-        if (r2 < viewStartRatio || r1 > viewEndRatio) continue;
+        if (r2 < effViewStart || r1 > viewEndRatio) continue;
 
         const hx0 = Math.max(0, rawX0);
         const hx1 = Math.min(W, rawX1);
@@ -5406,7 +5857,7 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
           ctx.fillRect(ex - 1.2, handleMidY - 5, 0.9, 10);
           ctx.fillRect(ex + 0.5, handleMidY - 5, 0.9, 10);
         };
-        if (r1 >= viewStartRatio && rawX0 >= -4 && rawX0 <= W + 4) {
+        if (r1 >= effViewStart && rawX0 >= -4 && rawX0 <= W + 4) {
           drawEdgeHandle(rawX0);
         }
         if (r2 <= viewEndRatio && rawX1 >= -4 && rawX1 <= W + 4) {
@@ -5458,7 +5909,7 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
       for (const pz of timelineZones.proofreadZones) {
         const r1 = pz.startRatio;
         const r2 = pz.endRatio;
-        if (r2 <= r1 || r2 < viewStartRatio || r1 > viewEndRatio) continue;
+        if (r2 <= r1 || r2 < effViewStart || r1 > viewEndRatio) continue;
         const rawX0 = ratioToX(r1);
         const rawX1 = ratioToX(r2);
         const px0 = Math.max(0, rawX0);
@@ -5551,7 +6002,7 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
     if (activeDeckFocusSpan && totalSec > 0) {
       const fr1 = Math.max(0, Math.min(1, activeDeckFocusSpan.startSec / totalSec));
       const fr2 = Math.max(fr1, Math.min(1, activeDeckFocusSpan.endSec / totalSec));
-      if (fr2 > fr1 && fr2 >= viewStartRatio && fr1 <= viewEndRatio) {
+      if (fr2 > fr1 && fr2 >= effViewStart && fr1 <= viewEndRatio) {
         const bx0 = Math.max(0, ratioToX(fr1));
         const bx1 = Math.min(W, ratioToX(fr2));
         const bw = Math.max(2, bx1 - bx0);
@@ -5574,7 +6025,7 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
         ctx.moveTo(bx0, highlightTop + highlightH - 1);
         ctx.lineTo(bx0 + bw, highlightTop + highlightH - 1);
         const bracketH = Math.min(8, Math.max(4, highlightH * 0.22));
-        if (fr1 >= viewStartRatio) {
+        if (fr1 >= effViewStart) {
           ctx.moveTo(bx0 + 0.5, highlightTop + 1);
           ctx.lineTo(bx0 + 0.5, highlightTop + 1 + bracketH);
           ctx.moveTo(bx0 + 0.5, highlightTop + highlightH - 1);
@@ -5594,10 +6045,13 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
     // 6. Drag Range Selection Overlay (works down to 10ms / 4px at any zoom up to 2400x!)
     const minRatioSpan = Math.max(0.01 / totalSec, 0.004 / zoom);
     const visibleSecOverlay = totalSec * visibleSpan;
-    if (selStartRatio !== null && selEndRatio !== null) {
-      const r1 = Math.min(selStartRatio, selEndRatio);
-      const r2 = Math.max(selStartRatio, selEndRatio);
-      if (r2 - r1 > minRatioSpan && r2 >= viewStartRatio && r1 <= viewEndRatio) {
+    const activeSel =
+      draftSelRangeRef.current ??
+      (selStartRatio !== null && selEndRatio !== null ? [selStartRatio, selEndRatio] : null);
+    if (activeSel) {
+      const r1 = Math.min(activeSel[0], activeSel[1]);
+      const r2 = Math.max(activeSel[0], activeSel[1]);
+      if (r2 - r1 > minRatioSpan && r2 >= effViewStart && r1 <= viewEndRatio) {
         const rawSx0 = ratioToX(r1);
         const rawSx1 = ratioToX(r2);
         const sx0 = Math.max(0, rawSx0);
@@ -5664,7 +6118,7 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
           ctx.fillRect(ex + 0.4, handleMidY - gripH * 0.5, 0.9, gripH);
           ctx.restore();
         };
-        if (r1 >= viewStartRatio && rawSx0 >= -4 && rawSx0 <= W + 4) {
+        if (r1 >= effViewStart && rawSx0 >= -4 && rawSx0 <= W + 4) {
           drawSelectionHandle(rawSx0, leftHandleActive);
         }
         if (r2 <= viewEndRatio && rawSx1 >= -4 && rawSx1 <= W + 4) {
@@ -5719,7 +6173,7 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
     if (
       hoverRatio !== null &&
       !dragging &&
-      hoverRatio >= viewStartRatio &&
+      hoverRatio >= effViewStart &&
       hoverRatio <= viewEndRatio
     ) {
       const isSkimmingVisual =
@@ -5795,10 +6249,11 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
     coldHighlightEdgeHitBoxesRef.current = [];
     coldHighlightBadgeHitBoxesRef.current = [];
     coldGroupGrabHitBoxRef.current = null;
+    introVoGrabHitBoxRef.current = null;
     if (isMainStage && totalSec > 0) {
       if (state.coldOpenEnabled && timeline.coldOpenDurationSec > 0) {
         const coEndR = Math.min(1, timeline.coldOpenDurationSec / totalSec);
-        if (coEndR >= viewStartRatio) {
+        if (coEndR >= effViewStart) {
           const x0 = Math.max(0, ratioToX(0));
           const x1 = Math.min(W, ratioToX(coEndR));
           if (x1 > x0 + 2) {
@@ -5839,14 +6294,14 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
           const rawX1 = ratioToX(r1);
           minGroupX = Math.min(minGroupX, rawX0);
           maxGroupX = Math.max(maxGroupX, rawX1);
-          if (r1 >= viewStartRatio - 0.01 && r0 <= viewEndRatio + 0.01) {
+          if (r1 >= effViewStart - 0.01 && r0 <= viewEndRatio + 0.01) {
             coldHighlightEdgeHitBoxesRef.current.push({
               highlightId: cw.highlight.id,
               x0: rawX0,
               x1: rawX1,
             });
           }
-          if (r1 < viewStartRatio || r0 > viewEndRatio) return;
+          if (r1 < effViewStart || r0 > viewEndRatio) return;
 
           const cx0 = Math.max(0, rawX0);
           const cx1 = Math.min(W, rawX1);
@@ -5919,7 +6374,7 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
             ctx.fillRect(ex - 1.2, midY - 5, 0.9, 10);
             ctx.fillRect(ex + 0.5, midY - 5, 0.9, 10);
           };
-          if (r0 >= viewStartRatio && rawX0 >= -4 && rawX0 <= W + 4) {
+          if (r0 >= effViewStart && rawX0 >= -4 && rawX0 <= W + 4) {
             drawColdHandle(rawX0);
           }
           if (r1 <= viewEndRatio && rawX1 >= -4 && rawX1 <= W + 4) {
@@ -5964,24 +6419,87 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
       if (hasIntroVo && timeline.introVoiceoverDurationSec > 0) {
         const voR0 = Math.max(0, introVoStartSec / totalSec);
         const voR1 = Math.min(1, introVoEndSec / totalSec);
-        if (voR1 >= viewStartRatio && voR0 <= viewEndRatio) {
+        if (voR1 >= effViewStart && voR0 <= viewEndRatio) {
           const vx0 = Math.max(0, ratioToX(voR0));
           const vx1 = Math.min(W, ratioToX(voR1));
+          const fullVx0 = ratioToX(voR0);
+          const fullVx1 = ratioToX(voR1);
+          const fullVw = Math.max(1, fullVx1 - fullVx0);
           if (vx1 > vx0 + 2) {
+            const isVoHover = hoverZoneRef.current === 'intro_vo_move' || draftIntroVoStartSec !== null;
             ctx.save();
-            ctx.fillStyle = 'rgba(245, 158, 11, 0.11)';
+            ctx.fillStyle = isVoHover ? 'rgba(245, 158, 11, 0.16)' : 'rgba(245, 158, 11, 0.10)';
             ctx.fillRect(vx0, RULER_H, vx1 - vx0, speakerAreaH);
-            ctx.strokeStyle = hoverZoneRef.current === 'intro_vo_move' ? '#fbbf24' : 'rgba(245, 158, 11, 0.6)';
-            ctx.lineWidth = 1;
+            ctx.strokeStyle = isVoHover ? '#fde047' : 'rgba(245, 158, 11, 0.6)';
+            ctx.lineWidth = isVoHover ? 1.4 : 1;
             ctx.strokeRect(vx0 + 0.5, RULER_H + 0.5, Math.max(1, vx1 - vx0 - 1), speakerAreaH - 1);
-            ctx.fillStyle = 'rgba(217, 119, 6, 0.9)';
-            ctx.beginPath();
-            ctx.roundRect(vx0 + 3, RULER_H + 22, Math.min(150, Math.max(60, vx1 - vx0 - 6)), 15, 3);
-            ctx.fill();
+
+            // 固定片头波形（优先使用 asset.peaks，缺失时使用异步解码缓存）
+            const voKey = `${state.introVoiceover?.filePath || ''}|${state.introVoiceover?.audioUrl || ''}`;
+            const rawVoPeaks =
+              state.introVoiceover?.peaks && state.introVoiceover.peaks.length >= 16
+                ? state.introVoiceover.peaks
+                : introVoFallbackPeaksRef.current?.key === voKey
+                ? introVoFallbackPeaksRef.current.peaks
+                : [];
+            const waveTop = RULER_H + 22;
+            const waveBot = RULER_H + speakerAreaH - 5;
+            if (waveBot > waveTop + 6) {
+              const waveMid = (waveTop + waveBot) / 2;
+              const maxHalf = (waveBot - waveTop) * 0.45;
+              const hasRealVoPeaks = rawVoPeaks.length >= 16;
+              ctx.strokeStyle = isVoHover ? 'rgba(253, 224, 71, 0.85)' : 'rgba(251, 191, 36, 0.72)';
+              ctx.lineWidth = 1.1;
+              ctx.beginPath();
+              for (let x = Math.floor(vx0) + 1; x < Math.ceil(vx1) - 1; x += 2) {
+                const rel = Math.max(0, Math.min(1, (x - fullVx0) / fullVw));
+                let amp = 0.18;
+                if (hasRealVoPeaks) {
+                  const pIdx = Math.min(
+                    rawVoPeaks.length - 1,
+                    Math.max(0, Math.floor(rel * rawVoPeaks.length))
+                  );
+                  amp = Math.max(0.06, Math.min(1, rawVoPeaks[pIdx] || 0));
+                } else {
+                  amp = 0.16 + 0.12 * Math.abs(Math.sin(rel * 18));
+                }
+                const hPx = Math.max(1, amp * maxHalf);
+                const xa = x + 0.5;
+                ctx.moveTo(xa, waveMid - hPx);
+                ctx.lineTo(xa, waveMid + hPx);
+              }
+              ctx.stroke();
+            }
+
+            // 固定片头顶部抓手条（与片头金句抓手样式统一）
+            const barY = RULER_H + 3;
+            const barH = 16;
+            const voLabel = `⠿ 固定片头 @${introVoStartSec.toFixed(1)}s`;
             ctx.font = '600 9px -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif';
+            const textW = ctx.measureText(voLabel).width + 14;
+            const pillW = Math.min(Math.max(58, vx1 - vx0 - 4), textW);
+            const pillX = Math.max(2, vx0 + 2);
+            ctx.fillStyle = isVoHover ? 'rgba(217, 119, 6, 0.96)' : 'rgba(180, 83, 9, 0.88)';
+            ctx.beginPath();
+            ctx.roundRect(pillX, barY, pillW, barH, 3);
+            ctx.fill();
+            ctx.strokeStyle = isVoHover ? '#fde047' : 'rgba(251, 191, 36, 0.65)';
+            ctx.lineWidth = 0.9;
+            ctx.stroke();
             ctx.fillStyle = '#fffbeb';
             ctx.textBaseline = 'middle';
-            ctx.fillText(`🎙️ 固定片头 @${introVoStartSec.toFixed(1)}s`, vx0 + 7, RULER_H + 29.5);
+            ctx.save();
+            ctx.beginPath();
+            ctx.rect(pillX + 2, barY, Math.max(0, pillW - 4), barH);
+            ctx.clip();
+            ctx.fillText(voLabel, pillX + 6, barY + barH / 2 + 0.5);
+            ctx.restore();
+            introVoGrabHitBoxRef.current = {
+              x1: pillX,
+              y1: barY,
+              x2: pillX + pillW,
+              y2: barY + barH,
+            };
             ctx.restore();
           }
         }
@@ -5989,7 +6507,7 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
 
       if (effectiveMainContentStartSec > 0.05 || typeof state.mainContentStartSec === 'number') {
         const msR = Math.max(0, Math.min(1, effectiveMainContentStartSec / totalSec));
-        if (msR >= viewStartRatio && msR <= viewEndRatio) {
+        if (msR >= effViewStart && msR <= viewEndRatio) {
           const mx = Math.round(ratioToX(msR)) + 0.5;
           const isHovered = hoverZoneRef.current === 'main_content_start';
           ctx.save();
@@ -6020,7 +6538,7 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
 
     // 8. DAW Playhead Cursor (Distinct color & shape for Snap vs Free selection modes)
     const playRatio = playheadSec / totalSec;
-    if (playRatio >= viewStartRatio - 0.002 && playRatio <= viewEndRatio + 0.002) {
+    if (playRatio >= effViewStart - 0.002 && playRatio <= viewEndRatio + 0.002) {
       const px = Math.max(0.5, Math.min(W - 0.5, ratioToX(playRatio)));
       const headHighlighted = playheadDragging || hoverZoneRef.current === 'playhead';
       const lineStartY = hasTwoBandRuler ? topRulerBandH - 0.5 : RULER_H;
@@ -6135,6 +6653,7 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
     draftIntroBgm,
     draftMainContentStartSec,
     draftIntroVoStartSec,
+    introVoPeaksRev,
     hasIntroVo,
     introVoStartSec,
     introVoEndSec,
@@ -6156,7 +6675,7 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
 
   useEffect(() => {
     const unsub = subscribePlayhead(() => {
-      drawOverlayRef.current();
+      scheduleOverlayDraw();
     });
     return () => {
       unsub();
@@ -6261,6 +6780,12 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
         if (localX >= box.x1 && localX <= box.x2 && localY >= box.y1 && localY <= box.y2) {
           return 'cut_badge';
         }
+      }
+    }
+    if (isMainStage && localY > rulerHeightPx) {
+      const voGb = introVoGrabHitBoxRef.current;
+      if (voGb && localX >= voGb.x1 && localX <= voGb.x2 && localY >= voGb.y1 && localY <= voGb.y2) {
+        return 'intro_vo_move';
       }
     }
     if (isMainStage && state.coldOpenEnabled && localY > rulerHeightPx) {
@@ -6454,7 +6979,7 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
       return;
     }
     centerFocusedTurnInDeck(playheadDragging || scrubbing ? 'auto' : 'smooth');
-  }, [isMainStage, deckCollapsed, deckFlowMode, focusTurnIdx, playheadDragging, scrubbing]);
+  }, [isMainStage, deckCollapsed, deckFlowMode, focusTurnIdx, activeTokenId, playheadDragging, scrubbing]);
 
   const resolveDeckRangeStartSec = (idxA: number, idxB: number, fallbackSec: number): number => {
     const lo = Math.min(idxA, idxB);
@@ -6679,18 +7204,20 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
           active: true,
           moved: false,
           anchorIdx: flatIndex,
+          lastEndIdx: flatIndex,
           additive: e.metaKey || e.ctrlKey,
+          startX: e.clientX,
+          startY: e.clientY,
         };
       },
       onTokenMouseEnter: (flatIndex) => {
+        const drag = deckDragSelectRef.current;
         const rangeCb = deckActionHandlersRef.current.onSelectRange;
-        if (deckDragSelectRef.current.active && rangeCb) {
-          deckDragSelectRef.current.moved = true;
-          rangeCb(
-            deckDragSelectRef.current.anchorIdx,
-            flatIndex,
-            deckDragSelectRef.current.additive
-          );
+        if (drag.active && rangeCb) {
+          if (drag.lastEndIdx === flatIndex && drag.moved) return;
+          drag.moved = true;
+          drag.lastEndIdx = flatIndex;
+          rangeCb(drag.anchorIdx, flatIndex, drag.additive);
         }
       },
       onTokenClick: (e, turn, tokenId, flatIndex, editedStartSec) => {
@@ -7015,60 +7542,6 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
             </div>
 
             <div className="flex items-center gap-1 flex-wrap shrink-0">
-              {selectedCount > 0 && (
-                <>
-                  {onRippleDeleteSelected && (
-                    <button
-                      type="button"
-                      onClick={onRippleDeleteSelected}
-                      className="px-2 py-0.5 rounded bg-red-600 hover:bg-red-500 text-white text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer"
-                    >
-                      <Scissors className="w-3 h-3" />
-                      <span>切掉选中 ({selectedCount})</span>
-                    </button>
-                  )}
-                  {onMuteTrackSelected && (
-                    <button
-                      type="button"
-                      onClick={onMuteTrackSelected}
-                      className="px-2 py-0.5 rounded bg-zinc-800 hover:bg-zinc-700 border border-zinc-600 text-zinc-100 text-[11px] inline-flex items-center gap-1 cursor-pointer"
-                    >
-                      <VolumeX className="w-3 h-3" />
-                      <span>静音选中</span>
-                    </button>
-                  )}
-                  {onBleepSelected && (
-                    <button
-                      type="button"
-                      onClick={onBleepSelected}
-                      className="px-2 py-0.5 rounded bg-amber-600 hover:bg-amber-500 text-white text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer"
-                    >
-                      <ShieldAlert className="w-3 h-3" />
-                      <span>消音</span>
-                    </button>
-                  )}
-                  {onAddSelectedToHighlight && (
-                    <button
-                      type="button"
-                      onClick={onAddSelectedToHighlight}
-                      title="将选中文字加入左侧「金句列表」与右侧「高光片头」"
-                      className="px-2 py-0.5 rounded bg-purple-600 hover:bg-purple-500 text-white text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer"
-                    >
-                      <Sparkles className="w-3 h-3" />
-                      <span>加入金句</span>
-                    </button>
-                  )}
-                  {onClearSelection && (
-                    <button
-                      type="button"
-                      onClick={onClearSelection}
-                      className="px-1.5 py-0.5 rounded text-zinc-400 hover:text-zinc-100 text-[11px] cursor-pointer"
-                    >
-                      取消
-                    </button>
-                  )}
-                </>
-              )}
               {onApplyPreferenceSmartCut && (
                 <button
                   type="button"
@@ -7603,45 +8076,6 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
             </span>
           </button>
 
-          <button
-            type="button"
-            onClick={() => {
-              setHoverScrubEnabled((prev) => {
-                const next = !prev;
-                if (!next) stopHoverScrub();
-                onNotify?.(
-                  next
-                    ? '🎧 已开启时间轴划听：按住 ⌘ Cmd 并在时间轴或进度条移动鼠标，即可按速度播放对应音频'
-                    : '🔇 已关闭时间轴 ⌘ 划听'
-                );
-                return next;
-              });
-            }}
-            title={
-              canHoverScrubAtZoom
-                ? '开启后，按住 ⌘ (Cmd) 并在底部进度条或波形时间轴上移动鼠标，将实时跟随鼠标位置与速度播放对应音频（松开 ⌘ 或停下自动暂停）'
-                : `需放大至 ${HOVER_SCRUB_MIN_ZOOM}x 以上方可使用按住 ⌘ 划听（当前 ${Math.round(zoom)}x）`
-            }
-            className={`px-2 py-0.5 rounded-md border text-[11px] font-medium inline-flex items-center gap-1 cursor-pointer transition ${
-              hoverScrubEnabled && canHoverScrubAtZoom
-                ? cmdKeyHeld
-                  ? 'bg-cyan-500/25 border-cyan-400 text-cyan-200 shadow-sm'
-                  : 'bg-cyan-500/15 border-cyan-500/45 text-cyan-300 hover:bg-cyan-500/25'
-                : 'bg-zinc-900 border-zinc-700/80 text-zinc-400 hover:text-zinc-200'
-            }`}
-          >
-            <Volume2 className="w-3 h-3" />
-            <span ref={hoverScrubBtnLabelRef}>
-              {!hoverScrubEnabled
-                ? '划听已关'
-                : !canHoverScrubAtZoom
-                  ? `⌘ 划听 (≥${HOVER_SCRUB_MIN_ZOOM}x)`
-                  : cmdKeyHeld
-                    ? '⌘ 划听就绪'
-                    : '按住 ⌘ 划听'}
-            </span>
-          </button>
-
           {onToggleProxyEditing && (
             <button
               type="button"
@@ -7659,18 +8093,6 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
             >
               <Sparkles className="w-3 h-3" />
               <span>{state.proxyEditingEnabled !== false ? '代理剪辑' : '原音质'}</span>
-            </button>
-          )}
-
-          {onOpenCutReportModal && (
-            <button
-              type="button"
-              onClick={() => onOpenCutReportModal('cuts')}
-              title="统一查看全部剪辑处、生成剪辑分析报告、嘉宾表达建议及导出分析图片/习惯配置"
-              className="px-2 py-0.5 rounded-md border border-blue-500/40 bg-blue-500/15 hover:bg-blue-500/25 text-blue-300 text-[11px] font-medium inline-flex items-center gap-1 cursor-pointer transition"
-            >
-              <BarChart3 className="w-3 h-3" />
-              <span>剪辑总览与报告</span>
             </button>
           )}
 
@@ -7826,8 +8248,8 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
                     onClick={onToggleAutoCruise}
                     title={
                       state.autoCruiseEnabled
-                        ? `自动挡扫听已开启：原速起步与剪辑回听，连续播放 ${state.autoCruiseDelaySec ?? DEFAULT_AUTO_CRUISE_DELAY_SEC}s 后自动加速至 ${state.autoCruiseTargetRate ?? DEFAULT_AUTO_CRUISE_TARGET_RATE}x（点击关闭）`
-                        : `开启自动挡扫听：原速起步与剪辑回听，连续播放 ${state.autoCruiseDelaySec ?? DEFAULT_AUTO_CRUISE_DELAY_SEC}s 后自动加速至 ${state.autoCruiseTargetRate ?? DEFAULT_AUTO_CRUISE_TARGET_RATE}x`
+                        ? `自动挡扫听已开启：原速起步与剪辑回听，连续播放 ${state.autoCruiseDelaySec ?? DEFAULT_AUTO_CRUISE_DELAY_SEC}s 后自动加速至 ${state.autoCruiseTargetRate ?? DEFAULT_AUTO_CRUISE_TARGET_RATE}x（点击或按 \\ 关闭）`
+                        : `开启自动挡扫听：原速起步与剪辑回听，连续播放 ${state.autoCruiseDelaySec ?? DEFAULT_AUTO_CRUISE_DELAY_SEC}s 后自动加速至 ${state.autoCruiseTargetRate ?? DEFAULT_AUTO_CRUISE_TARGET_RATE}x（快捷键 \\）`
                     }
                     className="inline-flex items-center gap-1 pl-1.5 pr-1 py-0.5 font-medium cursor-pointer disabled:opacity-40"
                   >
@@ -7875,7 +8297,10 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
                       <div className="flex items-center justify-between border-b border-zinc-800 pb-1.5">
                         <span className="font-semibold text-zinc-100 flex items-center gap-1.5">
                           <Zap className="w-3.5 h-3.5 text-emerald-400" />
-                          自动挡扫听设置
+                          <span>自动挡扫听设置</span>
+                          <kbd className="px-1 py-0.2 rounded bg-zinc-800 border border-zinc-700 text-[10px] font-mono text-zinc-400">
+                            \
+                          </kbd>
                         </span>
                         <button
                           type="button"
@@ -8038,115 +8463,6 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
                 )}
             </div>
           </div>
-
-          {onInsertSilenceAtPlayhead && (
-            <div
-              className="flex items-center gap-1 px-1.5 py-0.5 rounded-lg bg-zinc-950/90 border border-zinc-800 text-[11px]"
-              title="在当前播放游标处插入空白静音时长"
-            >
-              <select
-                value={insertSilenceSec}
-                onChange={(e) => setInsertSilenceSec(Number(e.target.value))}
-                className="bg-zinc-900 border border-zinc-700/80 rounded px-1 py-0.5 text-zinc-200 font-mono text-[10.5px] focus:outline-none cursor-pointer"
-              >
-                {[0.5, 1.0, 2.0, 3.0, 5.0].map((sec) => (
-                  <option key={sec} value={sec} className="bg-zinc-900 text-zinc-100">
-                    {sec.toFixed(1)}s
-                  </option>
-                ))}
-              </select>
-              <button
-                type="button"
-                disabled={!hasLoadedTimeline}
-                onClick={() => onInsertSilenceAtPlayhead(insertSilenceSec)}
-                className="px-2 py-0.5 rounded bg-zinc-800 hover:bg-zinc-700 disabled:opacity-40 text-zinc-200 font-medium cursor-pointer disabled:cursor-default transition"
-              >
-                + 插入空白
-              </button>
-            </div>
-          )}
-
-          <div className="flex items-center gap-1.5 px-2 py-0.5 rounded-lg bg-zinc-950/90 border border-zinc-800 text-zinc-400">
-            <button
-              onClick={() => applyZoomAtAnchor(1)}
-              disabled={zoom <= 1.01}
-              title="还原全片 1x 总览 (快捷键: \)"
-              className="px-1.5 py-0.5 rounded text-[10px] font-mono bg-zinc-900 hover:bg-zinc-800 text-zinc-300 disabled:opacity-35 cursor-pointer disabled:cursor-default"
-            >
-              全览
-            </button>
-            <button
-              onClick={() => adjustZoomStep(1 / 1.5)}
-              disabled={zoom <= 1}
-              className="p-0.5 hover:text-zinc-100 disabled:opacity-35 cursor-pointer disabled:cursor-default"
-              title="缩小波形时间轴 (快捷键: - 或 ⌘+滚轮向下)"
-            >
-              <Minus className="w-3 h-3" />
-            </button>
-            <input
-              type="range"
-              min={0}
-              max={1000}
-              step={1}
-              value={zoomToSliderVal(zoom, maxZoom)}
-              onChange={(e) => applyZoomAtAnchor(sliderValToZoom(Number(e.target.value), maxZoom))}
-              onKeyDown={(e) => {
-                if (e.code === 'Space' || e.key === ' ' || e.key === 'Spacebar') {
-                  e.preventDefault();
-                  (e.target as HTMLInputElement).blur();
-                  onTogglePlay();
-                }
-              }}
-              title={`对数无级波形缩放（最高 ${maxZoom}x，最小视窗 ${MIN_VISIBLE_SEC}s）`}
-              className="w-24 accent-blue-500 cursor-pointer"
-            />
-            <button
-              onClick={() => adjustZoomStep(1.5)}
-              disabled={zoom >= maxZoom}
-              className="p-0.5 hover:text-zinc-100 disabled:opacity-35 cursor-pointer disabled:cursor-default"
-              title="放大波形时间轴 (快捷键: +/= 或 ⌘+滚轮向上)"
-            >
-              <Plus className="w-3 h-3" />
-            </button>
-            <button
-              onClick={() => applyZoomAtAnchor(Math.min(maxZoom, 150))}
-              disabled={!hasLoadedTimeline}
-              title="一键切换至 150x 按字词标注时间轴视图"
-              className={`px-1.5 py-0.5 rounded border text-[10px] font-semibold inline-flex items-center gap-0.5 cursor-pointer disabled:opacity-35 disabled:cursor-default transition ${
-                wordTimelineMode
-                  ? 'bg-sky-500/25 border-sky-400/60 text-sky-200'
-                  : 'bg-zinc-900 hover:bg-zinc-800 border-zinc-700 text-zinc-300'
-              }`}
-            >
-              <span>150x字词</span>
-            </button>
-            <button
-              onClick={handleFocusPrecisionWindow}
-              disabled={!hasLoadedTimeline || zoom >= maxZoom}
-              title="一键放大聚焦到当前播放头附近的逐字/气口毫秒级精剪视窗（最小可达 0.25s）"
-              className="px-1.5 py-0.5 rounded bg-blue-600/20 hover:bg-blue-600/35 border border-blue-500/40 text-blue-300 text-[10px] font-semibold inline-flex items-center gap-0.5 cursor-pointer disabled:opacity-35 disabled:cursor-default"
-            >
-              <Search className="w-2.5 h-2.5" />
-              <span>精剪</span>
-            </button>
-            <span
-              title={`当前放大倍数 ${zoom < 10 ? zoom.toFixed(1) : Math.round(zoom)}x · 当前可见时间窗 ${visibleWindowSec.toFixed(2)}s`}
-              className="font-mono tabular-nums text-[11px] text-zinc-200 min-w-[78px] text-right"
-            >
-              {zoom < 10 ? `${zoom.toFixed(1)}x` : `${Math.round(zoom)}x`}
-              <span className="text-zinc-500 ml-1">
-                ({visibleWindowSec < 10 ? `${visibleWindowSec.toFixed(1)}s` : visibleWindowSec < 60 ? `${Math.round(visibleWindowSec)}s` : formatMmSs(visibleWindowSec)})
-              </span>
-            </span>
-          </div>
-
-          <div className="px-2.5 py-0.5 rounded-lg bg-zinc-950/90 border border-zinc-800 font-mono tabular-nums text-zinc-400">
-            <PlayheadTimeText bodyOffsetSec={bodyOffsetSec} className="text-zinc-100 font-semibold" />
-            <span className="mx-1 text-zinc-600">/</span>
-            <span className="text-emerald-400 font-semibold">
-              {formatMmSs(timeline.totalEditedDurationSec)}.{Math.floor((timeline.totalEditedDurationSec % 1) * 10)}
-            </span>
-          </div>
         </div>
       </div>
 
@@ -8225,13 +8541,45 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
             <input
               type="number"
               min={0}
-              step={0.5}
-              value={Number(effectiveMainContentStartSec.toFixed(1))}
-              onChange={(e) => {
-                const v = Math.max(0, Number(e.target.value) || 0);
-                onUpdateState?.((p) => ({ ...p, mainContentStartSec: v }));
+              step={0.1}
+              value={
+                mainContentStartInput !== null
+                  ? mainContentStartInput
+                  : String(Number(effectiveMainContentStartSec.toFixed(1)))
+              }
+              onFocus={(e) => {
+                setMainContentStartInput(String(Number(effectiveMainContentStartSec.toFixed(1))));
+                e.currentTarget.select();
               }}
-              className="w-12 px-1 py-0.2 rounded bg-zinc-900 border border-zinc-700 text-[10px] font-mono text-sky-200 focus:outline-none"
+              onChange={(e) => {
+                const raw = e.target.value;
+                setMainContentStartInput(raw);
+                const trimmed = raw.trim();
+                if (trimmed === '' || trimmed.endsWith('.') || trimmed === '-') return;
+                const parsed = Number(trimmed);
+                if (Number.isFinite(parsed) && parsed >= 0) {
+                  onUpdateState?.((p) => ({ ...p, mainContentStartSec: parsed }));
+                }
+              }}
+              onBlur={() => {
+                if (mainContentStartInput !== null) {
+                  const trimmed = mainContentStartInput.trim();
+                  const parsed = Number(trimmed);
+                  if (trimmed !== '' && Number.isFinite(parsed) && parsed >= 0) {
+                    onUpdateState?.((p) => ({ ...p, mainContentStartSec: parsed }));
+                  }
+                  setMainContentStartInput(null);
+                }
+              }}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  e.currentTarget.blur();
+                } else if (e.key === 'Escape') {
+                  setMainContentStartInput(null);
+                  e.currentTarget.blur();
+                }
+              }}
+              className="w-14 px-1 py-0.2 rounded bg-zinc-900 border border-zinc-700 text-[10px] font-mono text-sky-200 focus:outline-none focus:border-sky-500"
             />
             <span className="text-[10px] text-zinc-500">s</span>
             {typeof state.mainContentStartSec === 'number' && (
@@ -8331,6 +8679,9 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
             }
           }}
           onPointerCancel={() => {
+            if (scrubbing) {
+              onRawSeekToSec(getPlayheadSec());
+            }
             setScrubbing(false);
             stopHoverScrub();
           }}
@@ -8402,7 +8753,7 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
               );
             })}
 
-          {/* 语音重合区进度条紫标 */}
+          {/* 语音重合区进度条决策标尺 */}
           {hasLoadedTimeline &&
             (timeline.overlapRegions ?? []).map((ov) => {
               const leftPct = Math.max(
@@ -8416,12 +8767,32 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
                   ((ov.editedEndSec - ov.editedStartSec) / timeline.totalEditedDurationSec) * 100
                 )
               );
+              const simText =
+                typeof ov.waveformSimilarity === 'number'
+                  ? ` · 波形相似度 ${(ov.waveformSimilarity * 100).toFixed(0)}%`
+                  : '';
+              const statusText =
+                ov.decisionStatus === 'pending_decision'
+                  ? '不同发言·待决策'
+                  : ov.decisionStatus === 'auto_bleed_suppressed'
+                  ? '串音已抑（单人）'
+                  : ov.decisionStatus === 'kept_both'
+                  ? '已保留双人'
+                  : '副轨已静音';
+              const barColor =
+                ov.decisionStatus === 'pending_decision'
+                  ? 'bg-amber-400/85'
+                  : ov.decisionStatus === 'auto_bleed_suppressed'
+                  ? 'bg-cyan-500/45'
+                  : ov.decisionStatus === 'kept_both'
+                  ? 'bg-emerald-400/75'
+                  : 'bg-purple-400/65';
               return (
                 <span
                   key={ov.id}
                   style={{ left: `${leftPct}%`, width: `${widthPct}%` }}
-                  title={`语音重合：主讲 ${ov.primarySpeakerName} + 副轨 ${ov.secondarySpeakerName}`}
-                  className="absolute top-1/2 -translate-y-1/2 h-2.5 rounded-sm bg-purple-400/65 pointer-events-none"
+                  title={`语音重合（${statusText}${simText}）：主讲 ${ov.primarySpeakerName} + 副轨 ${ov.secondarySpeakerName}`}
+                  className={`absolute top-1/2 -translate-y-1/2 h-2.5 rounded-sm pointer-events-none ${barColor}`}
                 />
               );
             })}
@@ -8449,6 +8820,60 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
           <ScrubberPercentText totalSec={timeline.totalEditedDurationSec} bodyOffsetSec={bodyOffsetSec} />
         </span>
       </div>
+
+      {/* 剪辑热力图（时间轴底部：根据各位置监听次数着色，直观体现剪辑时长与进度） */}
+      {hasLoadedTimeline && (
+        <div
+          className="mb-1 px-2.5 py-1 rounded-lg bg-zinc-950/85 border border-zinc-800/80 flex items-center gap-2.5 select-none shrink-0"
+          title={`剪辑热力图：累计剪辑 ${formatListeningDuration(heatmapStats.totalListeningSec)} · 审听覆盖 ${heatmapStats.coveragePercent}%（点击热力格可快速跳转）`}
+        >
+          <span className="text-[10px] font-medium text-zinc-400 w-14 shrink-0 flex items-center gap-1">
+            <span>热力图</span>
+          </span>
+          <div className="flex-1 h-2.5 flex items-stretch gap-[1px] rounded overflow-hidden">
+            {heatmapStats.buckets.map((count, idx) => {
+              const bucketStartSec =
+                (idx / heatmapStats.buckets.length) * timeline.totalEditedDurationSec;
+              const bucketEndSec =
+                ((idx + 1) / heatmapStats.buckets.length) * timeline.totalEditedDurationSec;
+              const colorCls =
+                count === 0
+                  ? 'bg-zinc-800/75 hover:bg-zinc-700'
+                  : count === 1
+                  ? 'bg-emerald-500/45 hover:bg-emerald-400/75'
+                  : count === 2
+                  ? 'bg-amber-400/70 hover:bg-amber-300/90'
+                  : count <= 4
+                  ? 'bg-orange-500/85 hover:bg-orange-400'
+                  : 'bg-rose-500/90 hover:bg-rose-400';
+              return (
+                <button
+                  key={idx}
+                  type="button"
+                  onClick={() => {
+                    const targetTime = (bucketStartSec + bucketEndSec) / 2;
+                    onSeekToSec(Math.max(0, targetTime - bodyOffsetSec));
+                  }}
+                  title={`${formatMmSs(bucketStartSec)} - ${formatMmSs(bucketEndSec)} · ${
+                    count > 0 ? `已监听 ${count} 次` : '尚未监听'
+                  }`}
+                  className={`flex-1 min-w-[2px] h-full transition-colors cursor-pointer ${colorCls}`}
+                />
+              );
+            })}
+          </div>
+          <div className="w-20 shrink-0 flex items-center justify-end gap-1 text-[9.5px] font-mono text-zinc-400">
+            <span className="inline-block w-1.5 h-1.5 rounded-xs bg-zinc-800" title="0次" />
+            <span className="inline-block w-1.5 h-1.5 rounded-xs bg-emerald-500/60" title="1次" />
+            <span className="inline-block w-1.5 h-1.5 rounded-xs bg-amber-400/80" title="2次" />
+            <span className="inline-block w-1.5 h-1.5 rounded-xs bg-orange-500" title="3-4次" />
+            <span className="inline-block w-1.5 h-1.5 rounded-xs bg-rose-500" title="5+次" />
+            <span className="ml-0.5 text-amber-300 font-semibold">
+              {heatmapStats.coveragePercent}%
+            </span>
+          </div>
+        </div>
+      )}
 
       {/* Studio Timeline Dock: Native Crisp DOM Track Headers + Retina HiDPI Waveform Canvas */}
       <div
@@ -8835,30 +9260,9 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
               }
 
               if (zone === 'cut_badge') {
-                const hitBox = cutBadgeHitBoxesRef.current.find(
-                  (b) => localX >= b.x1 && localX <= b.x2 && localY >= b.y1 && localY <= b.y2
-                );
-                if (hitBox && cutPoints.length > 0 && onInspectCutPoint) {
-                  const candidateCuts =
-                    cutOverviewActive && cutCategoryFilter !== 'all'
-                      ? cutPoints.filter((c) => c.category === cutCategoryFilter)
-                      : cutPoints;
-                  const pool = candidateCuts.length > 0 ? candidateCuts : cutPoints;
-                  const exactMatch = hitBox.cutId
-                    ? pool.find((c) => c.id === hitBox.cutId)
-                    : undefined;
-                  let best = exactMatch ?? pool[0];
-                  if (!exactMatch) {
-                    let bestDiff = Math.abs((best.editedSec - bodyOffsetSec) - hitBox.editedSec);
-                    for (const c of pool) {
-                      const diff = Math.abs((c.editedSec - bodyOffsetSec) - hitBox.editedSec);
-                      if (diff < bestDiff) {
-                        best = c;
-                        bestDiff = diff;
-                      }
-                    }
-                  }
-                  onInspectCutPoint(best, { x: e.clientX, y: e.clientY });
+                const matchedCut = resolveCutPointAtCanvasPos(localX, localY);
+                if (matchedCut && onInspectCutPoint) {
+                  onInspectCutPoint(matchedCut, { x: e.clientX, y: e.clientY });
                   return;
                 }
               }
@@ -9360,10 +9764,7 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
                   return;
                 }
                 if (d.slot === 'intro_vo') {
-                  const nextVoStart = Math.max(
-                    timeline.coldOpenDurationSec,
-                    dragSec - d.grabOffsetSec
-                  );
+                  const nextVoStart = Math.max(0, dragSec - d.grabOffsetSec);
                   setDraftIntroVoStartSec(Number(nextVoStart.toFixed(1)));
                   setHoverZoneFast('intro_vo_move');
                   return;
@@ -9389,8 +9790,8 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
                   minDragRatioSpan * 1.05
                 );
                 rawSelRangeRef.current = [nextLo, nextHi];
-                setSelStartRatio(nextLo);
-                setSelEndRatio(nextHi);
+                draftSelRangeRef.current = [nextLo, nextHi];
+                scheduleOverlayDraw();
                 setHoverZoneFast(edge === 'left' ? 'selection_left' : 'selection_right');
                 return;
               }
@@ -9408,12 +9809,14 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
                     wordGapSnapPoints,
                     minDragRatioSpan * totalSec
                   );
-                  setSelStartRatio(snappedStartSec / totalSec);
-                  setSelEndRatio(snappedEndSec / totalSec);
+                  draftSelRangeRef.current = [
+                    snappedStartSec / totalSec,
+                    snappedEndSec / totalSec,
+                  ];
                 } else {
-                  setSelStartRatio(rawStart);
-                  setSelEndRatio(effectiveRatio);
+                  draftSelRangeRef.current = [rawStart, effectiveRatio];
                 }
+                scheduleOverlayDraw();
                 return;
               }
               const nextZone = detectCanvasHoverZone(localX, localY, rectWidth, rectHeight);
@@ -9698,6 +10101,11 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
               }
               if (selEdgeDragRef.current) {
                 selEdgeDragRef.current = null;
+                if (draftSelRangeRef.current) {
+                  setSelStartRatio(draftSelRangeRef.current[0]);
+                  setSelEndRatio(draftSelRangeRef.current[1]);
+                  draftSelRangeRef.current = null;
+                }
                 setDragging(false);
                 setHoverZoneFast(detectCanvasHoverZone(localX, localY, rectWidth, rectHeight));
                 scheduleOverlayDraw();
@@ -9705,22 +10113,29 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
               }
               if (!dragging) return;
               setDragging(false);
+              const committedDraft = draftSelRangeRef.current;
+              draftSelRangeRef.current = null;
               const rawStart = dragRawStartRatioRef.current;
               dragRawStartRatioRef.current = null;
               const effectiveRatio = resolveDragRatioWithAutoPan(localX, rectWidth, ratio);
               const rawSpan =
                 rawStart !== null ? Math.abs(effectiveRatio - rawStart) : 0;
+              const finalLo = committedDraft ? committedDraft[0] : selStartRatio;
+              const finalHi = committedDraft ? committedDraft[1] : selEndRatio;
               if (
                 rawSpan <= minDragRatioSpan &&
-                selStartRatio !== null &&
-                selEndRatio !== null &&
-                Math.abs(selEndRatio - selStartRatio) <= minDragRatioSpan
+                finalLo !== null &&
+                finalHi !== null &&
+                Math.abs(finalHi - finalLo) <= minDragRatioSpan
               ) {
                 manualScrollLockUntilRef.current = 0;
-                onSeekToSec((rawStart ?? selStartRatio) * totalSec);
+                onSeekToSec((rawStart ?? finalLo) * totalSec);
                 rawSelRangeRef.current = null;
                 setSelStartRatio(null);
                 setSelEndRatio(null);
+              } else if (committedDraft) {
+                setSelStartRatio(committedDraft[0]);
+                setSelEndRatio(committedDraft[1]);
               }
               const rect = e.currentTarget.getBoundingClientRect();
               const pointerInsideCanvas =
@@ -9739,6 +10154,10 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
             onPointerCancel={(e) => {
               if (e.currentTarget.hasPointerCapture(e.pointerId)) {
                 e.currentTarget.releasePointerCapture(e.pointerId);
+              }
+              if (draftSelRangeRef.current) {
+                draftSelRangeRef.current = null;
+                scheduleOverlayDraw();
               }
               if (coldGroupDragRef.current) {
                 coldGroupDragRef.current = null;
@@ -9769,6 +10188,10 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
                 setDraftMainContentStartSec(null);
                 setDraftIntroVoStartSec(null);
               }
+              if (playheadDragging) {
+                onRawSeekToSec(getPlayheadSec());
+                stopHoverScrub(true);
+              }
               setPlayheadDragging(false);
               setDragging(false);
               selEdgeDragRef.current = null;
@@ -9786,7 +10209,66 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
               }
             }}
             onContextMenu={(e) => {
-              const { ratio } = extractCanvasPos(e.clientX, e.clientY);
+              const {
+                ratio,
+                hoveredLaneIdx: ctxHoveredLaneIdx,
+                laneIdx: ctxLaneIdx,
+                localX,
+                localY,
+              } = extractCanvasPos(e.clientX, e.clientY);
+              const hitCut = resolveCutPointAtCanvasPos(localX, localY);
+              if (hitCut) {
+                const cutMenuItems: ContextMenuItem[] = [
+                  {
+                    type: 'header',
+                    id: 'hdr-cut-badge',
+                    label: `✂️ ${hitCut.categoryLabel}`,
+                    meta: hitCut.timeFormatted,
+                  },
+                ];
+                if (onUndoCut) {
+                  cutMenuItems.push({
+                    type: 'action',
+                    id: 'cut-badge-undo',
+                    label: '撤销此剪辑',
+                    icon: RotateCcw,
+                    tone: 'emerald',
+                    onSelect: () => onUndoCut(hitCut),
+                  });
+                }
+                if (onAuditionCut) {
+                  cutMenuItems.push({
+                    type: 'action',
+                    id: 'cut-badge-audition',
+                    label: '试听衔接效果',
+                    icon: Volume2,
+                    onSelect: () => onAuditionCut(hitCut),
+                  });
+                }
+                cutMenuItems.push({
+                  type: 'action',
+                  id: 'cut-badge-seek',
+                  label: '定位到此处',
+                  icon: Clock,
+                  onSelect: () => onSeekToSec(Math.max(0, hitCut.editedSec - bodyOffsetSec)),
+                });
+                if (onInspectCutPoint) {
+                  cutMenuItems.push({ type: 'separator', id: 'sep-cut-badge-1' });
+                  cutMenuItems.push({
+                    type: 'action',
+                    id: 'cut-badge-inspect',
+                    label: '查看剪辑详情',
+                    icon: Scissors,
+                    onSelect: () => onInspectCutPoint(hitCut, { x: e.clientX, y: e.clientY }),
+                  });
+                }
+                openContextMenuFromEvent(e, cutMenuItems);
+                return;
+              }
+              const cursorTrack =
+                (ctxHoveredLaneIdx !== null ? speakerTracks[ctxHoveredLaneIdx] : undefined) ??
+                targetTrack ??
+                speakerTracks[ctxLaneIdx];
               const clickedSec = Math.max(0, Math.min(totalSec, ratio * totalSec));
               const hitOverlap = timeline.overlapRegions?.find(
                 (ov) => clickedSec >= ov.editedStartSec - 0.02 && clickedSec <= ov.editedEndSec + 0.02
@@ -9830,18 +10312,30 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
                     id: 'wave-highlight',
                     label: '加入金句',
                     icon: Sparkles,
-                    tone: 'purple',
+                    tone: 'amber',
                     onSelect: () => triggerRangeOp('add_highlight'),
                   },
                   { type: 'separator', id: 'sep-wave-1' },
                   {
                     type: 'action',
                     id: 'wave-mute-lane',
-                    label: `静音${targetTrack?.name ?? '此'}轨`,
+                    label: `静音${cursorTrack?.name ?? '此'}轨`,
                     icon: VolumeX,
-                    shortcut: 'Delete',
-                    onSelect: () => triggerRangeOp('mute_lane'),
+                    shortcut: '⌫',
+                    onSelect: () => triggerRangeOp('mute_lane', cursorTrack?.id),
                   },
+                ];
+                if (speakerTracks.length > 1 && cursorTrack) {
+                  items.push({
+                    type: 'action',
+                    id: 'wave-mute-other-lanes',
+                    label: `静音其他音轨选区（保留${cursorTrack.name}）`,
+                    icon: VolumeX,
+                    shortcut: '⌘⌫',
+                    onSelect: () => triggerRangeOp('mute_other_lanes', cursorTrack.id),
+                  });
+                }
+                items.push(
                   {
                     type: 'action',
                     id: 'wave-ripple-all',
@@ -9857,7 +10351,7 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
                     label: '替换「哔」消音',
                     icon: ShieldAlert,
                     shortcut: 'B',
-                    tone: 'amber',
+                    tone: 'danger',
                     onSelect: () => triggerRangeOp('bleep_range'),
                   },
                   {
@@ -9869,7 +10363,7 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
                     onSelect: () => triggerRangeOp('cancel_ducking'),
                   },
                   { type: 'separator', id: 'sep-wave-2' },
-                ];
+                );
                 if (onInsertSilenceAtPlayhead) {
                   items.push({
                     type: 'action',
@@ -10030,6 +10524,167 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
                 : 'cursor-crosshair'
             }`}
           />
+        </div>
+      </div>
+
+      {/* 底部控制栏：按住划听、拖动比例（含 200x / 1000x）、剪辑时长与进度 */}
+      <div className="mt-1.5 pt-1.5 border-t border-zinc-800/80 flex flex-wrap items-center justify-between gap-2 text-[11px] shrink-0">
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => {
+              setHoverScrubEnabled((prev) => {
+                const next = !prev;
+                if (!next) stopHoverScrub();
+                onNotify?.(
+                  next
+                    ? '🎧 已开启时间轴划听：按住 ⌘ Cmd 并在时间轴或进度条移动鼠标，即可按速度播放对应音频'
+                    : '🔇 已关闭时间轴 ⌘ 划听'
+                );
+                return next;
+              });
+            }}
+            title={
+              canHoverScrubAtZoom
+                ? '开启后，按住 ⌘ (Cmd) 并在底部进度条或波形时间轴上移动鼠标，将实时跟随鼠标位置与速度播放对应音频（松开 ⌘ 或停下自动暂停）'
+                : `需放大至 ${HOVER_SCRUB_MIN_ZOOM}x 以上方可使用按住 ⌘ 划听（当前 ${Math.round(zoom)}x）`
+            }
+            className={`px-2 py-0.5 rounded-md border text-[11px] font-medium inline-flex items-center gap-1 cursor-pointer transition ${
+              hoverScrubEnabled && canHoverScrubAtZoom
+                ? cmdKeyHeld
+                  ? 'bg-cyan-500/25 border-cyan-400 text-cyan-200 shadow-sm'
+                  : 'bg-cyan-500/15 border-cyan-500/45 text-cyan-300 hover:bg-cyan-500/25'
+                : 'bg-zinc-900 border-zinc-700/80 text-zinc-400 hover:text-zinc-200'
+            }`}
+          >
+            <Volume2 className="w-3 h-3" />
+            <span ref={hoverScrubBtnLabelRef}>
+              {!hoverScrubEnabled
+                ? '划听已关'
+                : !canHoverScrubAtZoom
+                  ? `⌘ 划听 (≥${HOVER_SCRUB_MIN_ZOOM}x)`
+                  : cmdKeyHeld
+                    ? '⌘ 划听就绪'
+                    : '按住 ⌘ 划听'}
+            </span>
+          </button>
+          {(() => {
+            const pendingOverlaps = (timeline.overlapRegions ?? []).filter(
+              (ov) => ov.decisionStatus === 'pending_decision'
+            );
+            if (pendingOverlaps.length === 0) return null;
+            return (
+              <button
+                type="button"
+                onClick={() => {
+                  const idx = overlapJumpIdx % pendingOverlaps.length;
+                  const target = pendingOverlaps[idx];
+                  setOverlapJumpIdx((idx + 1) % pendingOverlaps.length);
+                  const bodyTargetSec = Math.max(0, target.editedStartSec - bodyOffsetSec);
+                  onSeekToSec(bodyTargetSec);
+                  onNotify?.(
+                    `⚡ 已定位第 ${idx + 1}/${pendingOverlaps.length} 处不同发言重叠（${target.primarySpeakerName} + ${target.secondarySpeakerName}），请决策保留双人或静音副轨`
+                  );
+                }}
+                title="循环跳转到下一处「不同发言 · 待决策」的双人重叠区"
+                className="px-2 py-0.5 rounded-md border border-amber-500/45 bg-amber-500/15 hover:bg-amber-500/25 text-[11px] font-medium text-amber-200 inline-flex items-center gap-1 cursor-pointer transition"
+              >
+                <Zap className="w-3 h-3 text-amber-400" />
+                <span>重叠待决策 ({pendingOverlaps.length})</span>
+              </button>
+            );
+          })()}
+        </div>
+
+        <div className="flex items-center gap-1.5 px-2 py-0.5 rounded-lg bg-zinc-950/90 border border-zinc-800 text-zinc-400">
+          <button
+            onClick={() => applyZoomAtAnchor(1)}
+            disabled={zoom <= 1.01}
+            title="还原全片 1x 总览 (快捷键: \)"
+            className="px-1.5 py-0.5 rounded text-[10px] font-mono bg-zinc-900 hover:bg-zinc-800 text-zinc-300 disabled:opacity-35 cursor-pointer disabled:cursor-default"
+          >
+            全览
+          </button>
+          <button
+            onClick={() => adjustZoomStep(1 / 1.5)}
+            disabled={zoom <= 1}
+            className="p-0.5 hover:text-zinc-100 disabled:opacity-35 cursor-pointer disabled:cursor-default"
+            title="缩小波形时间轴 (快捷键: - 或 ⌘+滚轮向下)"
+          >
+            <Minus className="w-3 h-3" />
+          </button>
+          <input
+            type="range"
+            min={0}
+            max={1000}
+            step={1}
+            value={zoomToSliderVal(zoom, maxZoom)}
+            onChange={(e) => applyZoomAtAnchor(sliderValToZoom(Number(e.target.value), maxZoom))}
+            onKeyDown={(e) => {
+              if (e.code === 'Space' || e.key === ' ' || e.key === 'Spacebar') {
+                e.preventDefault();
+                (e.target as HTMLInputElement).blur();
+                onTogglePlay();
+              }
+            }}
+            title={`对数无级波形缩放（最高 ${maxZoom}x，最小视窗 ${MIN_VISIBLE_SEC}s）`}
+            className="w-28 accent-blue-500 cursor-pointer"
+          />
+          <button
+            onClick={() => adjustZoomStep(1.5)}
+            disabled={zoom >= maxZoom}
+            className="p-0.5 hover:text-zinc-100 disabled:opacity-35 cursor-pointer disabled:cursor-default"
+            title="放大波形时间轴 (快捷键: +/= 或 ⌘+滚轮向上)"
+          >
+            <Plus className="w-3 h-3" />
+          </button>
+          <button
+            type="button"
+            onClick={() => applyZoomAtAnchor(Math.min(maxZoom, 200))}
+            disabled={!hasLoadedTimeline}
+            title="一键切换至 200x 缩放比例"
+            className={`px-1.5 py-0.5 rounded border text-[10px] font-mono font-semibold cursor-pointer disabled:opacity-35 disabled:cursor-default transition ${
+              zoom >= 180 && zoom < 600
+                ? 'bg-sky-500/25 border-sky-400/60 text-sky-200'
+                : 'bg-zinc-900 hover:bg-zinc-800 border-zinc-700 text-zinc-300'
+            }`}
+          >
+            200x
+          </button>
+          <button
+            type="button"
+            onClick={() => applyZoomAtAnchor(Math.min(maxZoom, 1000))}
+            disabled={!hasLoadedTimeline}
+            title="一键切换至 1000x 精细缩放比例"
+            className={`px-1.5 py-0.5 rounded border text-[10px] font-mono font-semibold cursor-pointer disabled:opacity-35 disabled:cursor-default transition ${
+              zoom >= 600
+                ? 'bg-blue-500/25 border-blue-400/60 text-blue-200'
+                : 'bg-zinc-900 hover:bg-zinc-800 border-zinc-700 text-zinc-300'
+            }`}
+          >
+            1000x
+          </button>
+          <span
+            title={`当前放大倍数 ${zoom < 10 ? zoom.toFixed(1) : Math.round(zoom)}x · 当前可见时间窗 ${visibleWindowSec.toFixed(2)}s`}
+            className="font-mono tabular-nums text-[11px] text-zinc-200 min-w-[78px] text-right"
+          >
+            {zoom < 10 ? `${zoom.toFixed(1)}x` : `${Math.round(zoom)}x`}
+            <span className="text-zinc-500 ml-1">
+              ({visibleWindowSec < 10 ? `${visibleWindowSec.toFixed(1)}s` : visibleWindowSec < 60 ? `${Math.round(visibleWindowSec)}s` : formatMmSs(visibleWindowSec)})
+            </span>
+          </span>
+        </div>
+
+        <div
+          className="flex items-center gap-1.5 px-2 py-0.5 rounded-lg bg-zinc-950/90 border border-zinc-800 text-[10.5px] font-mono tabular-nums text-zinc-300"
+          title={`累计剪辑/监听时长 ${formatListeningDuration(heatmapStats.totalListeningSec)} · 热力图审听进度 ${heatmapStats.coveragePercent}%（${heatmapStats.visitedBuckets}/${heatmapStats.buckets.length} 区间）`}
+        >
+          <Clock className="w-3 h-3 text-amber-300 shrink-0" />
+          <span>剪辑 {formatListeningDuration(heatmapStats.totalListeningSec)}</span>
+          <span className="text-zinc-600">·</span>
+          <span className="text-amber-300 font-semibold">
+            进度 {heatmapStats.coveragePercent}%
+          </span>
         </div>
       </div>
 

@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
+import { requestConfirm } from './ConfirmDialog';
 import {
   BarChart3,
   BookOpen,
@@ -1641,11 +1642,17 @@ export const RightAiWorkbench: React.FC<RightAiWorkbenchProps> = React.memo(({
                             label: '删除词条',
                             icon: Trash2,
                             tone: 'danger',
-                            onSelect: () =>
+                            onSelect: async () => {
+                              const ok = await requestConfirm({
+                                title: '确认删除词条',
+                                message: `确定要删除热词词条「${g.word}」吗？`,
+                              });
+                              if (!ok) return;
                               onUpdateState((p) => ({
                                 ...p,
                                 glossary: p.glossary.filter((x) => x.id !== g.id),
-                              })),
+                              }));
+                            },
                           },
                         ];
                         openContextMenuFromEvent(e, items);

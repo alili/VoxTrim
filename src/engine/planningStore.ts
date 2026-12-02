@@ -1,5 +1,7 @@
 import {
+  EpisodeLifecycleStage,
   EpisodePlan,
+  EpisodeTitleTemplateItem,
   InterviewMapBranch,
   InterviewMapBranchTone,
   InterviewMapData,
@@ -18,7 +20,7 @@ import {
   ShowProfile,
 } from '../types/planningAndPublish';
 import { LiveSessionPrep } from '../types/liveSession';
-import { SpeakerTrack } from '../types/podcast';
+import { ShownotesGuest, SpeakerTrack } from '../types/podcast';
 
 export const PLANNING_STUDIO_STORAGE_KEY = 'podcraft.planningStudio.v1';
 export const PLANNING_LIVE_PREP_HANDOFF_KEY = 'podcraft.planningToLivePrep.v1';
@@ -33,8 +35,8 @@ const PERSON_AVATAR_COLORS = [
 ];
 
 export const PERSON_ROLE_LABELS: Record<PersonRole, string> = {
-  host: '主持人',
-  co_host: '常驻主播',
+  host: '主播',
+  co_host: '主播',
   guest: '嘉宾',
 };
 
@@ -127,6 +129,23 @@ export function showProfileToRssShowInfo(profile: ShowProfile): RssShowInfo {
 function normalizeShowProfile(raw: Partial<ShowProfile> & { id?: string }): ShowProfile {
   const now = new Date().toISOString();
   const rssUrl = typeof raw.rssUrl === 'string' ? raw.rssUrl.trim() : '';
+  const rawTemplates = Array.isArray(raw.episodeTitleTemplates)
+    ? raw.episodeTitleTemplates
+        .filter((item): item is EpisodeTitleTemplateItem =>
+          Boolean(item && typeof item === 'object' && typeof item.template === 'string')
+        )
+        .map((item, idx) => ({
+          id:
+            typeof item.id === 'string' && item.id.trim()
+              ? item.id.trim()
+              : `tpl_${idx}_${Date.now()}`,
+          name: typeof item.name === 'string' ? item.name : `系列 ${idx + 1}`,
+          template: item.template,
+        }))
+    : undefined;
+  const legacyTemplate =
+    typeof raw.episodeTitleTemplate === 'string' ? raw.episodeTitleTemplate : undefined;
+
   return {
     id: raw.id || `show_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
     title: typeof raw.title === 'string' && raw.title.trim() ? raw.title.trim() : '未命名播客节目',
@@ -140,6 +159,8 @@ function normalizeShowProfile(raw: Partial<ShowProfile> & { id?: string }): Show
     pastEpisodes: Array.isArray(raw.pastEpisodes) ? raw.pastEpisodes : [],
     link: typeof raw.link === 'string' ? raw.link : undefined,
     language: typeof raw.language === 'string' ? raw.language : undefined,
+    ...(legacyTemplate !== undefined ? { episodeTitleTemplate: legacyTemplate } : {}),
+    ...(rawTemplates !== undefined ? { episodeTitleTemplates: rawTemplates } : {}),
     fetchedAt: typeof raw.fetchedAt === 'string' ? raw.fetchedAt : undefined,
     createdAt: typeof raw.createdAt === 'string' ? raw.createdAt : now,
     updatedAt: typeof raw.updatedAt === 'string' ? raw.updatedAt : now,
@@ -190,6 +211,97 @@ export function syncActiveShowFields(state: PlanningStudioState): PlanningStudio
   };
 }
 
+function normalizeRssUrlForDedupe(url?: string): string {
+  return (url || '').trim().replace(/\/+$/, '').toLowerCase();
+}
+
+function getShowDedupeKey(show: ShowProfile): string {
+  const normRss = normalizeRssUrlForDedupe(show.rssUrl);
+  if (normRss) return `rss:${normRss}`;
+  const normTitle = (show.title || '').trim().toLowerCase();
+  if (normTitle) return `${show.source || 'scratch'}:${normTitle}`;
+  return `id:${show.id}`;
+}
+
+export function dedupeShowsInState(
+  shows: ShowProfile[],
+  plans: EpisodePlan[],
+  activeShowId?: string | null
+): {
+  shows: ShowProfile[];
+  plans: EpisodePlan[];
+  activeShowId: string | null | undefined;
+} {
+  if (shows.length <= 1) {
+    return { shows, plans, activeShowId };
+  }
+  const keyToKeptShow = new Map<string, ShowProfile>();
+  const idAliasMap = new Map<string, string>();
+  const orderedKeys: string[] = [];
+
+  for (const show of shows) {
+    const key = getShowDedupeKey(show);
+    const existing = keyToKeptShow.get(key);
+    if (!existing) {
+      keyToKeptShow.set(key, show);
+      orderedKeys.push(key);
+      continue;
+    }
+    // 保留更新时间更晚或往期单集更丰富的那条，并记录 id 映射以迁移关联规划
+    const existingScore = (existing.pastEpisodes?.length || 0) * 1000;
+    const incomingScore = (show.pastEpisodes?.length || 0) * 1000;
+    const existingTime = existing.updatedAt || existing.createdAt || '';
+    const incomingTime = show.updatedAt || show.createdAt || '';
+    const keepIncoming =
+      incomingScore !== existingScore
+        ? incomingScore > existingScore
+        : incomingTime.localeCompare(existingTime) > 0;
+
+    if (keepIncoming) {
+      const merged: ShowProfile = {
+        ...show,
+        hostIds: Array.from(new Set([...(existing.hostIds || []), ...(show.hostIds || [])])),
+      };
+      keyToKeptShow.set(key, merged);
+      idAliasMap.set(existing.id, merged.id);
+    } else {
+      const merged: ShowProfile = {
+        ...existing,
+        hostIds: Array.from(new Set([...(existing.hostIds || []), ...(show.hostIds || [])])),
+      };
+      keyToKeptShow.set(key, merged);
+      idAliasMap.set(show.id, merged.id);
+    }
+  }
+
+  if (idAliasMap.size === 0) {
+    return { shows, plans, activeShowId };
+  }
+
+  const resolveShowId = (id: string): string => {
+    let cur = id;
+    const seen = new Set<string>();
+    while (idAliasMap.has(cur) && !seen.has(cur)) {
+      seen.add(cur);
+      cur = idAliasMap.get(cur)!;
+    }
+    return cur;
+  };
+
+  const dedupedShows = orderedKeys.map((k) => keyToKeptShow.get(k)!);
+  const dedupedPlans = plans.map((p) =>
+    p.showId ? { ...p, showId: resolveShowId(p.showId) } : p
+  );
+  const nextActiveShowId =
+    typeof activeShowId === 'string' ? resolveShowId(activeShowId) : activeShowId;
+
+  return {
+    shows: dedupedShows,
+    plans: dedupedPlans,
+    activeShowId: nextActiveShowId,
+  };
+}
+
 export function migratePlanningStudioState(
   parsed: Partial<PlanningStudioState>
 ): PlanningStudioState {
@@ -235,16 +347,44 @@ export function migratePlanningStudioState(
     plans = rawPlans.map((p) => (p.showId ? p : { ...p, showId: migratedShow.id }));
   }
 
+  const deduped = dedupeShowsInState(shows, plans, activeShowId);
+
   return syncActiveShowFields({
     rssUrl: legacyRssUrl,
     show: legacyShow,
     pastEpisodes: legacyEpisodes,
-    shows,
-    activeShowId,
+    shows: deduped.shows,
+    activeShowId: deduped.activeShowId,
     people,
-    plans,
+    plans: deduped.plans,
     activePlanId: typeof parsed.activePlanId === 'string' ? parsed.activePlanId : null,
+    ...(typeof parsed.updatedAt === 'string' && parsed.updatedAt ? { updatedAt: parsed.updatedAt } : {}),
   });
+}
+
+export function getPlanningStudioLatestTimestamp(
+  st: PlanningStudioState,
+  serverUpdatedAt?: string | null
+): string {
+  const times: string[] = [];
+  if (typeof serverUpdatedAt === 'string' && serverUpdatedAt.trim()) {
+    times.push(serverUpdatedAt.trim());
+  }
+  if (typeof st.updatedAt === 'string' && st.updatedAt.trim()) {
+    times.push(st.updatedAt.trim());
+  }
+  for (const s of st.shows || []) {
+    if (s.updatedAt) times.push(s.updatedAt);
+  }
+  for (const p of st.plans || []) {
+    if (p.updatedAt) times.push(p.updatedAt);
+  }
+  for (const person of st.people || []) {
+    if (person.updatedAt) times.push(person.updatedAt);
+  }
+  if (times.length === 0) return '';
+  times.sort();
+  return times[times.length - 1] || '';
 }
 
 export function loadPlanningStudioState(): PlanningStudioState {
@@ -261,6 +401,9 @@ export function loadPlanningStudioState(): PlanningStudioState {
 export function savePlanningStudioState(state: PlanningStudioState): void {
   try {
     window.localStorage.setItem(PLANNING_STUDIO_STORAGE_KEY, JSON.stringify(state));
+    if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
+      window.dispatchEvent(new CustomEvent('podcraft:planning-studio-updated'));
+    }
   } catch {
     // ignore storage quota errors
   }
@@ -350,8 +493,34 @@ export function addRssShowToState(
     episodes: RssEpisodeItem[];
   }
 ): PlanningStudioState {
+  const normIncomingRss = normalizeRssUrlForDedupe(params.rssUrl);
+  const existingShows = state.shows ?? [];
+  const existingMatch = existingShows.find(
+    (s) => normIncomingRss && normalizeRssUrlForDedupe(s.rssUrl) === normIncomingRss
+  );
+  if (existingMatch) {
+    const now = new Date().toISOString();
+    const updatedShow: ShowProfile = {
+      ...existingMatch,
+      title: params.title.trim() || existingMatch.title,
+      description: params.description ?? existingMatch.description,
+      author: params.author ?? existingMatch.author,
+      coverUrl: params.coverUrl ?? existingMatch.coverUrl,
+      link: params.link ?? existingMatch.link,
+      language: params.language ?? existingMatch.language,
+      fetchedAt: params.fetchedAt || now,
+      pastEpisodes: params.episodes,
+      updatedAt: now,
+    };
+    const shows = existingShows.map((s) => (s.id === existingMatch.id ? updatedShow : s));
+    return syncActiveShowFields({
+      ...state,
+      shows,
+      activeShowId: existingMatch.id,
+    });
+  }
   const newShow = createShowFromRss(params);
-  const shows = [...(state.shows ?? []), newShow];
+  const shows = [...existingShows, newShow];
   return syncActiveShowFields({
     ...state,
     shows,
@@ -400,18 +569,20 @@ export function deleteShowFromState(
 export function updateShowInState(
   state: PlanningStudioState,
   showId: string,
-  patch: Partial<Omit<ShowProfile, 'id' | 'createdAt'>>
+  patch:
+    | Partial<Omit<ShowProfile, 'id' | 'createdAt'>>
+    | ((prev: ShowProfile) => Partial<Omit<ShowProfile, 'id' | 'createdAt'>>)
 ): PlanningStudioState {
   const now = new Date().toISOString();
-  const shows = (state.shows ?? []).map((s) =>
-    s.id === showId
-      ? {
-          ...s,
-          ...patch,
-          updatedAt: now,
-        }
-      : s
-  );
+  const shows = (state.shows ?? []).map((s) => {
+    if (s.id !== showId) return s;
+    const resolvedPatch = typeof patch === 'function' ? patch(s) : patch;
+    return {
+      ...s,
+      ...resolvedPatch,
+      updatedAt: now,
+    };
+  });
   return syncActiveShowFields({
     ...state,
     shows,
@@ -451,6 +622,261 @@ export function addPlanToState(
   };
 }
 
+export const NO_TITLE_TEMPLATE_ID = '__none__';
+
+export const EPISODE_TITLE_TEMPLATE_PRESETS: Array<{
+  name: string;
+  label: string;
+  template: string;
+}> = [
+  { name: '正片 EP', label: 'EP01 | 标题', template: 'EP{num:02} | {title}' },
+  { name: '特别篇 SP', label: 'SP01 | 标题', template: 'SP{num:02} | {title}' },
+  { name: '特别专题', label: '特别专题01 · 标题', template: '特别专题{num:02} · {title}' },
+  { name: 'Vol. 系列', label: 'Vol.1 标题', template: 'Vol.{num} {title}' },
+  { name: '第X期', label: '第1期：标题', template: '第{num}期：{title}' },
+  { name: '#序号', label: '#1 标题', template: '#{num} {title}' },
+];
+
+export function getShowTitleTemplates(
+  show?: Pick<ShowProfile, 'episodeTitleTemplate' | 'episodeTitleTemplates'> | null
+): EpisodeTitleTemplateItem[] {
+  if (!show) return [];
+  if (Array.isArray(show.episodeTitleTemplates)) {
+    return show.episodeTitleTemplates;
+  }
+  const legacy = show.episodeTitleTemplate?.trim();
+  if (legacy) {
+    return [{ id: 'tpl_default', name: '默认系列', template: legacy }];
+  }
+  return [];
+}
+
+export function getPlanEffectiveTemplate(
+  plan?: Pick<EpisodePlan, 'titleTemplateId'> | null,
+  show?: Pick<ShowProfile, 'episodeTitleTemplate' | 'episodeTitleTemplates'> | null
+): EpisodeTitleTemplateItem | null {
+  const templates = getShowTitleTemplates(show);
+  if (templates.length === 0) return null;
+  if (plan?.titleTemplateId === NO_TITLE_TEMPLATE_ID) return null;
+  if (plan?.titleTemplateId) {
+    const matched = templates.find((t) => t.id === plan.titleTemplateId);
+    if (matched) return matched;
+  }
+  return templates[0] ?? null;
+}
+
+export const ALL_TITLE_TEMPLATE_FILTER_ID = 'all';
+
+export function filterPlansByTitleTemplate<T extends Pick<EpisodePlan, 'titleTemplateId'>>(
+  plans: T[],
+  filterId: string,
+  show?: Pick<ShowProfile, 'episodeTitleTemplate' | 'episodeTitleTemplates'> | null
+): T[] {
+  if (!filterId || filterId === ALL_TITLE_TEMPLATE_FILTER_ID) {
+    return plans;
+  }
+  if (filterId === NO_TITLE_TEMPLATE_ID) {
+    return plans.filter((pl) => getPlanEffectiveTemplate(pl, show) === null);
+  }
+  return plans.filter((pl) => getPlanEffectiveTemplate(pl, show)?.id === filterId);
+}
+
+export function countPlansByTitleTemplate(
+  plans: Array<Pick<EpisodePlan, 'titleTemplateId'>>,
+  show?: Pick<ShowProfile, 'episodeTitleTemplate' | 'episodeTitleTemplates'> | null
+): { byTemplateId: Record<string, number>; unassigned: number } {
+  const byTemplateId: Record<string, number> = {};
+  let unassigned = 0;
+  for (const pl of plans) {
+    const tpl = getPlanEffectiveTemplate(pl, show);
+    if (!tpl) {
+      unassigned += 1;
+    } else {
+      byTemplateId[tpl.id] = (byTemplateId[tpl.id] || 0) + 1;
+    }
+  }
+  return { byTemplateId, unassigned };
+}
+
+function escapeRegExpForTemplate(str: string): string {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function extractNumberByTemplate(epTitle: string, templateStr: string): number | null {
+  const tpl = templateStr.trim();
+  if (!tpl) return null;
+  const numTokenMatch = tpl.match(/\{num(?::0*\d+)?\}/i);
+  if (!numTokenMatch || numTokenMatch.index === undefined) return null;
+
+  const beforeToken = tpl
+    .slice(0, numTokenMatch.index)
+    .replace(/\{show\}/gi, '')
+    .trim();
+  const afterToken = tpl
+    .slice(numTokenMatch.index + numTokenMatch[0].length)
+    .replace(/\{title\}.*$/i, '')
+    .replace(/\{show\}/gi, '')
+    .trim();
+
+  if (beforeToken) {
+    const prefixPattern = escapeRegExpForTemplate(beforeToken).replace(/\s+/g, '\\s*');
+    const suffixPattern = afterToken
+      ? `(?:\\s*${escapeRegExpForTemplate(afterToken)})?`
+      : '';
+    const regex = new RegExp(`${prefixPattern}\\s*0*(\\d{1,5})${suffixPattern}`, 'i');
+    const m = epTitle.match(regex);
+    if (m?.[1]) {
+      const n = Number.parseInt(m[1], 10);
+      if (Number.isFinite(n)) return n;
+    }
+  }
+  return null;
+}
+
+export function inferNextEpisodeNumber(
+  pastEpisodes: RssEpisodeItem[] = [],
+  plans: EpisodePlan[] = [],
+  targetTemplate?: EpisodeTitleTemplateItem | null
+): number {
+  let maxNum = 0;
+
+  if (targetTemplate) {
+    for (const p of plans) {
+      if (p.titleTemplateId !== targetTemplate.id) continue;
+      if (
+        typeof p.episodeNumber === 'number' &&
+        Number.isFinite(p.episodeNumber) &&
+        p.episodeNumber > maxNum
+      ) {
+        maxNum = Math.floor(p.episodeNumber);
+      }
+    }
+    for (const ep of pastEpisodes) {
+      const matched = extractNumberByTemplate(ep.title || '', targetTemplate.template);
+      if (matched !== null && matched > maxNum) {
+        maxNum = matched;
+      }
+    }
+    return maxNum + 1;
+  }
+
+  for (const p of plans) {
+    if (
+      typeof p.episodeNumber === 'number' &&
+      Number.isFinite(p.episodeNumber) &&
+      p.episodeNumber > maxNum
+    ) {
+      maxNum = Math.floor(p.episodeNumber);
+    }
+  }
+  const epRegex =
+    /(?:^|[\s\[\(【（|·\-_])(?:EP|Ep|ep|Vol\.?|VOL\.?|#)\s*0*(\d{1,5})(?:\b|[\s\]\)】）|:：·\-_])|第\s*0*(\d{1,5})\s*[期集]/;
+  for (const ep of pastEpisodes) {
+    const m = (ep.title || '').match(epRegex);
+    const raw = m?.[1] || m?.[2];
+    if (raw) {
+      const parsed = Number.parseInt(raw, 10);
+      if (Number.isFinite(parsed) && parsed > maxNum) {
+        maxNum = parsed;
+      }
+    }
+  }
+  return maxNum + 1;
+}
+
+export function formatEpisodeTitleWithTemplate(
+  template: string,
+  params: {
+    num?: number | null;
+    title?: string;
+    showTitle?: string;
+  }
+): string {
+  const tpl = (template || '').trim();
+  const baseTitle = (params.title || '').trim();
+  const showTitle = (params.showTitle || '').trim();
+  if (!tpl) return baseTitle;
+
+  const hasValidNum =
+    typeof params.num === 'number' && Number.isFinite(params.num) && params.num >= 0;
+
+  let result = tpl;
+  if (hasValidNum) {
+    const intNum = Math.floor(params.num as number);
+    result = result.replace(/\{num(?::0*(\d+))?\}/gi, (_match, padRaw) => {
+      const pad = padRaw ? Math.min(8, Math.max(1, Number.parseInt(padRaw, 10))) : 0;
+      const str = String(intNum);
+      return pad > 0 ? str.padStart(pad, '0') : str;
+    });
+  } else {
+    // 若未填序号，移除序号占位符及其常见紧邻前缀/分隔符
+    result = result.replace(/(?:EP|Vol\.?|第|#)?\s*\{num(?::0*\d+)?\}\s*(?:期|集)?\s*[\|·:：\-\s]*/gi, '');
+  }
+
+  result = result.replace(/\{show\}/gi, showTitle);
+  result = result.replace(/\{title\}/gi, baseTitle);
+  // 清理因缺省标题或节目名产生的首尾冗余分隔符
+  result = result
+    .replace(/^[\s|·:：\-]+/, '')
+    .replace(/[\s|·:：\-]+$/, '')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+
+  return result || baseTitle;
+}
+
+export function getPlanFormattedTitle(
+  plan: Pick<EpisodePlan, 'title' | 'selectedTopicTitle' | 'episodeNumber' | 'titleTemplateId'>,
+  show?: Pick<ShowProfile, 'title' | 'episodeTitleTemplate' | 'episodeTitleTemplates'> | null,
+  fallback = '未命名规划'
+): string {
+  const baseTitle = (plan.selectedTopicTitle || '').trim() || (plan.title || '').trim();
+  const effectiveTpl = getPlanEffectiveTemplate(plan, show);
+  if (
+    effectiveTpl?.template?.trim() &&
+    typeof plan.episodeNumber === 'number' &&
+    Number.isFinite(plan.episodeNumber)
+  ) {
+    const formatted = formatEpisodeTitleWithTemplate(effectiveTpl.template, {
+      num: plan.episodeNumber,
+      title: baseTitle || fallback,
+      showTitle: show?.title,
+    });
+    if (formatted) return formatted;
+  }
+  return baseTitle || fallback;
+}
+
+export function reorderShowPlansInState(
+  state: PlanningStudioState,
+  showId: string,
+  orderedPlanIds: string[]
+): PlanningStudioState {
+  const orderMap = new Map<string, number>();
+  orderedPlanIds.forEach((id, idx) => orderMap.set(id, idx));
+
+  const targetPlans = state.plans
+    .filter((p) => (p.showId ? p.showId === showId : true))
+    .slice()
+    .sort((a, b) => {
+      const ia = orderMap.has(a.id) ? orderMap.get(a.id)! : Number.MAX_SAFE_INTEGER;
+      const ib = orderMap.has(b.id) ? orderMap.get(b.id)! : Number.MAX_SAFE_INTEGER;
+      return ia - ib;
+    });
+
+  let targetIdx = 0;
+  const nextPlans = state.plans.map((p) => {
+    const belongsToShow = p.showId ? p.showId === showId : true;
+    if (!belongsToShow) return p;
+    return targetPlans[targetIdx++] ?? p;
+  });
+
+  return {
+    ...state,
+    plans: nextPlans,
+  };
+}
+
 export function createPersonProfile(
   partial: Partial<PersonProfile> & { name: string; role: PersonRole }
 ): PersonProfile {
@@ -460,10 +886,13 @@ export function createPersonProfile(
   return {
     id,
     name: partial.name.trim(),
+    nickname: partial.nickname?.trim() || '',
     role: partial.role,
     title: partial.title?.trim() || '',
     organization: partial.organization?.trim() || '',
     bio: partial.bio?.trim() || '',
+    avatarUrl: partial.avatarUrl?.trim() || '',
+    posterUrl: partial.posterUrl?.trim() || '',
     expertiseTags: Array.isArray(partial.expertiseTags) ? partial.expertiseTags : [],
     notableWorks: partial.notableWorks?.trim() || '',
     socialAccounts: Array.isArray(partial.socialAccounts) ? partial.socialAccounts : [],
@@ -475,12 +904,65 @@ export function createPersonProfile(
   };
 }
 
+/**
+ * 将人物库档案转换为 Shownotes 嘉宾条目：
+ * - 若填写了昵称，则优先在 Shownotes 中显示昵称；
+ * - 携带个人海报图片（若有）与多个社交媒体账号/链接；
+ * - 绝对不将内部「采访备注 (notes)」同步到 Shownotes。
+ */
+export function personProfileToShownotesGuest(
+  person: PersonProfile,
+  idx: number
+): ShownotesGuest {
+  const displayName = person.nickname?.trim() || person.name;
+  const cleanedSocials = (person.socialAccounts || [])
+    .map((s) => ({
+      platform: s.platform?.trim() || '',
+      handle: s.handle?.trim() || '',
+      ...(s.url?.trim() ? { url: s.url.trim() } : {}),
+    }))
+    .filter((s) => s.platform || s.handle || s.url);
+
+  const cleanedTags = (person.expertiseTags || []).map((t) => t.trim()).filter(Boolean);
+
+  return {
+    id: `plan_person_${person.id}`,
+    name: displayName,
+    roleLabel:
+      person.role === 'host' || person.role === 'co_host'
+        ? '主播'
+        : '嘉宾',
+    roleTitle: person.title?.trim() || '',
+    company: person.organization?.trim() || '',
+    bio: person.bio?.trim() || '',
+    contact: person.contact?.trim() || '',
+    socialAccount: cleanedSocials[0]?.handle || cleanedSocials[0]?.url || '',
+    socialAccounts: cleanedSocials,
+    ...(cleanedTags.length > 0 ? { tags: cleanedTags } : {}),
+    avatarStyle: 'mic',
+    avatarBgColor: person.avatarColor || '#3b82f6',
+    avatarSeed: `${displayName}_${idx}`,
+    ...(person.posterUrl?.trim()
+      ? { customAvatarUrl: person.posterUrl.trim() }
+      : {}),
+  };
+}
+
 export function createEmptyEpisodePlan(partial?: Partial<EpisodePlan>): EpisodePlan {
   const now = new Date().toISOString();
   return {
     id: partial?.id || `plan_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
     showId: partial?.showId,
-    title: partial?.title?.trim() || '未命名新期节目规划',
+    titleTemplateId: partial?.titleTemplateId ?? null,
+    seasonNumber:
+      typeof partial?.seasonNumber === 'number' && Number.isFinite(partial.seasonNumber)
+        ? Math.floor(partial.seasonNumber)
+        : null,
+    episodeNumber:
+      typeof partial?.episodeNumber === 'number' && Number.isFinite(partial.episodeNumber)
+        ? Math.floor(partial.episodeNumber)
+        : null,
+    title: partial?.title?.trim() || '',
     status: partial?.status || 'draft',
     hostIds: partial?.hostIds || [],
     guestIds: partial?.guestIds || [],
@@ -489,6 +971,13 @@ export function createEmptyEpisodePlan(partial?: Partial<EpisodePlan>): EpisodeP
     targetAudience: partial?.targetAudience || '',
     estimatedDurationMin: partial?.estimatedDurationMin ?? 60,
     plannedRecordDate: partial?.plannedRecordDate || '',
+    plannedPublishDate: partial?.plannedPublishDate || '',
+    linkedRecordingDir: partial?.linkedRecordingDir || '',
+    linkedRecordingFiles: partial?.linkedRecordingFiles ? [...partial.linkedRecordingFiles] : [],
+    linkedProjectPath: partial?.linkedProjectPath || '',
+    linkedProjectTitle: partial?.linkedProjectTitle || '',
+    lifecycleDates: partial?.lifecycleDates ? { ...partial.lifecycleDates } : {},
+    lifecycleNotes: partial?.lifecycleNotes ? { ...partial.lifecycleNotes } : {},
     selectedTopicTitle: partial?.selectedTopicTitle || '',
     topicSuggestions: partial?.topicSuggestions || [],
     questions: partial?.questions || [],
@@ -1254,3 +1743,70 @@ export function buildLivePrepFromEpisodePlan(
       .join('\n'),
   };
 }
+
+/**
+ * 将录制阶段产生的文件夹、录制文件与工程路径同步回写到对应的节目规划单。
+ */
+export function syncRecordingArtifactsToPlan(
+  planId: string | undefined | null,
+  payload: {
+    recordingDir?: string | null;
+    recordingFiles?: string[] | null;
+    projectFilePath?: string | null;
+    projectTitle?: string | null;
+    advanceStageTo?: EpisodeLifecycleStage;
+  }
+): boolean {
+  const cleanPlanId = (planId || '').trim();
+  if (!cleanPlanId) return false;
+  const studio = loadPlanningStudioState();
+  const idx = studio.plans.findIndex((p) => p.id === cleanPlanId);
+  if (idx < 0) return false;
+
+  const target = studio.plans[idx];
+  const nextDir = payload.recordingDir?.trim() || target.linkedRecordingDir || '';
+  const incomingFiles = (payload.recordingFiles || [])
+    .map((f) => f.trim())
+    .filter(Boolean);
+  const mergedFiles = Array.from(
+    new Set([...(target.linkedRecordingFiles || []).filter(Boolean), ...incomingFiles])
+  );
+  const nextProjectPath = payload.projectFilePath?.trim() || target.linkedProjectPath || '';
+  const nextProjectTitle =
+    payload.projectTitle?.trim() ||
+    (nextProjectPath ? nextProjectPath.split(/[/\\]/).pop() || '' : '') ||
+    target.linkedProjectTitle ||
+    '';
+
+  const shouldAdvanceToRecording =
+    mergedFiles.length > 0 &&
+    (target.status === 'draft' ||
+      target.status === 'outlined' ||
+      target.status === 'guest_shared' ||
+      target.status === 'ready_to_record' ||
+      target.status === 'outline');
+
+  const nextStatus =
+    payload.advanceStageTo ?? (shouldAdvanceToRecording ? 'recording' : target.status);
+
+  const nowIso = new Date().toISOString();
+  const updatedPlan: EpisodePlan = {
+    ...target,
+    linkedRecordingDir: nextDir,
+    linkedRecordingFiles: mergedFiles,
+    linkedProjectPath: nextProjectPath,
+    linkedProjectTitle: nextProjectTitle,
+    status: nextStatus,
+    updatedAt: nowIso,
+  };
+
+  const nextPlans = [...studio.plans];
+  nextPlans[idx] = updatedPlan;
+  savePlanningStudioState({
+    ...studio,
+    plans: nextPlans,
+    updatedAt: nowIso,
+  });
+  return true;
+}
+

@@ -13,9 +13,12 @@ import {
 } from 'lucide-react';
 import { AuxAudioSlot, PodcastProjectState } from '../types/podcast';
 import {
+  buildBgmVoiceWindows,
   computeIntroBgmDuckMultiplier,
   formatMmSs,
   IntroBgmVoiceWindow,
+  resolveColdOpenClipWindows,
+  resolveEffectiveHighlightGapSec,
   resolveWaveformZoomShortcutAction,
   TimelineComputation,
 } from '../engine/timelineEngine';
@@ -159,9 +162,22 @@ export const OutroEditorView: React.FC<OutroEditorViewProps> = ({
   const outroFadeOutSec = outroFadeOutMs / 1000;
   const duckPct = Math.max(10, Math.min(85, 100 - Math.abs(state.bgmDuckDb ?? -18) * 2.5));
 
-  // 提取片尾视窗内的人声活跃窗口与文稿参考（卡片 + 逐字条）
+  // 提取片尾视窗内的文稿参考（卡片 + 逐字条），并将正式内容作为整体纳入避让窗口
   const { outroVoiceWindows, tailWords, tailTurnCards } = useMemo(() => {
-    const wins: IntroBgmVoiceWindow[] = [];
+    const coldWins = state.coldOpenEnabled
+      ? resolveColdOpenClipWindows(state.highlights, resolveEffectiveHighlightGapSec(state))
+      : [];
+    const wins = buildBgmVoiceWindows({
+      coldOpenEnabled: Boolean(state.coldOpenEnabled),
+      coldClipWindows: coldWins,
+      introVoiceoverEnabled:
+        Boolean(state.introVoiceover?.enabled) &&
+        Boolean(state.introVoiceover?.audioUrl || state.introVoiceover?.filePath),
+      introVoiceoverStartSec: timeline.introVoiceoverStartSec ?? timeline.coldOpenDurationSec,
+      introVoiceoverDurationSec: timeline.introVoiceoverDurationSec,
+      prefixDurationSec: timeline.prefixDurationSec,
+      editedBodyDurationSec: timeline.editedBodyDurationSec,
+    });
     const words: Array<{
       id: string;
       text: string;
@@ -183,13 +199,6 @@ export const OutroEditorView: React.FC<OutroEditorViewProps> = ({
     for (const mt of timeline.mappedTokens) {
       if (mt.token.deleted || mt.token.type !== 'word') continue;
       if (mt.editedEndSec < viewStartSec || mt.editedStartSec > displayEndSec) continue;
-
-      const lastWin = wins[wins.length - 1];
-      if (lastWin && mt.editedStartSec - lastWin.endSec <= 0.45) {
-        lastWin.endSec = Math.max(lastWin.endSec, mt.editedEndSec);
-      } else {
-        wins.push({ startSec: mt.editedStartSec, endSec: mt.editedEndSec });
-      }
 
       words.push({
         id: mt.token.id,

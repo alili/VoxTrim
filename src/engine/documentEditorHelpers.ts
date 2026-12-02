@@ -344,8 +344,8 @@ export function resolveEffectiveAnnotationStatus(
 ): ProofreadAnnotationStatus {
   if (annotation.status === 'dismissed') return 'dismissed';
 
-  const lookup = tokenLookup ?? buildTokenLookup(blocks);
   if (annotation.kind === 'suggest_delete') {
+    const lookup = tokenLookup ?? buildTokenLookup(blocks);
     const matchedIds = resolveAnnotationMatchedTokenIds(annotation, blocks, lookup);
     if (matchedIds.length > 0) {
       const allDeleted = matchedIds.every((id) => Boolean(lookup.get(id)?.token.deleted));

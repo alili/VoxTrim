@@ -83,9 +83,14 @@ export const AdminConsolePage: React.FC<AdminConsolePageProps> = ({ onNavigateHo
   const [pointsData, setPointsData] = useState<AdminUsersPointsResponse | null>(null);
   const [pointTransactions, setPointTransactions] = useState<AdminPointTransactionItem[]>([]);
   const [loadingPoints, setLoadingPoints] = useState(false);
+  const [loadingTx, setLoadingTx] = useState(false);
   const [userSearchQuery, setUserSearchQuery] = useState('');
   const [txUserFilter, setTxUserFilter] = useState('');
   const [txTypeFilter, setTxTypeFilter] = useState('all');
+  const [txPage, setTxPage] = useState(1);
+  const [txPageSize, setTxPageSize] = useState(20);
+  const [txTotal, setTxTotal] = useState(0);
+  const [txTotalPages, setTxTotalPages] = useState(1);
   const [adjustTarget, setAdjustTarget] = useState<AdminUserPointsItem | null>(null);
   const [adjustDelta, setAdjustDelta] = useState('100');
   const [adjustDesc, setAdjustDesc] = useState('');
@@ -148,21 +153,44 @@ export const AdminConsolePage: React.FC<AdminConsolePageProps> = ({ onNavigateHo
     }
   };
 
-  const loadPointsData = async () => {
+  const loadUsersPoints = async () => {
     if (!token) return;
     setLoadingPoints(true);
     try {
-      const [usersRes, txRes] = await Promise.all([
-        fetchAdminUsersPoints(token, { range, q: userSearchQuery }),
-        fetchAdminPointTransactions(token, { userId: txUserFilter, type: txTypeFilter }),
-      ]);
+      const usersRes = await fetchAdminUsersPoints(token, { range, q: userSearchQuery });
       setPointsData(usersRes);
-      setPointTransactions(txRes.transactions);
     } catch (err) {
       console.error(err);
     } finally {
       setLoadingPoints(false);
     }
+  };
+
+  const loadPointTransactions = async () => {
+    if (!token) return;
+    setLoadingTx(true);
+    try {
+      const txRes = await fetchAdminPointTransactions(token, {
+        userId: txUserFilter,
+        type: txTypeFilter,
+        page: txPage,
+        pageSize: txPageSize,
+      });
+      setPointTransactions(txRes.transactions);
+      setTxTotal(txRes.total);
+      setTxTotalPages(txRes.totalPages);
+      if (txRes.page !== txPage) {
+        setTxPage(txRes.page);
+      }
+    } catch (err) {
+      console.error(err);
+    } finally {
+      setLoadingTx(false);
+    }
+  };
+
+  const loadPointsData = async () => {
+    await Promise.all([loadUsersPoints(), loadPointTransactions()]);
   };
 
   useEffect(() => {
@@ -173,9 +201,15 @@ export const AdminConsolePage: React.FC<AdminConsolePageProps> = ({ onNavigateHo
 
   useEffect(() => {
     if (adminUser && token && activeTab === 'points') {
-      void loadPointsData();
+      void loadUsersPoints();
     }
-  }, [adminUser, token, activeTab, range, userSearchQuery, txUserFilter, txTypeFilter]);
+  }, [adminUser, token, activeTab, range, userSearchQuery]);
+
+  useEffect(() => {
+    if (adminUser && token && activeTab === 'points') {
+      void loadPointTransactions();
+    }
+  }, [adminUser, token, activeTab, txUserFilter, txTypeFilter, txPage, txPageSize]);
 
   const handleAdjustPoints = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -747,6 +781,7 @@ export const AdminConsolePage: React.FC<AdminConsolePageProps> = ({ onNavigateHo
                             <option value="free">Free</option>
                             <option value="pro">Pro</option>
                             <option value="studio">Ultra</option>
+                            <option value="dev">Dev (每日10万声望)</option>
                           </select>
                         </td>
                         <td className="py-2.5 px-4 font-mono font-bold text-indigo-700">
@@ -782,7 +817,10 @@ export const AdminConsolePage: React.FC<AdminConsolePageProps> = ({ onNavigateHo
                             图表详情
                           </button>
                           <button
-                            onClick={() => setTxUserFilter(txUserFilter === u.id ? '' : u.id)}
+                            onClick={() => {
+                              setTxUserFilter(txUserFilter === u.id ? '' : u.id);
+                              setTxPage(1);
+                            }}
                             className={`px-2.5 py-1 rounded-lg border text-[11px] font-medium ${
                               txUserFilter === u.id
                                 ? 'bg-indigo-600 text-white border-indigo-600'
@@ -812,27 +850,61 @@ export const AdminConsolePage: React.FC<AdminConsolePageProps> = ({ onNavigateHo
             {/* 积分明细流水 */}
             <section className="bg-white rounded-2xl border border-slate-200 shadow-2xs overflow-hidden">
               <div className="px-5 py-4 border-b border-slate-100 flex flex-wrap items-center justify-between gap-3">
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-2">
                   <h2 className="text-sm font-bold text-slate-900">积分变动明细流水</h2>
+                  <span className="text-xs text-slate-400">
+                    {txTotal > 0
+                      ? `共 ${txTotal} 条 · 显示第 ${(txPage - 1) * txPageSize + 1}–${Math.min(txPage * txPageSize, txTotal)} 条`
+                      : '共 0 条'}
+                  </span>
                   {txUserFilter && (
-                    <span className="text-[11px] px-2 py-0.5 rounded-full bg-indigo-50 text-indigo-700 font-mono">
-                      已筛选用户: {txUserFilter}
-                    </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setTxUserFilter('');
+                        setTxPage(1);
+                      }}
+                      title="点击清除用户筛选"
+                      className="text-[11px] px-2 py-0.5 rounded-full bg-indigo-50 text-indigo-700 font-mono hover:bg-indigo-100 cursor-pointer"
+                    >
+                      已筛选用户: {txUserFilter} ×
+                    </button>
                   )}
                 </div>
-                <select
-                  value={txTypeFilter}
-                  onChange={(e) => setTxTypeFilter(e.target.value)}
-                  className="text-xs px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white"
-                >
-                  <option value="all">全部类型</option>
-                  <option value="recharge">微信充值</option>
-                  <option value="spend">AI 消费</option>
-                  <option value="bonus">注册赠送</option>
-                  <option value="adjust">管理员调账</option>
-                </select>
+                <div className="flex items-center gap-2">
+                  <div className="flex items-center gap-1.5 text-xs text-slate-500">
+                    <span>每页</span>
+                    <select
+                      value={txPageSize}
+                      onChange={(e) => {
+                        setTxPageSize(Number(e.target.value));
+                        setTxPage(1);
+                      }}
+                      className="px-2 py-1 rounded-lg border border-slate-200 bg-white text-slate-700 outline-none focus:border-indigo-500"
+                    >
+                      <option value={10}>10 条</option>
+                      <option value={15}>15 条</option>
+                      <option value={20}>20 条</option>
+                      <option value={50}>50 条</option>
+                    </select>
+                  </div>
+                  <select
+                    value={txTypeFilter}
+                    onChange={(e) => {
+                      setTxTypeFilter(e.target.value);
+                      setTxPage(1);
+                    }}
+                    className="text-xs px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white"
+                  >
+                    <option value="all">全部类型</option>
+                    <option value="recharge">微信充值</option>
+                    <option value="spend">AI 消费</option>
+                    <option value="bonus">注册赠送</option>
+                    <option value="adjust">管理员调账</option>
+                  </select>
+                </div>
               </div>
-              <div className="overflow-x-auto">
+              <div className={`overflow-x-auto transition-opacity ${loadingTx ? 'opacity-60' : ''}`}>
                 <table className="w-full text-left border-collapse text-xs">
                   <thead>
                     <tr className="bg-slate-50 text-slate-500 border-b border-slate-200">
@@ -849,7 +921,7 @@ export const AdminConsolePage: React.FC<AdminConsolePageProps> = ({ onNavigateHo
                     {pointTransactions.length === 0 && (
                       <tr>
                         <td colSpan={7} className="py-10 text-center text-slate-400">
-                          暂无积分流水记录
+                          {loadingTx ? '正在加载积分流水...' : '暂无积分流水记录'}
                         </td>
                       </tr>
                     )}
@@ -909,6 +981,47 @@ export const AdminConsolePage: React.FC<AdminConsolePageProps> = ({ onNavigateHo
                   </tbody>
                 </table>
               </div>
+              {txTotalPages > 1 && (
+                <div className="px-5 py-3 border-t border-slate-100 flex items-center justify-between text-xs text-slate-600 bg-slate-50/50">
+                  <span>
+                    第 <strong className="text-slate-900">{txPage}</strong> / {txTotalPages} 页（共 {txTotal} 条）
+                  </span>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={txPage <= 1 || loadingTx}
+                      onClick={() => setTxPage(1)}
+                      className="px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 disabled:opacity-45 disabled:cursor-not-allowed cursor-pointer"
+                    >
+                      首页
+                    </button>
+                    <button
+                      type="button"
+                      disabled={txPage <= 1 || loadingTx}
+                      onClick={() => setTxPage((p) => Math.max(1, p - 1))}
+                      className="px-3 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 disabled:opacity-45 disabled:cursor-not-allowed cursor-pointer"
+                    >
+                      上一页
+                    </button>
+                    <button
+                      type="button"
+                      disabled={txPage >= txTotalPages || loadingTx}
+                      onClick={() => setTxPage((p) => Math.min(txTotalPages, p + 1))}
+                      className="px-3 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 disabled:opacity-45 disabled:cursor-not-allowed cursor-pointer"
+                    >
+                      下一页
+                    </button>
+                    <button
+                      type="button"
+                      disabled={txPage >= txTotalPages || loadingTx}
+                      onClick={() => setTxPage(txTotalPages)}
+                      className="px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 disabled:opacity-45 disabled:cursor-not-allowed cursor-pointer"
+                    >
+                      末页
+                    </button>
+                  </div>
+                </div>
+              )}
             </section>
           </>
         ) : (

@@ -57,7 +57,7 @@ export function getLiveScenarioCapabilities(
         supportsEditAssist: true,
         showLeftSpeakerCard: true,
         showLeftSpeakerMerge: false,
-        showLeftQuestionPanel: true,
+        showLeftQuestionPanel: false,
         supportsPlanningLink: true,
         supportsAiParticipantRole: false,
         centerTabs: [

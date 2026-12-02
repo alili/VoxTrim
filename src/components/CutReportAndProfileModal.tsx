@@ -815,6 +815,49 @@ export const CutReportAndProfileModal: React.FC<CutReportAndProfileModalProps> =
                 </div>
               </div>
 
+              {/* 预览收听进度与时长汇总 */}
+              <div className="p-4 rounded-xl bg-zinc-950 border border-zinc-800 space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <h3 className="text-xs font-semibold text-zinc-200 flex items-center gap-1.5">
+                    <span>预览收听进度与时长</span>
+                  </h3>
+                  <div className="flex items-center gap-3 text-xs font-mono">
+                    <span className="text-cyan-300">
+                      最远收听：{formatMmSs(report.previewListenProgress.maxReachedSec)} /{' '}
+                      {formatMmSs(report.editedDurationSec)}
+                    </span>
+                    <span className="text-indigo-300">
+                      累计收听时长：{formatMmSs(report.previewListenProgress.totalListenSec)}
+                    </span>
+                  </div>
+                </div>
+                <div className="flex items-center gap-3">
+                  <div className="flex-1 h-2 rounded-full bg-zinc-900 border border-zinc-800 overflow-hidden">
+                    <div
+                      className="h-full rounded-full bg-gradient-to-r from-cyan-500 to-indigo-500 transition-all"
+                      style={{
+                        width: `${Math.min(100, Math.max(0, report.previewListenProgress.coveragePct))}%`,
+                      }}
+                    />
+                  </div>
+                  <span className="text-xs font-bold font-mono text-cyan-300 w-12 text-right">
+                    {report.previewListenProgress.coveragePct}%
+                  </span>
+                </div>
+                <div className="text-[11px] text-zinc-400 flex flex-wrap items-center justify-between gap-2">
+                  <span>
+                    最近播放位置：{formatMmSs(report.previewListenProgress.lastPositionSec)}
+                  </span>
+                  <span>
+                    {report.previewListenProgress.coveragePct >= 95
+                      ? '已完成全片预览审听'
+                      : report.previewListenProgress.totalListenSec > 0
+                      ? '预览审听进行中'
+                      : '暂无预览播放记录，在剪辑台播放后将自动累计'}
+                  </span>
+                </div>
+              </div>
+
               {/* Category Breakdown */}
               <div className="p-4 rounded-xl bg-zinc-950 border border-zinc-800 space-y-2.5">
                 <h3 className="text-xs font-semibold text-zinc-200 flex items-center gap-1.5">

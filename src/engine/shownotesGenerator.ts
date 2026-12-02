@@ -8,6 +8,7 @@ import {
   ShownotesGuest,
   ShownotesReferenceCategory,
   ShownotesReferenceItem,
+  ShownotesStepKey,
   ShownotesTimelineItem,
   ShownotesTitleOption,
   SpeakerRole,
@@ -15,6 +16,10 @@ import {
 } from '../types/podcast';
 import { TimelineComputation } from './timelineEngine';
 import type { SidecarShownotesPayload } from './tauriBridge';
+import {
+  loadPlanningStudioState,
+  personProfileToShownotesGuest,
+} from './planningStore';
 
 const AVATAR_STYLES: CartoonAvatarStyle[] = [
   'mic',
@@ -672,12 +677,123 @@ function summarizeSegmentForTimeline(
 }
 
 /**
- * 从当前精剪时间轴与内容提取 Shownotes 时间轴列表（根据内容自然分割，大致 8-20 个分段）。
+ * 直接复用文稿阶段的章节划分（当存在 >= 2 个非泛化章节标题时）。
+ */
+export function extractDraftChaptersFromBlocks(
+  state: PodcastProjectState,
+  timeline: TimelineComputation
+): ShownotesTimelineItem[] {
+  const blocks = state.blocks || [];
+  if (blocks.length === 0) return [];
+
+  const distinctNonGeneric = new Set(
+    blocks
+      .map((b) => (b.chapterTitle || '').trim())
+      .filter((t) => t.length >= 2 && !GENERIC_CHAPTER_RE.test(t))
+  );
+  if (distinctNonGeneric.size < 2) {
+    return [];
+  }
+
+  // 预先记录每个 block 在精剪后时间轴上最早的非删除词条起始秒数
+  const blockFirstTokenSec = new Map<string, number>();
+  for (const m of timeline.mappedTokens) {
+    if (m.token.deleted || m.token.type !== 'word') continue;
+    const prev = blockFirstTokenSec.get(m.blockId);
+    const sec = Math.max(0, Math.round(m.editedStartSec));
+    if (prev === undefined || sec < prev) {
+      blockFirstTokenSec.set(m.blockId, sec);
+    }
+  }
+
+  interface ChapterGroup {
+    title: string;
+    startSec: number;
+    texts: string[];
+  }
+  const groups: ChapterGroup[] = [];
+
+  for (let i = 0; i < blocks.length; i++) {
+    const b = blocks[i];
+    const rawTitle = (b.chapterTitle || '').trim();
+    const title = rawTitle && !GENERIC_CHAPTER_RE.test(rawTitle) ? rawTitle : `章节 ${groups.length + 1}`;
+    const bText = b.tokens
+      .filter((t) => !t.deleted && t.type === 'word')
+      .map((t) => (t.bleeped ? '[***]' : t.text))
+      .join('')
+      .trim();
+
+    const blockStartSec =
+      blockFirstTokenSec.get(b.blockId) ??
+      Math.max(0, Math.round(timeline.blockEditedStartsSec[b.blockId] ?? 0));
+
+    const last = groups[groups.length - 1];
+    if (!last || last.title !== title) {
+      groups.push({
+        title,
+        startSec: blockStartSec,
+        texts: bText ? [bText] : [],
+      });
+    } else if (bText) {
+      last.texts.push(bText);
+    }
+  }
+
+  const glossaryWords = (state.glossary ?? []).map((g) => g.word.trim()).filter(Boolean);
+  const hasColdOpen = state.coldOpenEnabled && state.highlights.length > 0;
+  const items: ShownotesTimelineItem[] = [];
+
+  if (hasColdOpen) {
+    const firstHl = state.highlights[0];
+    const snippet = firstHl.text.replace(/\s+/g, '').slice(0, 26);
+    items.push({
+      id: 'tl_cold_open',
+      timeSec: 0,
+      title: '高光片头',
+      summary: snippet ? `${snippet}${firstHl.text.length > 26 ? '…' : ''}` : '本期精彩抢先听',
+    });
+  }
+
+  groups.forEach((grp, idx) => {
+    let timeSec = grp.startSec;
+    if (hasColdOpen && idx === 0 && timeSec === 0) {
+      timeSec = 1;
+    }
+    const combined = grp.texts.join(' ').trim();
+    const segSummary = summarizeSegmentForTimeline(
+      {
+        segmentIndex: idx,
+        startSec: timeSec,
+        timeLabel: formatTimecode(timeSec),
+        chapterTitles: [grp.title],
+        excerpt: combined,
+      },
+      groups.length,
+      glossaryWords
+    );
+    items.push({
+      id: `tl_ch_${idx}`,
+      timeSec,
+      title: grp.title,
+      summary: segSummary.summary,
+    });
+  });
+
+  return items;
+}
+
+/**
+ * 从当前精剪时间轴与内容提取 Shownotes 时间轴列表（优先复用文稿阶段章节，否则根据内容自然分割）。
  */
 export function buildTimelineItemsFromProject(
   state: PodcastProjectState,
   timeline: TimelineComputation
 ): ShownotesTimelineItem[] {
+  const draftChapters = extractDraftChaptersFromBlocks(state, timeline);
+  if (draftChapters.length >= 2) {
+    return draftChapters;
+  }
+
   const items: ShownotesTimelineItem[] = [];
   const hasColdOpen = state.coldOpenEnabled && state.highlights.length > 0;
   const glossaryWords = (state.glossary ?? []).map((g) => g.word.trim()).filter(Boolean);
@@ -762,7 +878,7 @@ export function buildGuestsFromTracks(
       trackId: tr.id,
       name: tr.name,
       roleLabel: getRoleDisplayLabel(tr.role),
-      bio: tr.role === 'host' ? '播客主理人 / 本期主持' : '特邀嘉宾 / 深度分享',
+      bio: '',
       contact: '',
       socialAccount: '',
       socialAccounts: [],
@@ -772,6 +888,101 @@ export function buildGuestsFromTracks(
     }));
 
   return [...orderedExisting, ...newlyAdded];
+}
+
+/**
+ * 从工程规划快照（或本地规划库）同步主播与嘉宾列表。
+ */
+export function buildGuestsFromPlanning(
+  state: PodcastProjectState,
+  existingGuests: ShownotesGuest[] = []
+): ShownotesGuest[] {
+  const snap = state.planningSnapshot;
+  let people = snap?.people ?? [];
+  let hostIds = snap?.hostIds ?? [];
+  let guestIds = snap?.guestIds ?? [];
+
+  if (typeof window !== 'undefined' && window.localStorage) {
+    try {
+      const studio = loadPlanningStudioState();
+      const targetPlan =
+        (state.linkedPlanId && studio.plans.find((p) => p.id === state.linkedPlanId)) ||
+        (snap?.planId && studio.plans.find((p) => p.id === snap.planId)) ||
+        (studio.activePlanId && studio.plans.find((p) => p.id === studio.activePlanId)) ||
+        studio.plans[0];
+      if (targetPlan && studio.people.length > 0) {
+        people = studio.people;
+        hostIds = targetPlan.hostIds;
+        guestIds = targetPlan.guestIds;
+      } else if (people.length === 0 && studio.people.length > 0) {
+        people = studio.people;
+      }
+    } catch {
+      // ignore storage errors in non-browser tests
+    }
+  }
+
+  if (people.length === 0) return [];
+
+  const hosts = hostIds.length > 0
+    ? people.filter((p) => hostIds.includes(p.id))
+    : people.filter((p) => p.role === 'host' || p.role === 'co_host');
+  const guests = guestIds.length > 0
+    ? people.filter((p) => guestIds.includes(p.id) && !hostIds.includes(p.id))
+    : people.filter((p) => p.role === 'guest');
+
+  const orderedPeople = [...hosts, ...guests];
+  if (orderedPeople.length === 0) return [];
+
+  const existingById = new Map(existingGuests.map((g) => [g.id, g]));
+  const existingByName = new Map(existingGuests.map((g) => [g.name.trim(), g]));
+
+  const convertedList = orderedPeople.map((p, idx) => {
+    const converted = personProfileToShownotesGuest(p, idx);
+    const prev = existingById.get(converted.id) ?? existingByName.get(converted.name.trim());
+    if (!prev) return converted;
+    return {
+      ...converted,
+      contact: prev.contact || converted.contact,
+      socialAccount: prev.socialAccount || converted.socialAccount,
+      socialAccounts:
+        converted.socialAccounts && converted.socialAccounts.length > 0
+          ? converted.socialAccounts
+          : prev.socialAccounts,
+      tags:
+        converted.tags && converted.tags.length > 0
+          ? converted.tags
+          : prev.tags,
+      customAvatarUrl: converted.customAvatarUrl,
+      bio: prev.bio || converted.bio,
+    };
+  });
+
+  if (existingGuests.length === 0) {
+    return convertedList;
+  }
+
+  // 保留用户已调整的排序，并把规划中新增的人物（如汤圆）追加在末尾
+  const convertedById = new Map(convertedList.map((g) => [g.id, g]));
+  const convertedByName = new Map(convertedList.map((g) => [g.name.trim(), g]));
+  const usedIds = new Set<string>();
+  const result: ShownotesGuest[] = [];
+
+  for (const prev of existingGuests) {
+    const matched = convertedById.get(prev.id) ?? convertedByName.get(prev.name.trim());
+    if (matched) {
+      usedIds.add(matched.id);
+      result.push(matched);
+    } else {
+      result.push(prev);
+    }
+  }
+  for (const item of convertedList) {
+    if (!usedIds.has(item.id)) {
+      result.push(item);
+    }
+  }
+  return result;
 }
 
 export function formatGuestWechat(contact: string): string {
@@ -872,33 +1083,49 @@ export function buildLocalTitleOptions(
 }
 
 /**
- * 从脱敏后的文字稿中提取明确提及的书影音/延伸资料（若无则返回空数组）。
+ * 将 SRT 字幕文本解析为纯文本段落（去除序号与时间戳）。
  */
-export function extractLocalReferences(state: PodcastProjectState): ShownotesReferenceItem[] {
-  const projectTitle = (state.projectTitle || '').trim();
-  const fullText = state.blocks
-    .map((b) =>
-      b.tokens
-        .filter((t) => !t.deleted && t.type !== 'silence' && t.type !== 'laughter')
-        .map((t) => (t.bleeped ? '[***]' : t.text))
-        .join('')
+export function parseSrtTextToPlainText(srt: string): string {
+  if (!srt) return '';
+  return srt
+    .replace(/\r\n/g, '\n')
+    .split('\n')
+    .filter(
+      (line) =>
+        !/^\s*\d+\s*$/.test(line) &&
+        !/^\s*\d{2}:\d{2}:\d{2}[,.]\d{3}\s*-->\s*\d{2}:\d{2}:\d{2}[,.]\d{3}/.test(line)
     )
+    .map((line) => line.trim())
+    .filter(Boolean)
     .join('\n');
+}
 
+/**
+ * 从字幕或文稿纯文本中提取参考资料建议（书影音、文章/论文、工具/产品、链接等）。
+ */
+export function extractLocalReferencesFromText(
+  fullText: string,
+  projectTitle = ''
+): ShownotesReferenceItem[] {
+  if (!fullText.trim()) return [];
+  const cleanProjectTitle = projectTitle.trim();
   const seen = new Set<string>();
   const refs: ShownotesReferenceItem[] = [];
+
+  // 1. 提取《书影音/作品》
   const bookMatches = fullText.matchAll(/《([^《》\n]{2,30})》/g);
   for (const match of bookMatches) {
     const title = match[1].trim();
-    if (!title || title === projectTitle || title.includes('[***]')) continue;
-    if (seen.has(title)) continue;
-    seen.add(title);
+    if (!title || title === cleanProjectTitle || title.includes('[***]')) continue;
+    const key = title.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
 
     const matchIdx = match.index ?? 0;
-    const beforeCtx = fullText.slice(Math.max(0, matchIdx - 10), matchIdx);
+    const beforeCtx = fullText.slice(Math.max(0, matchIdx - 12), matchIdx);
     const afterCtx = fullText.slice(
       matchIdx + match[0].length,
-      Math.min(fullText.length, matchIdx + match[0].length + 6)
+      Math.min(fullText.length, matchIdx + match[0].length + 8)
     );
     const nearCtx = `${beforeCtx}${afterCtx}`;
     let category: ShownotesReferenceCategory = 'book';
@@ -908,6 +1135,8 @@ export function extractLocalReferences(state: PodcastProjectState): ShownotesRef
       category = 'movie';
     } else if (/文章|论文|报告|专栏|公众号/.test(nearCtx)) {
       category = 'article';
+    } else if (/工具|软件|网站|平台|产品|应用/.test(nearCtx)) {
+      category = 'tool';
     }
 
     refs.push({
@@ -915,16 +1144,88 @@ export function extractLocalReferences(state: PodcastProjectState): ShownotesRef
       category,
       title: `《${title}》`,
     });
-    if (refs.length >= 8) break;
+    if (refs.length >= 12) break;
+  }
+
+  // 2. 提取 URL 链接
+  if (refs.length < 12) {
+    const urlMatches = fullText.matchAll(/https?:\/\/[^\s<>"{}|\\^`[\]]+/g);
+    for (const match of urlMatches) {
+      const url = match[0].replace(/[，。！？、；：）》」]+$/, '').trim();
+      if (!url || seen.has(url.toLowerCase())) continue;
+      seen.add(url.toLowerCase());
+      let hostTitle = url;
+      try {
+        hostTitle = new URL(url).hostname.replace(/^www\./, '');
+      } catch {
+        // fallback to raw url
+      }
+      refs.push({
+        id: `ref_local_${refs.length + 1}`,
+        category: 'tool',
+        title: hostTitle,
+        note: url,
+      });
+      if (refs.length >= 12) break;
+    }
+  }
+
+  // 3. 提取明确提及的工具/产品/论文/文章名称（例如："用过 Cursor"、"论文 Attention Is All You Need"）
+  if (refs.length < 12) {
+    const cueMatches = fullText.matchAll(
+      /(?:推荐|用过|使用|提到|参考)(?:过|了)?(?:一款|一个|这篇|这本)?(工具|软件|网站|产品|App|app|模型|论文|报告)[：:叫是]?\s*([A-Za-z][A-Za-z0-9\-_.+ ]{1,24}|[\u4e00-\u9fa5A-Za-z0-9]{2,16})/g
+    );
+    for (const match of cueMatches) {
+      const kind = match[1];
+      const rawName = (match[2] || '')
+        .split(/[，。！？、\n]/)[0]
+        .trim();
+      if (!rawName || rawName.length < 2 || rawName.includes('[***]')) continue;
+      const key = rawName.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+
+      const category: ShownotesReferenceCategory =
+        kind === '论文' || kind === '报告' ? 'article' : 'tool';
+      refs.push({
+        id: `ref_local_${refs.length + 1}`,
+        category,
+        title: rawName,
+        note: `字幕提及${kind}`,
+      });
+      if (refs.length >= 12) break;
+    }
   }
 
   return refs;
 }
 
 /**
+ * 从脱敏后的文字稿或上传的剪辑 SRT 中提取明确提及的书影音/延伸资料（若无则返回空数组）。
+ */
+export function extractLocalReferences(
+  state: PodcastProjectState,
+  overrideSrtText?: string
+): ShownotesReferenceItem[] {
+  const projectTitle = (state.projectTitle || '').trim();
+  const fullText = overrideSrtText?.trim()
+    ? parseSrtTextToPlainText(overrideSrtText)
+    : state.blocks
+        .map((b) =>
+          b.tokens
+            .filter((t) => !t.deleted && t.type !== 'silence' && t.type !== 'laughter')
+            .map((t) => (t.bleeped ? '[***]' : t.text))
+            .join('')
+        )
+        .join('\n');
+
+  return extractLocalReferencesFromText(fullText, projectTitle);
+}
+
+/**
  * 提炼脱敏对话与议题内容，组织约 500 字的专业播客节目简介（钩子->核心内容->听众收获，无流水账开头与引号摘抄）。
  */
-function buildFiveHundredCharSummary(
+export function buildFiveHundredCharSummary(
   state: PodcastProjectState,
   timeline: TimelineComputation,
   guests: ShownotesGuest[],
@@ -1039,7 +1340,11 @@ export function buildLocalShownotes(
   existing?: PodcastShownotes
 ): PodcastShownotes {
   const episodeTitle = existing?.episodeTitle?.trim() || state.projectTitle || '未命名播客单集';
-  const guests = buildGuestsFromTracks(state.tracks, existing?.guests ?? []);
+  const planningGuests = buildGuestsFromPlanning(state, existing?.guests ?? []);
+  const guests =
+    planningGuests.length > 0
+      ? planningGuests
+      : buildGuestsFromTracks(state.tracks, existing?.guests ?? []);
   const timelineItems = buildTimelineItemsFromProject(state, timeline);
   const summary = buildFiveHundredCharSummary(state, timeline, guests, timelineItems);
   const titleOptions =
@@ -1054,6 +1359,7 @@ export function buildLocalShownotes(
     episodeTitle,
     titleOptions,
     summary: sanitizeShownotesSynthesizedText(summary),
+    summaryImages: existing?.summaryImages ?? [],
     guests,
     timeline: timelineItems.map((t) => ({
       ...t,
@@ -1158,34 +1464,358 @@ export function mergeCloudShownotes(
   };
 }
 
+export const SHOWNOTES_STEP_KEYS: ShownotesStepKey[] = [
+  'meta',
+  'summary',
+  'guests',
+  'timeline',
+  'references',
+];
+
+export type GeneratableShownotesStepKey = Exclude<ShownotesStepKey, 'guests'>;
+
+/**
+ * 创建空白的 Shownotes 初始结构（不自动预填标题、简介、嘉宾、时间轴或参考资料）。
+ */
+export function createEmptyShownotes(episodeTitle = ''): PodcastShownotes {
+  const cleanTitle = episodeTitle.trim();
+  return {
+    episodeTitle: cleanTitle,
+    titleOptions: [],
+    summary: '',
+    summaryImages: [],
+    guests: [],
+    timeline: [],
+    references: [],
+    activity: createDefaultActivityInfo(cleanTitle || '未命名播客单集'),
+    benefits: [],
+    confirmedSteps: {},
+  };
+}
+
+/**
+ * 统计 Shownotes 5 大核心步骤的手动确认进度。
+ * 仅已显式确认（confirmedSteps[key] === true）的步骤计入完成度。
+ */
+export function getShownotesStepProgress(shownotes?: PodcastShownotes | null): {
+  done: number;
+  total: number;
+  percent: number;
+  steps: Record<ShownotesStepKey, boolean>;
+} {
+  const confirmed = shownotes?.confirmedSteps || {};
+  const steps: Record<ShownotesStepKey, boolean> = {
+    meta: Boolean(confirmed.meta),
+    summary: Boolean(confirmed.summary),
+    guests: Boolean(confirmed.guests),
+    timeline: Boolean(confirmed.timeline),
+    references: Boolean(confirmed.references),
+  };
+  const total = SHOWNOTES_STEP_KEYS.length;
+  const done = SHOWNOTES_STEP_KEYS.filter((k) => steps[k]).length;
+  const percent = Math.round((done / total) * 100);
+  return { done, total, percent, steps };
+}
+
+/**
+ * 仅在本地生成指定单个 Shownotes 步骤的内容，不触碰其他步骤。
+ */
+export function buildLocalShownotesStep(
+  step: GeneratableShownotesStepKey,
+  state: PodcastProjectState,
+  timeline: TimelineComputation,
+  current: PodcastShownotes,
+  customSrt?: string
+): Partial<PodcastShownotes> {
+  if (step === 'meta') {
+    const guestsForTitle =
+      current.guests.length > 0
+        ? current.guests
+        : buildGuestsFromPlanning(state, []);
+    const timelineForTitle =
+      current.timeline.length > 0
+        ? current.timeline
+        : buildTimelineItemsFromProject(state, timeline);
+    const titleOptions = buildLocalTitleOptions(state, guestsForTitle, timelineForTitle);
+    const fallbackTitle =
+      current.episodeTitle.trim() ||
+      titleOptions[0]?.title ||
+      (state.projectTitle && state.projectTitle !== '未命名播客工程'
+        ? state.projectTitle
+        : '');
+    return {
+      ...(fallbackTitle ? { episodeTitle: fallbackTitle } : {}),
+      titleOptions,
+    };
+  }
+
+  if (step === 'summary') {
+    const guestsForSummary =
+      current.guests.length > 0
+        ? current.guests
+        : buildGuestsFromPlanning(state, []);
+    const timelineForSummary =
+      current.timeline.length > 0
+        ? current.timeline
+        : buildTimelineItemsFromProject(state, timeline);
+    const summary = buildFiveHundredCharSummary(
+      state,
+      timeline,
+      guestsForSummary,
+      timelineForSummary
+    );
+    return {
+      summary: sanitizeShownotesSynthesizedText(summary),
+    };
+  }
+
+  if (step === 'timeline') {
+    const timelineItems = buildTimelineItemsFromProject(state, timeline).map((t) => ({
+      ...t,
+      title: sanitizeShownotesSynthesizedText(t.title),
+      summary: t.summary ? sanitizeShownotesSynthesizedText(t.summary) : undefined,
+    }));
+    return {
+      timeline: timelineItems,
+    };
+  }
+
+  return {
+    references: extractLocalReferences(state, customSrt || undefined),
+  };
+}
+
+/**
+ * 将云端大模型或本地兜底生成的单个步骤结果合并到当前 Shownotes：
+ * - 仅更新目标 step 对应字段，绝不修改其他 4 步内容与确认状态；
+ * - 将目标 step 的 confirmedSteps[step] 重置为 false，要求用户手动确认。
+ */
+export function mergeCloudShownotesStep(
+  current: PodcastShownotes,
+  step: GeneratableShownotesStepKey,
+  cloud?: SidecarShownotesPayload | null,
+  localFallback?: Partial<PodcastShownotes>
+): PodcastShownotes {
+  const nextConfirmed: Partial<Record<ShownotesStepKey, boolean>> = {
+    ...(current.confirmedSteps || {}),
+    [step]: false,
+  };
+
+  if (step === 'meta') {
+    const mergedTitleOptions: ShownotesTitleOption[] | undefined =
+      Array.isArray(cloud?.titleOptions) && cloud.titleOptions.length > 0
+        ? cloud.titleOptions
+            .filter((o) => o && typeof o.title === 'string' && o.title.trim())
+            .slice(0, 3)
+            .map((o, idx) => {
+              const style: ShownotesTitleOption['style'] =
+                o.style === 'pain_point' || o.style === 'insight' || o.style === 'narrative'
+                  ? o.style
+                  : (['pain_point', 'insight', 'narrative'][idx % 3] as ShownotesTitleOption['style']);
+              const defaultLabel =
+                style === 'pain_point'
+                  ? '悬念/痛点型'
+                  : style === 'insight'
+                  ? '干货/金句型'
+                  : '温和/陪伴型';
+              return {
+                style,
+                label: o.label?.trim() || defaultLabel,
+                title: o.title!.trim(),
+              };
+            })
+        : localFallback?.titleOptions ?? current.titleOptions;
+
+    const nextEpisodeTitle =
+      cloud?.episodeTitle?.trim() ||
+      current.episodeTitle.trim() ||
+      localFallback?.episodeTitle?.trim() ||
+      '';
+
+    return {
+      ...current,
+      generatedAt: new Date().toISOString(),
+      episodeTitle: nextEpisodeTitle,
+      titleOptions: mergedTitleOptions,
+      confirmedSteps: nextConfirmed,
+    };
+  }
+
+  if (step === 'summary') {
+    const rawSummary = cloud?.summary?.trim() || localFallback?.summary?.trim() || current.summary;
+    return {
+      ...current,
+      generatedAt: new Date().toISOString(),
+      summary: sanitizeShownotesSynthesizedText(rawSummary),
+      confirmedSteps: nextConfirmed,
+    };
+  }
+
+  if (step === 'timeline') {
+    const mergedTimeline: ShownotesTimelineItem[] =
+      Array.isArray(cloud?.timeline) && cloud.timeline.length > 0
+        ? cloud.timeline.map((item, idx) => ({
+            id: `tl_ai_${idx}`,
+            timeSec:
+              typeof item.timeSec === 'number' && Number.isFinite(item.timeSec)
+                ? Math.max(0, Math.round(item.timeSec))
+                : current.timeline[idx]?.timeSec ?? idx * 60,
+            title: sanitizeShownotesSynthesizedText(
+              item.title?.trim() || current.timeline[idx]?.title || `章节 ${idx + 1}`,
+              true
+            ),
+            summary: item.summary
+              ? sanitizeShownotesSynthesizedText(item.summary, true)
+              : undefined,
+          }))
+        : localFallback?.timeline ?? current.timeline;
+
+    return {
+      ...current,
+      generatedAt: new Date().toISOString(),
+      timeline: mergedTimeline,
+      confirmedSteps: nextConfirmed,
+    };
+  }
+
+  const mergedReferences: ShownotesReferenceItem[] = Array.isArray(cloud?.references)
+    ? cloud.references
+        .filter((r) => r && typeof r.title === 'string' && r.title.trim())
+        .map((r, idx) => ({
+          id: `ref_ai_${idx}`,
+          category: normalizeReferenceCategory(r.category),
+          title: r.title!.trim(),
+          note: r.note?.trim() || undefined,
+        }))
+    : localFallback?.references ?? current.references ?? [];
+
+  return {
+    ...current,
+    generatedAt: new Date().toISOString(),
+    references: mergedReferences,
+    confirmedSteps: nextConfirmed,
+  };
+}
+
+function formatGuestContactBadges(g: ShownotesGuest, markdown: boolean): string {
+  const badges: string[] = [];
+  const wechat = formatGuestWechat(g.contact);
+  if (wechat) {
+    badges.push(`【${wechat}】`);
+  }
+
+  const list = (g.socialAccounts ?? []).filter(
+    (s) => s.platform.trim() || s.handle.trim() || (s.url && s.url.trim())
+  );
+  // 永远优先显示微信：若 socialAccounts 中存在微信项，将其排在最前（并避免与 g.contact 重复）
+  const wechatKey = wechat.replace(/^微信[:：]/, '').trim();
+  const sortedSocials = [...list].sort((a, b) => {
+    const aIsWx = /^微信$/i.test(a.platform.trim()) ? 0 : 1;
+    const bIsWx = /^微信$/i.test(b.platform.trim()) ? 0 : 1;
+    return aIsWx - bIsWx;
+  });
+
+  for (const s of sortedSocials) {
+    const platform = s.platform.trim();
+    const handle = s.handle.trim();
+    const url = s.url?.trim() || '';
+    if (/^微信$/i.test(platform) && wechatKey && handle === wechatKey) {
+      continue;
+    }
+    const valueText = handle || url;
+    if (!valueText && !platform) continue;
+    const renderedValue =
+      url && markdown
+        ? `[${handle || url}](${url})`
+        : url && handle
+        ? `${handle} (${url})`
+        : valueText;
+    badges.push(platform ? `【${platform}：${renderedValue}】` : `【${renderedValue}】`);
+  }
+
+  if (sortedSocials.length === 0 && g.socialAccount?.trim()) {
+    badges.push(`【${g.socialAccount.trim()}】`);
+  }
+
+  return badges.join('');
+}
+
+function formatGuestMarkdownItem(g: ShownotesGuest): string[] {
+  const itemLines: string[] = [];
+  const badges = formatGuestContactBadges(g, true);
+  const roleCompany = [g.roleTitle?.trim(), g.company?.trim()].filter(Boolean).join('@');
+  const tagsLine = (g.tags ?? []).map((t) => t.trim()).filter(Boolean).join(' / ');
+  const bioText = (g.bio ?? '').trim();
+
+  // 第 1 行：名字 + 【微信：xxx】【其他自媒体：xxx】...
+  itemLines.push(`**${g.name}**${badges}`);
+  // 第 2 行：title@公司
+  if (roleCompany) {
+    itemLines.push(roleCompany);
+  }
+  // 第 3 行：标签
+  if (tagsLine) {
+    itemLines.push(tagsLine);
+  }
+  // 第 4 行：个人简介
+  if (bioText) {
+    itemLines.push(bioText);
+  }
+  if (g.customAvatarUrl?.trim()) {
+    itemLines.push(`![${g.name} 海报](${g.customAvatarUrl.trim()})`);
+  }
+  return [itemLines.join('  \n'), ''];
+}
+
+export function formatOptionalModulesMarkdown(sn: PodcastShownotes): string {
+  if (sn.optionalModules && sn.optionalModules.length > 0) {
+    return sn.optionalModules
+      .map((m) => {
+        const body = m.content.trim();
+        if (!body) return '';
+        const title = m.name?.trim();
+        if (title && !/^#{1,6}\s+/.test(body)) {
+          return `## ${title}\n${body}`;
+        }
+        return body;
+      })
+      .filter(Boolean)
+      .join('\n\n');
+  }
+  return sn.closingNote?.trim() || '';
+}
+
 /**
  * 导出标准 Markdown 格式 Shownotes。
  */
 export function formatShownotesMarkdown(sn: PodcastShownotes): string {
+  if (typeof sn.customMarkdown === 'string') {
+    return sn.customMarkdown;
+  }
   const lines: string[] = [];
   lines.push(`# ${sn.episodeTitle}`);
   lines.push('');
 
-  lines.push('## 📝 节目简介');
   lines.push(sn.summary.trim() || '暂无简介');
-  lines.push('');
-
-  lines.push('## 🎙️ 节目嘉宾');
-  if (sn.guests.length === 0) {
-    lines.push('- 暂无嘉宾信息');
-  } else {
-    for (const g of sn.guests) {
-      const wechat = formatGuestWechat(g.contact);
-      const bioTags = formatGuestBioTags(g.bio);
-      const social = formatGuestSocialSummary(g, true);
-      const header = `**${g.name}**${wechat ? `（${wechat}｜${g.roleLabel}）` : `（${g.roleLabel}）`}`;
-      const parts = [header];
-      if (bioTags) parts.push(bioTags);
-      if (social) parts.push(`社交主页：${social}`);
-      lines.push(`- ${parts.join(' ｜ ')}`);
+  if (sn.summaryImages && sn.summaryImages.length > 0) {
+    lines.push('');
+    for (const img of sn.summaryImages) {
+      if (img.url?.trim()) {
+        lines.push(`![${img.caption?.trim() || '节目配图'}](${img.url.trim()})`);
+      }
     }
   }
   lines.push('');
+
+  lines.push('## 🎙️ 嘉宾与主播');
+  if (sn.guests.length === 0) {
+    lines.push('- 暂无嘉宾信息');
+    lines.push('');
+  } else {
+    for (const g of sn.guests) {
+      lines.push(...formatGuestMarkdownItem(g));
+    }
+  }
 
   lines.push('## ⏱️ 时间轴');
   const hasOverHour = sn.timeline.some((t) => t.timeSec >= 3600);
@@ -1204,45 +1834,19 @@ export function formatShownotesMarkdown(sn: PodcastShownotes): string {
       const catLabel = REFERENCE_CATEGORY_LABELS[ref.category] || '延伸资料';
       const noteText = ref.note?.trim() ? ` — ${ref.note.trim()}` : '';
       lines.push(`- [${catLabel}] **${ref.title}**${noteText}`);
+      if (ref.imageUrl?.trim()) {
+        lines.push(`  - ![${ref.title || '参考配图'}](${ref.imageUrl.trim()})`);
+      }
     }
     lines.push('');
   }
 
-  lines.push('## 🎉 活动信息');
-  lines.push(`- **活动主题**：${sn.activity.title}`);
-  if (sn.activity.description.trim()) {
-    lines.push(`- **活动说明**：${sn.activity.description.trim()}`);
-  }
-  if (sn.activity.eventTime.trim()) {
-    lines.push(`- **活动时间**：${sn.activity.eventTime.trim()}`);
-  }
-  if (sn.activity.locationOrPlatform.trim()) {
-    lines.push(`- **参与平台**：${sn.activity.locationOrPlatform.trim()}`);
-  }
-  if (sn.activity.lottery.enabled) {
-    const lt = sn.activity.lottery;
-    lines.push(`- **抽奖规则**：${DRAW_CONDITION_LABELS[lt.drawCondition]}`);
-    lines.push(`  - 🎁 奖品设置：${lt.prizeName}（共 ${lt.winnerCount} 名）`);
-    lines.push(`  - 📌 参与方式：${lt.participationMethod}`);
-    if (lt.drawCondition === 'keyword_reply' && lt.keyword?.trim()) {
-      lines.push(`  - 🔑 互动暗号：「${lt.keyword.trim()}」`);
-    }
-    lines.push(`  - ⏰ 开奖时间：${lt.deadline}`);
-    lines.push(`  - 📢 公示渠道：${lt.announcementChannel}`);
-  }
-  lines.push('');
-
-  lines.push('## 🎁 听友福利');
-  if (sn.benefits.length === 0) {
-    lines.push('- 关注节目订阅，更多听友专属福利持续更新中');
-  } else {
-    for (const b of sn.benefits) {
-      const code = b.codeOrLink.trim() ? `（口令/链接：${b.codeOrLink.trim()}）` : '';
-      lines.push(`- **${b.title}**${code}：${b.description}`);
-    }
+  const optionalText = formatOptionalModulesMarkdown(sn);
+  if (optionalText) {
+    lines.push(optionalText);
   }
 
-  return lines.join('\n');
+  return lines.join('\n').trimEnd();
 }
 
 /**
@@ -1252,22 +1856,21 @@ export function formatShownotesPlainText(sn: PodcastShownotes): string {
   const lines: string[] = [];
   lines.push(`【${sn.episodeTitle}】`);
   lines.push('');
-  lines.push('【节目简介】');
   lines.push(sn.summary.trim() || '暂无简介');
   lines.push('');
-  lines.push('【节目嘉宾】');
+  lines.push('【嘉宾与主播】');
   for (const g of sn.guests) {
-    const wechat = formatGuestWechat(g.contact);
-    const bioTags = formatGuestBioTags(g.bio);
-    const social = formatGuestSocialSummary(g, false);
-    const details = [bioTags, social].filter(Boolean).join(' ｜ ');
-    lines.push(
-      `• ${g.name}${wechat ? `（${wechat}｜${g.roleLabel}）` : `（${g.roleLabel}）`}${
-        details ? ` - ${details}` : ''
-      }`
-    );
+    const badges = formatGuestContactBadges(g, false);
+    const roleCompany = [g.roleTitle?.trim(), g.company?.trim()].filter(Boolean).join('@');
+    const tagsLine = (g.tags ?? []).map((t) => t.trim()).filter(Boolean).join(' / ');
+    const bioText = (g.bio ?? '').trim();
+    lines.push(`${g.name}${badges}`);
+    if (roleCompany) lines.push(roleCompany);
+    if (tagsLine) lines.push(tagsLine);
+    if (bioText) lines.push(bioText);
+    if (g.customAvatarUrl?.trim()) lines.push(`海报：${g.customAvatarUrl.trim()}`);
+    lines.push('');
   }
-  lines.push('');
   lines.push('【时间轴】');
   const hasOverHour = sn.timeline.some((t) => t.timeSec >= 3600);
   for (const t of sn.timeline) {
@@ -1284,30 +1887,24 @@ export function formatShownotesPlainText(sn: PodcastShownotes): string {
     }
     lines.push('');
   }
-  lines.push('【活动信息】');
-  lines.push(`${sn.activity.title}`);
-  if (sn.activity.description.trim()) lines.push(sn.activity.description.trim());
-  if (sn.activity.eventTime.trim()) lines.push(`时间：${sn.activity.eventTime.trim()}`);
-  if (sn.activity.locationOrPlatform.trim()) {
-    lines.push(`平台：${sn.activity.locationOrPlatform.trim()}`);
+  const optionalText =
+    sn.optionalModules && sn.optionalModules.length > 0
+      ? sn.optionalModules
+          .map((m) => {
+            const body = m.content.trim();
+            if (!body) return '';
+            const title = m.name?.trim();
+            if (title && !/^(【|#{1,6}\s+)/.test(body)) {
+              return `【${title}】\n${body}`;
+            }
+            return body;
+          })
+          .filter(Boolean)
+          .join('\n\n')
+      : sn.closingNote?.trim() || '';
+  if (optionalText) {
+    lines.push(optionalText);
   }
-  if (sn.activity.lottery.enabled) {
-    const lt = sn.activity.lottery;
-    lines.push(
-      `抽奖规则：${DRAW_CONDITION_LABELS[lt.drawCondition]}｜奖品：${lt.prizeName} × ${lt.winnerCount}名`
-    );
-    lines.push(`参与方式：${lt.participationMethod}`);
-    if (lt.drawCondition === 'keyword_reply' && lt.keyword?.trim()) {
-      lines.push(`互动暗号：${lt.keyword.trim()}`);
-    }
-    lines.push(`开奖时间：${lt.deadline}｜公布渠道：${lt.announcementChannel}`);
-  }
-  lines.push('');
-  lines.push('【听友福利】');
-  for (const b of sn.benefits) {
-    lines.push(
-      `• ${b.title}${b.codeOrLink ? ` [${b.codeOrLink}]` : ''}：${b.description}`
-    );
-  }
-  return lines.join('\n');
+
+  return lines.join('\n').trimEnd();
 }

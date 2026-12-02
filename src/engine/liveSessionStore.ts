@@ -47,6 +47,7 @@ import {
   saveAiPlatformConfigLocal,
 } from './aiPlatformConfig';
 import { enrollXfyunVoiceprintWithSidecar } from './tauriBridge';
+import { syncRecordingArtifactsToPlan } from './planningStore';
 import {
   loadCachedXfyunVoiceprints,
   upsertCachedXfyunVoiceprint,
@@ -965,12 +966,14 @@ export interface LiveTrackStatus {
   dominantChannel: number | null;
   activeChannels: number[];
   bleedChannels: number[];
+  lowLevelChannels: number[];
 }
 
 const INITIAL_TRACK_STATUS: LiveTrackStatus = {
   dominantChannel: null,
   activeChannels: [],
   bleedChannels: [],
+  lowLevelChannels: [],
 };
 let trackStatus: LiveTrackStatus = INITIAL_TRACK_STATUS;
 const trackStatusListeners = new Set<() => void>();
@@ -1511,6 +1514,23 @@ export async function saveLiveReportAndMinutes(
     }
   }
 
+  const linkedPlanId = enrichedSnap.prep?.linkedPlanId;
+  if (linkedPlanId) {
+    const recordingFiles = Array.from(
+      new Set([
+        ...(enrichedSnap.trackFiles?.map((tf) => tf.filePath).filter(Boolean) ?? []),
+        ...Object.values(enrichedSnap.trackWavPaths ?? {}).filter(Boolean),
+        ...(enrichedSnap.wavPath ? [enrichedSnap.wavPath] : []),
+      ])
+    );
+    syncRecordingArtifactsToPlan(linkedPlanId, {
+      recordingDir: enrichedSnap.outputDir,
+      recordingFiles,
+      projectFilePath,
+      projectTitle: enrichedSnap.title,
+    });
+  }
+
   return { minutesPath, reportPath, projectFilePath, srtPath };
 }
 
@@ -1577,6 +1597,18 @@ export function subscribeLiveMicLevel(listener: () => void): () => void {
 
 export function useLiveMicLevel(): number {
   return useSyncExternalStore(subscribeLiveMicLevel, getLiveMicLevel, getLiveMicLevel);
+}
+
+/**
+ * 根据录制准备选项中的关联文件夹配置，解析发送给后端的 outputDir / baseOutputDir。
+ */
+export function resolveLiveStartFolderPayload(
+  linkedFolderDir?: string,
+  linkedFolderUseDirect?: boolean
+): { outputDir?: string; baseOutputDir?: string } {
+  const dir = (linkedFolderDir ?? '').trim();
+  if (!dir) return {};
+  return linkedFolderUseDirect ? { outputDir: dir } : { baseOutputDir: dir };
 }
 
 export async function startLiveSession(opts: {
@@ -1684,9 +1716,15 @@ export async function startLiveSession(opts: {
     .filter((g) => g.type === 'hotword' && g.word.trim())
     .map((g) => g.word.trim());
 
+  const folderPayload = resolveLiveStartFolderPayload(
+    opts.prep.linkedFolderDir,
+    opts.prep.linkedFolderUseDirect
+  );
+
   const startPayload = {
     type: 'start',
     sessionId,
+    ...folderPayload,
     asrEngine: opts.prep.asrEngine,
     hybridRefineProvider: opts.prep.cloudRefineProvider ?? 'auto',
     audioFormat,
@@ -1715,6 +1753,8 @@ export async function startLiveSession(opts: {
       diaryTargetMinutes: opts.prep.diaryTargetMinutes,
       linkedPlanId: opts.prep.linkedPlanId,
       linkedPlanTitle: opts.prep.linkedPlanTitle,
+      linkedFolderDir: opts.prep.linkedFolderDir?.trim() || undefined,
+      linkedFolderUseDirect: Boolean(opts.prep.linkedFolderDir?.trim() && opts.prep.linkedFolderUseDirect),
       aiParticipantEnabled: opts.prep.aiParticipantEnabled,
       aiParticipantRoleId: opts.prep.aiParticipantRoleId,
       aiParticipantRoleName: opts.prep.aiParticipantRoleName,
@@ -1755,6 +1795,7 @@ export async function startLiveSession(opts: {
           dominantChannel: ev.dominantChannel,
           activeChannels: ev.activeChannels,
           bleedChannels: ev.bleedChannels,
+          lowLevelChannels: ev.lowLevelChannels ?? [],
         });
         return;
       }

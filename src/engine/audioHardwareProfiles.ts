@@ -168,8 +168,45 @@ export function identifyAudioHardware(
   if (/r[oø]decaster/i.test(label)) {
     const isMultitrackName = /multitrack|multi-track/i.test(label);
     const isDuo = /\bduo\b/i.test(label);
+    const isMainMultitrackLayout =
+      !isDuo &&
+      (/main\s*multi-?track/i.test(label) || /pro\s*(?:ii|2)\b/i.test(label) || chCount >= 16);
     const micCount = isDuo ? 2 : 4;
     const maxActiveTracks = isDuo ? 2 : 6;
+
+    if (isMainMultitrackLayout) {
+      const total = chCount >= 4 ? Math.min(chCount, 20) : 20;
+      const slots: Array<{
+        channelIndex: number;
+        defaultLabel: string;
+        defaultEnabled: boolean;
+        roleHint: 'host' | 'guest';
+      }> = [
+        { channelIndex: 0, defaultLabel: 'Main Mix (Ch 1)', defaultEnabled: false, roleHint: 'host' },
+        { channelIndex: 2, defaultLabel: 'Mic 1 (Ch 3)', defaultEnabled: true, roleHint: 'host' },
+        { channelIndex: 4, defaultLabel: 'Mic 2 (Ch 5)', defaultEnabled: true, roleHint: 'guest' },
+        { channelIndex: 6, defaultLabel: 'Mic 3 (Ch 7)', defaultEnabled: true, roleHint: 'guest' },
+        { channelIndex: 8, defaultLabel: 'Mic 4 (Ch 9)', defaultEnabled: true, roleHint: 'guest' },
+        { channelIndex: 10, defaultLabel: 'Bluetooth 蓝牙 (Ch 11)', defaultEnabled: false, roleHint: 'guest' },
+        { channelIndex: 12, defaultLabel: 'SMART Pads 音效垫 (Ch 13)', defaultEnabled: false, roleHint: 'guest' },
+        { channelIndex: 14, defaultLabel: 'USB 1 Main (Ch 15)', defaultEnabled: false, roleHint: 'guest' },
+        { channelIndex: 16, defaultLabel: 'USB 1 Chat (Ch 17)', defaultEnabled: false, roleHint: 'guest' },
+        { channelIndex: 18, defaultLabel: 'USB 2 (Ch 19)', defaultEnabled: false, roleHint: 'guest' },
+      ];
+      const channels = slots.filter((s) => s.channelIndex < total);
+      const enabledCount = channels.filter((c) => c.defaultEnabled).length;
+      return {
+        kind: 'rodecaster_multitrack',
+        brand: 'RØDE',
+        displayName: 'RØDECaster Pro Main Multitrack',
+        badgeText: `RØDECaster Pro Main Multitrack · ${enabledCount}路麦 (Ch 3/5/7/9)`,
+        supportsMultitrack: true,
+        expectedChannels: total,
+        detectedChannels: chCount,
+        note: '已按 20 通道默认布局识别 Ch 1 (Main Mix) 与 Ch 3 / 5 / 7 / 9 (Mic 1–4 独立麦)，并列出 Fader 5–9 远端/音效通道按需勾选。',
+        channels,
+      };
+    }
 
     if (isMultitrackName || chCount >= 4) {
       const total = chCount >= 4 ? Math.min(chCount, 16) : 2 + maxActiveTracks;
@@ -350,6 +387,7 @@ export function buildDefaultTrackMappings(
 }
 
 const MIX_CHANNEL_LABEL_RE = /main\s*mix|混音/i;
+const AUX_OR_SECONDARY_CHANNEL_RE = /bluetooth|smart\s*pads|usb\s*1|usb\s*2|蓝牙|音效垫|远端|辅助/i;
 
 /**
  * 将设备音轨映射表的启用数量同步为目标发言人数（优先启用独立麦/非混音音轨）。
@@ -364,16 +402,19 @@ export function syncTrackMappingsToSpeakerCount(
   const desired = Math.max(1, Math.min(mappings.length, Math.floor(targetCount)));
 
   const independentIndices: number[] = [];
+  const auxIndices: number[] = [];
   const mixIndices: number[] = [];
   mappings.forEach((m, idx) => {
     if (MIX_CHANNEL_LABEL_RE.test(m.channelLabel)) {
       mixIndices.push(idx);
+    } else if (AUX_OR_SECONDARY_CHANNEL_RE.test(m.channelLabel)) {
+      auxIndices.push(idx);
     } else {
       independentIndices.push(idx);
     }
   });
 
-  const priorityOrder = [...independentIndices, ...mixIndices];
+  const priorityOrder = [...independentIndices, ...auxIndices, ...mixIndices];
   const enabledIdxSet = new Set(priorityOrder.slice(0, desired));
 
   let enabledRank = 0;

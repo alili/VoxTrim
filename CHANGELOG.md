@@ -4,7 +4,150 @@
 
 ---
 
-### [Unreleased]
+### [v0.10.1] - 2026-12-02
+- 常规打包发布与性能优化
+- **新增**：支持左/右键点击波形时间轴或文稿视图的剪辑标签直接弹出详情浮窗或专属菜单，一键「撤销该剪辑」与「试听衔接」（`WaveformEditorBar`、`CutDetailPopover`、`App`）
+- **新增**：为节目策划单列表新增「智能排序（按紧急程度）」与卡片预警徽章（`planningUrgency`、`PlanningWorkspace`），综合距各阶段排期与工序缓冲天数自动置顶紧急单集；同时将「序号模板」更名为「专辑系列」，支持按系列筛选、数量统计及筛选下直接新建与重编号（`planningStore`）
+- **优化**：统一片头/片尾 BGM 与正式内容的人声避让（Ducking）策略（`timelineEngine`、`audioPreviewEngine`、`audio_dsp.rs`、`live_mix_stream.rs` 等），将正片作为单一连续整体避让，仅在金句间隙及片尾延长段放大 BGM；同时新建工程与实时录音导入默认关闭片头口播、片头 BGM 与片头金句，并修复「正式内容开始」时间输入框无法正常清空或连续输入的问题（`WaveformEditorBar`、`App`、`liveToProjectBuilder`）
+- **优化**：优化剪辑视图文本块与轨道右键菜单交互（`WaveformEditorBar`、`TranscriptWorkspace`、`ShortcutsModal`）：移除文本块冗余按钮并提升文字划选流畅度；单轨静音（`mute_lane`）不再触发自动回听；新增「静音其他音轨选区」及 `⌘⌫` 快捷键，规范右键菜单配色
+- **优化**：收紧多轨重叠「不同发言 · 待决策（`pending_decision`）」判定标准（`waveformSimilarity`、`timelineEngine`）：新增双轨峰值与包络 RMS 指标及 `hasStrongSecondaryVocalLevel` 门槛，自动抑制低电平弱能量重叠，同时为极高电平副轨保留宽松比例通道避免漏判
+- **优化**：强化多轨并行录入的低电平门控与转录拦截（`sidecar/live_session.py`、`liveSession.ts`、`liveSessionStore`、`RecordingWorkspace`），对低于 `-36.5 dBFS` 或远低于常态人声的弱信号在 ASR 门控流中归零（保留无损原轨），拦截本地与云端多轨弱信号误转录并在通道监控中标注「低电平跳过」
+- **优化**：重构播客录制模式控场台与左侧栏布局（`LiveScenarioPanels`、`liveScenarioCapabilities`、`RecordingWorkspace`、`liveSpeechAnalytics`）：将发言比例移至顶部通栏、发言人计时移至左栏底部并放大提问建议与采访大纲字号；升级 `computeCurrentSpeakerTiming` 忽略短暂插话（`<=3.5s` 且 `<=15` 字）防止连续发言计时被误打断
+- **优化**：新建或进入「播客模式 · 关联规划与多轨大纲配置」时重置单集标题、主题、嘉宾与大纲等临时内容，仅保留录音格式、识别引擎与保存目录等环境偏好（`RecordingWorkspace`）
+- **优化**：优化「节目排期与全生命周期」日历与阶段推进规则（`planningCalendar`、`PlanningCalendarView`、`EpisodeLifecycleCalendarPanel`、`PlanningWorkspace`）：单月历全宽展示并统一「录制」阶段为红色（`rose`）配色；已有录音或关联工程时自动跳过提纲要求与相关预警并推进至录制阶段
+- **修复**：修复播放起播首秒无声、游标快于文字以及拖拽/撤销/切标签后游标与文字高亮不同步的问题（`audioPreviewEngine`、`WaveformEditorBar`、`TextEditorModeWorkspace`、`lib.rs`）：新增 `<audio>` 出声确认门控与 WebAudio 2-pass 前瞻调度，为 Rust 代理转码增加路径单飞锁与原子临时文件；引入 `resolveUiPlaybackTarget` 统一全路径高亮同步并支持短静音回落与文稿视图自动跟随滚动
+- **修复**：完善从「节目全生命周期」进入录制并生成 `.podcraft` 工程的 `linkedPlanId` 与 `linkedProjectPath` 自动关联同步链路（`liveToProjectBuilder`、`RecordingWorkspace`、`planningStore`、`App`）
+- **修复**：修复节目策划单排序菜单及 `CustomSelect` / `PersonMultiSelect` 在窄边栏或视口边缘被裁剪的问题，改用 `createPortal` 顶层浮层并增加视口边界钳位与二次尺寸校准（`PlanningWorkspace`、`PlanningCustomControls`）
+
+### [v0.10.0] - 2026-12-01
+- **重构与优化**：将「节目全生命周期」第 5 步更名为「Shownotes」（`planningCalendar`、`PlanningWorkspace`、`PlanningCalendarView`），并将发布页 Shownotes 5 大核心模块（基础信息与元数据、节目简介、嘉宾与主播、时间轴章节、参考资料）重构为手动分步生成与逐项手动确认模式（`podcast.ts`、`shownotesGenerator`、`tauriBridge`、`podcraft_ai.py`、`PublishWorkspace`、`App`）：移除进入发布页或从策划单同步时的自动预填与全局一键覆盖，支持单步 AI 生成/同步并在点击「确认本步」后计入 Shownotes 与全生命周期进度（`X/5`）
+- **优化**：将节目策划单「选择主持人与嘉宾」改造为支持搜索与标签移除的下拉多选选择器，并整合至「采访大纲」表单中（`PlanningCustomControls`、`PlanningWorkspace`）
+- **优化**：移除文稿视图顶部工具栏中的播放、倍速与自动挡控件（`TextEditorModeWorkspace`）
+- **修复**：修复 `RODECaster Pro Main Multitrack`（20 通道默认布局）4 个麦克风通道识别错位的问题（`audioHardwareProfiles`）：精准映射 Ch 1 (`Main Mix`) 与 Ch 3 / 5 / 7 / 9 (`Mic 1–4`) 及 Fader 5–9 远端/音效通道，并在人数联动选择时优先启用 Ch 3 / 5 / 7 / 9 独立人声分轨
+- **修复与优化**：修复波形叠加画布误用预绘宽幅导致文字纵向压扁与游标错位的问题（`WaveformEditorBar`），并将自动滚动升级为可配置参数（`podcast.ts`、`emptyProject.ts`、`timelineEngine`、`WaveformEditorBar`），支持半屏/整屏/连续/关闭模式以及触发位置、落点位置与平滑时长调整；同时在顶部「编辑」下拉菜单补全波形选区模式（`N`）、自动挡扫听（`\`）、播放自动滚动设置及剪辑快捷键速查（`TopStudioBar`、`App`）
+- **优化**：升级波形时间轴自动播放滚动体验（`timelineEngine`、`WaveformEditorBar`）：改为半屏推进策略（游标到达 75% 处触发并落回左侧 25%），配合 1.6x 右侧预绘离屏缓冲与 60fps `easeOutCubic` 像素级同步平移，实现无撕裂、无卡顿的平滑半屏滚动
+- **优化**：优化左侧栏「高光片头与金句」时长展示（`LeftTrackAndChapterPane`）：每条金句卡片仅显示时长（隐藏起止时间），并在标题栏展示所有金句加和总长度（`共 XX.Xs`）
+- **优化**：将全局快捷键 `\`（含中文输入法顿号 `、`）切换为控制自动挡扫听开关（`App`、`ShortcutsModal`、`WaveformEditorBar`）
+- **修复**：修复剪辑或连续切点审听时偶发没有声音的音频竞态与边界缺陷（`audioPreviewEngine`）：为 `<audio>` 元素的 `play()` 与预解锁 Promise 增加单元素令牌校验，防止旧 Promise 晚归反杀新起播；修复 `trySyncWebAudioMainTracks` 在 chunk 尾部边界无活跃轨道时仍返回 `true` 导致静音的问题并自动回退 `<audio>` 主轨（同步解除跨切点或回退时的 240ms 重试冷却）；并在 Web Audio 轨道恢复非零增益前显式 `cancelScheduledValues` 以避免 WebKit 调度锁死静音
+- **新增**：升级「主发言强力避让（`hard_mute`）」为基于波形与包络相似度的智能双分支判定（`waveformSimilarity`、`audio_dsp.rs`、`live_mix_stream.rs`、`timelineEngine`、`audioPreviewEngine`、`WaveformEditorBar`、`TranscriptWorkspace`、`TopStudioBar`）：当检测到副轨与主讲波形高度相似（大音量同源串音）时，在预览、导出混音与波形视图中强力压制串音轨并仅保持单一主导发言人；当波形完全不同（真实双人同时发言）时完整保留双方音频，并在波形画布、进度条标尺、发言卡片、底部控制栏「重叠待决策」跳转胶囊与文稿视图中标记决策状态（支持一键「保留双人」「静音副轨」「剪辑」或「剪掉」）
+- **修复**：修复从节目策划页跳转到发布页或通过空白发布页生成 Shownotes 时，因未自动切换/关联正在剪辑的工程标签导致误报「当前工程暂无转写文字稿且未上传 SRT」的问题（`projectTabs`、`App`、`PublishWorkspace`）：新增 `hasEditableTranscriptContent`、`findBestTabForPlan` 与 `findFallbackEditingTabForPublish` 辅助判定，从策划单同步或跳转发布页时自动激活对应剪辑工程标签并基于其最新时间轴同步 Shownotes；修复多标签页 `activeTabIdRef`/`stateRef`/`projectTabsRef` 同步竞态并为 `PublishWorkspace` 绑定 `key={activeTabId}`；在发布页新增「已关联剪辑文稿」状态标识、空白发布页一键「关联剪辑工程」切换入口及生成 Shownotes 时的关联工程字幕静默兜底读取，同时区分「未关联剪辑工程」与「有音轨但尚未转写」的提示文案
+- **优化**：全面优化前端剪辑性能与长播客交互流畅度（`waveformEnvelopeLoader`、`timelineEngine`、`documentEditorHelpers`、`App`、`WaveformEditorBar`、`TextEditorModeWorkspace`、`TranscriptWorkspace`、`LeftTrackAndChapterPane`）：新增 4x 多级波形包络 LOD 金字塔与零分配采样，实现 1-3 小时级音频概览缩放快速重绘；剪辑与撤销全面复用 `getCachedEditedTimeline` 并实现块级结构共享，消除热点函数中的嵌套线性扫描；移除播放期每 2 秒全应用 `setState` 与重复音频同步，修复击穿 `React.memo` 的内联回调 props；文稿播放切字高亮改为 `subscribeActiveTarget` + `data-playing` DOM 属性 $O(1)$ 切换并启用段落 `content-visibility: auto`；波形选区拖拽与边缘裁剪改为 ref 驱动合帧绘制，实现零 React 重渲染拖拽交互
+- **修复**：修复从策划单点击「进入剪辑」时因 `applyLoadedProject` / `handleSelectProjectTab` 未同步刷新 `stateRef.current` 而误弹出文件选择器的问题（`App`），并在策划单已关联录音文件但尚无工程文件时直接导入录音进入剪辑；同时在策划工作台新增后台批量预读取所有关联 `.podcraft` 工程文件（`PlanningWorkspace`），使左侧策划单列表的阶段进度无需逐一点选即可自动更新
+- **优化**：将节目策划单左侧单集列表「对稿」阶段的倒数标签文案由「`对稿 · N天播`」优化为「`对稿 · N天后发布`」（`PlanningWorkspace`）
+- **修复**：修复首次打开应用或策划页面时节目策划单读取到过时本地缓存的问题（`PlanningWorkspace`、`planningStore`、`App`）：修复首次挂载时 1.5s 防抖自动上传与云端拉取之间的竞态条件（拉取未完成前不再上传本地旧缓存覆盖云端）；完善 `getPlanningStudioLatestTimestamp` 纳入顶层及服务端 `updatedAt` 对比（解决云端删除/修改记录后本地旧数据反向覆盖的问题）；应用启动及登录时主动静默预拉取最新云端策划单，并在打开旧 `.podcraft` 工程文件时避免用历史快照覆盖本地最新策划单
+- **修复**：修复从节目策划单「全生命周期」卡片点击「剪辑」「文稿」或「录制」打开关联工程时，未同步将格式化策划单标题写入 `projectTitle` 导致标签页工程标题仍显示旧名或默认「未命名播客工程」的问题（`App`）
+- **优化**：精简顶部工具栏（`TopStudioBar`），移除工程文件名展示/编辑、「剪辑时长 · 进度」胶囊以及「保存工程 / 另存为」按钮（仍保留文件菜单与 `⌘S` / `⇧⌘S` 快捷键）；并将工程文件重命名交互迁移至工程标签栏（`ProjectTabsBar`、`App`），支持双击标签名称或点击铅笔图标直接内联重命名
+- **优化**：新增 `isPlanPastPublishTime` 判断并在节目策划单列表自动过滤已过发布时间的节目（`planningCalendar`、`PlanningWorkspace`）：当节目已超过关联工程的预订发布时间 `scheduledAt`、已过规划发布日期或当日已明确发布完成时，自动不再于策划单列表中展示
+- 常规打包发布与性能优化
+- **优化**：大幅优化音轨导出管线性能与进度反馈（`src-tauri/src/audio_dsp.rs`、`src-tauri/src/lib.rs`）：实现 48kHz 单声道 WAV 零拷贝直读与多线程并行解码，混音帧掩码 $O(1)$ 查表及去口水音/MP3 流式管道化，并实时上报导出各阶段进度；完善桌面端原生菜单与全局 `Cmd/Ctrl+E` 导出快捷键支持（`App`、`TopStudioBar`）
+- **修复与优化**：为波形时间轴「固定片头」新增与片头金句统一的顶部抓手（`⠿ 固定片头 @Xs`）与实时解码音频波形渲染，支持在时间轴任意位置自由拖动（`WaveformEditorBar`、`audioPreviewEngine`）；同时对齐 MP3 导出与预览片头时间轴逻辑（`tauriBridge`、`models.rs`、`audio_dsp.rs`），精确传递金句 `introStartMs`、固定片头 `introVoStartOffsetMs` 及 `prefixDurationMs`
+- **新增与优化**：新增全局非阻塞二次确认弹窗服务（`ConfirmDialog`、`requestConfirm`），为全应用所有数据、配置、素材与条目删除操作统一接入二次确认
+- **优化**：精简剪辑工具栏布局并将「按住 ⌘ 划听」、缩放快捷比例与剪辑时长移至底部控制栏，同时移除右侧多余时间胶囊；优化策划单「选择主持人与嘉宾」与「采访大纲」双栏布局与头像展示，并修复切换「策划」Tab 或选中其他单集时误切当前打开工程 Tab 的问题（`WaveformEditorBar`、`PlanningWorkspace`）
+
+### [v0.9.1] - 2026-11-30
+- **修复**：新增 `htmlToRenderedPlainText` 转换函数（`wavpubClient`、`sidecar/podcraft_ai.py`），使 `wav.pub` 实际上传的 `description` 为 HTML 渲染后的纯文本排版（去除 `<p>`、`<h3>`、`<ul>`、`<li>` 等 HTML 标签并保留分段、列表符号与链接），避免 `wav.pub` 后台原样展示 HTML 标签源码
+- **优化**：精简剪辑工具栏布局并新增底部控制栏（`WaveformEditorBar`）：顶部工具栏移除「插入空白」与「剪辑总览与报告」，并将「按住 ⌘ 划听」、缩放拖动比例（保留 `200x` 与 `1000x` 快捷按钮）及「剪辑时长 / 进度」统一移至波形画布底部控制栏
+- **优化**：将 `wav.pub` 单集发布默认及实际提交的 `description` 格式切换为 HTML（`wavpubClient`、`PublishWorkspace`、`sidecar/podcraft_ai.py`）；同时在 `wav.pub` 定时/立即发布成功后，自动将发布记录回写至当前工程 `publishConfig.publishHistory`，同步更新关联节目策划单状态为 `published`（含发布日期），并在节目全生命周期的「发布」模块点亮展示「已预订发布」或「已发布」（`PublishWorkspace`、`PlanningWorkspace`）
+- **修复**：修复推送至 `wav.pub` 时因 Shownotes 内嵌 `data:image/...;base64,...` 本地图片导致 `description` 被服务端统计为 26 万+ 字并触发 `HTTP 400（说明不能超过 4000 字）` 的问题（`cloudSyncClient`、`wavpubClient`、`ShownotesModal`）：发布前自动将 Shownotes 中的 Base64 图片转存至云端图床并替换为短 HTTP URL，同时将 `ShownotesModal` 的嘉宾海报与听友福利图片上传切换为云端图床直传
+- **优化**：升级节目策划单左侧单集列表的阶段标签（`PlanningWorkspace`）：根据单集状态与关联工程/录制文件自动识别已到达的最远阶段，以对应彩色标签展示，并简要呈现距离录制时间、剪辑百分比进度或发布倒数/预订状态
+- **修复**：修复使用 `curl` 上传 `wav.pub` 音频分片时默认附加 `Content-Type: application/x-www-form-urlencoded` 导致阿里云 OSS 校验 `SignatureDoesNotMatch (HTTP 403)` 的问题（`sidecar/podcraft_ai.py`）：显式传 `-H "Content-Type:"` 清除默认请求头以与预签名一致
+- **优化**：移除 Shownotes 从音轨同步生成嘉宾/主播时默认填充的「播客主理人 / 本期主持」与「特邀嘉宾 / 深度分享」占位简介，默认留空由用户或规划库数据按需填写（`shownotesGenerator`）
+- **修复与优化**：简化人物编辑表单「人物标签」标题文案，并修复在 macOS WebView 下因 `onDragStart` 未写入 `dataTransfer` 导致标签拖拽排序不生效的问题（`PlanningWorkspace`）
+- **修复**：补充 `sidecar/podcraft_ai.py` 中缺失的 `import shutil`，修复调用 `shutil.which("curl")` 上传音频分片时抛出 `name 'shutil' is not defined` 的问题
+- **修复**：优化 `wav.pub` 音频分片上传并新增推送发布实时进度弹窗（`sidecar/podcraft_ai.py`、`PublishWorkspace`）：分片 `PUT` 优先使用 `curl --http1.1` 并优先尝试公网签名线路，彻底避免 Python `urllib` 在大数据分片下触发 `[Errno 32] Broken pipe`；同时在 Sidecar 上传各分片、合并与提交单集元数据阶段通过 `emit_progress` 实时回传进度，前端推送发布弹窗同步展示百分比进度条与当前请求状态
+- **修复**：修复发布至 `wav.pub` 上传音频分片时因重复 `Content-Length` 请求头及未重连重试导致出现 `[Errno 32] Broken pipe` 的问题（`sidecar/podcraft_ai.py`）：移除手动重复设置的 `Content-Length`、显式使用 `Connection: close` 短连接上传，并为每个签名上传地址增加最多 3 次自动退避重试
+- **优化**：升级发布工作台「Shownotes 实时预览」模式（`PublishWorkspace`、`podcast.ts`、`shownotesGenerator`、`wavpubClient`）：默认展示 `HTML` 富文本预览，支持切换至 `MD` 模式并直接在预览区手动编辑 Markdown（同步持久化到 `shownotes.customMarkdown` 并在 HTML 预览、复制及发布时生效，支持一键「恢复自动」重置为表单生成），同时移除预览区的「纯文本」模式
+- **修复**：修复控制台网页后台管理员调整用户会员等级接口 `/api/admin/users-subscription` 未放行 `dev` 等级校验的问题（`cloud-web/functions/api/[[path]].ts`），并部署上线 `cloud-web` 控制台网页与服务端接口
+- **新增**：为声裁管理控制台「积分变动明细流水」新增前后端分页支持（`cloud-web/functions/api/[[path]].ts`、`cloud-web/src/api/client.ts`、`AdminConsolePage`）：`/api/admin/point-transactions` 支持 `page`/`pageSize` 分页查询并返回 `total` 与 `totalPages`，控制台支持每页条数切换（10/15/20/50 条）、首页/上一页/下一页/末页翻页及用户筛选一键清除
+- **新增**：新增 `dev` 会员等级（`billingClient`、`cloud-web` 计费与权限系统、`AdminConsolePage`、`AdminUserDetailPage`、`AccountLoginModal`）：支持每日自动获赠 `100,000` AI 声望，并将录制工作台的「讨论模式」「演讲模式」「声音日记」设定为 `dev` 会员专属可用（`RecordingWorkspace`、`App`）
+- **修复与优化**：修复 `buildGuestsFromPlanning` 在同步规划人物时沿用旧 `prev.customAvatarUrl` 导致未配置海报的嘉宾仍错误展示头像的问题（`shownotesGenerator`）；同时在 Shownotes 输出中自动将插入的选填模板名称作为 `## 模板名`（H2 / HTML `<h3>` 下划线标题）输出，保持与前面固定模块一致的层级与下划线样式（`shownotesGenerator`、`wavpubClient`）
+- **优化**：升级 Shownotes 结构、嘉宾名片格式与自定义模块 HTML 渲染（`shownotesGenerator`、`wavpubClient`、`planningStore`、`PublishWorkspace`、`podcast.ts`）：移除固定输出的「活动信息」与「听友福利」区块，确定「参考资料」为最后一个固定模块、其后均为选填 Markdown 模块；升级 `renderMarkdownBlockToHtml` 使多行 Markdown 自定义模块在 HTML 导出与预览中完整渲染；嘉宾与主播格式统一为第 1 行 `姓名【微信：xxx】【自媒体：xxx】`（微信永远优先）、第 2 行 `title@公司`、第 3 行标签、第 4 行个人简介
+- **修复**：修复发布至 `wav.pub` 初始化音频分片上传（`/hosted/uploads`）时因 `role` 参数传为 `"primary"` 而非服务端要求的 `"main"` 导致返回 `HTTP 400 bad_request（请求格式错误）` 的问题（`sidecar/podcraft_ai.py`）
+- **新增**：发布页「6. 选填模块与复用模板库」下方升级为多自定义模块列表（`podcast.ts`、`shownotesTemplates`、`PublishWorkspace`、`shownotesGenerator`、`wavpubClient`）：支持从模板库插入或新建多个自定义模块、拖拽调整模块顺序，并在列表区直接展示整块渲染后的 Markdown 富文本内容（点击「编辑」或双击卡片可切换纯 Markdown 编辑并支持粘贴/上传图片）
+- **优化**：优化 Shownotes 嘉宾展示与选填模板区布局（`ShownotesModal`、`PublishWorkspace`）：Shownotes 弹窗与预览不再展示圆形头像及首字母头像占位，仅在已配置海报时展示个人海报；发布页「6. 选填模块与复用模板库」去除多余子标题，直接平铺展示选填模板卡片
+- **修复**：修复发布至 `wav.pub` 时因未填写 `Podcast ID`（或直接粘贴完整创作者后台链接）导致路径回退到无效接口而返回 `HTTP 404` 的问题（`PublishWorkspace`、`podcraft_ai.py`）：发布前校验并自动从 `wav.pub/creator/...` 链接提取 `Podcast ID`，缺省时主动展开配置并给出明确提示，同时在接口报错时附带具体失败 URL 与服务端响应摘要便于排查
+- **优化**：在节目工作台策划单选中某期且其已关联（本地/云端）`.podcraft` 工程文件时，自动在后台加载并激活该工程（保持停留在规划视图），后续可直接一键打开录制、转录、剪辑与发布各步骤配置（`App`、`PlanningWorkspace`）
+- **重构**：简化发布页「6. 选填模块与复用模板库」文案，将复用模板与选填模块统一重构为纯粹的 Markdown 编辑器（`shownotesTemplates`、`PublishWorkspace`、`shownotesGenerator`、`wavpubClient`），支持点击上传图片与 `Ctrl/Cmd+V` 直接粘贴剪贴板图片自动上传并插入 Markdown 图片链接
+- **优化**：升级「节目全生命周期」第六个卡片（「6. 发布」）与定时发布时间选择器（`PlanningWorkspace`、`PublishWorkspace`、`planningCalendar`）：发布倒数按 `X天后` / `X周后`（整周）展示；底部按是否已定时预订分别展示「发布」按钮或「已预订发布」状态搭配「修改发布」按钮；定时发布读取规划发布日期并默认补齐 `07:00`，提供日期 + 自定义小时/分钟下拉选择与快捷时段按钮
+- **优化**：精简发布页「发布成品 MP3」区块文案并隐藏完整文件路径输入框（`PublishWorkspace`），仅在已关联音频时展示文件名状态标签与清除按钮
+- **新增**：将「节目全生命周期」对稿阶段卡片底部的「打开文稿」按钮拆分为「开始转录」与「上传文稿」（`PlanningWorkspace`、`App`）：点击「开始转录」会弹出包含音轨分开/合并及云端/本地转文字选项的 `RetranscribeConfirmModal` 确认框，确认后自动开始语音转文字；点击「上传文稿」支持直接上传 `.srt` / `.vtt` / `.txt` / `.lrc` 文件解析生成可编辑文稿并进入文稿视图
+- **优化**：精简「节目全生命周期」中「2. 录制」卡片内容（`PlanningWorkspace`）：移除中间的工程/文件夹名称及已选文件条，仅保留录音轨/文件数量展示与「导入录音」「开始录音」操作按钮
+- **优化**：统一节目全生命周期与节目日历的「预发布 / 发布」节点配色为金色（`amber`，与已播往期节目的绿色区分），剪辑节点调整为橙色（`EpisodeLifecycleCalendarPanel`、`planningCalendar`）
+- **新增**：节目策划单选中任意单集时自动读取并解析其关联的本地或云端 `.podcraft` 工程文件（`tauriBridge.peekPodcraftProjectFromPathOrUrl`、`PlanningWorkspace`）：带本地缓存即时计算并展示「对稿 / 剪辑 / 确认 / 发布」真实指标与阶段卡片点亮状态，无需先手动在编辑器打开该工程
+- **优化**：优化「节目全生命周期」阶段卡片状态展示与自动点亮规则（`EpisodeLifecycleCalendarPanel`、`PlanningWorkspace`）：当单集已关联 `.podcraft` 工程文件时，录制阶段不再重复显示已关联音频文件条；并根据工程实际产出自动点亮对应阶段卡片（有文字稿点亮「对稿」、有剪辑进度点亮「剪辑」、有生成剪辑成品音频点亮「确认」、Shownotes 完成度达 100% 点亮「发布」）
+- **优化**：升级 Shownotes 输出与发布工作台布局（`shownotesGenerator`、`wavpubClient`、`shownotesTemplates`、`PublishWorkspace`）：去除「本期简介」标题直接输出简介正文，统一「嘉宾与主播」标题；新增可持久化、可编辑的选填模块复用模板库（活动信息、听友福利、片尾合作），支持点击或拖拽插入 Shownotes；将 Shownotes 实时预览移至主窗口（支持分屏对照/仅编辑/全屏预览），右侧边栏仅保留 wav.pub 发布相关功能
+- **优化**：在发布工作台（`PublishWorkspace`、`planningCalendar`、`App`）中，当关联的节目规划单已设置预计发布日期时，进入发布页及切换为「定时发布」模式时自动将规划发布日期（`plannedPublishDate` / `lifecycleDates.published`，无时分时默认补 `08:00`）填入定时发布时间输入框
+- **修复**：修复 wav.pub 连接测试因本地缓存旧版占位路径（`/api/v1/podcasts`）或未填 Podcast ID 导致返回 HTTP 404 的问题（`wavpubClient`、`sidecar/podcraft_ai.py`）：在配置加载及 Sidecar 请求时自动将旧版路径迁移为 `/api/creator/podcasts/{podcastId}/hosted/context`（未填 Podcast ID 时自动回退至 `/api/creator/podcasts`）与 `/api/creator/podcasts/{podcastId}/hosted/episodes`
+- **新增**：对接 wav.pub 声湃创作者后台真实单集上传与定时发布协议（`sidecar/podcraft_ai.py`、`wavpubClient`、`PublishWorkspace`）：支持从创作者 URL 自动提取 Podcast ID，支持 Bearer Token / Cookie 鉴权测试（`GET /api/creator/podcasts/{pid}/hosted/context`）、大文件分片直传 OSS（`POST /hosted/uploads` → `parts` → `PUT` → `complete`）以及创建/立即发布/定时发布单集（`POST /api/creator/podcasts/{pid}/hosted/episodes`）
+- **优化**：调整人物库与 Shownotes 人物信息结构（`PlanningWorkspace`、`planningStore`、`PublishWorkspace`、`shownotesGenerator`、`wavpubClient`）：Shownotes 同步并展示个人海报（`posterUrl`）而非头像（`avatarUrl`）；「擅长领域」更名为「人物标签」并支持拖拽调整标签顺序；人物注册库与 Shownotes 输出中将「微信」作为独立字段处理，紧跟在人物姓名后展示，不与其他自媒体账号混同（自媒体独立成行展示）
+- **优化**：精简发布页「嘉宾与主播」与「时间轴章节」交互（`PublishWorkspace`）：从规划同步的嘉宾展示为只读信息卡片，仅保留「上移 / 下移」顺序调整与移除操作，不修改介绍内容；时间轴章节列表隐藏原始秒数输入框，仅保留标准时间戳跳转按钮
+- **优化**：完善发布页「嘉宾与主播」同步与展示规则（`planningStore`、`PublishWorkspace`、`wavpubClient`）：从规划同步人物时改为使用头像（`avatarUrl`）而非个人海报；角色字段改为「主播 / 嘉宾」下拉选择器；「嘉宾微信」作为独立字段展示并编辑，且在 Markdown、纯文本与 HTML 输出中始终优先紧跟在人物姓名后面（自动规范为 `微信：xxx`）
+- **重构**：将嘉宾库头像/个人海报以及发布页单集封面、节目简介配图、参考资料配图的本地上传全面改为云端接口直传（`cloud-web/functions/api/[[path]].ts`、`cloudSyncClient`、`PlanningWorkspace`、`PublishWorkspace`）：新增 `POST /api/media/upload` 与 `GET /api/media/:id` 图片托管接口，前端压缩后上传并仅在工程与规划状态中保存轻量的 HTTP 图片链接，不再内嵌 Base64 大图，彻底解决同步体积超限问题
+- **修复**：修复嘉宾库与节目规划云端同步失败的问题（`PlanningWorkspace`、`cloudSyncClient`、`cloud-web/functions/api/[[path]].ts`）：上传嘉宾头像/个人海报时自动压缩尺寸与体积；在上传云端 `/api/planning/studio` 前自动裁剪超限的往期富文本与超大内嵌图片，避免触发 Cloudflare D1 1MB 单行写入上限；同步失败时在状态按钮悬浮提示与错误通知中明确展示具体原因（如登录凭证过期、体积超限等）
+- **优化**：优化发布页（`PublishWorkspace`）：移除「敏感内容 (Explicit)」复选框；为「AI 备选标题」栏添加右上角关闭按钮；解除「从剪辑工程生成 MP3」按钮在无音轨时的禁用锁死并增加清晰引导；在「2. 节目简介」新增「AI 生成简介」快捷按钮，且云端 AI 未生效时明确提示 `fallbackReason` 而不再静默回退
+- **修复与优化**：修复发布页「3. 嘉宾与主播」因旧规划快照未刷新导致新增规划人物（如新加入的嘉宾/主播）未同步的问题，`buildGuestsFromPlanning` 优先读取实时规划库并自动补全同步 `tags`（标签）、`contact`（联系方式）与海报；新增主播/嘉宾卡片上移下移排序按钮与标签/联系方式内联编辑；并按「**加粗名字** 联系方式 / 换行斜杠分隔标签 / 个人简介 / 海报」格式统一更新 Markdown、纯文本与 HTML 的 Shownotes 输出
+- **修复**：修复发布页「Shownotes 实时预览」切换到 `HTML` 标签时直接展示原始 HTML 源码标签的问题（`PublishWorkspace`），现直接渲染为带标题、段落、列表、链接、时间戳与配图样式的可视化 HTML 页面预览（点击「复制当前内容」仍复制完整 HTML 源码）
+- **优化**：全面升级发布页与 Shownotes 生成工作流（`PublishWorkspace`、`PlanningWorkspace`、`shownotesGenerator`、`wavpubClient`、`planningStore`、`podcast.ts`、`planningAndPublish.ts`）：发布页支持上传剪辑 SRT 生成 Shownotes；基础信息从工程获取节目名、序号模版与集号（规划页与发布页去掉季号）；节目简介自适应高度无滚动条；简介与参考资料模块支持添加图片；嘉宾与主播从规划同步并生成复合 Markdown；时间轴复用文稿阶段章节；参考资料支持从字幕提取建议并一键采纳
+- **优化**：精简发布页（`PublishWorkspace`）「基础信息与元数据」表单，移除已在规划页配置的节目名称、序号模版、集号与标签输入；并将成品音频导出区块明确为「发布成品 MP3（从剪辑工程生成或选择已有文件）」与「从剪辑工程生成 MP3」操作按钮
+- **新增**：发布工作台「待发布成品音频路径」支持直接「选择文件」或一键「导出当前工程」（`PublishWorkspace`、`App`）：导出当前工程为 MP3 成片后自动将成品文件路径回填关联至待发布音频路径，并支持一键清除路径
+- **优化**：简化「初步对谈想法」生成按钮文案为「AI 生成规划」，生成后自动同步并保存到当前工程（含 `.podcraft` 原地保存）；将规划内容（切入方向、问题列表、控场与录前说明）从表单输入重构为信息卡片展示，支持点击「编辑 / 完成」或双击卡片内联修改
+- **优化**：精简「嘉宾库」页面头部文案（`PlanningWorkspace`）：标题简化为「主播与嘉宾库」，移除冗长的说明副标题
+- **优化**：优化「主持人与嘉宾注册库」表单布局与交互（`PlanningWorkspace`）：将身份切换（嘉宾 / 主播）移至表单顶部标题栏旁；字段顺序调整为先填写「所属机构 / 播客」再填写「头衔 / 职位」；「擅长领域」升级为支持回车/逗号添加、点选移除胶囊的多标签输入表单；同时独立保留「头像（图片）」（`avatarUrl`）与「个人海报（图片）」（`posterUrl`）两个字段
+- **优化**：优化「主持人与嘉宾注册库」（`PlanningWorkspace`、`planningStore`、`planningAndPublish.ts`）：身份角色简化并默认「嘉宾」（另一选项为「主播」）；去掉「代表作 / 项目」与「联系方式」表单项；将「添加社交媒体」按钮移至标题左侧；新增独立的「头像（图片）」字段（`avatarUrl`）用于列表与 Shownotes 头像展示，不再使用个人海报替代头像
+- **新增**：支持节目季号（`seasonNumber`）与集号（`episodeNumber`）从规划全链路继承至 Shownotes 与发布页（`planningAndPublish.ts`、`PlanningWorkspace`、`App.tsx`、`PublishWorkspace`、`ShownotesModal`、`emptyProject.ts`）：策划单顶部新增 `S` 季号输入框（新建策划自动沿用同节目季号），跳转 Shownotes 或同步到发布页时自动继承季号与集号，Shownotes 页面顶部同步展示 `S·E` 徽章，且随 `.podcraft` 工程文件完整保存与恢复
+- **重构**：去掉独立的 `shownotes` 全屏页面及顶部工作台切换栏中的「Shownotes」入口（`TopStudioBar`、`App.tsx`），将节目全生命周期「确认」阶段卡片、日历看板及 `handleOpenShownotes` 跳转统一指向已内置 Shownotes 编辑功能的发布页（`publish`）
+- **修复**：修复 `src/App.tsx` 中 `handleOpenShownotes` 在 `stableSetWorkspaceLayout` 声明前引用导致启动即抛出 TDZ 运行时异常从而黑屏的问题
+- **优化**：将 Shownotes 编辑体验升级为独立页面模式（`ShownotesModal`、`App.tsx`、`TopStudioBar`、`podcast.ts`）：点击「跳转 Shownotes」或顶部「✨ Shownotes」标签直接进入全宽页面而非遮罩弹窗；同步带入当前策划的格式化节目名（含模板与期号）及主持人/嘉宾信息；进入页面时若工程已有文字稿且尚未生成概要或时间轴，主动弹出询问条由用户一键确认从文字稿生成
+- **新增**：剪辑工作台新增「剪辑热力图」与顶部时长/进度指标（`editingHeatmap.ts`、`WaveformEditorBar`、`TopStudioBar`、`App.tsx`、`podcast.ts`）：在播放与回听时自动按时间轴 120 个区间统计各位置监听次数（`listeningHeatmapBuckets`）并随工程文件持久化；时间轴底部渲染按监听频次着色的热力图条（支持悬停查看区间监听次数与点击快速跳转），顶部工具栏与时间轴顶部同步展示累计剪辑时长与审听覆盖进度百分比
+- **修复**：修复策划单关联 `.podcraft` 工程文件后，因未关联原始录制文件导致「剪辑」卡片仍显示「关联 .podcraft 工程」且后续阶段仍被锁定的问题（`planningCalendar.ts` 的 `getLifecycleStageDependency` 现已将已关联 `linkedProjectPath` 视为满足前序依赖，关联后直接显示「剪辑: 工程名」并解锁「对稿 / 剪辑 / 确认 / 发布」全流程）
+- **优化**：将「节目全生命周期」面板（`EpisodeLifecycleCalendarPanel`）顶部的「展开/收起日历视图」按钮调整至左侧显示
+- **优化**：移除节目全生命周期「录制」卡片内的工程关联状态判断与「补充录制 / 已有工程」文案展示，统一保留录制入口「开始录音」与「导入录音」
+- **新增**：新增剪辑预览收听进度与累计时长追踪与报告汇总（`podcast.ts`、`emptyProject.ts`、`App`、`cutAnalysisEngine`、`cutAnalysisPoster`、`CutReportAndProfileModal`、`PlanningWorkspace`）：在剪辑台播放预览时实时记录累计收听时长（`previewListenTotalSec`）、最远收听位置（`previewMaxReachedSec`）与最近播放位置（`previewLastPositionSec`）并随工程持久化，汇总展示到剪辑分析报告（含进度条、占比与导出的分析报告图片）以及全生命周期剪辑进度指标中
+- **优化**：优化节目全生命周期卡片（`EpisodeLifecycleCalendarPanel`）与单集规划卡片（`PlanningWorkspace`）：生命周期卡片移除日期删除按钮，未来日期自动展示相对日期（今天/明天/后天/N天后/N周后等）；精简单集规划卡片，移除拟定录制日期、预计发布日期与嘉宾背景输入，只保留「初步对谈想法」作为 AI 生成问题的初始素材，并将「AI 生成切入方向 / 问题 / 地图」按钮移入卡片内部
+- **新增**：完善人物库/注册嘉宾字段与 Shownotes 同步逻辑（`planningAndPublish`、`planningStore`、`PlanningWorkspace`、`PublishWorkspace`、`App`）：支持填写「姓名」「昵称（有昵称时在 Shownotes 中优先显示）」「个人简介」「个人海报（支持图片上传与链接）」「社交媒体（支持多账号与主页链接）」「采访备注（仅内部可见，不展示给嘉宾与 Shownotes）」
+- **优化**：精简节目工作台顶层导航（`PlanningWorkspace`）：移除「选择界面」按钮与冗余的节目选择切换页，有节目时直接进入当前节目工作台，可通过右上角「当前节目」下拉选择器直接切换或新增节目（仅在尚无任何节目时展示创建引导）
+- **优化**：放大节目全生命周期面板顶部「收起/展开日历视图」按钮尺寸并增加折叠方向箭头与高对比边框（`EpisodeLifecycleCalendarPanel`），与其他操作明确区分
+- **优化**：精简节目全生命周期「4. 剪辑」卡片底部按钮（`PlanningWorkspace`），统一显示「进入剪辑」，不再在卡片内重复展示工程名称与换绑按钮（保留在顶部工程文件信息栏管理）
+- **优化**：优化「节目全生命周期」阶段卡片操作按钮（`PlanningWorkspace`）：移除「大纲」卡片底部的冗余跳转按钮；当策划单已关联 `.podcraft` 工程文件或已有工程音轨时，「录制」卡片的录音按钮自动显示为「补充录制」
+- **优化**：优化节目全生命周期与工程文件层级展示（`EpisodeLifecycleCalendarPanel`、`PlanningWorkspace`）：将各阶段节点卡片的排期日期改为紧凑内联徽标放在标题行后方，不再单独占一行；将当前单集关联的 `.podcraft` 工程文件信息与打开/换绑/解绑操作提升至顶部策划标题卡片中展示
+- **优化**：精简节目视图（`workspaceLayout === 'plan'`）顶栏与标签生命周期（`TopStudioBar`、`App`）：节目视图顶部隐藏「规划 / 录制 / 文稿 / 剪辑 / 发布」五步骤切换栏、工程文件名、保存状态与「保存工程」按钮，同步隐藏窗口标题及关闭确认中的「未命名播客工程」提示
+- **新增**：充实「节目全生命周期」6 阶段卡片核心数据指标（`EpisodeLifecycleCalendarPanel`、`PlanningWorkspace`）：为各阶段卡片新增实时大数字与进度展示——「大纲」展示问题与资料数、「录制」展示音频轨/文件数、「对稿」三列大数字展示当前对稿人数 / 已修订个数 / 待确认个数、「剪辑」展示剪辑进度百分比与进度条、「确认」展示 Shownotes 完成度百分比与进度条、「发布」展示距目标发布日的倒数天数（含今日发布与超期提醒）
+- **优化**：解除「剪辑」阶段卡片关联 `.podcraft` 工程文件的前置录制文件锁定（`PlanningWorkspace`、`App.tsx`）：即使策划单尚未关联录制文件夹或音频，也可直接在「剪辑」卡片点击「关联 .podcraft 工程」选择已有工程文件绑定，绑定后自动解锁「对稿 / 剪辑 / 确认 / 发布」全流程并将策划快照关联至工程
+- **修复**：修复节目模板设置刷新后未保存的问题（`planningStore` 的 `normalizeShowProfile` 现已完整保留并规范化 `episodeTitleTemplate` 与多系列模板 `episodeTitleTemplates`）
+- **新增**：节目规划接入云端存储（`cloud-web/functions/api/[[path]].ts`、`cloudSyncClient`、`PlanningWorkspace`）：D1 新增 `planning_studios` 表与 `GET/PUT /api/planning/studio` 接口，已登录账号在进入节目工作台时自动拉取/合并云端规划，本地修改后 1.5s 防抖自动同步至云端（顶部栏显示同步状态并支持一键手动同步）
+- **完善**：`.podcraft` 工程文件全生命周期保留（`podcast.ts`、`emptyProject.ts`）：扩展 `ProjectPlanningSnapshot` 及工程保存/恢复逻辑，完整保留节目多模板体系、期号、各阶段排期与备注、关联录制文件夹/文件、大纲云端分享记录以及 `publishConfig` / `shownotes` 等从规划到发布的全链路信息
+- **优化**：调整单集策划界面布局（`PlanningWorkspace`）：将「AI 生成切入方向 / 问题 / 地图」「发送大纲给嘉宾」「同步到发布页 →」按钮下移至下方工作区子 Tab 工具栏右侧，并放大顶部本期节目序号与标题输入框字号及高度
+- **优化**：将单集策划顶部的「序号模板」按钮合并至左侧序号系列下拉菜单（`PlanningWorkspace`），菜单内新增「管理/配置序号模板…」入口以展开模板配置面板，减少顶栏按钮数量
+- **优化**：精简单集策划视图（`PlanningWorkspace`、`EpisodeLifecycleCalendarPanel`）：移除顶部操作栏中的阶段状态下拉选择器（直接通过下方全生命周期阶段卡片切换即可）；移除全生命周期节点卡片与内嵌日历中的具体时间点（`HH:mm` /「全天」）输入与显示，统一仅保留纯日期排期
+- **优化**：精简节目日历视图（`PlanningCalendarView`）与全生命周期日历参照（`EpisodeLifecycleCalendarPanel`）卡片视觉：在表头统一新增颜色图例条说明各类排期颜色含义（绿=已播节目、琥珀=拟定发布、蓝=拟定录制、紫靛=其他生命周期节点），日历格子中不再重复显示「已播 / 拟发 / 录制」等文字徽章，仅以颜色与圆点区分
+- **优化**：精简节目全生命周期「2. 录制」阶段操作（`PlanningWorkspace`），仅保留「导入录音」和「开始录音」两个按钮；在录制工作台（`RecordingWorkspace`）中将「关联节目规划」升级为自定义下拉选择器（`CustomSelect`），支持选择规划单后自动同步填充节目标题、主题、目标听众、主持人/嘉宾、背景、提纲与参考资料，亦支持不关联规划直接录制
+- **新增**：节目全生命周期「2. 录制」阶段（`PlanningWorkspace`）支持「开始录音」「创建工程」「指定工程」以及「选择文件夹 / 在文件夹中选择文件」：支持新建 `.podcraft` 工程并关联当前规划单，或直接指定已有 `.podcraft` 工程文件并自动同步工程内音频轨至录制文件列表
+- **优化**：放宽节目工作台与节目日历视图的容器最大宽度（`PlanningWorkspace` 放宽至 `1600px`、`PlanningCalendarView` 放宽至 `1680px` 并收紧主区外边距），并为日历格子内徽标增加 `whitespace-nowrap` 防折行，提升双月横排展示的舒展度与可读性
+- **优化**：优化节目工作台与节目日历视图布局（`PlanningWorkspace`、`PlanningCalendarView`、`EpisodeLifecycleCalendarPanel`）：移除左侧导航栏多余的「单集策划」入口；节目日历双月视图改为横排并列显示；大幅增强日历网格中「今日」日期格子的高亮边框、光晕与「今日」角标提示
+- **优化**：优化节目全生命周期卡片交互（`EpisodeLifecycleCalendarPanel`、`PlanningWorkspace`）：移除未排期节点上的「拖入日历排期」占位框；为「1. 大纲」阶段增加「进入规划视图」快捷跳转按钮；「2. 录制」阶段支持点击「进入录制」或「选择文件夹」，并在选定录制文件夹后弹出该文件夹内扫描到的音频文件列表供勾选确定录制文件
+- **修复**：修复节目名序号模板无法修改的问题（`updateShowInState` 现已兼容对象 patch 与函数式 updater），并升级为**多系列序号模板系统**（`PlanningWorkspace`、`planningStore`、`planningAndPublish.ts`）：同一个播客节目可配置多个独立模板体系（如 `正片 EP`、`特别篇 SP`、`特别专题` 等），支持随时新增/编辑/删除模板、在策划单顶部按系列切换、并按各系列往期 RSS 与同系列策划单独立推算下一期建议序号
+- **重构**：将「近期编辑工程」模块从首页（`WelcomeScreen`）移除并抽离为独立组件 `RecentProjectsSection`，整合进节目页（`PlanningWorkspace`）：在「选择节目工作台」下方及节目工作台左侧子导航「近期编辑工程」中均可查看、打开、定位工程文件并同步云端文稿反馈进度
+- **新增**：节目策划单（`PlanningWorkspace`、`planningStore`）支持排序与自定义序号模板：左侧「节目策划单」列表支持按住把手上下拖拽排序、右键上移/下移/置顶，以及按排期时间/期号序号/阶段/创建时间快捷排序并支持按当前顺序一键顺延编号；策划单顶部新增期号输入（支持从往期 RSS 自动推算建议序号）与「序号模板」配置（支持 `{num}` / `{num:02}` / `{num:03}` 补零、`{title}`、`{show}` 占位符及常见预设，实时预览成片节目名）
+- **优化**：优化节目页顶部标签显示（`ProjectTabsBar`、`planningStore`）：当标签页处于节目规划视图（`workspaceLayout === 'plan'`）时，自动显示对应节目的 Logo 封面（无封面时显示节目图标）与节目名称（未关联节目时显示「节目策划」），不再显示「未命名播客工程」，并随节目切换或修改实时刷新
+- **优化**：将节目工作台（`PlanningWorkspace`）左侧边栏标题「本期规划单」更名为「节目策划单」
+- **新增**：节目全生命周期增加前序步骤依赖与录制产物关联（`planningCalendar`、`planningStore`、`EpisodeLifecycleCalendarPanel`、`PlanningWorkspace`、`PlanningCalendarView`、`liveSessionStore`、`lib.rs`）：规划单新增录制文件夹（`linkedRecordingDir`）与录制文件（`linkedRecordingFiles`）字段，支持在「2. 录制」阶段关联本地录制文件夹并自动扫描音频录制文件与 `.podcraft` 工程（或直接选定录制文件 / 录制结束后自动回写）；未关联录制文件时，后续「对稿 / 剪辑 / 确认 / 发布」阶段锁定且不显示剪辑等后续操作按钮
+- **新增**：节目全生命周期日历视图（`EpisodeLifecycleCalendarPanel`、`PlanningWorkspace`）新增半透明「整体日历参照」：默认在日历格子中以半透明样式叠加显示同节目其他单集排期与往期已播 RSS 节目（支持工具栏一键切换显隐，且不影响当前期节点的拖拽排期与高亮展示），便于在单期排期时直观参照全局档期
+- **新增**：节目日历视图（`PlanningCalendarView`）支持同系列任务联动高亮：点击日历或详情中的任意任务卡片时，自动高亮同一期节目的其他生命周期节点（含跨月节点与同日多任务胶囊，并附「同期」标识），其余非关联任务柔和淡出以便聚焦整期排期链路
+- **优化**：优化「节目全生命周期」面板（`EpisodeLifecycleCalendarPanel`、`PlanningWorkspace`）：移除各阶段节点卡片上的日期下拉选择器，改为只读排期状态展示并仅支持拖动节点到下方日历排期（支持一键清除已排期日期）；同时将各阶段的快捷跳转按钮升级为高对比度、带阶段配色与跳转图标的强化操作按钮
+- **新增**：节目全生命周期与排期日历视图（`EpisodeLifecycleCalendarPanel`、`PlanningCalendarView`）默认支持「跨月双月」视图与「单月」切换，支持同屏查看与跨月直接拖拽调整跨月录制/发布节点排期
+- **新增**：录制工作台准备配置选项新增「关联文件夹（保存目录）」（`RecordingWorkspace`、`liveSessionStore`、`live_session.rs`），支持通过系统目录选择器或路径输入关联本地文件夹（并持久化记忆），默认在关联文件夹下自动新建「日期-标题」子文件夹归档录音、报告与工程文件，亦支持勾选「直接保存在该文件夹根目录（不新建子文件夹）」
+- **优化**：优化节目日历视图（`PlanningCalendarView`）与全生命周期日历面板（`EpisodeLifecycleCalendarPanel`）的当天多任务展示：当某天仅有一项任务/节点时完全保留原有满格大卡片样式；当某天存在多项任务/节点时，日历格子自动切换为多任务列表布局，逐条展示各任务标签、时间与标题，并支持单条独立点击聚焦与跨日期拖拽调整
+- **修复**：修复节目全生命周期日历面板（`EpisodeLifecycleCalendarPanel`）与全局节目日历视图（`PlanningCalendarView`）在 Tauri / macOS WKWebView 下原生 HTML5 `draggable` 拖动节点与排期卡片无效的问题，统一重构为基于 Pointer 事件（`pointerdown` / `pointermove` / `pointerup` + `elementsFromPoint` 目标格子命中检测与跟随鼠标的悬浮预览浮层）的跨日期拖拽排期
+- **优化**：优化「节目全生命周期」与「节目排期日历」视图的格子视觉设计（`EpisodeLifecycleCalendarPanel`、`PlanningCalendarView`）：采用单任务满格卡片布局，以阶段专属微光渐变背景、圆角边框、时间角标与拖拽把手填满当日格子，提升排期可读性与拖拽手感
+- **新增**：节目全生命周期（`EpisodeLifecycleCalendarPanel` 与 `PlanningCalendarView`）新增可拖拽日历视图与时间微调：单期策划「节目全生命周期」内置月历网格，支持将大纲、录制、对稿、剪辑、确认、发布节点卡片或日历胶囊直接拖动到目标日期，并支持在节点及排期详情中独立设置与调整具体时间（`HH:mm`）
+- **优化**：移除新建单集规划时默认填充的「新期节目规划 #N」标题（`PlanningWorkspace`、`planningStore`），新建规划标题默认留空并提供输入框占位提示，列表与日历卡片空标题时自动回退显示「未命名规划」
+- **新增**：打通节目全生命周期阶段与工作区联动（`PlanningWorkspace`、`PlanningCalendarView`、`App.tsx`）：为规划单新增关联剪辑工程文件字段（`linkedProjectPath` / `linkedProjectTitle`），支持「对稿」一键打开文稿页面、「剪辑」打开或换绑对应 `.podcraft` 剪辑工程文件、「确认」同步规划信息并跳转 Shownotes 弹窗，以及「录制 / 发布」快捷直达对应工作台
+- **优化**：节目工作台（`PlanningWorkspace`）与节目日历视图（`PlanningCalendarView`）全面替换为自定义下拉选择器（`CustomSelect`）与自定义弹出式日历选择器（`CustomDatePicker`，见 `PlanningCustomControls.tsx`），替代所有原生 `<select>` 与 `<input type="date">` 控件并支持视口防溢出定位
+- **优化**：重构欢迎页（`WelcomeScreen`）：移除底部「当前节目规划草稿」卡片区，在顶部新增「我的节目」节目栏，支持一键新增节目、点击节目卡片进入节目规划以及直达节目日历与节目详情（RSS 与过往单集）
+- **新增**：节目工作台（`PlanningWorkspace`）新增「节目日历」视图与「全生命周期看板」（`PlanningCalendarView`、`planningCalendar.ts`），支持在月历中统筹查看已有已发布节目（RSS 往期单集）与预计发布节目、拟录制及各节点排期，并支持「大纲 → 录制 → 对稿 → 剪辑 → 确认 → 发布」六阶段全生命周期规划、阶段进度切换与目标日期管理
+- **修复**：修复首页节目/栏目列表重复展示同一个已关注 RSS 栏目的问题：在 `planningStore` 的状态迁移（`migratePlanningStudioState`）与 RSS 导入（`addRssShowToState`）中按标准化 RSS 地址与节目名称自动去重合并，并迁移关联规划草稿与当前选中节目
+- **优化**：优化云端共享文稿标注页（`cloud-web/src/components/ShareReviewPage.tsx`）：移除顶部与右键菜单中的说话人筛选，保持完整对话上下文；升级划词浮动标注条为支持一键「建议删减（红线删除线）/ 金句（金线下划线）/ 荧光高亮 / 蓝·绿·紫·红颜色划线」与「写备注」，并在正文中实时以颜色和划线渲染云端未解决标注
+- **优化**：优化云端文稿标注页（`ShareReviewPage`）：移除说话人筛选，保持完整对话上下文；划词浮动标注条升级为「建议删减（红线划删）、金句（下划线）、荧光高亮、蓝/绿/紫/红颜色划线」一键快捷标注与写备注，并将云端未解决标注实时以对应颜色与划线渲染回正文段落
 - **修复**：修复云端共享文稿未同步本地校对标注与批注的问题：为已分享项目增加本地标注/批注/剪辑状态变更防抖自动同步至云端；补全 `proofreadStyle`（荧光高亮/删除线/下划线）与 `proofreadNote` 序列化及网页端渲染；修复 `/api/shares` 更新已有分享时未同步 `initialComments` 的缺陷
 - **修复**：修复云端分享文稿未同步本地标注与批注的问题：为已分享项目新增本地校对标注、批注及剪辑状态变更的防抖自动同步（`TextEditorModeWorkspace`），补充传递 `proofreadStyle` 与 `proofreadNote`（并在 `ShareReviewPage` 区分渲染高亮/删除线/下划线与批注提示），同时修复服务端 `POST /api/shares` 更新已有分享时未同步更新 `initialComments` 批注列表的问题
 - **新增**：新增「自动挡」扫听模式，开启后起播与剪辑回听均保持 1.0x 原速，连续播放满设定时长（默认 5s，支持 3s/5s/8s/10s）后自动平滑加速至目标扫听倍速（默认 1.5x，支持 1.25x~2.5x），暂停、跳转或剪辑回听时自动重置计时并切回原速
@@ -25,8 +168,6 @@
 - **新增**：建立全站统一右键菜单交互体系（`src/components/contextMenu` 与云端亮色 `LightContextMenu`），支持视口四向防溢出、级联子菜单、键盘导航（`↑`/`↓`/`→`/`←`/`Enter`/`Esc`）、桌面端空白区全局静默拦截（保护输入框/文本选区并保留 `Alt+Shift+右键` 调试后门）及 Tauri 原生文件管理器定位（`reveal_path_in_finder`）；全面覆盖并升级多轨波形（含无选区空白时间轴与轨道头）、文稿阅读（段落/划词/大纲/金句）、左右侧边栏（音轨/BGM/金句篮/剪辑点/词库/问答热点）、现场录制、欢迎页、策划工作台、发布工作台、逻辑导图及 `cloud-web` 共享文稿批注页
 - **优化**：策划工作台选择节目界面（`PlanningShowSelector`）删除节目时新增二次确认弹窗，明确提示节目名称、连带删除的策划单数量及不可恢复风险，防止误删
 - **新增**：文稿模式升级为非破坏性校对标注并与剪辑台双向联动：划选文字可划线/标色、标注「建议删除」（淡红蒙版+虚线删除线，不改动原文且不直接剪辑音频）或「建议金句」，标记意见提出人（支持账号默认/发言人切换/自定义及云端协作者保留）；正向联动至剪辑台波形主音轨淡红蒙版提示与发言块文字卡，支持剪辑师一键「确认剪除 / 确认加入金句 / 忽略」；剪辑台已确认删除、消音与金句自动反向同步回文稿模式，严格区分「待确认（虚线/淡色蒙版）」与「剪辑台已确认（实线/实心角标）」视觉样式
-
-### [v0.9.1] - 2026-11-28
 - **新增**：升级「AI 消耗实时监控」与「AI 用量中心」按日期与按项目维度分析能力，全链路打通 `projectName` 采集，支持自定义日期区间、项目筛选、趋势柱点击联动及 CSV 项目列导出
 - **新增**：文稿模式（`TextEditorModeWorkspace`）支持划选/跨段**标注删除**（含 `Delete`/`Backspace` 快捷键、显隐切换与批量恢复）、**加入金句**及**划分大纲模块**（切分、重命名、合并并持久化至 `shownotes.timeline`）
 - **新增**：录制工作台「推动提问建议」与逻辑导图全链路支持标记录音来源时点（`evidenceMs` / `来自 mm:ss` 可点击定位）；多轨录制支持多文本框并行流式录入与单轨独立定稿

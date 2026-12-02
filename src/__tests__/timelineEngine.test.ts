@@ -2656,7 +2656,7 @@ describe('PodCraft Clean Workspace, Project Persistence & Timeline Engine', () =
       })
     ).toBe(0);
 
-    // 2. Playing inside current viewport (e.g. 2s, 5s, 8.5s in [0s, 10s] window) stays completely steady (0), NOT continuously scrolling
+    // 2. Playing inside current viewport (e.g. 2s, 5s, 7.0s in [0s, 10s] window) stays completely steady (0), NOT continuously scrolling
     expect(
       computeAutoScrollViewStartRatio({
         playheadSec: 2.0,
@@ -2681,7 +2681,7 @@ describe('PodCraft Clean Workspace, Project Persistence & Timeline Engine', () =
 
     expect(
       computeAutoScrollViewStartRatio({
-        playheadSec: 8.5,
+        playheadSec: 7.0,
         totalSec,
         zoom,
         currentViewStartRatio: 0,
@@ -2690,9 +2690,9 @@ describe('PodCraft Clean Workspace, Project Persistence & Timeline Engine', () =
       })
     ).toBe(0);
 
-    // 3. When playhead reaches/exceeds right trigger threshold (>= 90% of window, e.g. 9.1s in [0s, 10s]), jumps chunk forward
+    // 3. When playhead reaches/exceeds right trigger threshold (>= 75% of window, e.g. 7.6s in [0s, 10s]), advances half-screen
     const chunkJump = computeAutoScrollViewStartRatio({
-      playheadSec: 9.1,
+      playheadSec: 7.6,
       totalSec,
       zoom,
       currentViewStartRatio: 0,
@@ -2700,11 +2700,11 @@ describe('PodCraft Clean Workspace, Project Persistence & Timeline Engine', () =
       viewportWidthPx: 1200,
     });
     expect(chunkJump).toBeGreaterThan(0);
-    // After jump, playhead lands near the comfortable left landing anchor (12%)
-    expect((9.1 / totalSec - chunkJump) * zoom).toBeCloseTo(PAGE_SCROLL_LANDING_ANCHOR, 2);
+    // After half-screen scroll, playhead lands at 25% of the new window
+    expect((7.6 / totalSec - chunkJump) * zoom).toBeCloseTo(PAGE_SCROLL_LANDING_ANCHOR, 2);
 
     // 4. In a mid-timeline viewport [40s, 50s] (curStart = 0.40):
-    // Playhead moving at 42s, 45s, 48s keeps viewport perfectly static at 0.40
+    // Playhead moving at 42s, 45s, 47s keeps viewport perfectly static at 0.40
     expect(
       computeAutoScrollViewStartRatio({
         playheadSec: 42.0,
@@ -2718,7 +2718,7 @@ describe('PodCraft Clean Workspace, Project Persistence & Timeline Engine', () =
 
     expect(
       computeAutoScrollViewStartRatio({
-        playheadSec: 48.0,
+        playheadSec: 47.0,
         totalSec,
         zoom,
         currentViewStartRatio: 0.4,
@@ -2727,9 +2727,9 @@ describe('PodCraft Clean Workspace, Project Persistence & Timeline Engine', () =
       })
     ).toBe(0.4);
 
-    // When hitting >= 49.0s (90%), it jumps to the next chunk
+    // When hitting >= 47.5s (75%), it advances half-screen to the next window
     const jumpFromMid = computeAutoScrollViewStartRatio({
-      playheadSec: 49.2,
+      playheadSec: 47.6,
       totalSec,
       zoom,
       currentViewStartRatio: 0.4,
@@ -2737,7 +2737,7 @@ describe('PodCraft Clean Workspace, Project Persistence & Timeline Engine', () =
       viewportWidthPx: 1200,
     });
     expect(jumpFromMid).toBeGreaterThan(0.4);
-    expect((49.2 / totalSec - jumpFromMid) * zoom).toBeCloseTo(PAGE_SCROLL_LANDING_ANCHOR, 2);
+    expect((47.6 / totalSec - jumpFromMid) * zoom).toBeCloseTo(PAGE_SCROLL_LANDING_ANCHOR, 2);
 
     // 5. Clamps cleanly at 1 - span (0.9) near the end of timeline
     const nearEnd = computeAutoScrollViewStartRatio({
@@ -2780,6 +2780,30 @@ describe('PodCraft Clean Workspace, Project Persistence & Timeline Engine', () =
       mode: 'continuous',
     });
     expect((5.0 / totalSec - continuousResult) * zoom).toBeCloseTo(PLAYHEAD_AUTO_SCROLL_ANCHOR, 2);
+
+    // 8. Supports custom triggerRightFraction, anchorFraction, and mode: 'off'
+    expect(
+      computeAutoScrollViewStartRatio({
+        playheadSec: 9.5,
+        totalSec,
+        zoom,
+        currentViewStartRatio: 0,
+        isPlaying: true,
+        mode: 'off',
+      })
+    ).toBe(0);
+
+    const customHalf = computeAutoScrollViewStartRatio({
+      playheadSec: 6.6,
+      totalSec,
+      zoom,
+      currentViewStartRatio: 0,
+      isPlaying: true,
+      triggerRightFraction: 0.65,
+      anchorFraction: 0.15,
+    });
+    expect(customHalf).toBeGreaterThan(0);
+    expect((6.6 / totalSec - customHalf) * zoom).toBeCloseTo(0.15, 2);
   });
 
   it('keeps playhead anchored on original source content after deleting or undoing earlier/later tokens', () => {
@@ -3591,6 +3615,12 @@ describe('strip silence jitter & preroll settings', () => {
     expect(shouldSkipCutPreroll({ freeCutBlankPrerollEnabled: false }, false, 'free')).toBe(false);
     expect(shouldSkipCutPreroll({ freeCutBlankPrerollEnabled: false }, true, 'free')).toBe(true);
     expect(shouldSkipCutPreroll({ freeCutBlankPrerollEnabled: true }, true, 'free')).toBe(false);
+
+    // 单轨删除/静音（mute_lane）：无论任何模式均不触发剪辑自动回听
+    expect(shouldSkipCutPreroll({ freeCutBlankPrerollEnabled: false }, false, 'snap', 'mute_lane')).toBe(true);
+    expect(shouldSkipCutPreroll({ freeCutBlankPrerollEnabled: true }, true, 'snap', 'mute_lane')).toBe(true);
+    expect(shouldSkipCutPreroll({ freeCutBlankPrerollEnabled: false }, false, 'free', 'mute_lane')).toBe(true);
+    expect(shouldSkipCutPreroll({ freeCutBlankPrerollEnabled: true }, true, 'free', 'mute_lane')).toBe(true);
   });
 
   it('persists stripSilenceJitterSec and freeCutBlankPrerollEnabled in .podcraft JSON', () => {

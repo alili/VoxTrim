@@ -18,6 +18,7 @@ import {
 } from 'lucide-react';
 import { AuxAudioSlot, DEFAULT_BGM_FADE_MS, HighlightMuteInterval, PodcastProjectState, SpeakerTrack } from '../types/podcast';
 import {
+  buildBgmVoiceWindows,
   computeColdOpenDurationSec,
   computeIntroBgmDuckMultiplier,
   computeIntroBgmDurationSec,
@@ -1186,21 +1187,27 @@ export const IntroEditorModal: React.FC<IntroEditorModalProps> = ({
     [speakerTracks, state.loudnessAligned, hiResRev]
   );
 
-  const introVoiceWindows = useMemo<IntroBgmVoiceWindow[]>(() => {
-    const wins: IntroBgmVoiceWindow[] = [];
-    if (state.coldOpenEnabled && clipWindows.length > 0) {
-      for (const w of clipWindows) {
-        wins.push({ startSec: w.startSec, endSec: w.endSec });
-      }
-    }
-    if (state.introVoiceover?.enabled && introVoDurationSec > 0) {
-      wins.push({
-        startSec: introVoStartSec,
-        endSec: introVoStartSec + introVoDurationSec,
-      });
-    }
-    return wins;
-  }, [state.coldOpenEnabled, clipWindows, state.introVoiceover?.enabled, introVoDurationSec, introVoStartSec]);
+  const introVoiceWindows = useMemo<IntroBgmVoiceWindow[]>(
+    () =>
+      buildBgmVoiceWindows({
+        coldOpenEnabled: Boolean(state.coldOpenEnabled),
+        coldClipWindows: clipWindows,
+        introVoiceoverEnabled: Boolean(state.introVoiceover?.enabled),
+        introVoiceoverStartSec: introVoStartSec,
+        introVoiceoverDurationSec: introVoDurationSec,
+        prefixDurationSec: timeline.prefixDurationSec,
+        editedBodyDurationSec: timeline.editedBodyDurationSec,
+      }),
+    [
+      state.coldOpenEnabled,
+      clipWindows,
+      state.introVoiceover?.enabled,
+      introVoDurationSec,
+      introVoStartSec,
+      timeline.prefixDurationSec,
+      timeline.editedBodyDurationSec,
+    ]
+  );
 
   const MAX_INTRO_ZOOM = 16;
   const zoomToSliderVal = (z: number) =>

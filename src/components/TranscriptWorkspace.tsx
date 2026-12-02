@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowDown,
   ArrowUp,
@@ -112,7 +112,7 @@ interface TranscriptWorkspaceProps {
   onWaveformCutAction?: (
     startSec: number,
     endSec: number,
-    action: 'ripple_all' | 'mute_lane' | 'bleep_range' | 'add_highlight' | 'cancel_ducking',
+    action: 'ripple_all' | 'mute_lane' | 'mute_other_lanes' | 'bleep_range' | 'add_highlight' | 'cancel_ducking',
     targetSpeakerId?: string
   ) => void;
   onUndo?: () => void;
@@ -612,10 +612,6 @@ export const TranscriptWorkspace: React.FC<TranscriptWorkspaceProps> = React.mem
     wechatSession = null,
     onOpenWechatLogin,
   }) => {
-    const storeActiveBlockId = useActiveBlockId();
-    const storeActiveTokenId = useActiveTokenId();
-    const activeBlockId = activeBlockIdProp ?? storeActiveBlockId;
-    const activeTokenId = activeTokenIdProp ?? storeActiveTokenId;
     const [isCompact, setIsCompact] = useState<boolean>(() => {
       try {
         return localStorage.getItem('podcraft_compact_transcript') !== 'false';
@@ -664,32 +660,13 @@ export const TranscriptWorkspace: React.FC<TranscriptWorkspaceProps> = React.mem
     // 口水词过滤开关状态
     const [hideFillerWords, setHideFillerWords] = useState<boolean>(false);
 
-    // 统计项目中全部口水词数量
-    const totalFillerCount = useMemo(() => {
-      let count = 0;
-      for (const b of state.blocks) {
-        for (const t of b.tokens) {
-          if (t.fillerTag === 'pure' && !t.deleted) count++;
-        }
-      }
-      return count;
-    }, [state.blocks]);
+    const stableToggleHideFillerWords = useCallback(() => {
+      setHideFillerWords((v) => !v);
+    }, []);
 
-    // Sync or initial generate outlines
-    useEffect(() => {
-      if (state.blocks.length === 0) {
-        setOutlineSections([]);
-        return;
-      }
-      const fresh = analyzeTranscriptOutlines(state, timeline);
-      setOutlineSections(fresh);
-      setExpandedSectionIds((prev) => {
-        if (prev.size === 0) {
-          return new Set(fresh.map((s) => s.id));
-        }
-        return prev;
-      });
-    }, [state.blocks, timeline]);
+    const stableOpenAiTimeline = useCallback(() => {
+      onOpenShownotes?.('timeline');
+    }, [onOpenShownotes]);
 
     const handleAnalyzeOutlines = () => {
       const fresh = analyzeTranscriptOutlines(state, timeline);
@@ -776,7 +753,7 @@ export const TranscriptWorkspace: React.FC<TranscriptWorkspaceProps> = React.mem
     const transcriptManualScrollUntilRef = useRef(0);
 
     useEffect(() => {
-      if (!activeBlockId) return;
+      if (!activeBlockIdProp) return;
       if (Date.now() < transcriptManualScrollUntilRef.current) return;
       const container = transcriptScrollRef.current;
       if (!container) return;
@@ -795,7 +772,7 @@ export const TranscriptWorkspace: React.FC<TranscriptWorkspaceProps> = React.mem
       } else {
         container.scrollTop = targetTop;
       }
-    }, [activeBlockId, state.groupingMode, state.speakerFilter]);
+    }, [activeBlockIdProp, state.groupingMode, state.speakerFilter]);
 
     useEffect(() => {
       const handleGlobalMouseUp = () => {
@@ -930,13 +907,35 @@ export const TranscriptWorkspace: React.FC<TranscriptWorkspaceProps> = React.mem
                       “{ov.text}”
                     </span>
                   )}
-                  {ov.muted ? (
+                  {ov.decisionStatus === 'muted_secondary' || ov.muted ? (
                     <span className="px-1.5 py-0.5 rounded bg-zinc-800 text-zinc-400 text-[11px]">
-                      副轨已静音
+                      ✓ 已决策：仅保主讲
+                    </span>
+                  ) : ov.decisionStatus === 'kept_both' || ov.keepFullVolume ? (
+                    <span className="px-1.5 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/30 text-emerald-300 text-[11px]">
+                      ✓ 已决策：保留双人
+                    </span>
+                  ) : ov.decisionStatus === 'auto_bleed_suppressed' ? (
+                    <span
+                      className="px-1.5 py-0.5 rounded bg-cyan-500/15 border border-cyan-500/30 text-cyan-300 text-[11px]"
+                      title={
+                        typeof ov.waveformSimilarity === 'number'
+                          ? `波形相似度 ${(ov.waveformSimilarity * 100).toFixed(0)}%，已判定为大音量串音并单人保留`
+                          : '已判定为大音量串音并单人保留'
+                      }
+                    >
+                      🔇 大音量串音 · 已单人保留
                     </span>
                   ) : (
-                    <span className="px-1.5 py-0.5 rounded bg-amber-500/15 border border-amber-500/30 text-amber-300 text-[11px]">
-                      副轨原声保留
+                    <span
+                      className="px-1.5 py-0.5 rounded bg-amber-500/15 border border-amber-500/35 text-amber-300 text-[11px]"
+                      title={
+                        typeof ov.waveformSimilarity === 'number'
+                          ? `波形相似度 ${(ov.waveformSimilarity * 100).toFixed(0)}%，判定为不同发言人，保留双方并等待剪辑决策`
+                          : '判定为不同发言人，保留双方并等待剪辑决策'
+                      }
+                    >
+                      ⚡ 不同发言 · 待决策
                     </span>
                   )}
                 </div>
@@ -968,7 +967,7 @@ export const TranscriptWorkspace: React.FC<TranscriptWorkspaceProps> = React.mem
                       onClick={() => onToggleOverlapKeepFull(ov.blockId, fallbackSpec)}
                       className="text-violet-300 hover:text-violet-200 hover:underline font-medium cursor-pointer"
                     >
-                      {ov.keepFullVolume ? '恢复自动降音' : '切换原声'}
+                      {ov.keepFullVolume ? '已保留双人' : '保留双人'}
                     </button>
                   )}
                   <button
@@ -1211,8 +1210,7 @@ export const TranscriptWorkspace: React.FC<TranscriptWorkspaceProps> = React.mem
           timeline={timeline}
           hideDeleted={hideDeleted}
           hideFillerWords={hideFillerWords}
-          activeTokenId={activeTokenId}
-          onToggleHideFillerWords={() => setHideFillerWords((v) => !v)}
+          onToggleHideFillerWords={stableToggleHideFillerWords}
           onSeekToSec={onSeekToSec}
           onFocusWaveformBlock={onFocusWaveformBlock}
           onApplyManualCorrection={onApplyManualCorrection}
@@ -1222,7 +1220,7 @@ export const TranscriptWorkspace: React.FC<TranscriptWorkspaceProps> = React.mem
           onRestoreTokens={onRestoreTokens}
           onToggleHideDeleted={onToggleHideDeleted}
           onRetranscribe={onRetranscribe}
-          onOpenAiTimeline={() => onOpenShownotes?.('timeline')}
+          onOpenAiTimeline={stableOpenAiTimeline}
           onSeekToHighlight={onSeekToHighlight}
           onRemoveHighlight={onRemoveHighlight}
           onUpdateState={onUpdateState}

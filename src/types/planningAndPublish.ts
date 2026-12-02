@@ -2,6 +2,12 @@ import { GuestSocialAccount } from './podcast';
 
 export type ShowCreationSource = 'scratch' | 'rss';
 
+export interface EpisodeTitleTemplateItem {
+  id: string;
+  name: string;
+  template: string;
+}
+
 export interface ShowProfile {
   id: string;
   title: string;
@@ -15,6 +21,8 @@ export interface ShowProfile {
   pastEpisodes: RssEpisodeItem[];
   link?: string;
   language?: string;
+  episodeTitleTemplate?: string;
+  episodeTitleTemplates?: EpisodeTitleTemplateItem[];
   fetchedAt?: string;
   createdAt: string;
   updatedAt: string;
@@ -50,10 +58,13 @@ export type PersonRole = 'host' | 'co_host' | 'guest';
 export interface PersonProfile {
   id: string;
   name: string;
+  nickname?: string;
   role: PersonRole;
   title: string;
   organization: string;
   bio: string;
+  avatarUrl?: string;
+  posterUrl?: string;
   expertiseTags: string[];
   notableWorks: string;
   socialAccounts: GuestSocialAccount[];
@@ -64,12 +75,21 @@ export interface PersonProfile {
   updatedAt: string;
 }
 
+export type EpisodeLifecycleStage =
+  | 'outline'
+  | 'recording'
+  | 'transcript'
+  | 'editing'
+  | 'review'
+  | 'published';
+
 export type EpisodePlanStatus =
   | 'draft'
   | 'outlined'
   | 'guest_shared'
   | 'ready_to_record'
-  | 'recorded';
+  | 'recorded'
+  | EpisodeLifecycleStage;
 
 export interface PlanTopicSuggestion {
   id: string;
@@ -151,6 +171,9 @@ export interface InterviewMapData {
 export interface EpisodePlan {
   id: string;
   showId?: string;
+  titleTemplateId?: string | null;
+  seasonNumber?: number | null;
+  episodeNumber?: number | null;
   title: string;
   status: EpisodePlanStatus;
   hostIds: string[];
@@ -160,6 +183,13 @@ export interface EpisodePlan {
   targetAudience?: string;
   estimatedDurationMin?: number;
   plannedRecordDate: string;
+  plannedPublishDate?: string;
+  linkedRecordingDir?: string;
+  linkedRecordingFiles?: string[];
+  linkedProjectPath?: string;
+  linkedProjectTitle?: string;
+  lifecycleDates?: Partial<Record<EpisodeLifecycleStage, string>>;
+  lifecycleNotes?: Partial<Record<EpisodeLifecycleStage, string>>;
   selectedTopicTitle?: string;
   topicSuggestions: PlanTopicSuggestion[];
   questions: PlanQuestionItem[];
@@ -181,6 +211,7 @@ export interface PlanningStudioState {
   people: PersonProfile[];
   plans: EpisodePlan[];
   activePlanId: string | null;
+  updatedAt?: string;
 }
 
 export type WavPubAuthMode = 'bearer_api_key' | 'cookie_session' | 'custom_header';
@@ -202,6 +233,8 @@ export interface WavPubConfig {
 export type PublishMode = 'draft' | 'publish' | 'schedule';
 
 export interface PublishEpisodeMeta {
+  showTitle?: string;
+  titleTemplate?: string;
   seasonNumber: string;
   episodeNumber: string;
   explicit: boolean;
