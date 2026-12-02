@@ -69,6 +69,29 @@ function signDmgFile(dmgPath, identity) {
   }
 }
 
+function notarizeAndStaple(targetPath, identity) {
+  if (!identity) return false;
+  const profile = process.env.APPLE_NOTARY_PROFILE;
+  const appleId = process.env.APPLE_ID;
+  const applePassword = process.env.APPLE_PASSWORD;
+  const teamId = process.env.APPLE_TEAM_ID || 'PM966LBL55';
+
+  if (profile) {
+    log(`⏳ 正在使用 keychain profile (${profile}) 提交 Apple 公证...`, colors.blue);
+    run(`xcrun notarytool submit "${targetPath}" --keychain-profile "${profile}" --wait`);
+  } else if (appleId && applePassword) {
+    log(`⏳ 正在使用 Apple ID 提交 Apple 公证 (Team ID: ${teamId})...`, colors.blue);
+    run(`xcrun notarytool submit "${targetPath}" --apple-id "${appleId}" --password "${applePassword}" --team-id "${teamId}" --wait`);
+  } else {
+    return false;
+  }
+
+  run(`xcrun stapler staple "${targetPath}"`);
+  run(`xcrun stapler validate "${targetPath}"`);
+  log(`✔ Apple 公证与票据装订完成: ${path.basename(targetPath)}`, colors.green);
+  return true;
+}
+
 // 解析命令行参数
 function parseArgs() {
   const args = process.argv.slice(2);
@@ -448,6 +471,7 @@ read -p "按回车键退出..."
   signDmgFile(dmgPath, codesignIdentity);
   run(`xattr -cr "${dmgPath}"`);
   run(`rm -rf "${dmgStaging}"`);
+  notarizeAndStaple(dmgPath, codesignIdentity);
   log(`✔ 已生成全新 DMG 安装包: application/${dmgName}`, colors.green);
 
   // 生成 ZIP 便携安装包
