@@ -35,6 +35,40 @@ function run(cmd, cwd = ROOT_DIR) {
   execSync(cmd, { cwd, stdio: 'inherit' });
 }
 
+// 自动检测本机钥匙串中的 Developer ID Application 签名证书
+function detectCodesignIdentity() {
+  const envIdentity = process.env.APPLE_SIGNING_IDENTITY || process.env.CODESIGN_IDENTITY;
+  if (envIdentity && envIdentity.trim()) {
+    return envIdentity.trim();
+  }
+  try {
+    const out = execSync('security find-identity -v -p codesigning', { encoding: 'utf8' });
+    const match = out.match(/^\s*\d+\)\s+[0-9A-F]{40}\s+"(Developer ID Application:[^"]+)"/m);
+    if (match && match[1]) {
+      return match[1];
+    }
+  } catch {
+    // 忽略钥匙串查询失败，回退 ad-hoc
+  }
+  return null;
+}
+
+function signAppBundle(targetPath, identity) {
+  if (identity) {
+    run(`codesign --force --deep --options runtime --timestamp --sign "${identity}" "${targetPath}"`);
+  } else {
+    run(`codesign --force --deep --sign - "${targetPath}"`);
+  }
+}
+
+function signDmgFile(dmgPath, identity) {
+  if (identity) {
+    run(`codesign --force --timestamp --sign "${identity}" "${dmgPath}"`);
+  } else {
+    run(`codesign --force --sign - "${dmgPath}"`);
+  }
+}
+
 // 解析命令行参数
 function parseArgs() {
   const args = process.argv.slice(2);
@@ -284,7 +318,7 @@ async function main() {
 
   // 5. 补充资源、签名与清除隔离标志
   log(`[5/6] 完善 App Bundle 资源、深度签名与清除隔离 ...`, colors.blue);
-  const appBundle = path.join(ROOT_DIR, 'src-tauri/target/release/bundle/macos/声裁.app');
+  const appBundle = path.join(ROOT_DIR, 'src-tauri/target/release/bundle/macos/声裁 VoxTrim.app');
   if (!fs.existsSync(appBundle)) {
     throw new Error(`找不到构建产物: ${appBundle}`);
   }
@@ -295,8 +329,14 @@ async function main() {
   fs.mkdirSync(bundleSidecar, { recursive: true });
   run(`cp -R "${sidecarDir}/." "${bundleSidecar}/"`);
 
-  // 深度代码签名
-  run(`codesign --force --deep --sign - "${appBundle}"`);
+  // 深度代码签名（优先使用 Developer ID Application 证书，回退 ad-hoc）
+  const codesignIdentity = detectCodesignIdentity();
+  if (codesignIdentity) {
+    log(`✔ 检测到签名证书: ${codesignIdentity}`, colors.green);
+  } else {
+    log(`⚠ 未检测到 Developer ID Application 证书，将使用 ad-hoc 签名`, colors.yellow);
+  }
+  signAppBundle(appBundle, codesignIdentity);
   run(`xattr -cr "${appBundle}"`);
 
   // 6. 生成 DMG 和 ZIP，覆盖到 application 文件夹及 /Applications
@@ -304,14 +344,14 @@ async function main() {
   const appDir = path.join(ROOT_DIR, 'application');
   fs.mkdirSync(appDir, { recursive: true });
 
-  // 覆盖复制到系统的 /Applications/声裁.app（同时清理旧版点波 TapWave.app）
+  // 覆盖复制到系统的 /Applications/声裁 VoxTrim.app（同时清理旧版点波 TapWave.app 与 声裁.app）
   try {
-    const sysAppPath = '/Applications/声裁.app';
-    run(`rm -rf "/Applications/点波 TapWave.app" "${sysAppPath}"`);
+    const sysAppPath = '/Applications/声裁 VoxTrim.app';
+    run(`rm -rf "/Applications/点波 TapWave.app" "/Applications/声裁.app" "${sysAppPath}"`);
     run(`cp -R "${appBundle}" "/Applications/"`);
-    run(`codesign --force --deep --sign - "${sysAppPath}"`);
+    signAppBundle(sysAppPath, codesignIdentity);
     run(`xattr -cr "${sysAppPath}"`);
-    log(`✔ 已同步覆盖到系统 /Applications/声裁.app`, colors.green);
+    log(`✔ 已同步覆盖到系统 /Applications/声裁 VoxTrim.app`, colors.green);
 
     // 注册 .podcraft 文件关联到 macOS LaunchServices
     const lsreg = '/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister';
@@ -323,13 +363,13 @@ async function main() {
     log(`⚠ 复制到系统 /Applications 遇到权限或非致命限制，跳过`, colors.yellow);
   }
 
-  // 覆盖复制到项目里的 application/声裁.app（同时清理旧版点波 TapWave.app）
-  const destApp = path.join(appDir, '声裁.app');
-  run(`rm -rf "${path.join(appDir, '点波 TapWave.app')}" "${destApp}"`);
+  // 覆盖复制到项目里的 application/声裁 VoxTrim.app（同时清理旧版点波 TapWave.app 与 声裁.app）
+  const destApp = path.join(appDir, '声裁 VoxTrim.app');
+  run(`rm -rf "${path.join(appDir, '点波 TapWave.app')}" "${path.join(appDir, '声裁.app')}" "${destApp}"`);
   run(`cp -R "${appBundle}" "${appDir}/"`);
-  run(`codesign --force --deep --sign - "${destApp}"`);
+  signAppBundle(destApp, codesignIdentity);
   run(`xattr -cr "${destApp}"`);
-  log(`✔ 已覆盖 application/声裁.app`, colors.green);
+  log(`✔ 已覆盖 application/声裁 VoxTrim.app`, colors.green);
 
   // 制作 DMG
   const dmgStaging = path.join(ROOT_DIR, 'dist_dmg_staging');
@@ -352,10 +392,10 @@ echo "由于 macOS Gatekeeper 安全机制对未签名独立软件的保护限�
 echo "首次打开未通过 App Store 认证的应用可能会提示【已损坏，无法打开】。"
 echo ""
 echo "正在自动清除隔离拦截标志并配置授权..."
-xattr -cr "/Applications/声裁.app" 2>/dev/null || true
-xattr -rd com.apple.quarantine "/Applications/声裁.app" 2>/dev/null || true
-codesign --force --deep --sign - "/Applications/声裁.app" 2>/dev/null || true
-/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f -R -trusted "/Applications/声裁.app" 2>/dev/null || true
+xattr -cr "/Applications/声裁 VoxTrim.app" 2>/dev/null || true
+xattr -rd com.apple.quarantine "/Applications/声裁 VoxTrim.app" 2>/dev/null || true
+codesign --force --deep --sign - "/Applications/声裁 VoxTrim.app" 2>/dev/null || true
+/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f -R -trusted "/Applications/声裁 VoxTrim.app" 2>/dev/null || true
 echo ""
 echo "=========================================================="
 echo "✅ 修复完成！"
@@ -401,20 +441,20 @@ read -p "按回车键退出..."
   }
 
   // 生成 DMG 文件
-  const dmgName = `声裁_${targetVersion}_aarch64.dmg`;
+  const dmgName = `声裁 VoxTrim_${targetVersion}_aarch64.dmg`;
   const dmgPath = path.join(appDir, dmgName);
   run(`rm -f "${dmgPath}"`);
-  run(`hdiutil create -volname "声裁" -srcfolder "${dmgStaging}" -ov -format UDZO "${dmgPath}"`);
-  run(`codesign --force --sign - "${dmgPath}"`);
+  run(`hdiutil create -volname "声裁 VoxTrim" -srcfolder "${dmgStaging}" -ov -format UDZO "${dmgPath}"`);
+  signDmgFile(dmgPath, codesignIdentity);
   run(`xattr -cr "${dmgPath}"`);
   run(`rm -rf "${dmgStaging}"`);
   log(`✔ 已生成全新 DMG 安装包: application/${dmgName}`, colors.green);
 
   // 生成 ZIP 便携安装包
-  const zipName = `声裁_${targetVersion}_macOS.zip`;
+  const zipName = `声裁 VoxTrim_${targetVersion}_macOS.zip`;
   const zipPath = path.join(appDir, zipName);
   run(`rm -f "${zipPath}"`);
-  run(`cd "${appDir}" && ditto -c -k --keepParent "声裁.app" "${zipName}"`);
+  run(`cd "${appDir}" && ditto -c -k --keepParent "声裁 VoxTrim.app" "${zipName}"`);
   log(`✔ 已生成 ZIP 便携包: application/${zipName}`, colors.green);
 
   // 计算 ZIP SHA-256 与文件大小，并生成 latest-manifest.json 供在线升级后台导入

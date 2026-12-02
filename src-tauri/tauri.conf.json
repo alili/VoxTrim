@@ -1,6 +1,6 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "声裁",
+  "productName": "声裁 VoxTrim",
   "version": "0.10.1",
   "identifier": "com.tapwave.studio",
   "build": {

@@ -4,7 +4,9 @@
 
 ---
 
-### [v0.10.1] - 2026-12-02
+### [v0.10.1] - 2026-12-03
+- **优化**：将桌面端打包产物名称（`tauri.conf.json` `productName`、`.app`、`DMG`/`ZIP` 与 GitHub Actions 三平台产物）统一调整为「声裁 VoxTrim」
+- **优化**：为桌面端打包脚本（`scripts/package.mjs`）与 GitHub Actions 发布工作流（`.github/workflows/release.yml`）新增 Apple `Developer ID Application` 证书自动签名与 Hardened Runtime（`--options runtime --timestamp`）支持，未配置证书时自动回退 ad-hoc 签名
 - 常规打包发布与性能优化
 - **新增**：支持左/右键点击波形时间轴或文稿视图的剪辑标签直接弹出详情浮窗或专属菜单，一键「撤销该剪辑」与「试听衔接」（`WaveformEditorBar`、`CutDetailPopover`、`App`）
 - **新增**：为节目策划单列表新增「智能排序（按紧急程度）」与卡片预警徽章（`planningUrgency`、`PlanningWorkspace`），综合距各阶段排期与工序缓冲天数自动置顶紧急单集；同时将「序号模板」更名为「专辑系列」，支持按系列筛选、数量统计及筛选下直接新建与重编号（`planningStore`）

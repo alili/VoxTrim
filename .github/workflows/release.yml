@@ -72,6 +72,34 @@ jobs:
           APP_VERSION=$(node -p "require('./package.json').version")
           echo "version=$APP_VERSION" >> "$GITHUB_OUTPUT"
 
+      - name: Import Apple Developer ID certificate (if configured)
+        if: runner.os == 'macOS' && secrets.APPLE_CERTIFICATE != ''
+        id: import_cert
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          KEYCHAIN_PATH="$RUNNER_TEMP/app-signing.keychain-db"
+          KEYCHAIN_PASSWORD=$(openssl rand -base64 24)
+          echo "$APPLE_CERTIFICATE" | base64 --decode > "$RUNNER_TEMP/certificate.p12"
+
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          security import "$RUNNER_TEMP/certificate.p12" -P "$APPLE_CERTIFICATE_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          security list-keychain -d user -s "$KEYCHAIN_PATH" login.keychain-db
+
+          IDENTITY="${APPLE_SIGNING_IDENTITY:-}"
+          if [ -z "$IDENTITY" ]; then
+            IDENTITY=$(security find-identity -v -p codesigning "$KEYCHAIN_PATH" | sed -n 's/.*"\(Developer ID Application:[^"]*\)".*/\1/p' | head -n 1)
+          fi
+          echo "identity=$IDENTITY" >> "$GITHUB_OUTPUT"
+          rm -f "$RUNNER_TEMP/certificate.p12"
+
       - name: Build macOS app & package DMG (${{ matrix.target }})
         if: runner.os == 'macOS'
         shell: bash
@@ -80,7 +108,7 @@ jobs:
           npx tauri build --target ${{ matrix.target }} --bundles app
 
           APP_VERSION="${{ steps.version.outputs.version }}"
-          APP_BUNDLE="src-tauri/target/${{ matrix.target }}/release/bundle/macos/声裁.app"
+          APP_BUNDLE="src-tauri/target/${{ matrix.target }}/release/bundle/macos/声裁 VoxTrim.app"
 
           if [ ! -d "$APP_BUNDLE" ]; then
             echo "App bundle not found: $APP_BUNDLE"
@@ -92,8 +120,13 @@ jobs:
           mkdir -p "$APP_BUNDLE/Contents/Resources/sidecar"
           cp -R sidecar/. "$APP_BUNDLE/Contents/Resources/sidecar/"
 
-          # Ad-hoc 签名并清除隔离标志
-          codesign --force --deep --sign - "$APP_BUNDLE"
+          # 签名（若配置了 Developer ID 证书则使用正式签名 + Hardened Runtime，否则回退 ad-hoc）
+          SIGN_IDENTITY="${{ steps.import_cert.outputs.identity }}"
+          if [ -n "$SIGN_IDENTITY" ]; then
+            codesign --force --deep --options runtime --timestamp --sign "$SIGN_IDENTITY" "$APP_BUNDLE"
+          else
+            codesign --force --deep --sign - "$APP_BUNDLE"
+          fi
           xattr -cr "$APP_BUNDLE" || true
 
           # 准备 DMG 内容目录
@@ -111,20 +144,24 @@ jobs:
           echo "=========================================================="
           echo ""
           echo "正在自动清除隔离拦截标志并配置授权..."
-          xattr -cr "/Applications/声裁.app" 2>/dev/null || true
-          xattr -rd com.apple.quarantine "/Applications/声裁.app" 2>/dev/null || true
-          codesign --force --deep --sign - "/Applications/声裁.app" 2>/dev/null || true
-          /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f -R -trusted "/Applications/声裁.app" 2>/dev/null || true
+          xattr -cr "/Applications/声裁 VoxTrim.app" 2>/dev/null || true
+          xattr -rd com.apple.quarantine "/Applications/声裁 VoxTrim.app" 2>/dev/null || true
+          codesign --force --deep --sign - "/Applications/声裁 VoxTrim.app" 2>/dev/null || true
+          /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f -R -trusted "/Applications/声裁 VoxTrim.app" 2>/dev/null || true
           echo ""
-          echo "✅ 修复完成！现在可以从【应用程序】中打开「声裁」了。"
+          echo "✅ 修复完成！现在可以从【应用程序】中打开「声裁 VoxTrim」了。"
           read -p "按回车键退出..."
           EOF
           chmod +x "$STAGING/首次打开提示已损坏-点我一键修复.command"
 
           mkdir -p release-artifacts
-          DMG_PATH="release-artifacts/TapWave_${APP_VERSION}_macOS_${{ matrix.arch_suffix }}.dmg"
-          hdiutil create -volname "声裁" -srcfolder "$STAGING" -ov -format UDZO "$DMG_PATH"
-          codesign --force --sign - "$DMG_PATH" || true
+          DMG_PATH="release-artifacts/声裁 VoxTrim_${APP_VERSION}_macOS_${{ matrix.arch_suffix }}.dmg"
+          hdiutil create -volname "声裁 VoxTrim" -srcfolder "$STAGING" -ov -format UDZO "$DMG_PATH"
+          if [ -n "$SIGN_IDENTITY" ]; then
+            codesign --force --timestamp --sign "$SIGN_IDENTITY" "$DMG_PATH"
+          else
+            codesign --force --sign - "$DMG_PATH" || true
+          fi
           ls -lh release-artifacts/
 
       - name: Build Windows NSIS installer (.exe)
@@ -144,7 +181,7 @@ jobs:
             exit 1
           }
 
-          $destPath = "release-artifacts/TapWave_${appVersion}_Windows_x64_setup.exe"
+          $destPath = "release-artifacts/声裁 VoxTrim_${appVersion}_Windows_x64_setup.exe"
           Copy-Item -Path $exeFile.FullName -Destination $destPath -Force
           Get-ChildItem -Path "release-artifacts"
 
@@ -187,6 +224,6 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.tag.outputs.tag }}
-          name: 点波 TapWave ${{ steps.tag.outputs.tag }}
+          name: 声裁 VoxTrim ${{ steps.tag.outputs.tag }}
           generate_release_notes: true
           files: all-artifacts/*
