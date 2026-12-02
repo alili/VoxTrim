@@ -4,6 +4,9 @@
 
 ---
 
+### [Unreleased]
+- **修复 (ci)**：修复 release.yml steps.if 中 secrets 引用导致的工作流解析失败
+
 ### [v0.10.1] - 2026-12-03
 - **优化**：将桌面端打包产物名称（`tauri.conf.json` `productName`、`.app`、`DMG`/`ZIP` 与 GitHub Actions 三平台产物）统一调整为「声裁 VoxTrim」
 - **优化**：为桌面端打包脚本（`scripts/package.mjs`）与 GitHub Actions 发布工作流（`.github/workflows/release.yml`）新增 Apple `Developer ID Application` 证书自动签名与 Hardened Runtime（`--options runtime --timestamp`）支持，未配置证书时自动回退 ad-hoc 签名

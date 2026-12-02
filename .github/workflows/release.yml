@@ -73,7 +73,7 @@ jobs:
           echo "version=$APP_VERSION" >> "$GITHUB_OUTPUT"
 
       - name: Import Apple Developer ID certificate (if configured)
-        if: runner.os == 'macOS' && secrets.APPLE_CERTIFICATE != ''
+        if: runner.os == 'macOS'
         id: import_cert
         env:
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
@@ -82,6 +82,11 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          if [ -z "${APPLE_CERTIFICATE:-}" ]; then
+            echo "No APPLE_CERTIFICATE secret configured; will fall back to ad-hoc signing."
+            echo "identity=" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           KEYCHAIN_PATH="$RUNNER_TEMP/app-signing.keychain-db"
           KEYCHAIN_PASSWORD=$(openssl rand -base64 24)
           echo "$APPLE_CERTIFICATE" | base64 --decode > "$RUNNER_TEMP/certificate.p12"
