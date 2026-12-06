@@ -109,18 +109,74 @@ fn compute_gated_lufs_from_100ms_energies(win_100ms_msq: &[f64]) -> f64 {
 }
 
 pub fn find_ffmpeg_bin() -> String {
-    for candidate in ["/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg"] {
-        if Path::new(candidate).exists() {
-            return candidate.to_string();
+    let mut candidates: Vec<String> = vec![
+        "/opt/homebrew/bin/ffmpeg".to_string(),
+        "/usr/local/bin/ffmpeg".to_string(),
+        "/opt/local/bin/ffmpeg".to_string(),
+    ];
+    if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
+        let home_path = Path::new(&home);
+        candidates.push(home_path.join(".local/bin/ffmpeg").to_string_lossy().to_string());
+        candidates.push(home_path.join("bin/ffmpeg").to_string_lossy().to_string());
+        #[cfg(target_os = "windows")]
+        {
+            candidates.push(home_path.join("scoop/shims/ffmpeg.exe").to_string_lossy().to_string());
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        candidates.push(r"C:\ffmpeg\bin\ffmpeg.exe".to_string());
+        candidates.push(r"C:\Program Files\ffmpeg\bin\ffmpeg.exe".to_string());
+        candidates.push(r"C:\ProgramData\chocolatey\bin\ffmpeg.exe".to_string());
+    }
+    for candidate in candidates {
+        if Path::new(&candidate).exists() {
+            return candidate;
         }
     }
     "ffmpeg".to_string()
 }
 
+pub fn check_ffmpeg_available() -> (bool, String) {
+    let bin = find_ffmpeg_bin();
+    let mut cmd = Command::new(&bin);
+    cmd.arg("-version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000);
+    }
+    let ok = cmd.output().map(|o| o.status.success()).unwrap_or(false);
+    (ok, bin)
+}
+
 pub fn find_ffprobe_bin() -> String {
-    for candidate in ["/opt/homebrew/bin/ffprobe", "/usr/local/bin/ffprobe"] {
-        if Path::new(candidate).exists() {
-            return candidate.to_string();
+    let mut candidates: Vec<String> = vec![
+        "/opt/homebrew/bin/ffprobe".to_string(),
+        "/usr/local/bin/ffprobe".to_string(),
+        "/opt/local/bin/ffprobe".to_string(),
+    ];
+    if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
+        let home_path = Path::new(&home);
+        candidates.push(home_path.join(".local/bin/ffprobe").to_string_lossy().to_string());
+        candidates.push(home_path.join("bin/ffprobe").to_string_lossy().to_string());
+        #[cfg(target_os = "windows")]
+        {
+            candidates.push(home_path.join("scoop/shims/ffprobe.exe").to_string_lossy().to_string());
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        candidates.push(r"C:\ffmpeg\bin\ffprobe.exe".to_string());
+        candidates.push(r"C:\Program Files\ffmpeg\bin\ffprobe.exe".to_string());
+        candidates.push(r"C:\ProgramData\chocolatey\bin\ffprobe.exe".to_string());
+    }
+    for candidate in candidates {
+        if Path::new(&candidate).exists() {
+            return candidate;
         }
     }
     "ffprobe".to_string()

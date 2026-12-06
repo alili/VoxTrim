@@ -20,6 +20,7 @@ import { AuxAudioSlot, DEFAULT_BGM_FADE_MS, HighlightMuteInterval, PodcastProjec
 import {
   buildBgmVoiceWindows,
   computeColdOpenDurationSec,
+  computeEvenlyDistributedIntroLayout,
   computeIntroBgmDuckMultiplier,
   computeIntroBgmDurationSec,
   formatMmSs,
@@ -89,12 +90,18 @@ type DragAction =
       startClientX: number;
       origDurationSec: number;
       maxDurationSec: number;
+      origSourceStartSec: number;
+      origSourceEndSec: number;
+      bgmTotalDurSec: number;
     }
   | {
       kind: 'trim_bgm_left';
       startClientX: number;
       origStartSec: number;
       origDurationSec: number;
+      origSourceStartSec: number;
+      origSourceEndSec: number;
+      bgmTotalDurSec: number;
     }
   | {
       kind: 'move_bgm';
@@ -985,23 +992,50 @@ export const IntroEditorModal: React.FC<IntroEditorModalProps> = ({
         const nextDur = Number(
           Math.max(1.0, Math.min(dragAction.maxDurationSec, snap(dragAction.origDurationSec + deltaSec))).toFixed(2)
         );
+        const nextSourceEnd = Number(
+          Math.max(
+            dragAction.origSourceStartSec + 0.5,
+            Math.min(dragAction.bgmTotalDurSec, dragAction.origSourceStartSec + nextDur)
+          ).toFixed(2)
+        );
         onUpdateState((prev) =>
           prev.introBgm
             ? {
                 ...prev,
-                introBgm: { ...prev.introBgm, customDurationSec: nextDur },
+                introBgm: {
+                  ...prev.introBgm,
+                  customDurationSec: nextDur,
+                  sourceStartSec: dragAction.origSourceStartSec,
+                  sourceEndSec: nextSourceEnd,
+                },
               }
             : prev
         );
       } else if (dragAction.kind === 'trim_bgm_left') {
         const origEnd = dragAction.origStartSec + dragAction.origDurationSec;
-        const nextStart = Math.max(0, Math.min(origEnd - 1.0, snap(dragAction.origStartSec + deltaSec)));
+        const minStartBySource = dragAction.origStartSec - dragAction.origSourceStartSec;
+        const maxStartByDur = origEnd - 1.0;
+        const maxStartBySource =
+          dragAction.origStartSec + (dragAction.origSourceEndSec - dragAction.origSourceStartSec - 0.5);
+        const minStart = Math.max(0, minStartBySource);
+        const maxStart = Math.max(minStart, Math.min(maxStartByDur, maxStartBySource));
+        const nextStart = Math.max(minStart, Math.min(maxStart, snap(dragAction.origStartSec + deltaSec)));
+        const trimDelta = nextStart - dragAction.origStartSec;
         const nextDur = Number(Math.max(1.0, origEnd - nextStart).toFixed(2));
+        const nextSourceStart = Number(
+          Math.max(0, Math.min(dragAction.origSourceEndSec - 0.5, dragAction.origSourceStartSec + trimDelta)).toFixed(2)
+        );
         onUpdateState((prev) =>
           prev.introBgm
             ? {
                 ...prev,
-                introBgm: { ...prev.introBgm, startOffsetSec: nextStart, customDurationSec: nextDur },
+                introBgm: {
+                  ...prev.introBgm,
+                  startOffsetSec: nextStart,
+                  customDurationSec: nextDur,
+                  sourceStartSec: nextSourceStart,
+                  sourceEndSec: dragAction.origSourceEndSec,
+                },
               }
             : prev
         );
@@ -1108,6 +1142,33 @@ export const IntroEditorModal: React.FC<IntroEditorModalProps> = ({
       highlights: prev.highlights.map(({ introStartSec: _removed, ...rest }) => rest),
     }));
     onNotify?.('✨ 已恢复金句片段默认顺序排布');
+  };
+
+  const distributeIntroEvenly = () => {
+    const layout = computeEvenlyDistributedIntroLayout(state);
+    if (layout.itemCount === 0) {
+      onNotify?.('⚠️ 当前没有可均分的片头金句或固定口播');
+      return;
+    }
+    onUpdateState((prev) => ({
+      ...prev,
+      highlights: prev.highlights.map((h) =>
+        typeof layout.highlightStartById[h.id] === 'number'
+          ? { ...h, introStartSec: layout.highlightStartById[h.id] }
+          : h
+      ),
+      ...(prev.introVoiceover?.enabled && typeof layout.introVoiceoverStartSec === 'number'
+        ? {
+            introVoiceover: {
+              ...prev.introVoiceover,
+              startOffsetSec: layout.introVoiceoverStartSec,
+            },
+          }
+        : {}),
+    }));
+    onNotify?.(
+      `✨ 已将片头 ${layout.itemCount} 段内容一键均分（间隔 ${layout.gapSec.toFixed(1)}s）`
+    );
   };
 
   const toggleTrackSolo = (trackId: string) => {
@@ -1408,6 +1469,16 @@ export const IntroEditorModal: React.FC<IntroEditorModalProps> = ({
               className="px-2 py-1 rounded-md bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-[11px] text-zinc-300 cursor-pointer"
             >
               自动顺序排列
+            </button>
+
+            <button
+              type="button"
+              onClick={distributeIntroEvenly}
+              disabled={clipWindows.length === 0 && !state.introVoiceover?.enabled}
+              title="将片头金句与固定口播在片头区间（优先按片头 BGM 时长）均匀分布"
+              className="px-2 py-1 rounded-md bg-purple-500/15 hover:bg-purple-500/25 disabled:opacity-40 disabled:cursor-not-allowed border border-purple-500/35 text-[11px] text-purple-200 cursor-pointer transition"
+            >
+              一键均分
             </button>
           </div>
 
@@ -2012,7 +2083,23 @@ export const IntroEditorModal: React.FC<IntroEditorModalProps> = ({
                   {state.introBgm?.enabled && (state.introBgm.filePath || state.introBgm.audioUrl || state.bgmWavPath) ? (
                     (() => {
                       const bgmStartSec = Math.max(0, state.introBgm.startOffsetSec ?? 0);
-                      const bgmSrcStartSec = Math.max(0, state.introBgm.sourceStartSec ?? 0);
+                      const bgmEnvDurMs = hiResEnvelopesRef.current.get('__intro_bgm__')?.durationMs;
+                      const bgmTotalDurSec = Math.max(
+                        1,
+                        bgmEnvDurMs && bgmEnvDurMs > 0
+                          ? bgmEnvDurMs / 1000
+                          : state.introBgm.durationSec && state.introBgm.durationSec > 0
+                          ? state.introBgm.durationSec
+                          : introBgmDurationSec + 30
+                      );
+                      const bgmSrcStartSec = Math.max(
+                        0,
+                        Math.min(bgmTotalDurSec - 0.5, state.introBgm.sourceStartSec ?? 0)
+                      );
+                      const bgmSrcEndSec = Math.max(
+                        bgmSrcStartSec + 0.5,
+                        Math.min(bgmTotalDurSec, state.introBgm.sourceEndSec ?? bgmTotalDurSec)
+                      );
                       return (
                     <div
                       style={{
@@ -2043,6 +2130,9 @@ export const IntroEditorModal: React.FC<IntroEditorModalProps> = ({
                               startClientX: e.clientX,
                               origStartSec: bgmStartSec,
                               origDurationSec: introBgmDurationSec,
+                              origSourceStartSec: bgmSrcStartSec,
+                              origSourceEndSec: bgmSrcEndSec,
+                              bgmTotalDurSec,
                             });
                           }}
                           title="左右拖动调整片头 BGM 开始位置"
@@ -2059,8 +2149,11 @@ export const IntroEditorModal: React.FC<IntroEditorModalProps> = ({
                               origDurationSec: introBgmDurationSec,
                               maxDurationSec: Math.max(
                                 30,
-                                state.introBgm?.durationSec ?? introBgmDurationSec + 30
+                                bgmTotalDurSec - bgmSrcStartSec
                               ),
+                              origSourceStartSec: bgmSrcStartSec,
+                              origSourceEndSec: bgmSrcEndSec,
+                              bgmTotalDurSec,
                             });
                           }}
                           title="左右拖动调整片头 BGM 结束位置与时长"
@@ -2074,9 +2167,9 @@ export const IntroEditorModal: React.FC<IntroEditorModalProps> = ({
                         <HiResClipWaveformCanvas
                           hiRes={hiResEnvelopesRef.current.get('__intro_bgm__')}
                           legacyPeaks={state.introBgm.peaks ?? []}
-                          durationMs={(state.introBgm.durationSec ?? introBgmDurationSec) * 1000}
+                          durationMs={bgmTotalDurSec * 1000}
                           sliceStartMs={bgmSrcStartSec * 1000}
-                          sliceEndMs={(bgmSrcStartSec + introBgmDurationSec) * 1000}
+                          sliceEndMs={Math.min(bgmTotalDurSec, bgmSrcStartSec + introBgmDurationSec) * 1000}
                           color="#06b6d4"
                           gainFn={(relT) => {
                             const t = bgmStartSec + relT;

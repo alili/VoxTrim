@@ -4,12 +4,21 @@
 
 ---
 
-### [Unreleased]
+### [v0.10.2] - 2026-12-06
+- **优化**：实现波形与声音的亚毫秒级严格对齐并全面优化剪辑监听流畅度（`lib.rs`、`waveformEnvelopeLoader`、`audioPreviewEngine`、`WaveformEditorBar`、`TextEditorModeWorkspace`、`wsolaTimeStretch`、`App`、`index.css`）：为后端 FFmpeg `alimiter` 补齐 `latency=enabled` 零延迟补偿并升级代理缓存版本；新增精确毫秒区间与 Span-Clamped 波形采样消除接缝“幽灵波峰”与采样漂移，修正 1.9x 预绘画布窗口与像素中心对齐；为 WebAudio 增加样本级前瞻切点预排期并下沉 BGM 源时间波形至 Layer 2 预览；将发言块切词高亮改为 `subscribeActiveTarget` + `data-active-token` $O(1)$ DOM 更新、进度条改用 GPU `scaleX` 合成、引入 TypedArray 零 GC 缓冲池与 `canvasRectRef` 缓存、优化 WSOLA 窗缓存/异步预热、抽离 `MemoizedDocumentParagraph` 并在播放期避让自动保存草稿
+- **修复**：彻底修复剪辑回听重复卡顿、起播无声及切换音频输出设备后静音的问题（`audioPreviewEngine`、`native_audio.rs`、`tauriBridge`、`WaveformEditorBar`、`App`）：确保 WebAudio `getAudibleCtxTime` 单调递增并为纯漂移重同步增加冷却与容差以消除时钟抖动触发的重复起播；修正 `findBodyPlaybackSpan` 二分边界与非代理 URL 30 秒分片错位、移除分片末尾 `needsResync` 重播死循环并提前预解码下一分片；新增 `AudioContext` 停滞自动降级 `<audio>` 播放、解除 `webAudioPendingResume` 预解锁竞态静音、防抖抑制重复 `devicechange` 打断并同步 CoreAudio 系统提示音输出
+- **新增**：右下角新增精确「剪辑工作时长」计时展示并重构「剪辑热力图」统计与染色规则（`editingTimeTracker`、`editingHeatmap`、`WaveformEditorBar`、`App`、`podcast`）：仅在窗口前台且有键鼠操作时累计 `editingPreciseSec`（3 秒无操作自动停止），按项目标签独立统计并随工程保存；热力图改为按播放指示器实际停留工作时长累计至 `listeningHeatmapSeconds`（向下兼容旧版 `listeningHeatmapBuckets`）并采用 5 档倍数染色
+- **新增**：首页「我的节目」框新增当前选中节目最近待办任务展示（`某单集 / 某流程`），支持点击直接跳转至对应单集的策划、录制、对稿、剪辑、Shownotes 或发布工作台（`planningUrgency`、`WelcomeScreen`、`PlanningWorkspace`、`App`）
+- **新增**：应用首次启动时自动检测本地 FFmpeg 可用性（`audio_dsp::check_ffmpeg_available`、`get_dependencies_status`、`DependencyGuideModal`、`App`），缺失时在环境向导中提供 macOS/Windows 安装命令一键复制、官网入口及重新检测能力
+- **新增**：支持片头部分（金句 + 固定口播）按片头 BGM 区间一键均分排布（`timelineEngine::computeEvenlyDistributedIntroLayout`、`IntroEditorModal`）
+- **优化**：精简剪辑台发言块（`DeckTurnCard`、`WaveformEditorBar`）为纯文字展示以提升划选与删除效率；在非 Dev 会员前端隐藏 Dev 专属多场景录制模式（讨论、演讲、声音日记），默认保留播客模式并精简首页引导与套餐权益文案（`WelcomeScreen`、`RecordingWorkspace`、`AccountLoginModal`、`App`）
+- **修复**：修复拖动片头/正片 BGM 起止边缘未同步裁剪源起止点（`sourceStartSec` / `sourceEndSec`）及左边缘越界、主时间轴拖动片头金句时波形未实时同步重绘的问题（`IntroEditorModal`、`WaveformEditorBar`）
+- **修复**：修复「从规划同步嘉宾」出现多余人物及 Shownotes 未显示微信号的问题（`shownotesGenerator`、`PublishWorkspace`）：关联规划中 `hostIds` / `guestIds` 为空时不再回退拉取全局人物库，支持从独立字段或社交媒体「微信」项自动提取最新微信号并在进入发布视图时自动同步
+
+### [v0.10.1] - 2026-12-03
 - **修复 (ci)**：导入 Developer ID G2 中间证书并校验签名身份解析
 - **新增 (release)**：为 macOS DMG 打包与 CI 接入 Apple 公证 (notarytool) 与票据装订
 - **修复 (ci)**：修复 release.yml steps.if 中 secrets 引用导致的工作流解析失败
-
-### [v0.10.1] - 2026-12-03
 - **优化**：将桌面端打包产物名称（`tauri.conf.json` `productName`、`.app`、`DMG`/`ZIP` 与 GitHub Actions 三平台产物）统一调整为「声裁 VoxTrim」
 - **优化**：为桌面端打包脚本（`scripts/package.mjs`）与 GitHub Actions 发布工作流（`.github/workflows/release.yml`）新增 Apple `Developer ID Application` 证书自动签名与 Hardened Runtime（`--options runtime --timestamp`）支持，未配置证书时自动回退 ad-hoc 签名
 - 常规打包发布与性能优化

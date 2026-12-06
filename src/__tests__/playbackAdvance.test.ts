@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { audioPreview } from '../engine/audioPreviewEngine';
 import { createEmptyProjectState, parsePodcraftProjectJson, serializeProjectToPodcraftJson } from '../data/emptyProject';
 import { computeEditedTimeline } from '../engine/timelineEngine';
@@ -1167,6 +1167,537 @@ describe('Multi-Track Playback Continuity & Splice Resilience', () => {
       const held = audioPreview.advanceAndSyncPlayback(state, timeline, 1.0, 0.016);
       expect(held.nextPlayheadSec).toBe(1.0);
       expect(htmlAudioPlayCalls).toBeLessThanOrEqual(1);
+    } finally {
+      engineAny.decodedAuxBuffers.clear();
+      engineAny.ctx = null;
+      audioPreview.stopAll();
+      // @ts-expect-error restore
+      globalThis.AudioContext = prevAudioCtx;
+    }
+  });
+
+  it('does not repeatedly resync WebAudio buffer near chunk/buffer tail or prematurely flip spanIndex before a splice', () => {
+    let sourceStartCount = 0;
+    class RunningAudioContext {
+      state = 'running';
+      currentTime = 10.0;
+      baseLatency = 0;
+      outputLatency = 0;
+      destination = {};
+      resume() {
+        return Promise.resolve();
+      }
+      close() {
+        return Promise.resolve();
+      }
+      getOutputTimestamp() {
+        return { contextTime: this.currentTime, performanceTime: performance.now() };
+      }
+      createGain() {
+        return {
+          gain: {
+            value: 1,
+            setValueAtTime: () => {},
+            linearRampToValueAtTime: () => {},
+            setTargetAtTime: () => {},
+            cancelScheduledValues: () => {},
+          },
+          connect: () => this.destination,
+          disconnect: () => {},
+        };
+      }
+      createBufferSource() {
+        return {
+          buffer: null,
+          playbackRate: { value: 1 },
+          onended: null,
+          connect: () => ({ connect: () => {} }),
+          disconnect: () => {},
+          start: () => {
+            sourceStartCount += 1;
+          },
+          stop: () => {},
+        };
+      }
+    }
+
+    const prevAudioCtx = (globalThis as unknown as { AudioContext?: unknown }).AudioContext;
+    // @ts-expect-error test mock
+    globalThis.AudioContext = RunningAudioContext;
+
+    const engineAny = audioPreview as unknown as {
+      ctx: RunningAudioContext | null;
+      decodedAuxBuffers: Map<string, AudioBuffer>;
+      webAudioStalledUntilPerfMs: number;
+    };
+
+    try {
+      audioPreview.stopAll();
+      const mockCtx = new RunningAudioContext();
+      engineAny.ctx = mockCtx;
+      engineAny.webAudioStalledUntilPerfMs = 0;
+
+      const base = createEmptyProjectState();
+      const state = {
+        ...base,
+        proxyEditingEnabled: true,
+        loudnessAligned: false,
+        tracks: [
+          {
+            id: 't_tail',
+            name: 'Host',
+            role: 'host' as const,
+            roleLabel: '主持人 Host',
+            color: '#3b82f6',
+            audioUrl: '/api/audio-stream?path=%2Ftmp%2Ftail.wav',
+            filePath: '/tmp/tail.wav',
+            durationMs: 12000,
+            rawLufs: -16,
+            autoGainDb: 0,
+            syncOffsetMs: 0,
+            roomToneStartMs: 0,
+            roomToneEndMs: 200,
+            peaks: [0.3, 0.3],
+            solo: false,
+            muted: false,
+          },
+        ],
+        blocks: [
+          {
+            blockId: 'b_tail',
+            speakerId: 't_tail',
+            chapterTitle: '段1',
+            tokens: [
+              { id: 'w1', type: 'word' as const, text: '一', sourceStartMs: 0, sourceEndMs: 3000, durationSec: 3, origDurationSec: 3 },
+              { id: 'w_del1', type: 'word' as const, text: '删1', sourceStartMs: 3000, sourceEndMs: 4000, durationSec: 1, origDurationSec: 1, deleted: true },
+              { id: 'w2', type: 'word' as const, text: '二', sourceStartMs: 4000, sourceEndMs: 7000, durationSec: 3, origDurationSec: 3 },
+              { id: 'w_del2', type: 'word' as const, text: '删2', sourceStartMs: 7000, sourceEndMs: 8000, durationSec: 1, origDurationSec: 1, deleted: true },
+              { id: 'w3', type: 'word' as const, text: '三', sourceStartMs: 8000, sourceEndMs: 10000, durationSec: 2, origDurationSec: 2 },
+            ],
+          },
+        ],
+      };
+
+      const timeline = computeEditedTimeline(state);
+      const fakeBuf = {
+        numberOfChannels: 1,
+        length: 16000 * 10,
+        sampleRate: 16000,
+        duration: 10,
+        getChannelData: () => new Float32Array(16000 * 10),
+      } as unknown as AudioBuffer;
+      engineAny.decodedAuxBuffers.set(
+        '/api/audio-stream?path=%2Ftmp%2Ftail.wav&proxy=1&chunk=0',
+        fakeBuf
+      );
+
+      // Play right before buffer tail [9.965..9.978] (within last 40ms of buffer)
+      audioPreview.startFromUserGesture(state, timeline, 7.965);
+      expect(sourceStartCount).toBe(1);
+
+      // Advance clock slightly into the tail (< buf.duration - 0.02); must NOT re-trigger start()
+      mockCtx.currentTime = 10.020;
+      audioPreview.advanceAndSyncPlayback(state, timeline, 7.965, 0.008);
+      mockCtx.currentTime = 10.026;
+      audioPreview.advanceAndSyncPlayback(state, timeline, 7.973, 0.006);
+      expect(sourceStartCount).toBe(1);
+    } finally {
+      engineAny.decodedAuxBuffers.clear();
+      engineAny.ctx = null;
+      audioPreview.stopAll();
+      // @ts-expect-error restore
+      globalThis.AudioContext = prevAudioCtx;
+    }
+  });
+
+  it('does not repeatedly re-seek secondary <audio> track on small keyframe drift when primary sync track is muted', () => {
+    const seekCounts = new WeakMap<TrackableFakeAudio, number>();
+
+    class TrackableFakeAudio {
+      _currentTime = 0;
+      duration = 20;
+      paused = true;
+      readyState = 4;
+      ended = false;
+      seeking = false;
+      volume = 1;
+      src = '';
+      playbackRate = 1;
+      preservesPitch = true;
+      get currentTime() {
+        return this._currentTime;
+      }
+      set currentTime(v: number) {
+        seekCounts.set(this, (seekCounts.get(this) ?? 0) + 1);
+        this._currentTime = v;
+        this.ended = false;
+      }
+      setCurrentTimeRaw(v: number) {
+        this._currentTime = v;
+      }
+      play() {
+        this.paused = false;
+        return Promise.resolve();
+      }
+      pause() {
+        this.paused = true;
+      }
+      load() {}
+      addEventListener() {}
+      removeEventListener() {}
+      removeAttribute() {}
+    }
+
+    // @ts-expect-error test mock
+    globalThis.Audio = TrackableFakeAudio;
+
+    const base = createEmptyProjectState();
+    const state = {
+      ...base,
+      proxyEditingEnabled: false,
+      loudnessAligned: false,
+      tracks: [
+        {
+          id: 't_pri',
+          name: 'Host',
+          role: 'host' as const,
+          roleLabel: '主持人 Host',
+          color: '#3b82f6',
+          audioUrl: 'blob:t_pri',
+          durationMs: 20000,
+          rawLufs: -16,
+          autoGainDb: 0,
+          syncOffsetMs: 0,
+          roomToneStartMs: 0,
+          roomToneEndMs: 200,
+          peaks: [0.3, 0.3],
+          solo: false,
+          muted: true,
+        },
+        {
+          id: 't_sec',
+          name: 'Guest',
+          role: 'guest' as const,
+          roleLabel: '嘉宾 Guest',
+          color: '#10b981',
+          audioUrl: 'blob:t_sec',
+          durationMs: 20000,
+          rawLufs: -16,
+          autoGainDb: 0,
+          syncOffsetMs: 0,
+          roomToneStartMs: 0,
+          roomToneEndMs: 200,
+          peaks: [0.3, 0.3],
+          solo: false,
+          muted: false,
+        },
+      ],
+      blocks: [
+        {
+          blockId: 'b_1',
+          speakerId: 't_sec',
+          chapterTitle: '段1',
+          tokens: [
+            { id: 'w1', type: 'word' as const, text: '你好', sourceStartMs: 0, sourceEndMs: 5000, durationSec: 5, origDurationSec: 5 },
+          ],
+        },
+      ],
+    };
+
+    const timeline = computeEditedTimeline(state);
+    audioPreview.stopAll();
+    audioPreview.startFromUserGesture(state, timeline, 1.0);
+    const trackElements = (
+      audioPreview as unknown as {
+        trackElements: Map<string, { audio: TrackableFakeAudio }>;
+      }
+    ).trackElements;
+    const secAudio = trackElements.get('t_sec')!.audio;
+    secAudio.paused = false;
+    secAudio.seeking = false;
+    secAudio.readyState = 4;
+
+    const initialSeeks = seekCounts.get(secAudio) ?? 0;
+    // Simulate typical 60ms keyframe/decode offset on <audio> after 350ms playback (> old 280ms cooldown & 35ms threshold)
+    const nowSpy = vi.spyOn(performance, 'now');
+    try {
+      let t = performance.now();
+      nowSpy.mockImplementation(() => t);
+      t += 350;
+      secAudio.setCurrentTimeRaw(1.30); // 60ms behind target 1.36s
+      audioPreview.syncMultiTrackPlayback(state, timeline, 1.36, true);
+      t += 350;
+      secAudio.setCurrentTimeRaw(1.65); // 60ms behind target 1.71s
+      audioPreview.syncMultiTrackPlayback(state, timeline, 1.71, true);
+      expect(seekCounts.get(secAudio) ?? 0).toBe(initialSeeks);
+    } finally {
+      nowSpy.mockRestore();
+      audioPreview.stopAll();
+    }
+  });
+
+  it('keeps audible clock monotonic and avoids replaying WebAudio source when getOutputTimestamp jitters', () => {
+    // @ts-expect-error test mock
+    globalThis.window = globalThis;
+    let sourceStartCount = 0;
+    let reportedOutputTime = 9.95;
+
+    const mockCtx = {
+      state: 'running',
+      currentTime: 10.0,
+      sampleRate: 48000,
+      baseLatency: 0.02,
+      outputLatency: 0.03,
+      destination: {},
+      getOutputTimestamp: () => ({ contextTime: reportedOutputTime, performanceTime: 0 }),
+      resume: vi.fn().mockResolvedValue(undefined),
+      close: vi.fn().mockResolvedValue(undefined),
+      createBuffer: vi.fn(() => ({ duration: 10, length: 480000, numberOfChannels: 1 })),
+      createGain: vi.fn(() => ({
+        gain: {
+          value: 1,
+          setValueAtTime: vi.fn(),
+          linearRampToValueAtTime: vi.fn(),
+          setTargetAtTime: vi.fn(),
+          cancelScheduledValues: vi.fn(),
+        },
+        connect: vi.fn(),
+        disconnect: vi.fn(),
+      })),
+      createBufferSource: vi.fn(() => ({
+        buffer: null,
+        playbackRate: { value: 1 },
+        connect: vi.fn(() => ({ connect: vi.fn() })),
+        start: vi.fn(() => {
+          sourceStartCount += 1;
+        }),
+        stop: vi.fn(),
+        disconnect: vi.fn(),
+        onended: null,
+      })),
+    };
+
+    const prevAudioCtx = (globalThis as Record<string, unknown>).AudioContext;
+    // @ts-expect-error test mock
+    globalThis.AudioContext = function () {
+      return mockCtx;
+    };
+
+    const base = createEmptyProjectState();
+    const state = {
+      ...base,
+      proxyEditingEnabled: true,
+      loudnessAligned: false,
+      tracks: [
+        {
+          id: 't_jitter',
+          name: 'Host',
+          role: 'host' as const,
+          roleLabel: '主持人',
+          color: '#3b82f6',
+          filePath: '/tmp/jitter.wav',
+          durationMs: 20000,
+          rawLufs: -18,
+          autoGainDb: 0,
+          syncOffsetMs: 0,
+          roomToneStartMs: 0,
+          roomToneEndMs: 200,
+          peaks: [0.3, 0.5],
+          solo: false,
+          muted: false,
+        },
+      ],
+      blocks: [
+        {
+          blockId: 'b1',
+          speakerId: 't_jitter',
+          chapterTitle: '段落',
+          tokens: [
+            {
+              id: 'w1',
+              type: 'word' as const,
+              text: '测试不重播',
+              sourceStartMs: 0,
+              sourceEndMs: 10000,
+              durationSec: 10,
+              origDurationSec: 10,
+            },
+          ],
+        },
+      ],
+    };
+    const timeline = computeEditedTimeline(state);
+    const engineAny = audioPreview as unknown as {
+      ctx: unknown;
+      decodedAuxBuffers: Map<string, AudioBuffer>;
+    };
+
+    try {
+      audioPreview.stopAll();
+      engineAny.ctx = mockCtx;
+      engineAny.decodedAuxBuffers.set(
+        '/api/audio-stream?path=%2Ftmp%2Fjitter.wav&proxy=1&chunk=0',
+        { duration: 20, length: 320000, numberOfChannels: 1 } as unknown as AudioBuffer
+      );
+
+      audioPreview.startFromUserGesture(state, timeline, 2.0);
+      expect(sourceStartCount).toBe(1);
+
+      // Advance normally by 200ms
+      mockCtx.currentTime = 10.20;
+      reportedOutputTime = 10.15;
+      const r1 = audioPreview.advanceAndSyncPlayback(state, timeline, 2.0, 0.2);
+
+      // Simulate CoreAudio getOutputTimestamp() suddenly dropping backward by 400ms
+      mockCtx.currentTime = 10.25;
+      reportedOutputTime = 9.75;
+      audioPreview.advanceAndSyncPlayback(state, timeline, r1.nextPlayheadSec, 0.05);
+
+      // Must NOT restart/replay the WebAudio source
+      expect(sourceStartCount).toBe(1);
+    } finally {
+      engineAny.decodedAuxBuffers.clear();
+      engineAny.ctx = null;
+      audioPreview.stopAll();
+      // @ts-expect-error restore
+      globalThis.AudioContext = prevAudioCtx;
+    }
+  });
+
+  it('pre-schedules sample-accurate cut stop & zero-offset next span start and promotes seamlessly across splice', () => {
+    // @ts-expect-error test mock
+    globalThis.window = globalThis;
+    const createdSources: Array<{
+      startAt: number;
+      startOffset: number;
+      stopAt: number | null;
+    }> = [];
+
+    const mockCtx = {
+      state: 'running',
+      currentTime: 10.0,
+      sampleRate: 48000,
+      baseLatency: 0,
+      outputLatency: 0,
+      destination: {},
+      getOutputTimestamp: () => ({ contextTime: mockCtx.currentTime, performanceTime: 0 }),
+      resume: vi.fn().mockResolvedValue(undefined),
+      close: vi.fn().mockResolvedValue(undefined),
+      createBuffer: vi.fn(() => ({ duration: 20, length: 320000, numberOfChannels: 1 })),
+      createGain: vi.fn(() => ({
+        gain: {
+          value: 1,
+          setValueAtTime: vi.fn(),
+          linearRampToValueAtTime: vi.fn(),
+          setTargetAtTime: vi.fn(),
+          cancelScheduledValues: vi.fn(),
+        },
+        connect: vi.fn(() => mockCtx.destination),
+        disconnect: vi.fn(),
+      })),
+      createBufferSource: vi.fn(() => {
+        const record = { startAt: -1, startOffset: -1, stopAt: null as number | null };
+        createdSources.push(record);
+        return {
+          buffer: null,
+          playbackRate: { value: 1 },
+          onended: null,
+          connect: vi.fn((node: unknown) => node),
+          disconnect: vi.fn(),
+          start: vi.fn((when = 0, offset = 0) => {
+            record.startAt = when;
+            record.startOffset = offset;
+          }),
+          stop: vi.fn((when = 0) => {
+            record.stopAt = when;
+          }),
+        };
+      }),
+    };
+
+    const prevAudioCtx = (globalThis as unknown as { AudioContext?: unknown }).AudioContext;
+    // @ts-expect-error test mock
+    globalThis.AudioContext = function () {
+      return mockCtx;
+    };
+
+    const base = createEmptyProjectState();
+    const state = {
+      ...base,
+      proxyEditingEnabled: true,
+      loudnessAligned: false,
+      tracks: [
+        {
+          id: 't_splice',
+          name: 'Host',
+          role: 'host' as const,
+          roleLabel: '主持人 Host',
+          color: '#3b82f6',
+          audioUrl: '/api/audio-stream?path=%2Ftmp%2Fsplice_sched.wav',
+          filePath: '/tmp/splice_sched.wav',
+          durationMs: 20000,
+          rawLufs: -16,
+          autoGainDb: 0,
+          syncOffsetMs: 0,
+          roomToneStartMs: 0,
+          roomToneEndMs: 200,
+          peaks: [0.3, 0.3],
+          solo: false,
+          muted: false,
+        },
+      ],
+      blocks: [
+        {
+          blockId: 'b_splice',
+          speakerId: 't_splice',
+          chapterTitle: '段1',
+          tokens: [
+            { id: 'w1', type: 'word' as const, text: '前段', sourceStartMs: 0, sourceEndMs: 2000, durationSec: 2, origDurationSec: 2 },
+            { id: 'w_del', type: 'word' as const, text: '删掉', sourceStartMs: 2000, sourceEndMs: 8000, durationSec: 6, origDurationSec: 6, deleted: true },
+            { id: 'w2', type: 'word' as const, text: '后段', sourceStartMs: 8000, sourceEndMs: 12000, durationSec: 4, origDurationSec: 4 },
+          ],
+        },
+      ],
+    };
+    const timeline = computeEditedTimeline(state);
+    const engineAny = audioPreview as unknown as {
+      ctx: unknown;
+      decodedAuxBuffers: Map<string, AudioBuffer>;
+      activeWebAudioMainTracks: Map<string, { startedCtxTime: number; startedInChunkSec: number }>;
+    };
+
+    try {
+      audioPreview.stopAll();
+      engineAny.ctx = mockCtx;
+      engineAny.decodedAuxBuffers.set(
+        '/api/audio-stream?path=%2Ftmp%2Fsplice_sched.wav&proxy=1&chunk=0',
+        { duration: 20, length: 320000, numberOfChannels: 1 } as unknown as AudioBuffer
+      );
+
+      // 起播在 1.90s（距切点 2.00s 还有 100ms）
+      audioPreview.startFromUserGesture(state, timeline, 1.90);
+      expect(createdSources).toHaveLength(1);
+      const firstStartedAt = createdSources[0].startAt; // 10.012
+
+      // 推进到 1.96s（距切点 2.00s 剩余 40ms <= 85ms 窗口），触发前瞻预排期
+      mockCtx.currentTime = firstStartedAt + 0.06;
+      const r1 = audioPreview.advanceAndSyncPlayback(state, timeline, 1.90, 0.06);
+      expect(r1.nextPlayheadSec).toBeCloseTo(1.96, 3);
+      expect(createdSources).toHaveLength(2);
+      // 旧节点应在精确切点 cutCtxTime = firstStartedAt + 0.10 安排 stop（含 2ms 淡出尾裕量）
+      const expectedCutCtx = firstStartedAt + 0.10;
+      expect(createdSources[0].stopAt).toBeCloseTo(expectedCutCtx + 0.002, 3);
+      // 下一段节点应在同一 cutCtxTime 从 nextSpan.sourceStartSec = 8.0s（0ms 偏移）起播
+      expect(createdSources[1].startAt).toBeCloseTo(expectedCutCtx, 3);
+      expect(createdSources[1].startOffset).toBeCloseTo(8.0, 3);
+
+      // 跨过切点进入 2.02s：直接晋升预排期节点，绝不重复创建第 3 个 AudioBufferSourceNode
+      mockCtx.currentTime = expectedCutCtx + 0.02;
+      const r2 = audioPreview.advanceAndSyncPlayback(state, timeline, r1.nextPlayheadSec, 0.06);
+      expect(r2.nextPlayheadSec).toBeGreaterThan(2.0);
+      expect(createdSources).toHaveLength(2);
+      const promoted = engineAny.activeWebAudioMainTracks.get('t_splice');
+      expect(promoted?.startedInChunkSec).toBeCloseTo(8.0, 3);
     } finally {
       engineAny.decodedAuxBuffers.clear();
       engineAny.ctx = null;

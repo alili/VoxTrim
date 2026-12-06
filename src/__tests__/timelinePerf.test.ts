@@ -13,6 +13,7 @@ import {
   projectSourceRangesMsToEditedRatios,
   snapRangeToWordGaps,
 } from '../engine/timelineEngine';
+import { wsolaStretchChannel } from '../engine/wsolaTimeStretch';
 import {
   parseWaveformEnvelopeBinary,
   sampleCalibratedWaveformPoint,
@@ -334,5 +335,38 @@ describe('timeline & playback performance baseline', () => {
     ];
     const ratios = projectSourceRangesMsToEditedRatios(tl, ranges);
     expect(ratios.length).toBeGreaterThan(0);
+  });
+
+  it('stretches 32s 16kHz audio cleanly via WSOLA across rates with fast median runtime', () => {
+    const sampleRate = 16000;
+    const len = sampleRate * 32;
+    const input = new Float32Array(len);
+    for (let i = 0; i < len; i++) {
+      input[i] = 0.25 * Math.sin((2 * Math.PI * 220 * i) / sampleRate);
+    }
+
+    expect(wsolaStretchChannel(input, sampleRate, 1.0)).toBe(input);
+    expect(wsolaStretchChannel(input, sampleRate, 0.75).length).toBe(Math.round(len / 0.75));
+    expect(wsolaStretchChannel(input, sampleRate, 2.0).length).toBe(Math.round(len / 2.0));
+
+    const samples: number[] = [];
+    let stretched: Float32Array = input;
+    for (let i = 0; i < 3; i++) {
+      const t0 = performance.now();
+      stretched = wsolaStretchChannel(input, sampleRate, 1.5);
+      samples.push(performance.now() - t0);
+    }
+    const medianMs = [...samples].sort((a, b) => a - b)[1];
+    console.log(`[perf] wsolaStretchChannel(32s 16kHz @ 1.5x) median=${medianMs.toFixed(2)}ms`);
+
+    expect(stretched.length).toBe(Math.round(len / 1.5));
+    let energy = 0;
+    for (let i = 0; i < stretched.length; i++) {
+      const v = stretched[i];
+      expect(Number.isFinite(v)).toBe(true);
+      energy += v * v;
+    }
+    expect(energy / stretched.length).toBeGreaterThan(0.005);
+    expect(medianMs).toBeLessThan(1000);
   });
 });

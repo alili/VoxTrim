@@ -1,13 +1,18 @@
 import {
   EpisodeLifecycleStage,
   EpisodePlan,
+  ShowProfile,
 } from '../types/planningAndPublish';
 import { PodcastProjectState } from '../types/podcast';
 import {
+  LIFECYCLE_STAGE_MAP,
   formatLocalDateKey,
+  getLifecycleStageDependency,
+  isPlanPastPublishTime,
   normalizePlanToLifecycleStage,
   parseToDateKey,
 } from './planningCalendar';
+import { getPlanFormattedTitle } from './planningStore';
 import { getShownotesStepProgress } from './shownotesGenerator';
 
 export type PlanUrgencyLevel = 'critical' | 'high' | 'medium' | 'normal' | 'done';
@@ -27,6 +32,8 @@ export type PlanUrgencyBottleneck =
 export interface PlanUrgencyAssessment {
   level: PlanUrgencyLevel;
   bottleneck: PlanUrgencyBottleneck;
+  /** 当前单集最应立即推进的流程阶段 */
+  stage: EpisodeLifecycleStage;
   /** 排期优先级梯队：0=有排期未完成，1=无排期未完成，2=已定时预订，3=已发布 */
   tier: 0 | 1 | 2 | 3;
   /** 综合排序分（越小越紧急、越靠前） */
@@ -183,6 +190,7 @@ export function assessPlanUrgency(
     return {
       level: 'done',
       bottleneck: 'completed',
+      stage: 'published',
       tier: 3,
       sortScore: 300000,
       daysToTarget: pubDiff,
@@ -198,6 +206,7 @@ export function assessPlanUrgency(
     return {
       level: 'done',
       bottleneck: 'reserved',
+      stage: 'published',
       tier: 2,
       sortScore: 200000 + days * 100,
       daysToTarget: pubDiff,
@@ -209,12 +218,14 @@ export function assessPlanUrgency(
 
   // 3. 确定当前最紧迫的工序卡点、目标天数与前置缓冲
   let bottleneck: PlanUrgencyBottleneck = 'unscheduled';
+  let actionStage: EpisodeLifecycleStage = furthestStage;
   let daysToTarget: number | null = null;
   let requiredLeadDays = 1;
   let severityPenalty = 0; // 0 ~ 0.6，越大越优先
   let targetDesc = '下阶段';
 
   if (furthestStage === 'outline') {
+    actionStage = 'outline';
     daysToTarget = recDiff ?? pubDiff;
     requiredLeadDays = 2; // 提纲建议提前 2 天打磨
     targetDesc = recDiff !== null ? '录制' : '发布';
@@ -227,6 +238,7 @@ export function assessPlanUrgency(
     }
   } else if (furthestStage === 'recording') {
     if (!hasRecordingEvidence) {
+      actionStage = 'recording';
       bottleneck = 'recording_due';
       daysToTarget = recDiff ?? pubDiff;
       requiredLeadDays = 0.5;
@@ -234,6 +246,10 @@ export function assessPlanUrgency(
       severityPenalty = 0.35;
     } else {
       // 已录完但尚未进入对稿/剪辑，需按剪辑+Shownotes预留时间评估
+      const canEnterTranscript =
+        getLifecycleStageDependency(plan, 'transcript').satisfied ||
+        (linkedProj?.tracks?.length || 0) > 0;
+      actionStage = canEnterTranscript ? 'transcript' : 'recording';
       const editPlanDiff = diffDaysFromDate(plan.lifecycleDates?.editing, now);
       if (editPlanDiff !== null) {
         daysToTarget = editPlanDiff;
@@ -248,6 +264,7 @@ export function assessPlanUrgency(
       severityPenalty = 0.3;
     }
   } else if (furthestStage === 'transcript') {
+    actionStage = 'transcript';
     const editPlanDiff = diffDaysFromDate(plan.lifecycleDates?.editing, now);
     if (editPlanDiff !== null) {
       daysToTarget = editPlanDiff;
@@ -261,6 +278,7 @@ export function assessPlanUrgency(
     bottleneck = 'transcript_reserve_editing';
     severityPenalty = 0.3;
   } else if (furthestStage === 'editing') {
+    actionStage = 'editing';
     const reviewPlanDiff = diffDaysFromDate(plan.lifecycleDates?.review, now);
     daysToTarget = reviewPlanDiff ?? pubDiff;
     requiredLeadDays = 3; // 剪辑最耗时，需提前 3 天开始
@@ -269,12 +287,14 @@ export function assessPlanUrgency(
     severityPenalty = ((100 - editingPercent) / 100) * 0.45;
   } else if (furthestStage === 'review') {
     if (!hasEditedAudioFile && editingPercent < 80 && linkedProj) {
+      actionStage = 'editing';
       daysToTarget = pubDiff;
       requiredLeadDays = 3;
       targetDesc = '发布';
       bottleneck = 'editing_due';
       severityPenalty = ((100 - editingPercent) / 100) * 0.45;
     } else if (shownotesProgress.done < shownotesProgress.total) {
+      actionStage = 'review';
       daysToTarget = pubDiff;
       requiredLeadDays = 1; // Shownotes 确认较快，提前 1 天即可
       targetDesc = '发布';
@@ -284,6 +304,7 @@ export function assessPlanUrgency(
         Math.max(1, shownotesProgress.total);
       severityPenalty = missingRatio * 0.25;
     } else {
+      actionStage = 'published';
       daysToTarget = pubDiff;
       requiredLeadDays = 0.5;
       targetDesc = '发布';
@@ -292,6 +313,7 @@ export function assessPlanUrgency(
     }
   } else {
     // furthestStage === 'published' 且尚未成功发布/预订
+    actionStage = 'published';
     daysToTarget = pubDiff;
     requiredLeadDays = 0.5;
     targetDesc = '发布';
@@ -304,6 +326,7 @@ export function assessPlanUrgency(
     return {
       level: 'normal',
       bottleneck: 'unscheduled',
+      stage: actionStage,
       tier: 1,
       sortScore: 100000 - furthestIdx * 10 - severityPenalty * 10,
       daysToTarget: null,
@@ -369,6 +392,7 @@ export function assessPlanUrgency(
   return {
     level,
     bottleneck,
+    stage: actionStage,
     tier: 0,
     sortScore,
     daysToTarget,
@@ -399,4 +423,82 @@ export function comparePlansByUrgency(
   if (da !== db) return da - db;
 
   return (b.createdAt || '').localeCompare(a.createdAt || '');
+}
+
+export interface ShowNearestTask {
+  show: ShowProfile;
+  plan: EpisodePlan;
+  episodeTitle: string;
+  stage: EpisodeLifecycleStage;
+  stageLabel: string;
+  urgency: PlanUrgencyAssessment;
+  scheduleHint?: string;
+}
+
+function formatScheduleHint(daysToTarget: number | null): string | undefined {
+  if (daysToTarget === null) return undefined;
+  if (daysToTarget < 0) return `已超期 ${Math.abs(daysToTarget)} 天`;
+  if (daysToTarget === 0) return '今天';
+  if (daysToTarget === 1) return '明天';
+  if (daysToTarget === 2) return '后天';
+  return `${daysToTarget} 天后`;
+}
+
+/**
+ * 解析某档节目当前最近（最紧急/待推进）的一次待办任务。
+ * 自动排除已过发布时间及已完成发布的单集；无排期时优先选择最近编辑的策划单。
+ */
+export function resolveShowNearestTask(
+  show: ShowProfile,
+  plans: EpisodePlan[],
+  getLinkedProj?: (plan: EpisodePlan) => PodcastProjectState | null | undefined,
+  now: Date = new Date()
+): ShowNearestTask | null {
+  const nowMs = now.getTime();
+  const candidates = plans
+    .map((plan) => {
+      const linkedProj = getLinkedProj ? getLinkedProj(plan) : null;
+      if (isPlanPastPublishTime(plan, linkedProj, nowMs)) {
+        return null;
+      }
+      const urgency = assessPlanUrgency(plan, linkedProj, now);
+      if (urgency.bottleneck === 'completed' || urgency.tier === 3) {
+        return null;
+      }
+      return { plan, urgency };
+    })
+    .filter((item): item is { plan: EpisodePlan; urgency: PlanUrgencyAssessment } => item !== null);
+
+  if (candidates.length === 0) {
+    return null;
+  }
+
+  candidates.sort((a, b) => {
+    const ua = a.urgency;
+    const ub = b.urgency;
+    if (ua.tier !== ub.tier) return ua.tier - ub.tier;
+    if (Math.abs(ua.sortScore - ub.sortScore) > 0.001) return ua.sortScore - ub.sortScore;
+    const da = ua.daysToTarget ?? Number.MAX_SAFE_INTEGER;
+    const db = ub.daysToTarget ?? Number.MAX_SAFE_INTEGER;
+    if (da !== db) return da - db;
+    return (b.plan.updatedAt || b.plan.createdAt || '').localeCompare(
+      a.plan.updatedAt || a.plan.createdAt || ''
+    );
+  });
+
+  const best = candidates[0];
+  const stage = best.urgency.stage;
+  return {
+    show,
+    plan: best.plan,
+    episodeTitle: getPlanFormattedTitle(
+      best.plan,
+      show,
+      best.plan.selectedTopicTitle || best.plan.title || '未命名规划'
+    ),
+    stage,
+    stageLabel: LIFECYCLE_STAGE_MAP[stage].label,
+    urgency: best.urgency,
+    scheduleHint: formatScheduleHint(best.urgency.daysToTarget),
+  };
 }

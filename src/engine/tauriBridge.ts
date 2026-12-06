@@ -88,10 +88,10 @@ export function isTauriRuntime(): boolean {
   return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
 }
 
-export async function ensureNativeAudioServerPort(): Promise<number> {
+export async function ensureNativeAudioServerPort(forceRefresh = false): Promise<number> {
   if (!isTauriRuntime()) return 0;
   const cached = getNativeAudioServerPort();
-  if (cached > 0) return cached;
+  if (!forceRefresh && cached > 0) return cached;
   try {
     const port = await invoke<number>('get_audio_server_port');
     if (port > 0) {
@@ -2217,6 +2217,8 @@ export async function exportReaperDawSession(state: PodcastProjectState): Promis
 }
 
 export interface DependenciesStatusDto {
+  hasFfmpeg: boolean;
+  ffmpegBin: string;
   hasPython: boolean;
   pythonBin: string;
   hasSidecar: boolean;
@@ -2238,9 +2240,19 @@ export interface ModelDownloadProgressDto {
   error?: string;
 }
 
+export async function openExternalUrl(url: string): Promise<void> {
+  if (!isTauriRuntime()) {
+    window.open(url, '_blank', 'noopener,noreferrer');
+    return;
+  }
+  await invoke('open_external_url', { url });
+}
+
 export async function getDependenciesStatus(): Promise<DependenciesStatusDto | null> {
   if (!isTauriRuntime()) {
     return {
+      hasFfmpeg: true,
+      ffmpegBin: 'ffmpeg',
       hasPython: true,
       pythonBin: 'python3',
       hasSidecar: true,

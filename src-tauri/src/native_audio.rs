@@ -650,6 +650,7 @@ mod macos_output_switch {
     const K_AUDIO_OBJECT_PROPERTY_ELEMENT_MAIN: u32 = 0;
     const K_AUDIO_HARDWARE_PROPERTY_DEVICES: u32 = 0x64657623; // 'dev#'
     const K_AUDIO_HARDWARE_PROPERTY_DEFAULT_OUTPUT_DEVICE: u32 = 0x644f7574; // 'dOut'
+    const K_AUDIO_HARDWARE_PROPERTY_DEFAULT_SYSTEM_OUTPUT_DEVICE: u32 = 0x734f7574; // 'sOut'
     const K_AUDIO_OBJECT_PROPERTY_NAME: u32 = 0x6c6e616d; // 'lnam'
     const K_AUDIO_DEVICE_PROPERTY_STREAM_CONFIGURATION: u32 = 0x736c6179; // 'slay'
     const K_CF_STRING_ENCODING_UTF8: u32 = 0x08000100;
@@ -794,6 +795,8 @@ mod macos_output_switch {
             }
 
             let mut matched_id: Option<u32> = None;
+            let mut trimmed_match_id: Option<u32> = None;
+            let target_trimmed = target_name.trim();
             for id in ids {
                 if !has_output_channels(id) {
                     continue;
@@ -803,10 +806,13 @@ mod macos_output_switch {
                         matched_id = Some(id);
                         break;
                     }
+                    if trimmed_match_id.is_none() && name.trim() == target_trimmed {
+                        trimmed_match_id = Some(id);
+                    }
                 }
             }
 
-            let Some(mut dev_id) = matched_id else {
+            let Some(mut dev_id) = matched_id.or(trimmed_match_id) else {
                 return Err(format!("未找到音频输出设备: {}", target_name));
             };
 
@@ -826,6 +832,21 @@ mod macos_output_switch {
             if set_status != 0 {
                 return Err(format!("切换系统默认音频输出设备失败 (OSStatus {})", set_status));
             }
+
+            // 尽力同步系统提示音输出设备，部分虚拟/外置设备不支持时忽略错误
+            let sys_addr = AudioObjectPropertyAddress {
+                m_selector: K_AUDIO_HARDWARE_PROPERTY_DEFAULT_SYSTEM_OUTPUT_DEVICE,
+                m_scope: K_AUDIO_OBJECT_PROPERTY_SCOPE_GLOBAL,
+                m_element: K_AUDIO_OBJECT_PROPERTY_ELEMENT_MAIN,
+            };
+            let _ = AudioObjectSetPropertyData(
+                K_AUDIO_OBJECT_SYSTEM_OBJECT,
+                &sys_addr,
+                0,
+                ptr::null(),
+                mem::size_of::<u32>() as u32,
+                (&mut dev_id as *mut u32).cast::<c_void>(),
+            );
             Ok(())
         }
     }

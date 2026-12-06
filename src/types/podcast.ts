@@ -564,8 +564,12 @@ export interface PodcastProjectState {
   previewMaxReachedSec?: number;
   /** 最近一次预览收听时的游标位置（秒） */
   previewLastPositionSec?: number;
-  /** 剪辑热力图分桶计数（记录时间轴各区间被监听/回听的次数） */
+  /** 剪辑热力图分桶计数（记录时间轴各区间被监听/回听的次数，兼容旧工程） */
   listeningHeatmapBuckets?: number[];
+  /** 剪辑热力图分桶工作时长（秒）：播放指示器在各区间停留的播放及活动暂停累计秒数 */
+  listeningHeatmapSeconds?: number[];
+  /** 剪辑工作时长（秒）：窗口前台且有鼠标/键盘活动的时长，3s 无活动即停止计时 */
+  editingPreciseSec?: number;
   workDir?: string;
   bgmWavPath?: string;
   subtitleFilePath?: string;

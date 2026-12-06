@@ -10,11 +10,16 @@
 const MIN_RATE = 0.5;
 const MAX_RATE = 3.5;
 
+const hannWindowCache = new Map<number, Float32Array>();
+
 function buildHannWindow(winLen: number): Float32Array {
+  const cached = hannWindowCache.get(winLen);
+  if (cached) return cached;
   const win = new Float32Array(winLen);
   for (let i = 0; i < winLen; i++) {
     win[i] = 0.5 * (1 - Math.cos((2 * Math.PI * i) / winLen));
   }
+  hannWindowCache.set(winLen, win);
   return win;
 }
 
@@ -34,7 +39,7 @@ function computeWsolaFrameOffsets(
   const maxStart = Math.max(0, refChannel.length - winLen);
   const searchRadius = Math.max(32, Math.round(sampleRate * 0.006));
   const stride = Math.max(1, Math.floor(sampleRate / 6000));
-  const coarseStep = Math.max(2, Math.floor(sampleRate / 12000));
+  const coarseStep = Math.max(3, Math.floor(sampleRate / 6000));
 
   offsets[0] = 0;
   let naturalNext = Math.min(maxStart, halfWin);
@@ -46,7 +51,7 @@ function computeWsolaFrameOffsets(
     // Skip similarity search on near-silent regions to save CPU
     let refEnergy = 0;
     for (let k = 0; k < halfWin; k += stride) {
-      const v = refChannel[naturalNext + k] ?? 0;
+      const v = refChannel[naturalNext + k];
       refEnergy += v * v;
     }
     if (refEnergy < 1e-7) {
@@ -65,7 +70,7 @@ function computeWsolaFrameOffsets(
     for (let cand = minCand; cand <= maxCand; cand += coarseStep) {
       let err = 0;
       for (let k = 0; k < halfWin; k += stride) {
-        const diff = (refChannel[naturalNext + k] ?? 0) - (refChannel[cand + k] ?? 0);
+        const diff = refChannel[naturalNext + k] - refChannel[cand + k];
         err += diff * diff;
         if (err >= bestErr) break;
       }
@@ -81,7 +86,7 @@ function computeWsolaFrameOffsets(
     for (let cand = fineMin; cand <= fineMax; cand++) {
       let err = 0;
       for (let k = 0; k < halfWin; k += stride) {
-        const diff = (refChannel[naturalNext + k] ?? 0) - (refChannel[cand + k] ?? 0);
+        const diff = refChannel[naturalNext + k] - refChannel[cand + k];
         err += diff * diff;
         if (err >= bestErr) break;
       }

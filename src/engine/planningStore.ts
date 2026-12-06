@@ -924,6 +924,11 @@ export function personProfileToShownotesGuest(
     .filter((s) => s.platform || s.handle || s.url);
 
   const cleanedTags = (person.expertiseTags || []).map((t) => t.trim()).filter(Boolean);
+  const wechatFromSocial = cleanedSocials.find((s) =>
+    /^(微信|wechat|wx)$/i.test(s.platform)
+  );
+  const resolvedContact =
+    person.contact?.trim() || wechatFromSocial?.handle || wechatFromSocial?.url || '';
 
   return {
     id: `plan_person_${person.id}`,
@@ -935,7 +940,7 @@ export function personProfileToShownotesGuest(
     roleTitle: person.title?.trim() || '',
     company: person.organization?.trim() || '',
     bio: person.bio?.trim() || '',
-    contact: person.contact?.trim() || '',
+    contact: resolvedContact,
     socialAccount: cleanedSocials[0]?.handle || cleanedSocials[0]?.url || '',
     socialAccounts: cleanedSocials,
     ...(cleanedTags.length > 0 ? { tags: cleanedTags } : {}),

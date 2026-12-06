@@ -1,5 +1,5 @@
 import { invoke } from '@tauri-apps/api/core';
-import { isTauriRuntime } from './tauriBridge';
+import { ensureNativeAudioServerPort, isTauriRuntime } from './tauriBridge';
 import {
   buildAudioMixEndpoints,
   extractFilePathFromPodAudioUrl,
@@ -386,7 +386,7 @@ function findBodyPlaybackSpan(
   while (lo <= hi) {
     const mid = (lo + hi) >>> 1;
     const sp = spans[mid];
-    if (playheadSec < sp.editedStartSec - 0.002) {
+    if (playheadSec < sp.editedStartSec - 0.0005) {
       hi = mid - 1;
     } else if (playheadSec > sp.editedEndSec + 0.002) {
       lo = mid + 1;
@@ -1092,6 +1092,9 @@ interface ManagedAudioHolder {
   retriedTranscode: boolean;
   failedFatal: boolean;
   gestureUnlocked?: boolean;
+  isMainTrack?: boolean;
+  pendingPlayAfterRebind?: boolean;
+  retriedPortRefresh?: boolean;
 }
 
 interface LiveMixPayloadResult {
@@ -1201,12 +1204,27 @@ class AudioPreviewEngine {
   private onPlaybackError: ((msg: string) => void) | null = null;
   private reportedErrorKeys: Set<string> = new Set();
   private deviceChangeTimer: ReturnType<typeof setTimeout> | null = null;
+  private ctxClockSampleCtx: AudioContext | null = null;
+  private ctxClockLastTime = 0;
+  private ctxClockLastAdvancePerfMs = 0;
+  private audibleClockCtx: AudioContext | null = null;
+  private audibleClockLastSec = 0;
+  private webAudioStalledUntilPerfMs = 0;
+  private suppressDeviceChangeUntilPerfMs = 0;
   private readonly handleDeviceChangeBound = () => {
+    const nowPerf = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    if (nowPerf < this.suppressDeviceChangeUntilPerfMs) {
+      return;
+    }
     if (this.deviceChangeTimer) {
       clearTimeout(this.deviceChangeTimer);
     }
     this.deviceChangeTimer = setTimeout(() => {
       this.deviceChangeTimer = null;
+      const fireNow = typeof performance !== 'undefined' ? performance.now() : Date.now();
+      if (fireNow < this.suppressDeviceChangeUntilPerfMs) {
+        return;
+      }
       this.handleAudioDeviceChange();
     }, 220);
   };
@@ -1834,6 +1852,11 @@ class AudioPreviewEngine {
       void ctx.resume();
       return false;
     }
+    const nowPerf = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    if (!this.isWebAudioContextHealthy(ctx, nowPerf)) {
+      this.stopWebAudioAux(slot);
+      return false;
+    }
 
     const dur = Math.max(0.05, buffer.duration);
     const hasCustomSlice =
@@ -1955,7 +1978,10 @@ class AudioPreviewEngine {
         if (this.preferredSinkId && !isTauriRuntime()) {
           const sinkCtx = created as AudioContext & { setSinkId?: (sinkId: string) => Promise<void> };
           if (typeof sinkCtx.setSinkId === 'function') {
-            void sinkCtx.setSinkId(this.preferredSinkId).catch(() => {});
+            void sinkCtx.setSinkId(this.preferredSinkId).catch(() => {
+              this.preferredSinkId = '';
+              void sinkCtx.setSinkId?.('').catch(() => {});
+            });
           }
         }
       }
@@ -1969,23 +1995,91 @@ class AudioPreviewEngine {
     return this.ctx;
   }
 
+  private resetWebAudioClockMonitor(): void {
+    this.ctxClockSampleCtx = null;
+    this.ctxClockLastTime = 0;
+    this.ctxClockLastAdvancePerfMs = 0;
+    this.audibleClockCtx = null;
+    this.audibleClockLastSec = 0;
+  }
+
+  private tripWebAudioStallFallback(nowPerf: number): void {
+    this.webAudioStalledUntilPerfMs = nowPerf + 3000;
+    this.stopSkim(true);
+    this.stopWebAudioMainTracks(true);
+    this.stopAllWebAudioBgm();
+    this.stopWebAudioAux('intro_vo');
+    this.stopContinuousBleepTone(true);
+    this.resetWebAudioClockMonitor();
+    if (this.ctx) {
+      const oldCtx = this.ctx;
+      this.ctx = null;
+      try {
+        void oldCtx.close().catch(() => {});
+      } catch {
+        // Ignore close errors
+      }
+    }
+    this.forceSeekPending = true;
+    this.awaitingWebAudioResume = false;
+  }
+
+  private isWebAudioContextHealthy(ctx: AudioContext | null, nowPerf: number): boolean {
+    if (nowPerf < this.webAudioStalledUntilPerfMs || !ctx || ctx.state !== 'running') {
+      return false;
+    }
+    if (this.ctxClockSampleCtx !== ctx) {
+      this.ctxClockSampleCtx = ctx;
+      this.ctxClockLastTime = ctx.currentTime;
+      this.ctxClockLastAdvancePerfMs = nowPerf;
+      return true;
+    }
+    if (ctx.currentTime > this.ctxClockLastTime + 0.002) {
+      this.ctxClockLastTime = ctx.currentTime;
+      this.ctxClockLastAdvancePerfMs = nowPerf;
+      return true;
+    }
+    if (nowPerf - this.ctxClockLastAdvancePerfMs >= 380) {
+      this.tripWebAudioStallFallback(nowPerf);
+      return false;
+    }
+    return true;
+  }
+
   private rebindAudioElementForDeviceChange(
     el: HTMLAudioElement,
-    holder?: ManagedAudioHolder | null
+    holder?: ManagedAudioHolder | null,
+    options?: { isMainTrack?: boolean; hadActiveWebAudioMain?: boolean }
   ): void {
     const sinkEl = el as HTMLAudioElement & { setSinkId?: (sinkId: string) => Promise<void> };
     if (typeof sinkEl.setSinkId === 'function') {
       const targetSink = isTauriRuntime() ? '' : this.preferredSinkId || '';
-      void sinkEl.setSinkId(targetSink).catch(() => {});
+      void sinkEl.setSinkId(targetSink).catch(() => {
+        if (!isTauriRuntime() && targetSink !== '') {
+          this.preferredSinkId = '';
+          void sinkEl.setSinkId?.('').catch(() => {});
+        }
+      });
+    }
+
+    if (holder) {
+      holder.gestureUnlocked = false;
     }
 
     const hasSource = Boolean(el.getAttribute('src') || el.src);
-    if (!hasSource || el.readyState === 0) return;
+    if (!hasSource || el.readyState === 0) {
+      if (holder && this.wasPlaying && options?.isMainTrack) {
+        holder.pendingPlayAfterRebind = true;
+      }
+      return;
+    }
 
     const wasActive = !el.paused && !el.ended;
     const curTime = Number.isFinite(el.currentTime) ? Math.max(0, el.currentTime) : 0;
 
     if (holder) {
+      holder.pendingPlayAfterRebind =
+        wasActive || Boolean(options?.isMainTrack && (this.wasPlaying || options?.hadActiveWebAudioMain));
       holder.pendingSeekSec = curTime;
       holder.lastPlayRetryPerfMs = 0;
       try {
@@ -2029,11 +2123,15 @@ class AudioPreviewEngine {
   }
 
   public handleAudioDeviceChange(): void {
+    const hadActiveWebAudioMain = this.activeWebAudioMainTracks.size > 0;
+    const nowPerf = typeof performance !== 'undefined' ? performance.now() : Date.now();
+
     // 1. Tear down active WebAudio nodes & recreate AudioContext so OS audio unit binds to new output device
-    this.stopSkim();
+    this.stopSkim(true);
     this.stopWebAudioMainTracks(true);
     this.stopAllWebAudioBgm();
     this.stopWebAudioAux('intro_vo');
+    this.stopContinuousBleepTone(true);
     for (const node of this.activeNodes) {
       try {
         if ('stop' in node && typeof (node as OscillatorNode).stop === 'function') {
@@ -2046,6 +2144,14 @@ class AudioPreviewEngine {
     }
     this.activeNodes = [];
     this.stretchedChunkCache.clear();
+    this.decodedAuxBuffers.clear();
+    this.decodingAuxUrls.clear();
+    this.resetWebAudioClockMonitor();
+    this.webAudioStalledUntilPerfMs = 0;
+    this.playStartConfirmed = false;
+    this.awaitingWebAudioResume = false;
+    this.playStartPerfMs = nowPerf;
+    this.trackStartBaselineSec.clear();
 
     if (this.ctx) {
       const oldCtx = this.ctx;
@@ -2059,7 +2165,10 @@ class AudioPreviewEngine {
 
     // 2. Rebind native HTMLAudioElements to the new OS default output device
     for (const holder of this.trackElements.values()) {
-      this.rebindAudioElementForDeviceChange(holder.audio, holder);
+      this.rebindAudioElementForDeviceChange(holder.audio, holder, {
+        isMainTrack: true,
+        hadActiveWebAudioMain,
+      });
     }
     for (const clipHolder of this.coldOpenClipElements.values()) {
       this.rebindAudioElementForDeviceChange(clipHolder.audio, clipHolder);
@@ -2102,7 +2211,10 @@ class AudioPreviewEngine {
     // 3. Re-arm AudioContext & force next sync frame to re-sync playback smoothly if currently playing
     if (this.wasPlaying) {
       this.forceSeekPending = true;
-      this.ensureContext();
+      const nextCtx = this.ensureContext();
+      if (nextCtx) {
+        this.unlockContextOnGesture(nextCtx);
+      }
     }
   }
 
@@ -2160,6 +2272,13 @@ class AudioPreviewEngine {
   }
 
   public async setAudioOutputDevice(deviceId: string, deviceName?: string): Promise<void> {
+    const nowPerf = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    this.suppressDeviceChangeUntilPerfMs = nowPerf + 1200;
+    if (this.deviceChangeTimer) {
+      clearTimeout(this.deviceChangeTimer);
+      this.deviceChangeTimer = null;
+    }
+
     this.preferredSinkId = deviceId;
     this.preferredOutputName = deviceName || '';
     if (typeof localStorage !== 'undefined') {
@@ -2179,6 +2298,9 @@ class AudioPreviewEngine {
 
     if (isTauriRuntime() && deviceName) {
       await invoke('native_audio_set_default_output_device', { deviceName });
+      await new Promise((resolve) => setTimeout(resolve, 140));
+      const postSwitchPerf = typeof performance !== 'undefined' ? performance.now() : Date.now();
+      this.suppressDeviceChangeUntilPerfMs = postSwitchPerf + 900;
     }
 
     this.handleAudioDeviceChange();
@@ -2201,7 +2323,8 @@ class AudioPreviewEngine {
     label: string,
     playbackRate: number,
     loop = false,
-    fallbackFilePath?: string
+    fallbackFilePath?: string,
+    isMainTrack = false
   ): ManagedAudioHolder | null {
     const resolvedUrl =
       normalizePlayableAudioUrl(rawUrl, filePath, false) ||
@@ -2228,6 +2351,9 @@ class AudioPreviewEngine {
       retriedSourcePath: false,
       retriedTranscode: false,
       failedFatal: false,
+      isMainTrack,
+      pendingPlayAfterRebind: false,
+      retriedPortRefresh: false,
     };
 
     el.addEventListener('loadedmetadata', () => {
@@ -2243,12 +2369,22 @@ class AudioPreviewEngine {
           // Ignore transient seek race
         }
       }
-      if (this.wasPlaying && el.paused && !el.ended && this.activeWebAudioMainTracks.size === 0 && el.volume > 0.001) {
-        this.safePlayElement(el, this.playbackGeneration, undefined, { isMainTrackElement: true });
+      const shouldResumeAfterRebind = Boolean(holder.pendingPlayAfterRebind);
+      holder.pendingPlayAfterRebind = false;
+      if (
+        this.wasPlaying &&
+        el.paused &&
+        !el.ended &&
+        (!holder.isMainTrack || this.activeWebAudioMainTracks.size === 0) &&
+        (shouldResumeAfterRebind || el.volume > 0.001)
+      ) {
+        this.safePlayElement(el, this.playbackGeneration, undefined, {
+          isMainTrackElement: Boolean(holder.isMainTrack),
+        });
       }
     });
 
-    el.addEventListener('error', () => {
+    const runFallbackErrorChain = () => {
       // 1. 优先尝试回退到原始导入音频路径（防止 /tmp 会话归一化缓存被系统清理后工程无法播放）
       if (!holder.retriedSourcePath && fallbackFilePath && fallbackFilePath !== filePath) {
         const altSourceUrl = normalizePlayableAudioUrl(undefined, fallbackFilePath, false);
@@ -2258,8 +2394,10 @@ class AudioPreviewEngine {
           holder.url = altSourceUrl;
           el.src = altSourceUrl;
           el.load();
-          if (this.wasPlaying && this.activeWebAudioMainTracks.size === 0) {
-            this.safePlayElement(el, this.playbackGeneration, undefined, { isMainTrackElement: true });
+          if (this.wasPlaying && (!holder.isMainTrack || this.activeWebAudioMainTracks.size === 0)) {
+            this.safePlayElement(el, this.playbackGeneration, undefined, {
+              isMainTrackElement: Boolean(holder.isMainTrack),
+            });
           }
           return;
         }
@@ -2273,8 +2411,10 @@ class AudioPreviewEngine {
           holder.url = fallbackWavUrl;
           el.src = fallbackWavUrl;
           el.load();
-          if (this.wasPlaying && this.activeWebAudioMainTracks.size === 0) {
-            this.safePlayElement(el, this.playbackGeneration, undefined, { isMainTrackElement: true });
+          if (this.wasPlaying && (!holder.isMainTrack || this.activeWebAudioMainTracks.size === 0)) {
+            this.safePlayElement(el, this.playbackGeneration, undefined, {
+              isMainTrackElement: Boolean(holder.isMainTrack),
+            });
           }
           return;
         }
@@ -2284,6 +2424,41 @@ class AudioPreviewEngine {
         sourceKey,
         `⚠️ 音轨「${label}」音频流加载失败，请检查本地音频文件是否仍存在或重新导入音频`
       );
+    };
+
+    el.addEventListener('error', () => {
+      if (
+        isTauriRuntime() &&
+        !holder.retriedPortRefresh &&
+        holder.url.startsWith('http://127.0.0.1:')
+      ) {
+        holder.retriedPortRefresh = true;
+        void ensureNativeAudioServerPort(true)
+          .then((freshPort) => {
+            if (holder.failedFatal) return;
+            const refreshedUrl =
+              freshPort > 0
+                ? holder.url.replace(/^http:\/\/127\.0\.0\.1:\d+/, `http://127.0.0.1:${freshPort}`)
+                : holder.url;
+            if (freshPort > 0 && refreshedUrl !== holder.url) {
+              holder.url = refreshedUrl;
+              el.src = refreshedUrl;
+              el.load();
+              if (this.wasPlaying && (!holder.isMainTrack || this.activeWebAudioMainTracks.size === 0)) {
+                this.safePlayElement(el, this.playbackGeneration, undefined, {
+                  isMainTrackElement: Boolean(holder.isMainTrack),
+                });
+              }
+              return;
+            }
+            runFallbackErrorChain();
+          })
+          .catch(() => {
+            runFallbackErrorChain();
+          });
+        return;
+      }
+      runFallbackErrorChain();
     });
 
     el.src = resolvedUrl;
@@ -2395,6 +2570,7 @@ class AudioPreviewEngine {
   public requestSeek(): void {
     this.forceSeekPending = true;
     this.mainElementSeekGen += 1;
+    this.clearScheduledNextSpanTracks(true);
     this.playStartPerfMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
     if (this.wasPlaying) {
       this.playStartConfirmed = false;
@@ -2455,7 +2631,8 @@ class AudioPreviewEngine {
           tr.name,
           rate,
           false,
-          tr.sourceFilePath
+          tr.sourceFilePath,
+          true
         );
         if (created) {
           created.sourceKey = sourceKey;
@@ -2636,6 +2813,16 @@ class AudioPreviewEngine {
     this.playStartConfirmed = false;
     this.awaitingWebAudioResume = false;
     this.trackStartBaselineSec.clear();
+    this.resetWebAudioClockMonitor();
+    if (this.ctx && (this.ctx.state as string) === 'interrupted') {
+      const deadCtx = this.ctx;
+      this.ctx = null;
+      try {
+        void deadCtx.close().catch(() => {});
+      } catch {
+        // Ignore close errors
+      }
+    }
     const ctx = this.ensureContext();
     if (ctx && ctx.state !== 'running') {
       this.unlockContextOnGesture(ctx);
@@ -2665,6 +2852,7 @@ class AudioPreviewEngine {
     const anySolo = state.tracks.some((t) => t.solo) || Boolean(state.introBgm?.solo);
     let webAudioChunksReady =
       useProxy &&
+      this.playStartPerfMs >= this.webAudioStalledUntilPerfMs &&
       Boolean(ctx) &&
       !mapped.inColdOpen &&
       !mapped.inIntroOrGapSilence &&
@@ -2678,8 +2866,10 @@ class AudioPreviewEngine {
         const rawTrAbsSec = mapped.sourceSec - effOffset;
         if (rawTrAbsSec < -0.005) continue;
         const trAbsSec = Math.max(0, rawTrAbsSec);
-        const chunkIdx = Math.max(0, Math.floor(trAbsSec / SKIM_CHUNK_DURATION_SEC));
         const baseUrl = normalizePlayableAudioUrl(tr.audioUrl, tr.filePath, false);
+        const chunkIdx = isProxyStreamUrl(baseUrl)
+          ? Math.max(0, Math.floor(trAbsSec / SKIM_CHUNK_DURATION_SEC))
+          : 0;
         const chunkUrl = appendProxyChunkUrl(
           baseUrl,
           chunkIdx,
@@ -2732,9 +2922,7 @@ class AudioPreviewEngine {
                 holder.gestureUnlocked = true;
                 if (
                   this.elPlayTokenMap.get(holder.audio) === unlockToken &&
-                  (!this.wasPlaying ||
-                    this.activeWebAudioMainTracks.size > 0 ||
-                    this.awaitingWebAudioResume)
+                  (!this.wasPlaying || this.activeWebAudioMainTracks.size > 0)
                 ) {
                   try {
                     holder.audio.pause();
@@ -3103,6 +3291,7 @@ class AudioPreviewEngine {
     this.trackStartBaselineSec.clear();
     this.seekStallStartPerfMs = 0;
     this.lastSpanIndex = null;
+    this.resetWebAudioClockMonitor();
     if (!preserveSkim) {
       this.stopSkim(true);
     }
@@ -3169,6 +3358,10 @@ class AudioPreviewEngine {
    * playhead stays tightly locked to what the listener actually hears).
    */
   private getAudibleCtxTime(ctx: AudioContext): number {
+    if (this.audibleClockCtx !== ctx) {
+      this.audibleClockCtx = ctx;
+      this.audibleClockLastSec = 0;
+    }
     const rawNow = ctx.currentTime;
     const baseLat =
       typeof ctx.baseLatency === 'number' && Number.isFinite(ctx.baseLatency) ? ctx.baseLatency : 0;
@@ -3176,6 +3369,9 @@ class AudioPreviewEngine {
       typeof ctx.outputLatency === 'number' && Number.isFinite(ctx.outputLatency)
         ? ctx.outputLatency
         : 0;
+    const clampedLatency = Math.max(0, Math.min(0.65, baseLat + outLat));
+    let computed = Math.max(0, rawNow - clampedLatency);
+
     if (typeof ctx.getOutputTimestamp === 'function') {
       const ts = ctx.getOutputTimestamp();
       if (ts && typeof ts.contextTime === 'number' && Number.isFinite(ts.contextTime)) {
@@ -3184,17 +3380,19 @@ class AudioPreviewEngine {
           ts.contextTime <= rawNow &&
           rawNow - ts.contextTime <= 0.65
         ) {
-          return ts.contextTime;
-        }
-        // CoreAudio 冷启动初期 DAC 尚未给出非零 contextTime 时，使用显式保底延迟补偿避免游标抢跑
-        if (ts.contextTime === 0 && rawNow > 0 && rawNow < 0.8) {
+          computed = ts.contextTime;
+        } else if (ts.contextTime === 0 && rawNow > 0 && rawNow < 0.8) {
+          // CoreAudio 冷启动初期 DAC 尚未给出非零 contextTime 时，使用显式保底延迟补偿避免游标抢跑
           const coldLatency = Math.max(0.04, Math.min(0.65, baseLat + outLat));
-          return Math.max(0, rawNow - coldLatency);
+          computed = Math.max(0, rawNow - coldLatency);
         }
       }
     }
-    const clampedLatency = Math.max(0, Math.min(0.65, baseLat + outLat));
-    return Math.max(0, rawNow - clampedLatency);
+
+    // 保证单调不回退：防止 CoreAudio 时间戳抖动导致 expectedInChunk 回跳触发重播死循环
+    const monotonic = Math.max(this.audibleClockLastSec, computed);
+    this.audibleClockLastSec = monotonic;
+    return monotonic;
   }
 
   /**
@@ -3226,7 +3424,7 @@ class AudioPreviewEngine {
       const voEndSec = voStartSec + timeline.introVoiceoverDurationSec;
 
       if (currentPlayheadSec < prefixSec - 0.002) {
-        if (this.ctx?.state === 'suspended' && nowPerf - this.playStartPerfMs < 500) {
+        if (this.ctx?.state === 'suspended' && nowPerf - this.playStartPerfMs < 280) {
           nextPlayheadSec = currentPlayheadSec;
         } else {
           // Prefix region: lock playhead tightly to sample-accurate Web Audio hardware clock when available
@@ -3355,11 +3553,11 @@ class AudioPreviewEngine {
           this.activeWebAudioMainTracks.size === 0 &&
           this.awaitingWebAudioResume &&
           Boolean(this.ctx && this.ctx.state !== 'running') &&
-          nowPerf - this.playStartPerfMs < 500;
+          nowPerf - this.playStartPerfMs < 280;
         if (waitingWebAudioResume) {
           nextPlayheadSec = currentPlayheadSec;
         } else {
-          if (this.awaitingWebAudioResume && (!this.ctx || this.ctx.state === 'running' || nowPerf - this.playStartPerfMs >= 500)) {
+          if (this.awaitingWebAudioResume && (!this.ctx || this.ctx.state === 'running' || nowPerf - this.playStartPerfMs >= 280)) {
             this.awaitingWebAudioResume = false;
           }
 
@@ -3424,9 +3622,9 @@ class AudioPreviewEngine {
           this.activeWebAudioMainTracks.size > 0 &&
           spanHit &&
           this.lastSpanIndex === spanHit.span.spanIndex &&
-          this.ctx?.state === 'running'
+          this.isWebAudioContextHealthy(this.ctx, nowPerf)
         ) {
-          const ctxNow = this.getAudibleCtxTime(this.ctx);
+          const ctxNow = this.getAudibleCtxTime(this.ctx!);
           const { span } = spanHit;
           const primaryClockTrack = pickPrimarySyncTrack(playable);
           const orderedClockTracks =
@@ -3954,7 +4152,8 @@ class AudioPreviewEngine {
           tr.name,
           playbackRate,
           false,
-          tr.sourceFilePath
+          tr.sourceFilePath,
+          true
         );
         if (!created) continue;
         created.sourceKey = sourceKey;
@@ -4065,12 +4264,20 @@ class AudioPreviewEngine {
             gain > 0.05 ||
             Math.abs(audioEl.currentTime - targetTrackSec) > 0.04));
       if (!inStartupGrace || shouldForceSpliceSeek) {
+        const secondaryContinuousDriftSec =
+          primaryActualSourceSec !== null ? 0.08 : 0.22;
+        const secondaryCooldownMs =
+          primaryActualSourceSec !== null ? 450 : 500;
         this.seekHolderOnSpliceOnly(
           holder,
           targetTrackSec,
           shouldForceSpliceSeek,
-          isPrimarySyncTrack ? 0.22 : gain > 0.05 ? 0.035 : 0.15,
-          isPrimarySyncTrack ? 400 : 280
+          isPrimarySyncTrack
+            ? 0.22
+            : gain > 0.05
+            ? secondaryContinuousDriftSec
+            : 0.25,
+          isPrimarySyncTrack ? 400 : secondaryCooldownMs
         );
       }
       this.applySlewedVolume(
@@ -4092,7 +4299,10 @@ class AudioPreviewEngine {
         (crossedCutOrScrub || wasUsingWebAudioMain || nowPerf - holder.lastPlayRetryPerfMs > 240)
       ) {
         holder.lastPlayRetryPerfMs = nowPerf;
-        if (audioEl.ended || Math.abs(audioEl.currentTime - targetTrackSec) > 0.015) {
+        if (
+          !audioEl.seeking &&
+          (audioEl.ended || Math.abs(audioEl.currentTime - targetTrackSec) > 0.015)
+        ) {
           try {
             audioEl.currentTime = targetTrackSec;
           } catch {
@@ -4167,6 +4377,37 @@ class AudioPreviewEngine {
     return { buf: stretched, effectiveRate: Number(rateKey) };
   }
 
+  private prewarmStretchQueue = new Set<string>();
+
+  private scheduleStretchedChunkPrewarm(
+    ctx: AudioContext,
+    chunkUrl: string | undefined,
+    playbackRate: number
+  ): void {
+    const safeRate = Math.max(0.5, Math.min(3.5, playbackRate || 1.0));
+    if (Math.abs(safeRate - 1.0) <= 0.015 || !chunkUrl) return;
+    const rawBuf = this.decodedAuxBuffers.get(chunkUrl);
+    if (!rawBuf) return;
+    const rateKey = safeRate.toFixed(2);
+    const cacheKey = `${chunkUrl}|${rateKey}`;
+    if (this.stretchedChunkCache.has(cacheKey) || this.prewarmStretchQueue.has(cacheKey)) {
+      return;
+    }
+    this.prewarmStretchQueue.add(cacheKey);
+    const runPrewarm = () => {
+      this.prewarmStretchQueue.delete(cacheKey);
+      if (!this.wasPlaying || this.ctx !== ctx) return;
+      const buf = this.decodedAuxBuffers.get(chunkUrl);
+      if (!buf) return;
+      this.getOrCreateStretchedChunk(ctx, chunkUrl, buf, safeRate);
+    };
+    if (typeof setTimeout === 'function') {
+      setTimeout(runPrewarm, 0);
+    } else {
+      runPrewarm();
+    }
+  }
+
   private activeWebAudioMainTracks: Map<
     string,
     {
@@ -4178,10 +4419,48 @@ class AudioPreviewEngine {
       startedCtxTime: number;
       startedInChunkSec: number;
       startedSilent?: boolean;
+      spanIndex: number;
+      spanEndEditedSec: number;
+      spanEndCtxTime: number;
+      fadeOutLocked?: boolean;
+      lastDriftResyncPerfMs?: number;
     }
   > = new Map();
 
+  private scheduledNextSpanTracks: Map<
+    string,
+    {
+      source: AudioBufferSourceNode;
+      gainNode: GainNode;
+      chunkIdx: number;
+      chunkUrl: string;
+      playbackRate: number;
+      startedCtxTime: number;
+      startedInChunkSec: number;
+      startedSilent?: boolean;
+      spanIndex: number;
+      spanEndEditedSec: number;
+      spanEndCtxTime: number;
+    }
+  > = new Map();
+  private scheduledNextSpanIndex: number | null = null;
+
+  private clearScheduledNextSpanTracks(immediate = true): void {
+    if (this.scheduledNextSpanTracks.size === 0) {
+      this.scheduledNextSpanIndex = null;
+      return;
+    }
+    const ctx = this.ctx;
+    const entries = Array.from(this.scheduledNextSpanTracks.values());
+    this.scheduledNextSpanTracks.clear();
+    this.scheduledNextSpanIndex = null;
+    for (const entry of entries) {
+      this.retireSkimTrack(entry, ctx, 0.008, immediate);
+    }
+  }
+
   private stopWebAudioMainTracks(immediate = false): void {
+    this.clearScheduledNextSpanTracks(true);
     if (this.activeWebAudioMainTracks.size === 0) return;
     const ctx = this.ctx;
     const entries = Array.from(this.activeWebAudioMainTracks.values());
@@ -4212,11 +4491,24 @@ class AudioPreviewEngine {
       this.stopWebAudioMainTracks(true);
       return false;
     }
+    if (!this.isWebAudioContextHealthy(ctx, nowPerf)) {
+      this.stopWebAudioMainTracks(true);
+      return false;
+    }
 
     const preloadTriggerInChunkSec = Math.max(
       6,
       SKIM_CHUNK_DURATION_SEC - 12 * Math.max(1, playbackRate)
     );
+    const curSpanHit = findBodyPlaybackSpan(timeline.playbackSpans, playheadSec);
+    const nextSpan =
+      curSpanHit && curSpanHit.arrayIdx + 1 < timeline.playbackSpans.length
+        ? timeline.playbackSpans[curSpanHit.arrayIdx + 1]
+        : null;
+    const shouldPreloadNextSpan =
+      Boolean(nextSpan) &&
+      Boolean(curSpanHit) &&
+      curSpanHit!.span.editedEndSec - playheadSec <= 8 * Math.max(1, playbackRate);
 
     // Verify all non-muted tracks' current 30s chunk is decoded (pre-fetching any missing chunks)
     let allReady = true;
@@ -4226,15 +4518,31 @@ class AudioPreviewEngine {
       const rawTrAbsSec = sourceSec - effOffset;
       if (rawTrAbsSec < -0.005) continue;
       const trAbsSec = Math.max(0, rawTrAbsSec);
-      const chunkIdx = Math.max(0, Math.floor(trAbsSec / SKIM_CHUNK_DURATION_SEC));
       const baseUrl = normalizePlayableAudioUrl(tr.audioUrl, tr.filePath, false);
+      const isProxy = isProxyStreamUrl(baseUrl);
+      const chunkIdx = isProxy
+        ? Math.max(0, Math.floor(trAbsSec / SKIM_CHUNK_DURATION_SEC))
+        : 0;
       const proxyGainDb = resolveProxyGainDb(tr, state.loudnessAligned);
       const chunkUrl = appendProxyChunkUrl(baseUrl, chunkIdx, proxyGainDb);
       if (!chunkUrl || !this.decodedAuxBuffers.has(chunkUrl)) {
         this.preloadDecodedUrl(chunkUrl);
         allReady = false;
-      } else if (trAbsSec - chunkIdx * SKIM_CHUNK_DURATION_SEC > preloadTriggerInChunkSec) {
-        this.preloadDecodedUrl(appendProxyChunkUrl(baseUrl, chunkIdx + 1, proxyGainDb));
+      } else if (isProxy) {
+        if (trAbsSec - chunkIdx * SKIM_CHUNK_DURATION_SEC > preloadTriggerInChunkSec) {
+          const nextChunkUrl = appendProxyChunkUrl(baseUrl, chunkIdx + 1, proxyGainDb);
+          this.preloadDecodedUrl(nextChunkUrl);
+          this.scheduleStretchedChunkPrewarm(ctx, nextChunkUrl, playbackRate);
+        }
+        if (shouldPreloadNextSpan && nextSpan) {
+          const nextTrAbsSec = Math.max(0, nextSpan.sourceStartSec - effOffset);
+          const nextChunkIdx = Math.max(0, Math.floor(nextTrAbsSec / SKIM_CHUNK_DURATION_SEC));
+          if (nextChunkIdx !== chunkIdx) {
+            const nextSpanChunkUrl = appendProxyChunkUrl(baseUrl, nextChunkIdx, proxyGainDb);
+            this.preloadDecodedUrl(nextSpanChunkUrl);
+            this.scheduleStretchedChunkPrewarm(ctx, nextSpanChunkUrl, playbackRate);
+          }
+        }
       }
     }
     if (!allReady) return false;
@@ -4243,6 +4551,65 @@ class AudioPreviewEngine {
     const masterSrcMs = sourceSec * 1000;
     const activeIds = new Set<string>();
     let expectedAudibleTracks = 0;
+
+    // 切点样本级预排期晋升：若此前已精确在 cutCtxTime 预调度下一 span，则直接无损接管，0ms 泄漏与吞字头
+    if (
+      crossedCutOrScrub &&
+      !this.forceSeekPending &&
+      this.scheduledNextSpanIndex === mapped.spanIndex &&
+      this.scheduledNextSpanTracks.size > 0
+    ) {
+      let allPromotable = true;
+      let expectedPromoteCount = 0;
+      for (const tr of playableTracks) {
+        if (tr.muted || (anySolo && !tr.solo)) continue;
+        const effOffset =
+          state.recordingMode === 'same_room_sync' ? 0 : (tr.syncOffsetMs || 0) / 1000;
+        const rawTargetAbsSec = sourceSec - effOffset;
+        if (rawTargetAbsSec < -0.005) continue;
+        const targetAbsSec = Math.max(0, rawTargetAbsSec);
+        const baseUrl = normalizePlayableAudioUrl(tr.audioUrl, tr.filePath, false);
+        const isProxy = isProxyStreamUrl(baseUrl);
+        const chunkIdx = isProxy
+          ? Math.max(0, Math.floor(targetAbsSec / SKIM_CHUNK_DURATION_SEC))
+          : 0;
+        const proxyGainDb = resolveProxyGainDb(tr, state.loudnessAligned);
+        const chunkUrl = appendProxyChunkUrl(baseUrl, chunkIdx, proxyGainDb);
+        const sched = this.scheduledNextSpanTracks.get(tr.id);
+        expectedPromoteCount += 1;
+        if (
+          !sched ||
+          sched.chunkIdx !== chunkIdx ||
+          sched.chunkUrl !== chunkUrl ||
+          Math.abs(sched.playbackRate - playbackRate) > 0.02 ||
+          sched.startedCtxTime > now + 0.08
+        ) {
+          allPromotable = false;
+          break;
+        }
+      }
+      if (allPromotable && expectedPromoteCount > 0) {
+        for (const [id, oldEntry] of this.activeWebAudioMainTracks.entries()) {
+          if (!oldEntry.fadeOutLocked) {
+            this.retireSkimTrack(oldEntry, ctx, 0.006);
+          }
+          this.activeWebAudioMainTracks.delete(id);
+        }
+        for (const [id, schedEntry] of this.scheduledNextSpanTracks.entries()) {
+          this.activeWebAudioMainTracks.set(id, {
+            ...schedEntry,
+            fadeOutLocked: false,
+          });
+        }
+        this.scheduledNextSpanTracks.clear();
+        this.scheduledNextSpanIndex = null;
+        crossedCutOrScrub = false;
+      } else {
+        this.clearScheduledNextSpanTracks(true);
+      }
+    } else if (crossedCutOrScrub) {
+      this.clearScheduledNextSpanTracks(true);
+    }
 
     type PendingWebAudioStart = {
       trackId: string;
@@ -4253,6 +4620,7 @@ class AudioPreviewEngine {
       stretchedOffsetSec: number;
       inChunkSec: number;
       gain: number;
+      lastDriftResyncPerfMs?: number;
       oldEntry?: { source: AudioBufferSourceNode; gainNode: GainNode };
     };
     const pendingStarts: PendingWebAudioStart[] = [];
@@ -4280,10 +4648,13 @@ class AudioPreviewEngine {
       }
       expectedAudibleTracks += 1;
       const targetAbsSec = Math.max(0, rawTargetAbsSec);
-      const chunkIdx = Math.max(0, Math.floor(targetAbsSec / SKIM_CHUNK_DURATION_SEC));
+      const baseUrl = normalizePlayableAudioUrl(tr.audioUrl, tr.filePath, false);
+      const isProxy = isProxyStreamUrl(baseUrl);
+      const chunkIdx = isProxy
+        ? Math.max(0, Math.floor(targetAbsSec / SKIM_CHUNK_DURATION_SEC))
+        : 0;
       const inChunkSec = targetAbsSec - chunkIdx * SKIM_CHUNK_DURATION_SEC;
 
-      const baseUrl = normalizePlayableAudioUrl(tr.audioUrl, tr.filePath, false);
       const proxyGainDb = resolveProxyGainDb(tr, state.loudnessAligned);
       const chunkUrl = appendProxyChunkUrl(baseUrl, chunkIdx, proxyGainDb);
       const buf = chunkUrl ? this.decodedAuxBuffers.get(chunkUrl) : undefined;
@@ -4345,6 +4716,7 @@ class AudioPreviewEngine {
       );
 
       const existing = this.activeWebAudioMainTracks.get(tr.id);
+      let nextDriftResyncPerfMs = existing?.lastDriftResyncPerfMs;
       if (existing) {
         const audibleNow = this.getAudibleCtxTime(ctx);
         const inOutputWarmup = audibleNow < existing.startedCtxTime;
@@ -4352,25 +4724,32 @@ class AudioPreviewEngine {
           existing.startedInChunkSec +
           Math.max(0, audibleNow - existing.startedCtxTime) * existing.playbackRate;
         const drift = Math.abs(inChunkSec - expectedInChunk);
+        const driftThreshold = Math.min(0.28, 0.18 * Math.max(1, effectiveRate));
+        const driftCooldownOk = nowPerf - (existing.lastDriftResyncPerfMs ?? 0) >= 600;
+        const driftExceeded = !inOutputWarmup && drift > driftThreshold && driftCooldownOk;
         const needsResync =
           crossedCutOrScrub ||
           existing.chunkIdx !== chunkIdx ||
           existing.chunkUrl !== chunkUrl ||
           Math.abs(existing.playbackRate - effectiveRate) > 0.015 ||
-          (!inOutputWarmup && drift > Math.min(0.14, 0.085 * Math.max(1, effectiveRate))) ||
-          expectedInChunk >= buf.duration - 0.04 * effectiveRate;
+          driftExceeded;
         if (!needsResync) {
-          if (gain <= 0.0001) {
-            existing.gainNode.gain.cancelScheduledValues(now);
-            existing.gainNode.gain.setTargetAtTime(0, now, 0.003);
-            existing.startedSilent = true;
-          } else if (existing.startedSilent || now > existing.startedCtxTime + 0.008) {
-            existing.gainNode.gain.cancelScheduledValues(now);
-            existing.gainNode.gain.setTargetAtTime(gain, now, 0.015);
-            existing.startedSilent = false;
+          if (!existing.fadeOutLocked) {
+            if (gain <= 0.0001) {
+              existing.gainNode.gain.cancelScheduledValues(now);
+              existing.gainNode.gain.setTargetAtTime(0, now, 0.003);
+              existing.startedSilent = true;
+            } else if (existing.startedSilent || now > existing.startedCtxTime + 0.008) {
+              existing.gainNode.gain.cancelScheduledValues(now);
+              existing.gainNode.gain.setTargetAtTime(gain, now, 0.015);
+              existing.startedSilent = false;
+            }
           }
           activeIds.add(tr.id);
           continue;
+        }
+        if (driftExceeded) {
+          nextDriftResyncPerfMs = nowPerf;
         }
         this.activeWebAudioMainTracks.delete(tr.id);
       }
@@ -4384,6 +4763,7 @@ class AudioPreviewEngine {
         stretchedOffsetSec,
         inChunkSec,
         gain,
+        lastDriftResyncPerfMs: nextDriftResyncPerfMs,
         oldEntry: existing,
       });
     }
@@ -4421,6 +4801,13 @@ class AudioPreviewEngine {
           startedCtxTime: startAt,
           startedInChunkSec: item.inChunkSec,
           startedSilent,
+          spanIndex: curSpanHit ? curSpanHit.span.spanIndex : mapped.spanIndex,
+          spanEndEditedSec: curSpanHit ? curSpanHit.span.editedEndSec : playheadSec,
+          spanEndCtxTime: curSpanHit
+            ? startAt + Math.max(0, (curSpanHit.span.editedEndSec - playheadSec) / item.effectiveRate)
+            : startAt,
+          fadeOutLocked: false,
+          lastDriftResyncPerfMs: item.lastDriftResyncPerfMs,
         };
         this.activeWebAudioMainTracks.set(item.trackId, entry);
         activeIds.add(item.trackId);
@@ -4449,6 +4836,224 @@ class AudioPreviewEngine {
     if (expectedAudibleTracks > 0 && activeIds.size === 0) {
       this.stopWebAudioMainTracks(true);
       return false;
+    }
+
+    // 样本级前瞻切点预排期：临近切缝 <= 85ms 且下一段 chunk 已解码时，在精确硬件切点停旧起新
+    if (
+      !crossedCutOrScrub &&
+      curSpanHit &&
+      nextSpan &&
+      Math.abs(nextSpan.editedStartSec - curSpanHit.span.editedEndSec) < 0.05 &&
+      this.scheduledNextSpanIndex !== nextSpan.spanIndex
+    ) {
+      const effectiveRateRef = Math.max(0.5, Math.min(3.5, playbackRate));
+      const remainingRealSec =
+        (curSpanHit.span.editedEndSec - playheadSec) / effectiveRateRef;
+      if (remainingRealSec > 0 && remainingRealSec <= 0.085) {
+        let refTrack: SpeakerTrack | null = null;
+        let refEntry:
+          | {
+              source: AudioBufferSourceNode;
+              gainNode: GainNode;
+              chunkIdx: number;
+              chunkUrl: string;
+              playbackRate: number;
+              startedCtxTime: number;
+              startedInChunkSec: number;
+              startedSilent?: boolean;
+              spanIndex: number;
+              spanEndEditedSec: number;
+              spanEndCtxTime: number;
+              fadeOutLocked?: boolean;
+            }
+          | undefined;
+        for (const tr of playableTracks) {
+          const e = this.activeWebAudioMainTracks.get(tr.id);
+          if (e) {
+            refTrack = tr;
+            refEntry = e;
+            break;
+          }
+        }
+
+        if (refTrack && refEntry) {
+          const refEffOffset =
+            state.recordingMode === 'same_room_sync' ? 0 : (refTrack.syncOffsetMs || 0) / 1000;
+          const endInChunkRef =
+            curSpanHit.span.sourceEndSec -
+            refEffOffset -
+            refEntry.chunkIdx * SKIM_CHUNK_DURATION_SEC;
+          const rawCutCtxTime =
+            refEntry.startedCtxTime +
+            (endInChunkRef - refEntry.startedInChunkSec) / refEntry.playbackRate;
+          const cutCtxTime = Math.max(ctx.currentTime + 0.006, rawCutCtxTime);
+
+          type NextSpanPrepItem = {
+            trackId: string;
+            chunkIdx: number;
+            chunkUrl: string;
+            activeBuf: AudioBuffer;
+            effectiveRate: number;
+            stretchedOffsetSec: number;
+            inChunkSec: number;
+            gain: number;
+          };
+          const nextPrepItems: NextSpanPrepItem[] = [];
+          let nextAllReady = true;
+          const nextMapped = resolveEditedPlayheadToSource(
+            state,
+            timeline,
+            nextSpan.editedStartSec + 0.001
+          );
+          const nextDominantSpeakerId = nextMapped.activeSpeakerId ?? dominantSpeakerId;
+          const nextSrcMs = nextSpan.sourceStartSec * 1000;
+
+          for (const tr of playableTracks) {
+            if (tr.muted || (anySolo && !tr.solo)) continue;
+            const effOffset =
+              state.recordingMode === 'same_room_sync' ? 0 : (tr.syncOffsetMs || 0) / 1000;
+            const rawNextAbsSec = nextSpan.sourceStartSec - effOffset;
+            if (rawNextAbsSec < -0.005) continue;
+            const nextAbsSec = Math.max(0, rawNextAbsSec);
+            const nextBaseUrl = normalizePlayableAudioUrl(tr.audioUrl, tr.filePath, false);
+            const nextIsProxy = isProxyStreamUrl(nextBaseUrl);
+            const nextChunkIdx = nextIsProxy
+              ? Math.max(0, Math.floor(nextAbsSec / SKIM_CHUNK_DURATION_SEC))
+              : 0;
+            const nextInChunkSec = nextAbsSec - nextChunkIdx * SKIM_CHUNK_DURATION_SEC;
+            const nextProxyGainDb = resolveProxyGainDb(tr, state.loudnessAligned);
+            const nextChunkUrl = appendProxyChunkUrl(nextBaseUrl, nextChunkIdx, nextProxyGainDb);
+            const nextBuf = nextChunkUrl ? this.decodedAuxBuffers.get(nextChunkUrl) : undefined;
+            if (!nextBuf || nextInChunkSec < 0 || nextInChunkSec >= nextBuf.duration - 0.02) {
+              if (nextChunkUrl && !nextBuf) {
+                this.preloadDecodedUrl(nextChunkUrl);
+              }
+              nextAllReady = false;
+              break;
+            }
+            const { buf: nextActiveBuf, effectiveRate: nextEffRate } =
+              this.getOrCreateStretchedChunk(ctx, nextChunkUrl!, nextBuf, playbackRate);
+            const nextStretchedOffsetSec = Math.max(
+              0,
+              Math.min(nextActiveBuf.duration - 0.01, nextInChunkSec / nextEffRate)
+            );
+            const inExplicitMuteRange = isSourceMsInTrackMuteRange(
+              state.trackMuteRanges,
+              tr.id,
+              nextSrcMs
+            );
+            const nextTrackSpeaking = nextDominantSpeakerId === tr.id;
+            const nextActiveOv = findActiveOverlapForTrack(
+              timeline.overlapRegions,
+              tr.id,
+              nextSpan.editedStartSec + 0.001,
+              0.04,
+              0.08
+            );
+            const nextGain = computePreviewVocalTrackGain({
+              track: tr,
+              playableAutoGainDbs,
+              playableTrackCount: playableTracks.length,
+              loudnessAligned: state.loudnessAligned,
+              hasBakedProxyGain: hasServerBakedProxyGain(nextBaseUrl, true, state.loudnessAligned),
+              anySolo,
+              autoSoloMode: state.autoSoloMode,
+              duckAttenuationDb: state.duckAttenuationDb,
+              recordingMode: state.recordingMode,
+              dominantSpeakerId: nextDominantSpeakerId,
+              trackRecentlyOrSoonSpeaking: nextTrackSpeaking,
+              activeOverlap: nextActiveOv,
+              isBleeped: nextMapped.isBleeped,
+              inExplicitMuteRange,
+              isTokenTrackMuted: Boolean(
+                nextMapped.isTrackMuted &&
+                  !nextMapped.isMouthClickCleaned &&
+                  nextMapped.mutedSpeakerId === tr.id
+              ),
+            });
+            nextPrepItems.push({
+              trackId: tr.id,
+              chunkIdx: nextChunkIdx,
+              chunkUrl: nextChunkUrl!,
+              activeBuf: nextActiveBuf,
+              effectiveRate: nextEffRate,
+              stretchedOffsetSec: nextStretchedOffsetSec,
+              inChunkSec: nextInChunkSec,
+              gain: nextGain,
+            });
+          }
+
+          if (nextAllReady && nextPrepItems.length > 0) {
+            this.clearScheduledNextSpanTracks(true);
+            const fadeStart = Math.max(ctx.currentTime, cutCtxTime - 0.004);
+            for (const activeEntry of this.activeWebAudioMainTracks.values()) {
+              activeEntry.fadeOutLocked = true;
+              try {
+                activeEntry.gainNode.gain.cancelScheduledValues(fadeStart);
+                activeEntry.gainNode.gain.setValueAtTime(
+                  Math.max(0.0001, activeEntry.gainNode.gain.value),
+                  fadeStart
+                );
+                activeEntry.gainNode.gain.linearRampToValueAtTime(0.0001, cutCtxTime);
+                activeEntry.source.stop(cutCtxTime + 0.002);
+              } catch {
+                // Ignore already stopped source
+              }
+            }
+
+            this.scheduledNextSpanIndex = nextSpan.spanIndex;
+            for (const item of nextPrepItems) {
+              const source = ctx.createBufferSource();
+              source.buffer = item.activeBuf;
+              source.playbackRate.value = 1.0;
+
+              const gainNode = ctx.createGain();
+              const startedSilent = item.gain <= 0.0001;
+              if (startedSilent) {
+                gainNode.gain.setValueAtTime(0, cutCtxTime);
+              } else {
+                gainNode.gain.setValueAtTime(0.0001, cutCtxTime);
+                gainNode.gain.linearRampToValueAtTime(item.gain, cutCtxTime + 0.004);
+              }
+
+              source.connect(gainNode).connect(ctx.destination);
+              source.start(cutCtxTime, item.stretchedOffsetSec);
+
+              const schedEntry = {
+                source,
+                gainNode,
+                chunkIdx: item.chunkIdx,
+                chunkUrl: item.chunkUrl,
+                playbackRate: item.effectiveRate,
+                startedCtxTime: cutCtxTime,
+                startedInChunkSec: item.inChunkSec,
+                startedSilent,
+                spanIndex: nextSpan.spanIndex,
+                spanEndEditedSec: nextSpan.editedEndSec,
+                spanEndCtxTime:
+                  cutCtxTime +
+                  Math.max(0, (nextSpan.editedEndSec - nextSpan.editedStartSec) / item.effectiveRate),
+              };
+              this.scheduledNextSpanTracks.set(item.trackId, schedEntry);
+
+              source.onended = () => {
+                if (this.scheduledNextSpanTracks.get(item.trackId) === schedEntry) {
+                  this.scheduledNextSpanTracks.delete(item.trackId);
+                }
+                if (this.activeWebAudioMainTracks.get(item.trackId)?.source === source) {
+                  this.activeWebAudioMainTracks.delete(item.trackId);
+                }
+                try {
+                  source.disconnect();
+                  gainNode.disconnect();
+                } catch {
+                  // Ignore disconnect errors
+                }
+              };
+            }
+          }
+        }
+      }
     }
 
     return true;
@@ -5179,6 +5784,11 @@ class AudioPreviewEngine {
     if (!ctx) return false;
     if (ctx.state !== 'running') {
       void ctx.resume();
+      return false;
+    }
+    const nowPerf = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    if (!this.isWebAudioContextHealthy(ctx, nowPerf)) {
+      this.stopSkim();
       return false;
     }
 

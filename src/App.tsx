@@ -63,8 +63,10 @@ import {
   migratePlanningStudioState,
   personProfileToShownotesGuest,
   savePlanningStudioState,
+  selectActiveShow,
   syncRecordingArtifactsToPlan,
 } from './engine/planningStore';
+import type { EpisodeLifecycleStage, EpisodePlan } from './types/planningAndPublish';
 import {
   formatPlanPublishDateToLocalInput,
   getLifecycleStageDependency,
@@ -89,8 +91,13 @@ import {
 } from './engine/timelineEngine';
 import {
   getHeatmapBucketIndex,
-  normalizeHeatmapBuckets,
+  normalizeHeatmapSeconds,
 } from './engine/editingHeatmap';
+import {
+  applyEditingTimeDelta,
+  editingTimeTracker,
+  publishLiveEditingTime,
+} from './engine/editingTimeTracker';
 import {
   buildTranscriptBlocksFromImportedTracks,
   inspectBrowserAudioFilesWithProgress,
@@ -471,30 +478,17 @@ export const App: React.FC = () => {
   const [isPlaying, setIsPlaying] = useState(false);
   const setPlayheadSec = setGlobalPlayheadSec;
   const previewListenLastTickMsRef = useRef<number | null>(null);
-  const heatmapPendingHitsRef = useRef<Map<number, number>>(new Map());
-  const heatmapLastBucketRef = useRef<number | null>(null);
 
   const flushPreviewListenToState = useLatestCallback(() => {
     const lastMs = previewListenLastTickMsRef.current;
-    const pendingEntries = Array.from(heatmapPendingHitsRef.current.entries());
-    heatmapPendingHitsRef.current.clear();
-    if (lastMs == null && pendingEntries.length === 0) return;
+    if (lastMs == null) return;
     const nowMs = Date.now();
-    const deltaSec = lastMs != null ? Math.max(0, (nowMs - lastMs) / 1000) : 0;
-    if (lastMs != null) previewListenLastTickMsRef.current = nowMs;
+    const deltaSec = Math.max(0, (nowMs - lastMs) / 1000);
+    previewListenLastTickMsRef.current = nowMs;
     const curPos = Math.max(0, playheadRef.current ?? 0);
-    if (deltaSec <= 0.05 && curPos <= 0 && pendingEntries.length === 0) return;
+    if (deltaSec <= 0.05 && curPos <= 0) return;
     setState((prev) => {
       if (prev.tracks.length === 0) return prev;
-      let nextBuckets = prev.listeningHeatmapBuckets;
-      if (pendingEntries.length > 0) {
-        nextBuckets = normalizeHeatmapBuckets(prev.listeningHeatmapBuckets);
-        for (const [bIdx, hits] of pendingEntries) {
-          if (bIdx >= 0 && bIdx < nextBuckets.length) {
-            nextBuckets[bIdx] += hits;
-          }
-        }
-      }
       return {
         ...prev,
         previewListenTotalSec: Number(
@@ -508,7 +502,6 @@ export const App: React.FC = () => {
           ).toFixed(2)
         ),
         previewLastPositionSec: Number(curPos.toFixed(2)),
-        ...(nextBuckets ? { listeningHeatmapBuckets: nextBuckets } : {}),
       };
     });
   });
@@ -517,22 +510,10 @@ export const App: React.FC = () => {
     if (!isPlaying) {
       flushPreviewListenToState();
       previewListenLastTickMsRef.current = null;
-      heatmapLastBucketRef.current = null;
       return;
     }
 
     previewListenLastTickMsRef.current = Date.now();
-    if (timelineRef.current.totalEditedDurationSec > 0.01) {
-      const initBucket = getHeatmapBucketIndex(
-        playheadRef.current ?? 0,
-        timelineRef.current.totalEditedDurationSec
-      );
-      heatmapLastBucketRef.current = initBucket;
-      heatmapPendingHitsRef.current.set(
-        initBucket,
-        (heatmapPendingHitsRef.current.get(initBucket) ?? 0) + 1
-      );
-    }
     return () => {
       flushPreviewListenToState();
       previewListenLastTickMsRef.current = null;
@@ -616,6 +597,7 @@ export const App: React.FC = () => {
     tab: PlanningNavTab;
     seq: number;
     showId?: string;
+    planId?: string;
     openCreateShow?: boolean;
   } | null>(null);
   const welcomeNavSeqRef = useRef(0);
@@ -733,18 +715,29 @@ function attachLatestLifecycleSnapshots(baseState: PodcastProjectState): Podcast
             setIsDirty(false);
             setLastAutoSavedAt(Date.now());
           }
-        } else {
-          try {
-            window.localStorage.setItem(
-              'podcraft.autoSaveDraft',
-              JSON.stringify({
-                savedAt: new Date().toISOString(),
-                state: stateToSave,
-              })
-            );
-            setLastAutoSavedAt(Date.now());
-          } catch (storageErr) {
-            console.warn('Auto save draft storage warning:', storageErr);
+        } else if (!isPlayingRef.current) {
+          const persistDraft = () => {
+            if (isPlayingRef.current) return;
+            try {
+              window.localStorage.setItem(
+                'podcraft.autoSaveDraft',
+                JSON.stringify({
+                  savedAt: new Date().toISOString(),
+                  state: stateToSave,
+                })
+              );
+              setLastAutoSavedAt(Date.now());
+            } catch (storageErr) {
+              console.warn('Auto save draft storage warning:', storageErr);
+            }
+          };
+          const winWithIdle = window as unknown as {
+            requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number;
+          };
+          if (typeof winWithIdle.requestIdleCallback === 'function') {
+            winWithIdle.requestIdleCallback(persistDraft, { timeout: 2000 });
+          } else {
+            window.setTimeout(persistDraft, 0);
           }
         }
       } catch (err) {
@@ -758,15 +751,21 @@ function attachLatestLifecycleSnapshots(baseState: PodcastProjectState): Podcast
   }, [autoSaveEnabled, autoSaveIntervalSec]);
 
   useEffect(() => {
+    let depGuideSeen = false;
+    let ffmpegGuideSeen = false;
     try {
-      const seen = window.localStorage.getItem('tapwave_dep_guide_seen');
-      if (seen === 'true') return;
+      depGuideSeen = window.localStorage.getItem('tapwave_dep_guide_seen') === 'true';
+      ffmpegGuideSeen = window.localStorage.getItem('tapwave_ffmpeg_guide_seen') === 'true';
     } catch {
       // ignore
     }
+    if (depGuideSeen && ffmpegGuideSeen) return;
     const timer = setTimeout(() => {
       void getDependenciesStatus().then((status) => {
-        if (status && !status.modelsReady) {
+        if (!status) return;
+        const needFfmpegPrompt = !status.hasFfmpeg && !ffmpegGuideSeen;
+        const needModelPrompt = !status.modelsReady && !depGuideSeen;
+        if (needFfmpegPrompt || needModelPrompt) {
           setDepGuideModalOpen(true);
         }
       });
@@ -951,6 +950,129 @@ function attachLatestLifecycleSnapshots(baseState: PodcastProjectState): Podcast
   stateRef.current = state;
   const timelineRef = useRef(timeline);
   timelineRef.current = timeline;
+
+  // 剪辑工作时长统计：仅统计窗口前台且有鼠标/键盘活动的时长，3s 无活动即停止计时
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof document === 'undefined') return;
+    const tracker = editingTimeTracker;
+    const computeForeground = () =>
+      document.visibilityState === 'visible' &&
+      document.hasFocus() &&
+      activeTabIdRef.current !== WELCOME_TAB_ID &&
+      stateRef.current.tracks.length > 0;
+    // 记录增量所属的项目标签，防止切换/关闭项目后将旧项目的时长误计入新项目
+    let pendingTabId = activeTabIdRef.current;
+    const heatmapPendingSeconds = new Map<number, number>();
+    let heatmapLastSampleMs = Date.now();
+
+    const sampleHeatmapWorkTime = (nowMs: number) => {
+      const dtSec = Math.min(5, Math.max(0, (nowMs - heatmapLastSampleMs) / 1000));
+      heatmapLastSampleMs = nowMs;
+      if (dtSec <= 0.01) return;
+      if (activeTabIdRef.current !== pendingTabId) return;
+      if (activeTabIdRef.current === WELCOME_TAB_ID) return;
+      const totalEdited = timelineRef.current.totalEditedDurationSec;
+      if (totalEdited <= 0.01 || stateRef.current.tracks.length === 0) return;
+
+      const isActiveWork = isPlayingRef.current || tracker.isPreciselyActive(nowMs);
+      if (!isActiveWork) return;
+
+      const bucketIdx = getHeatmapBucketIndex(playheadRef.current ?? 0, totalEdited);
+      heatmapPendingSeconds.set(
+        bucketIdx,
+        (heatmapPendingSeconds.get(bucketIdx) ?? 0) + dtSec
+      );
+    };
+
+    const flushToState = () => {
+      const nowMs = Date.now();
+      sampleHeatmapWorkTime(nowMs);
+      const deltaSec = tracker.takePendingSec(nowMs);
+      publishLiveEditingTime();
+      const pendingHeatmapEntries = Array.from(heatmapPendingSeconds.entries());
+      heatmapPendingSeconds.clear();
+      const tabNow = activeTabIdRef.current;
+      if (tabNow !== pendingTabId) {
+        pendingTabId = tabNow;
+        return;
+      }
+      const hasTimeDelta = deltaSec >= 0.01;
+      const hasHeatmapDelta = pendingHeatmapEntries.length > 0;
+      if (!hasTimeDelta && !hasHeatmapDelta) return;
+      if (tabNow === WELCOME_TAB_ID) return;
+      setState((prev) => {
+        if (prev.tracks.length === 0) return prev;
+        let nextState = hasTimeDelta ? applyEditingTimeDelta(prev, deltaSec) : prev;
+        if (hasHeatmapDelta) {
+          const nextSeconds = normalizeHeatmapSeconds(prev.listeningHeatmapSeconds);
+          for (const [bIdx, sec] of pendingHeatmapEntries) {
+            if (bIdx >= 0 && bIdx < nextSeconds.length && sec > 0) {
+              nextSeconds[bIdx] = Number((nextSeconds[bIdx] + sec).toFixed(2));
+            }
+          }
+          nextState = {
+            ...nextState,
+            listeningHeatmapSeconds: nextSeconds,
+          };
+        }
+        return nextState;
+      });
+    };
+    const syncForeground = () => {
+      const fg = computeForeground();
+      const wasFg = tracker.isForeground();
+      tracker.setForeground(fg, Date.now());
+      if (wasFg && !fg) flushToState();
+    };
+    const onActivity = () => {
+      if (!tracker.isForeground()) syncForeground();
+      tracker.recordActivity(Date.now());
+    };
+
+    tracker.setForeground(computeForeground(), Date.now());
+    const activityEvents: Array<keyof WindowEventMap> = [
+      'mousemove',
+      'mousedown',
+      'wheel',
+      'keydown',
+      'pointerdown',
+      'touchstart',
+    ];
+    for (const ev of activityEvents) {
+      window.addEventListener(ev, onActivity, { capture: true, passive: true });
+    }
+    window.addEventListener('focus', syncForeground);
+    window.addEventListener('blur', syncForeground);
+    document.addEventListener('visibilitychange', syncForeground);
+
+    let ticks = 0;
+    const intervalId = window.setInterval(() => {
+      if (activeTabIdRef.current !== pendingTabId) {
+        flushToState();
+      }
+      syncForeground();
+      const nowMs = Date.now();
+      tracker.tick(nowMs);
+      sampleHeatmapWorkTime(nowMs);
+      publishLiveEditingTime();
+      ticks += 1;
+      if (ticks % 15 === 0) flushToState();
+    }, 1000);
+    const onBeforeUnload = () => flushToState();
+    window.addEventListener('beforeunload', onBeforeUnload);
+
+    return () => {
+      window.clearInterval(intervalId);
+      for (const ev of activityEvents) {
+        window.removeEventListener(ev, onActivity, { capture: true });
+      }
+      window.removeEventListener('focus', syncForeground);
+      window.removeEventListener('blur', syncForeground);
+      document.removeEventListener('visibilitychange', syncForeground);
+      window.removeEventListener('beforeunload', onBeforeUnload);
+      flushToState();
+    };
+  }, []);
 
   // 每当时间轴重算（例如波形包络加载完吸附词边界或任意剪辑重排）时，保持当前游标对应的文字高亮同步
   useEffect(() => {
@@ -1408,6 +1530,7 @@ function attachLatestLifecycleSnapshots(baseState: PodcastProjectState): Podcast
             );
           });
         }
+        lastLiveSyncedStateRef.current = reviewState;
         audioPreview.startFromUserGesture(reviewState, nextTimeline, prerollSec, notify);
         setIsPlaying(true);
         return;
@@ -1521,6 +1644,7 @@ function attachLatestLifecycleSnapshots(baseState: PodcastProjectState): Podcast
     wasPlayingBeforeHoverScrubRef.current = false;
     audioPreview.stopSkim();
     isPlayingRef.current = true;
+    lastLiveSyncedStateRef.current = stateRef.current;
     audioPreview.startFromUserGesture(stateRef.current, timelineRef.current, startSec, notify);
     setIsPlaying(true);
   }, [notify]);
@@ -1756,20 +1880,6 @@ function attachLatestLifecycleSnapshots(baseState: PodcastProjectState): Podcast
 
       // Update global playheadStore at full 60fps without triggering App-wide React re-renders
       setGlobalPlayheadSec(playheadRef.current);
-
-      if (curTimeline.totalEditedDurationSec > 0.01) {
-        const curBucket = getHeatmapBucketIndex(
-          playheadRef.current,
-          curTimeline.totalEditedDurationSec
-        );
-        if (curBucket !== heatmapLastBucketRef.current) {
-          heatmapLastBucketRef.current = curBucket;
-          heatmapPendingHitsRef.current.set(
-            curBucket,
-            (heatmapPendingHitsRef.current.get(curBucket) ?? 0) + 1
-          );
-        }
-      }
 
       const preResolved =
         resolved && Math.abs(playheadRef.current - nextSec) < 0.001 ? resolved : undefined;
@@ -2690,7 +2800,7 @@ function attachLatestLifecycleSnapshots(baseState: PodcastProjectState): Podcast
       if (curId === WELCOME_TAB_ID) return tabs;
       const snap: ProjectTabSnapshot = {
         id: curId,
-        state: stateRef.current,
+        state: applyEditingTimeDelta(stateRef.current, editingTimeTracker.takePendingSec(Date.now())),
         isDirty: isDirtyRef.current,
         playheadSec: playheadRef.current ?? 0,
         lastAutoSavedAt,
@@ -6284,7 +6394,7 @@ function attachLatestLifecycleSnapshots(baseState: PodcastProjectState): Podcast
   const handleOpenPlanningTab = useLatestCallback(
     (
       tab: PlanningNavTab = 'plan',
-      options?: { showId?: string; openCreateShow?: boolean; inCurrentWindow?: boolean }
+      options?: { showId?: string; planId?: string; openCreateShow?: boolean; inCurrentWindow?: boolean }
     ) => {
       if (!options?.inCurrentWindow && activeTabIdRef.current === WELCOME_TAB_ID) {
         const nextState = {
@@ -6302,10 +6412,169 @@ function attachLatestLifecycleSnapshots(baseState: PodcastProjectState): Podcast
         tab,
         seq: welcomeNavSeqRef.current,
         showId: options?.showId,
+        planId: options?.planId,
         openCreateShow: options?.openCreateShow,
       });
     }
   );
+  const handleOpenWelcomeNearestTask = useLatestCallback(
+    async ({
+      showId,
+      plan,
+      stage,
+    }: {
+      showId: string;
+      plan: EpisodePlan;
+      stage: EpisodeLifecycleStage;
+    }) => {
+      const studio = loadPlanningStudioState();
+      const targetShowId = plan.showId || showId;
+      let nextStudio = selectActiveShow(studio, targetShowId);
+      if (nextStudio.plans.some((p) => p.id === plan.id)) {
+        nextStudio = { ...nextStudio, activePlanId: plan.id };
+      }
+      savePlanningStudioState(nextStudio);
+
+      const linkedShow =
+        nextStudio.shows?.find((s) => s.id === targetShowId) ?? nextStudio.shows?.[0];
+      const formattedPlanTitle = getPlanFormattedTitle(
+        plan,
+        linkedShow,
+        plan.selectedTopicTitle || plan.title || ''
+      );
+
+      if (stage === 'outline') {
+        handleOpenPlanningTab('plan', { showId: targetShowId, planId: plan.id });
+        return;
+      }
+
+      if (stage === 'recording') {
+        setActiveAdminPage('none');
+        setPlanTabRequest(null);
+        setRecordScenarioRequest(null);
+        if (activeTabIdRef.current === WELCOME_TAB_ID) {
+          openOrActivateProjectTab({
+            ...createProjectWithGlobalDefaults(),
+            linkedPlanId: plan.id,
+            ...(formattedPlanTitle ? { projectTitle: formattedPlanTitle } : {}),
+            workspaceLayout: 'record',
+          });
+        } else {
+          mutateProject((prev) => ({
+            ...prev,
+            linkedPlanId: plan.id,
+            ...(formattedPlanTitle ? { projectTitle: formattedPlanTitle } : {}),
+            workspaceLayout: 'record',
+          }));
+        }
+        return;
+      }
+
+      const dep = getLifecycleStageDependency(plan, stage);
+      if (!dep.satisfied) {
+        handleOpenPlanningTab('plan', { showId: targetShowId, planId: plan.id });
+        notify(`ℹ️ 「${formattedPlanTitle}」尚未关联录音或工程，已为你打开该期策划单`);
+        return;
+      }
+
+      if (stage === 'transcript' || stage === 'editing') {
+        const targetLayout = stage === 'transcript' ? 'transcript' : 'multitrack';
+        await ensurePlanProjectActive(plan);
+
+        if (
+          activeTabIdRef.current !== WELCOME_TAB_ID &&
+          (stateRef.current.tracks.length > 0 || stateRef.current.projectFilePath)
+        ) {
+          mutateProject((prev) => ({
+            ...prev,
+            linkedPlanId: plan.id,
+            ...(formattedPlanTitle ? { projectTitle: formattedPlanTitle } : {}),
+            workspaceLayout: targetLayout,
+          }));
+          return;
+        }
+
+        if (plan.linkedRecordingFiles && plan.linkedRecordingFiles.length > 0) {
+          if (activeTabIdRef.current === WELCOME_TAB_ID) {
+            openOrActivateProjectTab({
+              ...createProjectWithGlobalDefaults(),
+              linkedPlanId: plan.id,
+              ...(formattedPlanTitle ? { projectTitle: formattedPlanTitle } : {}),
+              workspaceLayout: targetLayout,
+            });
+          } else {
+            mutateProject((prev) => ({
+              ...prev,
+              linkedPlanId: plan.id,
+              ...(formattedPlanTitle ? { projectTitle: formattedPlanTitle } : {}),
+              workspaceLayout: targetLayout,
+            }));
+          }
+          setPendingImportFiles({
+            kind: 'native',
+            paths: plan.linkedRecordingFiles,
+          });
+          return;
+        }
+
+        handleOpenPlanningTab('plan', { showId: targetShowId, planId: plan.id });
+        return;
+      }
+
+      // stage === 'review' || stage === 'published'
+      await ensurePlanProjectActive(plan);
+      if (activeTabIdRef.current === WELCOME_TAB_ID) {
+        openOrActivateProjectTab({
+          ...createProjectWithGlobalDefaults(),
+          linkedPlanId: plan.id,
+          ...(formattedPlanTitle ? { projectTitle: formattedPlanTitle } : {}),
+          workspaceLayout: 'publish',
+        });
+      }
+      mutateProject((prev) => {
+        const prevMeta = prev.publishConfig?.episodeMeta;
+        const nextSeason =
+          plan.seasonNumber != null
+            ? String(plan.seasonNumber)
+            : prevMeta?.seasonNumber ?? '';
+        const nextEpisode =
+          plan.episodeNumber != null
+            ? String(plan.episodeNumber)
+            : prevMeta?.episodeNumber ?? '';
+        return {
+          ...prev,
+          linkedPlanId: plan.id,
+          ...(formattedPlanTitle ? { projectTitle: formattedPlanTitle } : {}),
+          workspaceLayout: 'publish',
+          publishConfig: {
+            ...(prev.publishConfig || {}),
+            episodeMeta: {
+              seasonNumber: nextSeason,
+              episodeNumber: nextEpisode,
+              explicit: prevMeta?.explicit ?? false,
+              tags: prevMeta?.tags ?? [],
+              coverImageDataUrl: prevMeta?.coverImageDataUrl,
+              coverImageFilePath: prevMeta?.coverImageFilePath,
+              audioFilePath: prevMeta?.audioFilePath ?? '',
+              publishMode: prevMeta?.publishMode ?? 'draft',
+              scheduledAt:
+                prevMeta?.scheduledAt?.trim() ||
+                formatPlanPublishDateToLocalInput(plan),
+              contentFormat: prevMeta?.contentFormat ?? 'html',
+            },
+          },
+          shownotes: prev.shownotes ?? createEmptyShownotes(''),
+        };
+      });
+      notify(
+        stage === 'review'
+          ? '📝 已进入 Shownotes 分步生成页，请逐项生成并确认每一步'
+          : `✅ 已同步规划「${formattedPlanTitle}」到发布页`
+      );
+    }
+  );
+  const welcomeOpenProjects = useMemo(() => projectTabs.map((t) => t.state), [projectTabs]);
+
   const stableSwitchToIntroView = useLatestCallback(() => {
     setActiveAdminPage('none');
     mutateProject((p) => ({ ...p, workspaceLayout: 'intro' }));
@@ -7596,7 +7865,9 @@ function attachLatestLifecycleSnapshots(baseState: PodcastProjectState): Podcast
                     <span>从录制创建</span>
                   </div>
                   <p className="text-xs text-zinc-400 leading-relaxed">
-                    进入录制工作台，支持播客 / 讨论 / 演讲 / 声音日记实时转写
+                    {canUseModuleFeature(entitlements, 'multi_scenario_record')
+                      ? '进入录制工作台，支持播客 / 讨论 / 演讲 / 声音日记实时转写'
+                      : '进入录制工作台，支持播客分轨录音与实时转写'}
                   </p>
                 </button>
 
@@ -7638,7 +7909,10 @@ function attachLatestLifecycleSnapshots(baseState: PodcastProjectState): Podcast
           </div>
         ) : !hasWorkspaceContent ? (
           <WelcomeScreen
+            allowMultiScenario={canUseModuleFeature(entitlements, 'multi_scenario_record')}
+            openProjects={welcomeOpenProjects}
             onOpenPlanning={handleOpenPlanningTab}
+            onOpenNearestTask={handleOpenWelcomeNearestTask}
             onOpenRecordingMode={handleOpenRecordingMode}
             onOpenRecordingHome={() => {
               if (activeTabIdRef.current === WELCOME_TAB_ID) {

@@ -1,8 +1,12 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
-  computeEditingHeatmapStats,
+  computeEditingHeatmapWorkStats,
   formatListeningDuration,
+  getHeatmapBucketVisualByCount,
+  getHeatmapBucketVisualByRatio,
+  HEATMAP_COUNT_LEGEND_ITEMS,
+  HEATMAP_RATIO_LEGEND_ITEMS,
 } from '../engine/editingHeatmap';
 import {
   ArrowDown,
@@ -50,7 +54,29 @@ import {
   DEFAULT_AUTO_CRUISE_TARGET_RATE,
 } from '../engine/autoCruise';
 import { useContextMenu, type ContextMenuItem } from './contextMenu';
-import { copyTextToClipboard } from '../engine/tauriBridge';
+import { copyTextToClipboard, isTauriRuntime } from '../engine/tauriBridge';
+import { useLiveEditingTimePending } from '../engine/editingTimeTracker';
+
+function formatEditingClock(totalSec: number): string {
+  const safe = Math.max(0, Math.floor(totalSec));
+  const h = Math.floor(safe / 3600);
+  const m = Math.floor((safe % 3600) / 60);
+  const s = safe % 60;
+  const mm = String(m).padStart(2, '0');
+  const ss = String(s).padStart(2, '0');
+  return h > 0 ? `${h}:${mm}:${ss}` : `${mm}:${ss}`;
+}
+
+/** 右下角剪辑工作时长（窗口在前台且有鼠标/键盘活动，3s 无活动即停止计时） */
+const EditingTimeBadge: React.FC<{ storedPreciseSec: number }> = ({ storedPreciseSec }) => {
+  const pendingSec = useLiveEditingTimePending();
+  const preciseSec = storedPreciseSec + pendingSec;
+  return (
+    <span title="剪辑工作时长：当前窗口在前台且有鼠标或键盘活动的时长，3 秒无操作即停止计时">
+      剪辑工作时长 {formatEditingClock(preciseSec)}
+    </span>
+  );
+};
 import {
   AuxAudioSlot,
   BgmClipItem,
@@ -75,12 +101,13 @@ import {
   resolveCutMarkerRenderMode,
 } from '../engine/cutAnalysisEngine';
 import {
+  getActiveBlockId,
+  getActiveTokenId,
   getPlayheadSec,
   setActivePlaybackTarget,
   setPlayheadSec as setGlobalPlayheadSec,
+  subscribeActiveTarget,
   subscribePlayhead,
-  useActiveBlockId,
-  useActiveTokenId,
   usePlayheadSec,
 } from '../engine/playheadStore';
 import {
@@ -185,8 +212,8 @@ import {
   computeTrackLinearGain,
   HiResWaveformEnvelope,
   loadTrackHiResEnvelope,
-  sampleCalibratedWaveformPoint,
   SampledBipolarPoint,
+  sampleEditedIntervalWaveform,
   TrackAcousticCalibration,
 } from '../engine/waveformEnvelopeLoader';
 import { PLAYBACK_RATES } from './TopStudioBar';
@@ -401,159 +428,11 @@ function sliderValToZoom(val: number, maxZ: number): number {
   return raw < 10 ? Number(raw.toFixed(1)) : Math.round(raw);
 }
 
-/**
- * Maps an edited timeline timestamp `tSec` back to the exact normalized `[0..1]` position
- * in the source audio file (`srcMs / trackDurationMs`) via O(log N) binary search, so zooming
- * to 100x–2000x renders true source audio transients aligned with every cut & Cold Open!
- */
-function resolveEditedSecToSourceRatio(
-  tSec: number,
-  coldOpenEnabled: boolean,
-  coldOpenDurationSec: number,
-  introVoiceoverDurationSec: number,
-  highlights: HighlightClip[],
-  playbackSpans: PlaybackSpan[],
-  mappedTokens: MappedTokenTimeline[],
-  trackDurationMs: number,
-  trackOffsetMs: number,
-  gapSec: number = 0.65,
-  introVoiceoverStartSec?: number
-): number | null {
-  if (trackDurationMs <= 0) return null;
-
-  if (coldOpenEnabled && coldOpenDurationSec > 0 && tSec < coldOpenDurationSec) {
-    const clipWindows = resolveColdOpenClipWindows(highlights, gapSec);
-    for (const { highlight: hl, startSec, endSec } of clipWindows) {
-      if (tSec >= startSec && tSec <= endSec) {
-        const srcMs = hl.sourceStartMs + (tSec - startSec) * 1000 - trackOffsetMs;
-        if (srcMs < 0 || srcMs > trackDurationMs) return null;
-        return Math.max(0, Math.min(0.999999, srcMs / trackDurationMs));
-      }
-    }
-    return null;
-  }
-
-  const voStart = introVoiceoverStartSec ?? coldOpenDurationSec;
-  if (
-    introVoiceoverDurationSec > 0 &&
-    tSec >= voStart &&
-    tSec < voStart + introVoiceoverDurationSec
-  ) {
-    return null;
-  }
-
-  // Primary: O(log N) lookup in continuous PlaybackSpans (covers all kept words AND natural uncut breaths 1:1!)
-  if (playbackSpans.length > 0) {
-    let lo = 0;
-    let hi = playbackSpans.length - 1;
-    while (lo <= hi) {
-      const mid = (lo + hi) >>> 1;
-      const sp = playbackSpans[mid];
-      if (tSec < sp.editedStartSec - 0.001) {
-        hi = mid - 1;
-      } else if (tSec > sp.editedEndSec + 0.001) {
-        lo = mid + 1;
-      } else {
-        const clampedT = Math.max(sp.editedStartSec, Math.min(sp.editedEndSec, tSec));
-        const srcMs = (sp.sourceStartSec + (clampedT - sp.editedStartSec)) * 1000 - trackOffsetMs;
-        if (srcMs < 0 || srcMs > trackDurationMs) return null;
-        return Math.max(0, Math.min(0.999999, srcMs / trackDurationMs));
-      }
-    }
-  }
-
-  // Fallback: mappedTokens lookup
-  let lo = 0;
-  let hi = mappedTokens.length - 1;
-  while (lo <= hi) {
-    const mid = (lo + hi) >>> 1;
-    const item = mappedTokens[mid];
-    if (tSec < item.editedStartSec) {
-      hi = mid - 1;
-    } else if (tSec > item.editedEndSec) {
-      lo = mid + 1;
-    } else {
-      let k = mid;
-      while (k > 0 && mappedTokens[k - 1].editedEndSec >= tSec) {
-        k--;
-      }
-      for (; k < mappedTokens.length && mappedTokens[k].editedStartSec <= tSec; k++) {
-        const m = mappedTokens[k];
-        if (m.token.deleted) continue;
-        if (tSec >= m.editedStartSec && tSec <= m.editedEndSec) {
-          const srcMs =
-            m.effectiveSourceStartSec * 1000 + (tSec - m.editedStartSec) * 1000 - trackOffsetMs;
-          if (srcMs < 0 || srcMs > trackDurationMs) return null;
-          return Math.max(0, Math.min(0.999999, srcMs / trackDurationMs));
-        }
-      }
-      break;
-    }
-  }
-  return null;
-}
-
 interface CutSeamZone {
   ratio: number;
   editedSec: number;
   prevSourceEndSec: number;
   currSourceStartSec: number;
-}
-
-const CUT_SEAM_HALF_SEC = 0.022;
-
-/**
- * Samples calibrated bipolar Peak + RMS amplitude around an edited cut seam using symmetric
- * +/-22ms equal-power crossfade weighting between outgoing source tail and incoming source head.
- */
-function sampleSeamBlendedWaveform(
-  hiRes: HiResWaveformEnvelope | undefined,
-  legacyPeaks: number[],
-  seam: CutSeamZone,
-  editedSec: number,
-  trackDurMs: number,
-  trackOffsetMs: number,
-  halfSourceWindowRatio: number,
-  gainLinear: number,
-  calibration: TrackAcousticCalibration,
-  sharedRefCeiling: number
-): SampledBipolarPoint {
-  const deltaSec = editedSec - seam.editedSec;
-  const outSourceRatio = Math.max(
-    0,
-    Math.min(1, ((seam.prevSourceEndSec + deltaSec) * 1000 - trackOffsetMs) / trackDurMs)
-  );
-  const inSourceRatio = Math.max(
-    0,
-    Math.min(1, ((seam.currSourceStartSec + deltaSec) * 1000 - trackOffsetMs) / trackDurMs)
-  );
-  const outPt = sampleCalibratedWaveformPoint(
-    hiRes,
-    legacyPeaks,
-    outSourceRatio,
-    halfSourceWindowRatio,
-    gainLinear,
-    calibration,
-    sharedRefCeiling
-  );
-  const inPt = sampleCalibratedWaveformPoint(
-    hiRes,
-    legacyPeaks,
-    inSourceRatio,
-    halfSourceWindowRatio,
-    gainLinear,
-    calibration,
-    sharedRefCeiling
-  );
-  const t = Math.max(0, Math.min(1, (deltaSec + CUT_SEAM_HALF_SEC) / (2 * CUT_SEAM_HALF_SEC)));
-  const theta = t * (Math.PI / 2);
-  const wOut = Math.cos(theta);
-  const wIn = Math.sin(theta);
-  const rms = Math.hypot(outPt.rms * wOut, inPt.rms * wIn);
-  const posPeak = Math.max(outPt.posPeak * wOut, inPt.posPeak * wIn, rms);
-  const negPeak = Math.max(outPt.negPeak * wOut, inPt.negPeak * wIn, rms);
-  const rawPeak = Math.max(outPt.rawPeak * wOut, inPt.rawPeak * wIn);
-  return { posPeak, negPeak, rms, rawPeak };
 }
 
 /**
@@ -756,10 +635,15 @@ const PlayheadTimeText: React.FC<{
 }> = React.memo(({ bodyOffsetSec, className }) => {
   const spanRef = useRef<HTMLSpanElement | null>(null);
   useEffect(() => {
+    let lastText = '';
     const update = () => {
       if (!spanRef.current) return;
       const effSec = Math.max(0, getPlayheadSec() - bodyOffsetSec);
-      spanRef.current.textContent = `${formatMmSs(effSec)}.${Math.floor((effSec % 1) * 10)}`;
+      const nextText = `${formatMmSs(effSec)}.${Math.floor((effSec % 1) * 10)}`;
+      if (nextText !== lastText) {
+        lastText = nextText;
+        spanRef.current.textContent = nextText;
+      }
     };
     update();
     return subscribePlayhead(update);
@@ -859,11 +743,16 @@ const ScrubberProgressFill: React.FC<{
 }> = React.memo(({ totalSec, bodyOffsetSec }) => {
   const divRef = useRef<HTMLDivElement | null>(null);
   useEffect(() => {
+    let lastScaled = -1;
     const update = () => {
       if (!divRef.current) return;
       const effSec = Math.max(0, getPlayheadSec() - bodyOffsetSec);
-      const pct = totalSec > 0.01 ? Math.max(0, Math.min(100, (effSec / totalSec) * 100)) : 0;
-      divRef.current.style.width = `${pct}%`;
+      const ratio = totalSec > 0.01 ? Math.max(0, Math.min(1, effSec / totalSec)) : 0;
+      const quantized = Math.round(ratio * 2000);
+      if (quantized !== lastScaled) {
+        lastScaled = quantized;
+        divRef.current.style.transform = `scaleX(${ratio})`;
+      }
     };
     update();
     return subscribePlayhead(update);
@@ -871,8 +760,8 @@ const ScrubberProgressFill: React.FC<{
   return (
     <div
       ref={divRef}
-      style={{ width: '0%' }}
-      className="absolute inset-y-0 left-0 bg-gradient-to-r from-blue-600 via-blue-500 to-cyan-400 rounded-full"
+      style={{ transform: 'scaleX(0)' }}
+      className="absolute inset-y-0 left-0 w-full origin-left will-change-transform bg-gradient-to-r from-blue-600 via-blue-500 to-cyan-400 rounded-full"
     />
   );
 });
@@ -884,11 +773,16 @@ const ScrubberThumb: React.FC<{
 }> = React.memo(({ totalSec, bodyOffsetSec, scrubbing }) => {
   const divRef = useRef<HTMLDivElement | null>(null);
   useEffect(() => {
+    let lastPctQuantized = -1;
     const update = () => {
       if (!divRef.current) return;
       const effSec = Math.max(0, getPlayheadSec() - bodyOffsetSec);
       const pct = totalSec > 0.01 ? Math.max(0, Math.min(100, (effSec / totalSec) * 100)) : 0;
-      divRef.current.style.left = `${pct}%`;
+      const quantized = Math.round(pct * 50);
+      if (quantized !== lastPctQuantized) {
+        lastPctQuantized = quantized;
+        divRef.current.style.left = `${pct}%`;
+      }
     };
     update();
     return subscribePlayhead(update);
@@ -910,11 +804,16 @@ const ScrubberPercentText: React.FC<{
 }> = React.memo(({ totalSec, bodyOffsetSec }) => {
   const spanRef = useRef<HTMLSpanElement | null>(null);
   useEffect(() => {
+    let lastText = '';
     const update = () => {
       if (!spanRef.current) return;
       const effSec = Math.max(0, getPlayheadSec() - bodyOffsetSec);
       const pct = totalSec > 0.01 ? Math.max(0, Math.min(100, (effSec / totalSec) * 100)) : 0;
-      spanRef.current.textContent = `${Math.round(pct)}%`;
+      const nextText = `${Math.round(pct)}%`;
+      if (nextText !== lastText) {
+        lastText = nextText;
+        spanRef.current.textContent = nextText;
+      }
     };
     update();
     return subscribePlayhead(update);
@@ -929,12 +828,17 @@ const TurnCardProgressBar: React.FC<{
 }> = React.memo(({ editedStartSec, editedEndSec, bodyOffsetSec }) => {
   const divRef = useRef<HTMLDivElement | null>(null);
   useEffect(() => {
+    let lastScaled = -1;
     const update = () => {
       if (!divRef.current) return;
       const effSec = Math.max(0, getPlayheadSec() - bodyOffsetSec);
       const span = Math.max(0.05, editedEndSec - editedStartSec);
       const ratio = Math.min(1, Math.max(0, (effSec - editedStartSec) / span));
-      divRef.current.style.width = `${(ratio * 100).toFixed(1)}%`;
+      const quantized = Math.round(ratio * 2000);
+      if (quantized !== lastScaled) {
+        lastScaled = quantized;
+        divRef.current.style.transform = `scaleX(${ratio})`;
+      }
     };
     update();
     return subscribePlayhead(update);
@@ -942,8 +846,8 @@ const TurnCardProgressBar: React.FC<{
   return (
     <div
       ref={divRef}
-      className="pointer-events-none absolute top-0 left-0 h-[2.5px] bg-gradient-to-r from-emerald-400 via-sky-400 to-blue-400"
-      style={{ width: '0%' }}
+      className="pointer-events-none absolute top-0 left-0 w-full origin-left will-change-transform h-[2.5px] bg-gradient-to-r from-emerald-400 via-sky-400 to-blue-400"
+      style={{ transform: 'scaleX(0)' }}
     />
   );
 });
@@ -967,7 +871,6 @@ interface DeckTurnCardProps {
   showChapter: boolean;
   deckFlowMode: 'horizontal' | 'vertical';
   bodyOffsetSec: number;
-  activeTokenIdInTurn: string | null;
   selectedTokenIdsInTurn: Set<string>;
   proofreadMapInTurn: Map<string, DeckTokenProofreadMeta>;
   waveRangeStartSec: number | null;
@@ -990,11 +893,10 @@ const DeckTurnCard: React.FC<DeckTurnCardProps> = React.memo(
     idx,
     relOffset,
     actionsAlwaysVisible: _actionsAlwaysVisible,
-    isRangeHit,
-    showChapter,
+    isRangeHit: _isRangeHit,
+    showChapter: _showChapter,
     deckFlowMode,
     bodyOffsetSec,
-    activeTokenIdInTurn,
     selectedTokenIdsInTurn,
     proofreadMapInTurn,
     waveRangeStartSec,
@@ -1006,8 +908,8 @@ const DeckTurnCard: React.FC<DeckTurnCardProps> = React.memo(
     canDelete: _canDelete,
     canMute: _canMute,
     canEditHint,
-    canToggleOverlapMute,
-    canToggleOverlapKeepFull,
+    canToggleOverlapMute: _canToggleOverlapMute,
+    canToggleOverlapKeepFull: _canToggleOverlapKeepFull,
     callbacks,
   }) => {
     const isCurrent = relOffset === 0;
@@ -1073,13 +975,12 @@ const DeckTurnCard: React.FC<DeckTurnCardProps> = React.memo(
             isHorizontal ? 'pb-1 mb-1' : 'gap-1.5 pb-1.5 mb-1.5'
           }`}
         >
-          <div className="flex items-center gap-1 min-w-0 overflow-hidden whitespace-nowrap">
+          <div className="flex items-center gap-1.5 min-w-0 overflow-hidden whitespace-nowrap">
             <span
               className="w-1.5 h-3.5 rounded-full shrink-0"
               style={{ backgroundColor: turn.speakerColor }}
             />
-            <button
-              type="button"
+            <span
               onClick={() => callbacks.onSeekTurn(turn)}
               title="单击将播放游标跳转至此段开头（不改变波形缩放）"
               className={`text-xs font-semibold text-zinc-100 hover:text-blue-300 cursor-pointer truncate ${
@@ -1087,9 +988,8 @@ const DeckTurnCard: React.FC<DeckTurnCardProps> = React.memo(
               }`}
             >
               {turn.speakerName}
-            </button>
-            <button
-              type="button"
+            </span>
+            <span
               onClick={() => callbacks.onSeekTurn(turn)}
               title={`起止 ${formatMmSs(turn.editedStartSec)}–${formatMmSs(turn.editedEndSec)}（单击跳转至此段开头，不缩放波形）`}
               className="text-[11px] font-mono tabular-nums text-zinc-400 hover:text-zinc-200 cursor-pointer shrink-0"
@@ -1097,39 +997,7 @@ const DeckTurnCard: React.FC<DeckTurnCardProps> = React.memo(
               {isNarrowHorizontal
                 ? formatMmSs(turn.editedStartSec)
                 : `${formatMmSs(turn.editedStartSec)}–${formatMmSs(turn.editedEndSec)}`}
-            </button>
-            {isCurrent && (
-              <span
-                className={`px-1 py-0.5 rounded text-[10px] font-semibold border shrink-0 ${
-                  isRangeHit
-                    ? 'bg-rose-500/20 border-rose-400/60 text-rose-200'
-                    : 'bg-emerald-500/20 border-emerald-400/50 text-emerald-200'
-                }`}
-              >
-                {isRangeHit ? '✂️选区' : '🎯当前'}
-              </span>
-            )}
-            {!isNarrowHorizontal && isNeighbor && relOffset !== null && (
-              <span className="px-1 py-0.5 rounded bg-zinc-800 text-zinc-300 text-[10px] font-mono shrink-0">
-                {isHorizontal
-                  ? relOffset < 0
-                    ? `◀ -${-relOffset}`
-                    : `+${relOffset} ▶`
-                  : relOffset < 0
-                  ? `上文 -${-relOffset}`
-                  : `下文 +${relOffset}`}
-              </span>
-            )}
-            {!isNarrowHorizontal && showChapter && (
-              <span className="px-1.5 py-0.5 rounded bg-blue-500/10 border border-blue-500/25 text-blue-300 text-[10px] truncate max-w-[96px]">
-                {turn.chapterTitle}
-              </span>
-            )}
-            {turn.coalescedAcrossCut && !isNarrowHorizontal && (
-              <span className="px-1 py-0.5 rounded bg-amber-500/10 text-amber-300 text-[10px] shrink-0">
-                已缝合
-              </span>
-            )}
+            </span>
           </div>
         </div>
 
@@ -1147,8 +1015,6 @@ const DeckTurnCard: React.FC<DeckTurnCardProps> = React.memo(
             (() => {
               let prevEndedAsciiAlnum = false;
               return turn.tokens.map(({ mapped: m, flatIndex }) => {
-                const isActive =
-                  activeTokenIdInTurn !== null && activeTokenIdInTurn === m.token.id;
                 const isSelected = selectedTokenIdsInTurn.has(m.token.id);
                 const isWaveRangeToken =
                   waveRangeStartSec !== null &&
@@ -1197,77 +1063,7 @@ const DeckTurnCard: React.FC<DeckTurnCardProps> = React.memo(
 
                 if (m.token.type === 'silence') {
                   prevEndedAsciiAlnum = false;
-                  const isCleanedPause = Boolean(
-                    m.token.mouthClickCleaned && m.token.trackMuted
-                  );
-                  return (
-                    <span
-                      key={m.token.id}
-                      data-deck-token="1"
-                      data-active-token={isActive ? '1' : undefined}
-                      onMouseDown={(e) =>
-                        callbacks.onTokenMouseDown(e, turn, flatIndex, m.editedStartSec)
-                      }
-                      onMouseEnter={() => callbacks.onTokenMouseEnter(flatIndex)}
-                      onClick={(e) =>
-                        callbacks.onTokenClick(e, turn, m.token.id, flatIndex, m.editedStartSec)
-                      }
-                      onDoubleClick={(e) => {
-                        e.stopPropagation();
-                        callbacks.onShortenSilence(m.token.id);
-                      }}
-                      title="单击跳转游标定位停顿（不缩放） · 双击压缩气口至 0.45s"
-                      data-token-flat-idx={flatIndex}
-                      className={`inline-block py-0 rounded leading-5 align-baseline cursor-pointer select-none ${
-                        isHorizontal ? 'px-1 mx-0.5 text-[10.5px]' : 'px-1.5 mx-1 text-[11px]'
-                      } ${
-                        isWaveRangeToken
-                          ? 'bg-rose-500/85 text-white font-semibold ring-1 ring-rose-300/85 shadow-xs'
-                          : isSelected
-                          ? 'bg-blue-500 text-white font-semibold ring-1 ring-sky-300/85 shadow-xs'
-                          : isActive
-                          ? 'bg-amber-400 text-zinc-950 font-bold ring-1 ring-amber-200 shadow-[0_0_8px_rgba(251,191,36,0.55)]'
-                          : isCleanedPause
-                          ? 'bg-teal-500/15 text-teal-300 hover:bg-teal-500/25'
-                          : 'bg-zinc-800/80 text-zinc-400 hover:bg-zinc-700'
-                      }`}
-                    >
-                      {isCleanedPause
-                        ? `💧${m.token.durationSec.toFixed(1)}s`
-                        : `⏸${m.token.durationSec.toFixed(1)}s`}
-                    </span>
-                  );
-                }
-
-                if (m.token.bleeped) {
-                  prevEndedAsciiAlnum = false;
-                  return (
-                    <span
-                      key={m.token.id}
-                      data-deck-token="1"
-                      data-active-token={isActive ? '1' : undefined}
-                      onClick={(e) =>
-                        callbacks.onTokenBleepClick(
-                          e,
-                          turn,
-                          m.token.id,
-                          flatIndex,
-                          m.editedStartSec
-                        )
-                      }
-                      className={`inline-block py-0 rounded leading-5 align-baseline cursor-pointer select-none ${
-                        isHorizontal ? 'px-1 mx-0.5 text-[10.5px]' : 'px-1.5 mx-1 text-[11px]'
-                      } ${
-                        isSelected
-                          ? 'bg-blue-500 text-white font-semibold ring-1 ring-sky-300/85 shadow-xs'
-                          : isActive
-                          ? 'bg-amber-400 text-zinc-950 font-bold ring-1 ring-amber-200 shadow-[0_0_8px_rgba(251,191,36,0.55)]'
-                          : 'bg-amber-500/20 text-amber-300'
-                      }`}
-                    >
-                      🚨消音
-                    </span>
-                  );
+                  return null;
                 }
 
                 const needsAsciiSpace =
@@ -1288,16 +1084,12 @@ const DeckTurnCard: React.FC<DeckTurnCardProps> = React.memo(
                   isWaveRangeToken
                     ? 'bg-rose-500/85 text-white rounded-[3px] shadow-[0_0_0_1.5px_rgba(253,164,175,0.85)]'
                     : isSelected
-                    ? isActive
-                      ? 'bg-amber-400 text-zinc-950 rounded-[3px] shadow-[0_0_0_2px_rgba(59,130,246,0.95),0_0_10px_rgba(251,191,36,0.75)]'
-                      : 'bg-blue-500 text-white rounded-[3px] shadow-[0_0_0_1.5px_rgba(125,211,252,0.85)]'
-                    : isActive
-                    ? 'bg-amber-400 text-zinc-950 rounded-[3px] shadow-[0_0_0_2px_rgba(251,191,36,0.95),0_0_8px_rgba(251,191,36,0.65)]'
+                    ? 'bg-blue-500 text-white rounded-[3px] shadow-[0_0_0_1.5px_rgba(125,211,252,0.85)]'
                     : prClass ||
                       (m.token.fillerTag === 'pure'
                         ? 'token-filler-wavy text-amber-200/95 hover:bg-zinc-800/80'
                         : 'text-zinc-100 hover:bg-zinc-800/75'),
-                  m.token.trackMuted ? 'opacity-45 line-through' : '',
+                  m.token.trackMuted || m.token.bleeped ? 'opacity-45 line-through' : '',
                 ]
                   .filter(Boolean)
                   .join(' ');
@@ -1310,7 +1102,7 @@ const DeckTurnCard: React.FC<DeckTurnCardProps> = React.memo(
                           ? '待确认建议金句'
                           : '校对标色/划线'
                     } · 提出人：${prMeta.authorName}${prMeta.note ? ` · ${prMeta.note}` : ''} | 单击跳至 ${formatMmSs(m.editedStartSec)}`
-                  : `单击将游标跳至 ${formatMmSs(m.editedStartSec)}（不缩放） · 滑动选字剪辑 · 双击无损改字`;
+                  : `单击将游标跳至 ${formatMmSs(m.editedStartSec)} · 滑动/Shift选字后按 Delete 删除 · 双击改字`;
 
                 return (
                   <span
@@ -1318,7 +1110,8 @@ const DeckTurnCard: React.FC<DeckTurnCardProps> = React.memo(
                     data-deck-token="1"
                     data-token-id={m.token.id}
                     data-token-flat-idx={flatIndex}
-                    data-active-token={isActive ? '1' : undefined}
+                    data-deck-selected={isSelected ? '1' : undefined}
+                    data-deck-waverange={isWaveRangeToken ? '1' : undefined}
                     onMouseDown={(e) =>
                       callbacks.onTokenMouseDown(e, turn, flatIndex, m.editedStartSec)
                     }
@@ -1336,125 +1129,12 @@ const DeckTurnCard: React.FC<DeckTurnCardProps> = React.memo(
                     className={tokenCls}
                   >
                     {needsAsciiSpace ? ` ${m.token.text}` : m.token.text}
-                    {m.token.mouthClickCleaned && (
-                      <span className="text-[10px] text-cyan-400 ml-0.5 align-baseline">💧</span>
-                    )}
-                    {m.token.subwordTrimmed && (
-                      <span className="text-[10px] text-emerald-400 ml-0.5 align-baseline">⚡</span>
-                    )}
                   </span>
                 );
               });
             })()
           )}
         </div>
-        {turn.overlaps.length > 0 && (
-          <div
-            onClick={(e) => e.stopPropagation()}
-            className="shrink-0 mt-1.5 pt-1 border-t border-purple-500/20 flex items-center justify-between gap-1.5 text-[10.5px]"
-          >
-            {turn.overlaps.slice(0, 1).map((ov) => (
-              <React.Fragment key={ov.id}>
-                <span className="inline-flex items-center gap-1 min-w-0">
-                  <span className="text-purple-200 truncate">
-                    🔀 副轨：{ov.secondarySpeakerName}
-                  </span>
-                  {ov.decisionStatus === 'muted_secondary' || ov.muted ? (
-                    <span className="px-1 py-0.2 rounded bg-zinc-800 text-zinc-400 text-[9.5px] shrink-0">
-                      ✓ 仅保主讲
-                    </span>
-                  ) : ov.decisionStatus === 'kept_both' || ov.keepFullVolume ? (
-                    <span className="px-1 py-0.2 rounded bg-emerald-500/20 border border-emerald-500/40 text-emerald-300 text-[9.5px] shrink-0">
-                      ✓ 保留双人
-                    </span>
-                  ) : ov.decisionStatus === 'auto_bleed_suppressed' ? (
-                    <span
-                      className="px-1 py-0.2 rounded bg-cyan-500/15 border border-cyan-500/35 text-cyan-300 text-[9.5px] shrink-0"
-                      title={
-                        typeof ov.waveformSimilarity === 'number'
-                          ? `波形相似度 ${(ov.waveformSimilarity * 100).toFixed(0)}%，已自动压制串音只保主讲`
-                          : '已自动压制串音只保主讲'
-                      }
-                    >
-                      🔇 串音已抑
-                    </span>
-                  ) : (
-                    <span
-                      className="px-1 py-0.2 rounded bg-amber-500/20 border border-amber-500/45 text-amber-200 text-[9.5px] shrink-0"
-                      title={
-                        typeof ov.waveformSimilarity === 'number'
-                          ? `波形相似度 ${(ov.waveformSimilarity * 100).toFixed(0)}%，识别为不同发言人，等待决策`
-                          : '识别为不同发言人，等待决策'
-                      }
-                    >
-                      ⚡ 待决策
-                    </span>
-                  )}
-                </span>
-                <span className="inline-flex items-center gap-1 shrink-0">
-                  <button
-                    type="button"
-                    onClick={() => callbacks.onSelectOverlapRange(ov.editedStartSec, ov.editedEndSec)}
-                    title="在多轨波形中框选此重合段进行精剪"
-                    className="px-1.5 py-0.2 rounded border bg-purple-900/40 border-purple-500/50 text-purple-200 hover:bg-purple-800/60 cursor-pointer"
-                  >
-                    剪辑
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => callbacks.onCutOverlapRange(ov.editedStartSec, ov.editedEndSec)}
-                    title="一键切除全轨此语音重合区间"
-                    className="px-1.5 py-0.2 rounded border bg-red-950/40 border-red-500/50 text-red-300 hover:bg-red-900/60 cursor-pointer"
-                  >
-                    剪掉
-                  </button>
-                  {canToggleOverlapMute && (
-                    <button
-                      type="button"
-                      onClick={() =>
-                        callbacks.onToggleOverlapMute(ov.blockId, {
-                          speakerId: ov.secondarySpeakerId,
-                          speakerName: ov.secondarySpeakerName,
-                          text: ov.text,
-                          sourceStartMs: ov.sourceStartMs,
-                          sourceEndMs: ov.sourceEndMs,
-                        })
-                      }
-                      className={`px-1.5 py-0.2 rounded border cursor-pointer ${
-                        ov.muted
-                          ? 'bg-red-500/30 border-red-400/60 text-red-100'
-                          : 'bg-zinc-800 border-zinc-600 text-zinc-200 hover:bg-zinc-700'
-                      }`}
-                    >
-                      {ov.muted ? '已静音' : '静音副轨'}
-                    </button>
-                  )}
-                  {canToggleOverlapKeepFull && (
-                    <button
-                      type="button"
-                      onClick={() =>
-                        callbacks.onToggleOverlapKeepFull(ov.blockId, {
-                          speakerId: ov.secondarySpeakerId,
-                          speakerName: ov.secondarySpeakerName,
-                          text: ov.text,
-                          sourceStartMs: ov.sourceStartMs,
-                          sourceEndMs: ov.sourceEndMs,
-                        })
-                      }
-                      className={`px-1.5 py-0.2 rounded border cursor-pointer ${
-                        ov.keepFullVolume
-                          ? 'bg-emerald-500/30 border-emerald-400/60 text-emerald-100'
-                          : 'bg-zinc-800 border-zinc-600 text-zinc-200 hover:bg-zinc-700'
-                      }`}
-                    >
-                      {ov.keepFullVolume ? '已保留双人' : '保留双人'}
-                    </button>
-                  )}
-                </span>
-              </React.Fragment>
-            ))}
-          </div>
-        )}
       </div>
     );
   }
@@ -1506,11 +1186,11 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
   onDeleteTokenIds,
   onMuteTokenIds,
   onCleanFillers,
-  onApplyPreferenceSmartCut,
-  onCleanMouthClicks,
+  onApplyPreferenceSmartCut: _onApplyPreferenceSmartCut,
+  onCleanMouthClicks: _onCleanMouthClicks,
   onUndo,
-  onRetranscribe,
-  onOpenAsrSettings,
+  onRetranscribe: _onRetranscribe,
+  onOpenAsrSettings: _onOpenAsrSettings,
   onApplyManualCorrection,
   onToggleOverlapMute,
   onToggleOverlapKeepFull,
@@ -1536,10 +1216,8 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
   onDismissProofreadAnnotation,
 }) => {
   const { openContextMenuFromEvent } = useContextMenu();
-  const storeActiveBlockId = useActiveBlockId();
-  const storeActiveTokenId = useActiveTokenId();
-  const activeBlockId = activeBlockIdProp ?? storeActiveBlockId;
-  const activeTokenId = activeTokenIdProp ?? storeActiveTokenId;
+  const isPlayingRef = useRef(isPlaying);
+  isPlayingRef.current = isPlaying;
   // 头尾模块已合并至剪辑主视图：时间轴统一从 00:00（片头金句/固定片头/片头BGM -> 正式内容 -> 正片 -> 片尾BGM）完整展示
   const bodyOffsetSec = 0;
   const timeline = rawTimeline;
@@ -1621,10 +1299,21 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
     try {
       const list = await audioPreview.listAudioOutputDevices();
       setOutputDevices(list);
+      if (list.some((d) => d.source === 'native')) {
+        const defaultDev = list.find((d) => d.isDefault);
+        if (defaultDev) {
+          setSelectedOutput({ id: defaultDev.id, name: defaultDev.name });
+        }
+      }
     } finally {
       setOutputLoading(false);
     }
   }, []);
+
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    void refreshOutputDevices();
+  }, [refreshOutputDevices]);
 
   useEffect(() => {
     if (!outputMenuOpen) {
@@ -1918,6 +1607,8 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
     clipId: string;
     startOffsetSec: number;
     durationSec: number;
+    sourceStartSec?: number;
+    sourceEndSec?: number;
   } | null>(null);
   const [draftMainContentStartSec, setDraftMainContentStartSec] = useState<number | null>(null);
   const [mainContentStartInput, setMainContentStartInput] = useState<string | null>(null);
@@ -1931,7 +1622,35 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
     clipId: string;
     startOffsetSec: number;
     durationSec: number;
+    sourceStartSec?: number;
+    sourceEndSec?: number;
   } | null>(null);
+  const canvasRectRef = useRef<DOMRect | null>(null);
+  const waveDrawScratchRef = useRef<{
+    cap: number;
+    xs: Float32Array;
+    posAmp: Float32Array;
+    negAmp: Float32Array;
+    rmsAmp: Float32Array;
+    yUpper: Float32Array;
+    yLower: Float32Array;
+    yRmsUpper: Float32Array;
+    yRmsLower: Float32Array;
+    isVoiced: Uint8Array;
+    gateOpen: Uint8Array;
+  }>({
+    cap: 0,
+    xs: new Float32Array(0),
+    posAmp: new Float32Array(0),
+    negAmp: new Float32Array(0),
+    rmsAmp: new Float32Array(0),
+    yUpper: new Float32Array(0),
+    yLower: new Float32Array(0),
+    yRmsUpper: new Float32Array(0),
+    yRmsLower: new Float32Array(0),
+    isVoiced: new Uint8Array(0),
+    gateOpen: new Uint8Array(0),
+  });
   const bgmClipDragRef = useRef<{
     clip: BgmClipItem;
     mode: 'move' | 'left' | 'right';
@@ -2120,6 +1839,15 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
   const hoverRatioRef = useRef<number | null>(null);
   const overlayDrawRafRef = useRef<number | null>(null);
   const drawOverlayRef = useRef<() => void>(() => {});
+  const baseDrawRafRef = useRef<number | null>(null);
+  const drawBaseRef = useRef<() => void>(() => {});
+  const scheduleBaseDraw = useCallback(() => {
+    if (baseDrawRafRef.current !== null) return;
+    baseDrawRafRef.current = window.requestAnimationFrame(() => {
+      baseDrawRafRef.current = null;
+      drawBaseRef.current();
+    });
+  }, []);
   const scheduleOverlayDraw = useCallback(() => {
     if (overlayDrawRafRef.current !== null) return;
     overlayDrawRafRef.current = window.requestAnimationFrame(() => {
@@ -2347,11 +2075,18 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
 
   const heatmapStats = useMemo(
     () =>
-      computeEditingHeatmapStats(
+      computeEditingHeatmapWorkStats(
+        state.listeningHeatmapSeconds,
         state.listeningHeatmapBuckets,
+        timeline.totalEditedDurationSec,
         state.previewListenTotalSec ?? 0
       ),
-    [state.listeningHeatmapBuckets, state.previewListenTotalSec]
+    [
+      state.listeningHeatmapSeconds,
+      state.listeningHeatmapBuckets,
+      timeline.totalEditedDurationSec,
+      state.previewListenTotalSec,
+    ]
   );
 
   // BGM 轨紧凑化高度（不用那么高，固定约 34px）
@@ -3089,6 +2824,10 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
     const updateSize = () => {
       const dpr = window.devicePixelRatio || 1;
       const rect = el.getBoundingClientRect();
+      const cRect = canvasRef.current?.getBoundingClientRect() ?? null;
+      if (cRect && cRect.width > 0) {
+        canvasRectRef.current = cRect;
+      }
       const w = Math.max(1, Math.round(rect.width));
       const h = Math.max(1, Math.round(rect.height));
       setCanvasMetrics((prev) =>
@@ -3099,10 +2838,15 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
       setDockHeight((prev) => Math.min(prev, getMaxDockHeight()));
     };
 
+    const invalidateRectOnScroll = () => {
+      canvasRectRef.current = null;
+    };
+
     updateSize();
     const ro = new ResizeObserver(updateSize);
     ro.observe(el);
     window.addEventListener('resize', updateSize);
+    window.addEventListener('scroll', invalidateRectOnScroll, true);
 
     const dprMedia = window.matchMedia(`(resolution: ${window.devicePixelRatio || 1}dppx)`);
     dprMedia.addEventListener?.('change', updateSize);
@@ -3110,6 +2854,7 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
     return () => {
       ro.disconnect();
       window.removeEventListener('resize', updateSize);
+      window.removeEventListener('scroll', invalidateRectOnScroll, true);
       dprMedia.removeEventListener?.('change', updateSize);
     };
   }, []);
@@ -3123,7 +2868,22 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
     const bleepRaw: Array<[number, number]> = [];
     const bleepSourceRangesMs: Array<{ sourceStartMs: number; sourceEndMs: number }> = [];
 
-    // 片头高光已分离至独立片头编辑器，主音轨仅映射正文语段与停顿
+    // 1. 映射片头金句区间到对应说话人轨道，防止多轨模式下片头金句轻声部分被误压低
+    if (state.coldOpenEnabled && state.highlights.length > 0 && totalSec > 0) {
+      const coldWins = resolveColdOpenClipWindows(
+        state.highlights,
+        resolveEffectiveHighlightGapSec(state)
+      );
+      for (const cw of coldWins) {
+        const r1 = Math.max(0, Math.min(1, cw.startSec / totalSec));
+        const r2 = Math.max(r1, Math.min(1, cw.endSec / totalSec));
+        if (r2 > r1) {
+          const spId = cw.highlight.speakerId;
+          if (!coldClipsBySpeaker[spId]) coldClipsBySpeaker[spId] = [];
+          coldClipsBySpeaker[spId].push([r1, r2]);
+        }
+      }
+    }
 
     // 2. Map Body transcript tokens onto their exact speaker tracks
     timeline.mappedTokens.forEach((m) => {
@@ -3448,8 +3208,45 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
 
   // Layer 1: Cache Static HiDPI Multi-Track Waveform Layer onto Offscreen Canvas (0% CPU on playhead ticks!)
   useEffect(() => {
+    const drawBase = () => {
     if (typeof document === 'undefined') return;
     if (canvasMetrics.width === 0 || canvasMetrics.height === 0) return;
+
+    const draftCold = draftColdHighlightRef.current;
+    const draftGroup = draftColdGroupStartsRef.current;
+    const gapSecForCold = resolveEffectiveHighlightGapSec(state);
+    const effectiveColdHighlights =
+      draftCold || draftGroup
+        ? state.highlights.map((hl) => {
+            if (draftCold && hl.id === draftCold.highlightId) {
+              return {
+                ...hl,
+                introStartSec: draftCold.introStartSec,
+                sourceStartMs: draftCold.sourceStartMs,
+                sourceEndMs: draftCold.sourceEndMs,
+                durationSec: Math.max(0.05, (draftCold.sourceEndMs - draftCold.sourceStartMs) / 1000),
+              };
+            }
+            if (draftGroup && typeof draftGroup[hl.id] === 'number') {
+              return { ...hl, introStartSec: draftGroup[hl.id] };
+            }
+            return hl;
+          })
+        : state.highlights;
+    const effectiveColdWindows =
+      state.coldOpenEnabled && effectiveColdHighlights.length > 0
+        ? resolveColdOpenClipWindows(effectiveColdHighlights, gapSecForCold)
+        : [];
+    const effectiveColdOpenDurationSec =
+      state.coldOpenEnabled && effectiveColdHighlights.length > 0
+        ? effectiveColdHighlights.some(
+            (h) => typeof h.introStartSec === 'number' && Number.isFinite(h.introStartSec)
+          )
+          ? Number(
+              (effectiveColdWindows.reduce((m, w) => Math.max(m, w.endSec), 2.0) + 2.0).toFixed(2)
+            )
+          : timeline.coldOpenDurationSec
+        : 0;
 
     const { width: viewportW, height: H, dpr } = canvasMetrics;
     const W = zoom > 1.005 ? Math.round(viewportW * 1.9) : viewportW;
@@ -3823,7 +3620,12 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
 
       const clips = timelineZones.clipsBySpeaker[tr.id] ?? [];
       const rawWords = timelineZones.rawBySpeaker[tr.id] ?? [];
-      const coldClips = timelineZones.coldClipsBySpeaker[tr.id] ?? [];
+      const coldClips =
+        draftCold || draftGroup
+          ? effectiveColdWindows
+              .filter((w) => w.highlight.speakerId === tr.id)
+              .map((w) => [w.startSec / totalSec, w.endSec / totalSec] as [number, number])
+          : (timelineZones.coldClipsBySpeaker[tr.id] ?? []);
       const secOverlaps = timelineZones.secondaryOverlapsBySpeaker[tr.id] ?? [];
       const trackMutedZones = timelineZones.mutedRangesBySpeaker[tr.id] ?? [];
 
@@ -3873,28 +3675,35 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
       );
       const trackOffsetMs =
         state.recordingMode === 'same_room_sync' ? 0 : tr.syncOffsetMs || 0;
-      const halfBarSec = ((stepPx * 0.5) / Math.max(1, W)) * visibleSec;
-      const halfSourceWindowRatio = trackDurMs > 0 ? (halfBarSec * 1000) / trackDurMs : 0;
-
-      interface WaveSamplePt {
-        x: number;
-        posAmpPx: number;
-        negAmpPx: number;
-        rmsAmpPx: number;
-        yUpper: number;
-        yLower: number;
-        yRmsUpper: number;
-        yRmsLower: number;
-        isVoiced: boolean;
+      const halfBarSec = ((stepPx * 0.5) / Math.max(1, viewportW)) * visibleSec;
+      const needCols = Math.ceil(W / stepPx) + 4;
+      let scratch = waveDrawScratchRef.current;
+      if (scratch.cap < needCols) {
+        const nextCap = Math.max(needCols, Math.ceil(needCols * 1.25));
+        scratch = {
+          cap: nextCap,
+          xs: new Float32Array(nextCap),
+          posAmp: new Float32Array(nextCap),
+          negAmp: new Float32Array(nextCap),
+          rmsAmp: new Float32Array(nextCap),
+          yUpper: new Float32Array(nextCap),
+          yLower: new Float32Array(nextCap),
+          yRmsUpper: new Float32Array(nextCap),
+          yRmsLower: new Float32Array(nextCap),
+          isVoiced: new Uint8Array(nextCap),
+          gateOpen: new Uint8Array(nextCap),
+        };
+        waveDrawScratchRef.current = scratch;
       }
 
-      const waveSamples: WaveSamplePt[] = [];
-      const gatePoints: Array<{ x: number; open: number }> = [];
+      let sampleCount = 0;
       const sampledOut: SampledBipolarPoint = { posPeak: 0, negPeak: 0, rms: 0, rawPeak: 0 };
+      const sampledSubScratch: SampledBipolarPoint = { posPeak: 0, negPeak: 0, rms: 0, rawPeak: 0 };
       const laughRanges = timelineZones.laughRanges;
       const bleepZones = timelineZones.bleepRanges;
-      const cutSeams = timelineZones.cutSeams;
       const playbackSpans = timeline.playbackSpans;
+      const voStartSecForWave = timeline.introVoiceoverStartSec ?? timeline.coldOpenDurationSec;
+      const spanCursorRef = { idx: 0 };
       let clipCur = 0;
       let wordCur = 0;
       let coldCur = 0;
@@ -3902,11 +3711,10 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
       let bleepCur = 0;
       let secOvCur = 0;
       let muteCur = 0;
-      let seamCur = 0;
-      let spanCur = 0;
 
       for (let x = 0; x <= W; x += stepPx) {
-        const normR = Math.max(0, Math.min(1, xToRatio(x)));
+        const xCenter = x + stepPx * 0.5;
+        const normR = Math.max(0, Math.min(1, xToRatio(xCenter)));
         const editedSec = normR * totalSec;
 
         while (clipCur < clips.length && clips[clipCur][1] < normR) clipCur++;
@@ -3940,110 +3748,29 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
         let voicedByAcousticOrWord = false;
 
         if (hasAuthenticSource) {
-          while (
-            seamCur < cutSeams.length &&
-            cutSeams[seamCur].editedSec < editedSec - CUT_SEAM_HALF_SEC
-          ) {
-            seamCur++;
-          }
-          const nearbySeam =
-            seamCur < cutSeams.length &&
-            Math.abs(editedSec - cutSeams[seamCur].editedSec) <= CUT_SEAM_HALF_SEC
-              ? cutSeams[seamCur]
-              : undefined;
-
-          if (nearbySeam) {
-            const pt = sampleSeamBlendedWaveform(
-              hiRes,
-              tr.peaks,
-              nearbySeam,
-              editedSec,
-              trackDurMs,
-              trackOffsetMs,
-              halfSourceWindowRatio,
-              gainLinear,
-              calibration,
-              sharedRefCeiling
-            );
-            posNorm = pt.posPeak;
-            negNorm = pt.negPeak;
-            rmsNorm = pt.rms;
-          } else {
-            let sourceRatio: number | null = null;
-            const inColdOpenRegion =
-              state.coldOpenEnabled &&
-              timeline.coldOpenDurationSec > 0 &&
-              editedSec < timeline.coldOpenDurationSec;
-            const voStart = timeline.introVoiceoverStartSec ?? timeline.coldOpenDurationSec;
-            const inIntroVoRegion =
-              timeline.introVoiceoverDurationSec > 0 &&
-              editedSec >= voStart &&
-              editedSec < voStart + timeline.introVoiceoverDurationSec;
-            if (!inColdOpenRegion && !inIntroVoRegion && playbackSpans.length > 0) {
-              while (
-                spanCur < playbackSpans.length &&
-                playbackSpans[spanCur].editedEndSec + 0.001 < editedSec
-              ) {
-                spanCur++;
-              }
-              if (
-                spanCur < playbackSpans.length &&
-                editedSec >= playbackSpans[spanCur].editedStartSec - 0.001
-              ) {
-                const sp = playbackSpans[spanCur];
-                const clampedT = Math.max(sp.editedStartSec, Math.min(sp.editedEndSec, editedSec));
-                const srcMs =
-                  (sp.sourceStartSec + (clampedT - sp.editedStartSec)) * 1000 - trackOffsetMs;
-                sourceRatio =
-                  srcMs < 0 || srcMs > trackDurMs
-                    ? null
-                    : Math.max(0, Math.min(0.999999, srcMs / trackDurMs));
-              } else {
-                sourceRatio = resolveEditedSecToSourceRatio(
-                  editedSec,
-                  state.coldOpenEnabled,
-                  timeline.coldOpenDurationSec,
-                  timeline.introVoiceoverDurationSec,
-                  state.highlights,
-                  playbackSpans,
-                  timeline.mappedTokens,
-                  trackDurMs,
-                  trackOffsetMs,
-                  resolveEffectiveHighlightGapSec(state),
-                  timeline.introVoiceoverStartSec
-                );
-              }
-            } else {
-              sourceRatio = resolveEditedSecToSourceRatio(
-                editedSec,
-                state.coldOpenEnabled,
-                timeline.coldOpenDurationSec,
-                timeline.introVoiceoverDurationSec,
-                state.highlights,
-                playbackSpans,
-                timeline.mappedTokens,
-                trackDurMs,
-                trackOffsetMs,
-                resolveEffectiveHighlightGapSec(state),
-                timeline.introVoiceoverStartSec
-              );
-            }
-            if (sourceRatio !== null) {
-              const pt = sampleCalibratedWaveformPoint(
-                hiRes,
-                tr.peaks,
-                sourceRatio,
-                halfSourceWindowRatio,
-                gainLinear,
-                calibration,
-                sharedRefCeiling,
-                sampledOut
-              );
-              posNorm = pt.posPeak;
-              negNorm = pt.negPeak;
-              rmsNorm = pt.rms;
-            }
-          }
+          const pt = sampleEditedIntervalWaveform({
+            hiRes,
+            legacyPeaks: tr.peaks,
+            trackDurMs,
+            trackOffsetMs,
+            colStartSec: Math.max(0, editedSec - halfBarSec),
+            colEndSec: Math.min(totalSec, editedSec + halfBarSec),
+            playbackSpans,
+            coldOpenEnabled: Boolean(state.coldOpenEnabled),
+            coldOpenDurationSec: effectiveColdOpenDurationSec,
+            coldClipWindows: effectiveColdWindows,
+            introVoiceoverStartSec: voStartSecForWave,
+            introVoiceoverDurationSec: timeline.introVoiceoverDurationSec,
+            gainLinear,
+            calibration,
+            sharedRefCeiling,
+            spanCursorRef,
+            out: sampledOut,
+            scratch: sampledSubScratch,
+          });
+          posNorm = pt.posPeak;
+          negNorm = pt.negPeak;
+          rmsNorm = pt.rms;
 
           // Cross-mic bleed visual suppression on idle speaker tracks when another track is active
           if (
@@ -4109,37 +3836,35 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
         if (secOvMuted || inManualMuteZone || inBleepZone) {
           gateOpen = 0;
         }
-        gatePoints.push({ x, open: gateOpen });
 
         const posAmpPx = posNorm * maxHalfAmp;
         const negAmpPx = negNorm * maxHalfAmp;
         const rmsAmpPx = Math.min(rmsNorm * maxHalfAmp, Math.max(posAmpPx, negAmpPx) * 0.92);
 
-        waveSamples.push({
-          x,
-          posAmpPx,
-          negAmpPx,
-          rmsAmpPx,
-          yUpper: yMid - posAmpPx,
-          yLower: yMid + negAmpPx,
-          yRmsUpper: yMid - rmsAmpPx,
-          yRmsLower: yMid + rmsAmpPx,
-          isVoiced,
-        });
+        scratch.xs[sampleCount] = x;
+        scratch.posAmp[sampleCount] = posAmpPx;
+        scratch.negAmp[sampleCount] = negAmpPx;
+        scratch.rmsAmp[sampleCount] = rmsAmpPx;
+        scratch.yUpper[sampleCount] = yMid - posAmpPx;
+        scratch.yLower[sampleCount] = yMid + negAmpPx;
+        scratch.yRmsUpper[sampleCount] = yMid - rmsAmpPx;
+        scratch.yRmsLower[sampleCount] = yMid + rmsAmpPx;
+        scratch.isVoiced[sampleCount] = isVoiced ? 1 : 0;
+        scratch.gateOpen[sampleCount] = gateOpen;
+        sampleCount++;
       }
 
-      if (waveSamples.length >= 2) {
+      if (sampleCount >= 2) {
         // Pass 1: Subtle baseline vertical excursions for unvoiced/muted trace (silent gaps stay pure dark)
         ctx.save();
         ctx.strokeStyle = hexToRgba(tr.color, isMutedOrUnsoloed ? 0.18 : 0.24);
         ctx.lineWidth = 0.85;
         ctx.beginPath();
-        for (let i = 0; i < waveSamples.length; i++) {
-          const p = waveSamples[i];
-          if (p.posAmpPx > 0.35 || p.negAmpPx > 0.35) {
-            const xAligned = Math.round(p.x) + 0.5;
-            ctx.moveTo(xAligned, p.yUpper);
-            ctx.lineTo(xAligned, p.yLower);
+        for (let i = 0; i < sampleCount; i++) {
+          if (scratch.posAmp[i] > 0.35 || scratch.negAmp[i] > 0.35) {
+            const xAligned = Math.round(scratch.xs[i]) + 0.5;
+            ctx.moveTo(xAligned, scratch.yUpper[i]);
+            ctx.lineTo(xAligned, scratch.yLower[i]);
           }
         }
         ctx.stroke();
@@ -4155,24 +3880,24 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
           ctx.lineWidth = 0.95;
           ctx.beginPath();
           let inPeakRun = false;
-          for (let i = 0; i < waveSamples.length; i++) {
-            const p = waveSamples[i];
-            if (!p.isVoiced) {
+          for (let i = 0; i < sampleCount; i++) {
+            if (!scratch.isVoiced[i]) {
               inPeakRun = false;
               continue;
             }
+            const pxCur = scratch.xs[i];
             const nextX =
-              i + 1 < waveSamples.length
-                ? (p.x + waveSamples[i + 1].x) * 0.5
-                : p.x + stepPx * 0.5;
+              i + 1 < sampleCount ? (pxCur + scratch.xs[i + 1]) * 0.5 : pxCur + stepPx * 0.5;
             const flip = (i & 1) === 0;
+            const pyU = scratch.yUpper[i];
+            const pyL = scratch.yLower[i];
             if (!inPeakRun) {
-              ctx.moveTo(p.x, flip ? p.yUpper : p.yLower);
-              ctx.lineTo(nextX, flip ? p.yLower : p.yUpper);
+              ctx.moveTo(pxCur, flip ? pyU : pyL);
+              ctx.lineTo(nextX, flip ? pyL : pyU);
               inPeakRun = true;
             } else {
-              ctx.lineTo(p.x, flip ? p.yUpper : p.yLower);
-              ctx.lineTo(nextX, flip ? p.yLower : p.yUpper);
+              ctx.lineTo(pxCur, flip ? pyU : pyL);
+              ctx.lineTo(nextX, flip ? pyL : pyU);
             }
           }
           ctx.stroke();
@@ -4187,13 +3912,11 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
               ctx.globalAlpha = 0.52;
               ctx.beginPath();
               for (let j = sIdx; j <= eIdx; j++) {
-                const pt = waveSamples[j];
-                if (j === sIdx) ctx.moveTo(pt.x, pt.yRmsUpper);
-                else ctx.lineTo(pt.x, pt.yRmsUpper);
+                if (j === sIdx) ctx.moveTo(scratch.xs[j], scratch.yRmsUpper[j]);
+                else ctx.lineTo(scratch.xs[j], scratch.yRmsUpper[j]);
               }
               for (let j = eIdx; j >= sIdx; j--) {
-                const pt = waveSamples[j];
-                ctx.lineTo(pt.x, pt.yRmsLower);
+                ctx.lineTo(scratch.xs[j], scratch.yRmsLower[j]);
               }
               ctx.closePath();
               ctx.fill();
@@ -4204,17 +3927,15 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
             ctx.lineWidth = 1;
             ctx.beginPath();
             for (let j = sIdx; j <= eIdx; j++) {
-              const pt = waveSamples[j];
-              const rx = Math.round(pt.x) + 0.5;
-              ctx.moveTo(rx, pt.yRmsUpper);
-              ctx.lineTo(rx, pt.yRmsLower);
+              const rx = Math.round(scratch.xs[j]) + 0.5;
+              ctx.moveTo(rx, scratch.yRmsUpper[j]);
+              ctx.lineTo(rx, scratch.yRmsLower[j]);
             }
             ctx.stroke();
           };
 
-          for (let i = 0; i < waveSamples.length; i++) {
-            const p = waveSamples[i];
-            const rmsActive = p.isVoiced && p.rmsAmpPx >= 0.6;
+          for (let i = 0; i < sampleCount; i++) {
+            const rmsActive = scratch.isVoiced[i] !== 0 && scratch.rmsAmp[i] >= 0.6;
             if (rmsActive) {
               if (runStart < 0) runStart = i;
             } else if (runStart >= 0) {
@@ -4223,7 +3944,7 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
             }
           }
           if (runStart >= 0) {
-            drawRmsIsland(runStart, waveSamples.length - 1);
+            drawRmsIsland(runStart, sampleCount - 1);
           }
           ctx.restore();
         }
@@ -4231,13 +3952,13 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
       ctx.globalAlpha = 1;
 
       // Subtle DAW Auto-Solo Gate Automation Envelope (toned down so it never obscures loudness or gaps)
-      if (state.autoSoloMode !== 'off' && gatePoints.length > 2 && !isMutedOrUnsoloed && laneH >= 56) {
+      if (state.autoSoloMode !== 'off' && sampleCount > 2 && !isMutedOrUnsoloed && laneH >= 56) {
         const yOpen = yTop + 4.5;
         const yClosed =
           state.autoSoloMode === 'hard_mute' ? yTop + laneH - 3.5 : yTop + laneH - 7.5;
 
         const radius = 4;
-        const nGate = gatePoints.length;
+        const nGate = sampleCount;
         let winSum = 0;
         let winLeft = 0;
         let winRight = -1;
@@ -4253,17 +3974,17 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
           const targetRight = Math.min(nGate - 1, i + radius);
           while (winRight < targetRight) {
             winRight++;
-            winSum += gatePoints[winRight].open;
+            winSum += scratch.gateOpen[winRight];
           }
           while (winLeft < targetLeft) {
-            winSum -= gatePoints[winLeft].open;
+            winSum -= scratch.gateOpen[winLeft];
             winLeft++;
           }
           const smoothOpen = Math.max(0, Math.min(1, winSum / (winRight - winLeft + 1)));
           const eased = smoothOpen * smoothOpen * (3 - 2 * smoothOpen);
           const gy = yClosed - eased * (yClosed - yOpen);
-          if (i === 0) ctx.moveTo(gatePoints[i].x, gy);
-          else ctx.lineTo(gatePoints[i].x, gy);
+          if (i === 0) ctx.moveTo(scratch.xs[i], gy);
+          else ctx.lineTo(scratch.xs[i], gy);
         }
         ctx.stroke();
         ctx.restore();
@@ -4403,9 +4124,8 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
 
       const clipPalette = ['#06b6d4', '#10b981', '#8b5cf6', '#f59e0b'];
       effectiveBgmClips.forEach((clip, idx) => {
-        const isDraggingThis = draftBgmClip?.clipId === clip.id;
-        const cStart = isDraggingThis ? draftBgmClip.startOffsetSec : Math.max(0, clip.startOffsetSec ?? 0);
-        const cDur = isDraggingThis ? draftBgmClip.durationSec : computeBgmClipDurationSec(clip);
+        const cStart = Math.max(0, clip.startOffsetSec ?? 0);
+        const cDur = computeBgmClipDurationSec(clip);
         const cEnd = cStart + cDur;
         if (cEnd <= cStart) return;
 
@@ -4433,13 +4153,13 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
         const isHovered = hoveredBgmClipIdRef.current === clip.id;
 
         ctx.save();
-        ctx.fillStyle = hexToRgba(color, isDimmed ? 0.02 : isHovered || isDraggingThis ? 0.14 : 0.07);
+        ctx.fillStyle = hexToRgba(color, isDimmed ? 0.02 : isHovered ? 0.14 : 0.07);
         ctx.beginPath();
         ctx.roundRect(cx0, yTop + clipPadY, cw, clipH, 4);
         ctx.fill();
 
-        ctx.strokeStyle = hexToRgba(color, isDimmed ? 0.12 : isHovered || isDraggingThis ? 0.85 : 0.45);
-        ctx.lineWidth = isHovered || isDraggingThis ? 1.2 : 0.9;
+        ctx.strokeStyle = hexToRgba(color, isDimmed ? 0.12 : isHovered ? 0.85 : 0.45);
+        ctx.lineWidth = isHovered ? 1.2 : 0.9;
         ctx.stroke();
 
         if (!isDimmed && cw > 6) {
@@ -4453,17 +4173,30 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
         const fadeOutSec = (clip.fadeOutMs ?? 800) / 1000;
         const peaks = clip.peaks ?? [];
         const hasPeaks = peaks.length >= 16;
+        const clipSpan = Math.max(0.1, cEnd - cStart);
+        const srcStart = Math.max(0, clip.sourceStartSec ?? 0);
+        const rawFullDur =
+          typeof clip.durationSec === 'number' && clip.durationSec > 0.05
+            ? clip.durationSec
+            : typeof clip.sourceEndSec === 'number' && clip.sourceEndSec > 0.05
+            ? clip.sourceEndSec
+            : clipSpan;
+        const fullDur = Math.max(0.05, rawFullDur);
+        const srcEnd =
+          typeof clip.sourceEndSec === 'number' && clip.sourceEndSec > srcStart + 0.05
+            ? Math.min(fullDur, clip.sourceEndSec)
+            : fullDur;
+        const sliceDur = Math.max(0.05, srcEnd - srcStart);
 
         ctx.strokeStyle = hexToRgba(color, isDimmed ? 0.16 : 0.44);
         ctx.lineWidth = 0.85;
         ctx.beginPath();
         for (let x = Math.max(0, cx0); x <= Math.min(W, cx1); x += stepPx) {
-          const normR = Math.max(0, Math.min(1, xToRatio(x)));
+          const normR = Math.max(0, Math.min(1, xToRatio(x + stepPx * 0.5)));
           const tSec = normR * totalSec;
           if (tSec < cStart || tSec > cEnd) continue;
 
           const localT = tSec - cStart;
-          const clipSpan = Math.max(0.1, cEnd - cStart);
           let fadeFactor = 1.0;
           if (fadeInSec > 0 && localT < fadeInSec) {
             fadeFactor = Math.sin((Math.max(0, localT / fadeInSec) * Math.PI) / 2);
@@ -4493,9 +4226,10 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
           const gain = fadeFactor * duckFactor;
           let ampNorm = 0;
           if (hasPeaks) {
+            const srcTime = srcStart + (localT % sliceDur);
             const pIdx = Math.min(
               peaks.length - 1,
-              Math.max(0, Math.floor(((localT % clipSpan) / clipSpan) * peaks.length))
+              Math.max(0, Math.floor((srcTime / fullDur) * peaks.length))
             );
             ampNorm = peaks[pIdx] * gain;
           } else {
@@ -4623,7 +4357,7 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
         // 3. 逐条绘制轻量顶部刻度与极轻细线；仅当前选中项高亮显示定位框与胶囊
         filteredCuts.forEach((cut) => {
           const meta = CUT_CATEGORY_META[cut.category];
-          const isInspected = inspectedCutId === cut.id;
+          const isInspected = false;
           const { startSec, endSec, isSpan } = computeTimelineCutIntervalSec(cut, bodyOffsetSec);
           const r1 = Math.max(0, Math.min(1, startSec / totalSec));
           const r2 = Math.max(r1, Math.min(1, endSec / totalSec));
@@ -4727,7 +4461,7 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
       } else {
         filteredCuts.forEach((cut) => {
           const meta = CUT_CATEGORY_META[cut.category];
-          const isInspected = inspectedCutId === cut.id;
+          const isInspected = false;
           const { startSec, endSec, isSpan } = computeTimelineCutIntervalSec(cut, bodyOffsetSec);
           const r1 = Math.max(0, Math.min(1, startSec / totalSec));
           const r2 = Math.max(r1, Math.min(1, endSec / totalSec));
@@ -4851,7 +4585,7 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
         }
         const halfSeamPx = Math.max(
           2,
-          Math.min(28, ((0.036 / 2) / Math.max(0.05, visibleSec)) * W)
+          Math.min(28, ((0.036 / 2) / Math.max(0.05, visibleSec)) * viewportW)
         );
         ctx.strokeStyle = 'rgba(52, 211, 153, 0.72)';
         ctx.lineWidth = 1.1;
@@ -5165,6 +4899,15 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
       dpr,
     };
     drawOverlayRef.current();
+    };
+    drawBaseRef.current = drawBase;
+    drawBase();
+    return () => {
+      if (baseDrawRafRef.current !== null) {
+        window.cancelAnimationFrame(baseDrawRafRef.current);
+        baseDrawRafRef.current = null;
+      }
+    };
   }, [
     canvasMetrics,
     speakerTracks,
@@ -5189,11 +4932,9 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
     showCutMarkers,
     cutOverviewActive,
     cutCategoryFilter,
-    inspectedCutId,
     cutPoints,
     hasBgmTrack,
     effectiveBgmClips,
-    draftBgmClip,
     isBgmDimmed,
   ]);
 
@@ -5349,6 +5090,8 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
     });
     return map;
   }, [state.tracks]);
+
+  const prevDeckTurnsByKeyRef = useRef<Map<string, SpeakerDeckTurn>>(new Map());
 
   const {
     speakerDeckTurns,
@@ -5514,7 +5257,7 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
         });
       });
 
-      turns.push({
+      const nextTurn: SpeakerDeckTurn = {
         turnKey: grp.groupKey,
         blockIds: grp.blocks.map((b) => b.blockId),
         speakerId: grp.speakerId,
@@ -5529,8 +5272,54 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
         tokens,
         allWordTokenIds,
         overlaps,
-      });
+      };
+      const prevTurn = prevDeckTurnsByKeyRef.current.get(grp.groupKey);
+      let reusable = false;
+      if (
+        prevTurn &&
+        prevTurn.editedStartSec === nextTurn.editedStartSec &&
+        prevTurn.editedEndSec === nextTurn.editedEndSec &&
+        prevTurn.speakerName === nextTurn.speakerName &&
+        prevTurn.speakerColor === nextTurn.speakerColor &&
+        prevTurn.chapterTitle === nextTurn.chapterTitle &&
+        prevTurn.coalescedAcrossCut === nextTurn.coalescedAcrossCut &&
+        prevTurn.previewText === nextTurn.previewText &&
+        prevTurn.horizontalWidthPx === nextTurn.horizontalWidthPx &&
+        prevTurn.tokens.length === nextTurn.tokens.length &&
+        prevTurn.allWordTokenIds.length === nextTurn.allWordTokenIds.length &&
+        prevTurn.overlaps.length === nextTurn.overlaps.length
+      ) {
+        reusable = true;
+        for (let ti = 0; ti < nextTurn.tokens.length; ti++) {
+          const pt = prevTurn.tokens[ti];
+          const nt = nextTurn.tokens[ti];
+          if (
+            pt.flatIndex !== nt.flatIndex ||
+            pt.mapped.token !== nt.mapped.token ||
+            pt.mapped.editedStartSec !== nt.mapped.editedStartSec ||
+            pt.mapped.editedEndSec !== nt.mapped.editedEndSec
+          ) {
+            reusable = false;
+            break;
+          }
+        }
+        if (reusable) {
+          for (let oi = 0; oi < nextTurn.overlaps.length; oi++) {
+            if (prevTurn.overlaps[oi] !== nextTurn.overlaps[oi]) {
+              reusable = false;
+              break;
+            }
+          }
+        }
+      }
+      turns.push(reusable && prevTurn ? prevTurn : nextTurn);
     });
+
+    const nextCache = new Map<string, SpeakerDeckTurn>();
+    for (const t of turns) {
+      nextCache.set(t.turnKey, t);
+    }
+    prevDeckTurnsByKeyRef.current = nextCache;
 
     let monotonic = true;
     for (let i = 1; i < turns.length; i++) {
@@ -5611,7 +5400,6 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
   const editingTurnIdx = editingHintTokenId
     ? (turnIdxByTokenId.get(editingHintTokenId) ?? -1)
     : -1;
-  const activeTokenTurnIdx = activeTokenId ? (turnIdxByTokenId.get(activeTokenId) ?? -1) : -1;
 
   const focusAnchorModeRef = useRef<'playhead' | 'range'>('playhead');
   const prevPlayheadForFocusRef = useRef(getEffectivePlayheadSec());
@@ -5661,21 +5449,25 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
       return -1;
     }
 
+    const curActiveTokId = activeTokenIdProp ?? getActiveTokenId();
+    const curActiveTokenTurnIdx = curActiveTokId ? (turnIdxByTokenId.get(curActiveTokId) ?? -1) : -1;
+    const curActiveBlkId = activeBlockIdProp ?? getActiveBlockId();
+
     const activeIdx = findTurnIndexAtSec(speakerDeckTurns, curPlayhead, 0.04, turnsAreMonotonic);
     if (playheadDragging || scrubbing) {
       if (activeIdx >= 0) return activeIdx;
-      if (activeTokenTurnIdx >= 0) return activeTokenTurnIdx;
+      if (curActiveTokenTurnIdx >= 0) return curActiveTokenTurnIdx;
       return findNearestTurnIndex(speakerDeckTurns, curPlayhead, turnsAreMonotonic);
     }
 
-    if (activeTokenTurnIdx >= 0 && (activeIdx < 0 || activeTokenTurnIdx === activeIdx)) {
-      return activeTokenTurnIdx;
+    if (curActiveTokenTurnIdx >= 0 && (activeIdx < 0 || curActiveTokenTurnIdx === activeIdx)) {
+      return curActiveTokenTurnIdx;
     }
 
     if (activeIdx >= 0) return activeIdx;
 
-    if (activeBlockId) {
-      const blkIdx = turnIdxByBlockId.get(activeBlockId);
+    if (curActiveBlkId) {
+      const blkIdx = turnIdxByBlockId.get(curActiveBlkId);
       if (blkIdx !== undefined) return blkIdx;
     }
 
@@ -5685,6 +5477,7 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
     speakerDeckTurns,
     turnsAreMonotonic,
     turnIdxByBlockId,
+    turnIdxByTokenId,
     rangeFocusKey,
     hasValidRange,
     rangeStartSec,
@@ -5694,8 +5487,8 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
     isPlaying,
     dragging,
     timeline.prefixDurationSec,
-    activeBlockId,
-    activeTokenTurnIdx,
+    activeBlockIdProp,
+    activeTokenIdProp,
   ]);
 
   const [focusTurnIdx, setFocusTurnIdx] = useState<number>(() => computeFocusTurnIdx());
@@ -5705,7 +5498,12 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
       setFocusTurnIdx((prev) => (prev === nextIdx ? prev : nextIdx));
     };
     syncFocusTurn();
-    return subscribePlayhead(syncFocusTurn);
+    const unsubPlayhead = subscribePlayhead(syncFocusTurn);
+    const unsubActive = subscribeActiveTarget(syncFocusTurn);
+    return () => {
+      unsubPlayhead();
+      unsubActive();
+    };
   }, [computeFocusTurnIdx]);
 
   const focusedTurn = focusTurnIdx >= 0 ? speakerDeckTurns[focusTurnIdx] : undefined;
@@ -6536,6 +6334,174 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
       }
     }
 
+    // 7c. 拖拽 BGM 片段实时预览（Layer 2 覆盖绘制，零 Base Canvas 重绘）
+    const activeDraftBgm = draftBgmClipRef.current;
+    if (hasBgmTrack && activeDraftBgm) {
+      const bgmIdx = speakerTracks.length;
+      const { yTop: bgmYTop, laneH: bgmH } = getLaneBounds(bgmIdx);
+      const clipIdx = effectiveBgmClips.findIndex((c) => c.id === activeDraftBgm.clipId);
+      const clip = clipIdx >= 0 ? effectiveBgmClips[clipIdx] : undefined;
+      if (clip && totalSec > 0) {
+        const clipPadY = 2;
+        const clipH = Math.max(6, bgmH - clipPadY * 2);
+        const bgmYMid = bgmYTop + bgmH / 2;
+        const bgmMaxHalf = Math.max(4, clipH * 0.42);
+        const origStart = Math.max(0, clip.startOffsetSec ?? 0);
+        const origDur = computeBgmClipDurationSec(clip);
+        const origEnd = origStart + origDur;
+        const ox0 = Math.max(0, ratioToX(origStart / totalSec));
+        const ox1 = Math.min(W, ratioToX(Math.min(1, origEnd / totalSec)));
+        if (ox1 > ox0 + 1) {
+          ctx.save();
+          ctx.fillStyle = '#09090b';
+          ctx.fillRect(ox0 - 1, bgmYTop + clipPadY - 1, ox1 - ox0 + 2, clipH + 2);
+          ctx.restore();
+        }
+
+        const dStart = Math.max(0, activeDraftBgm.startOffsetSec);
+        const dDur = Math.max(0.5, activeDraftBgm.durationSec);
+        const dEnd = dStart + dDur;
+        const dr0 = dStart / totalSec;
+        const dr1 = Math.min(1, dEnd / totalSec);
+        if (dr1 >= effViewStart && dr0 <= viewEndRatio) {
+          const cx0 = Math.max(0, ratioToX(dr0));
+          const cx1 = Math.min(W, ratioToX(dr1));
+          const cw = cx1 - cx0;
+          if (cw > 2) {
+            const clipPalette = ['#06b6d4', '#10b981', '#8b5cf6', '#f59e0b'];
+            const color = clipPalette[clipIdx % clipPalette.length];
+            ctx.save();
+            ctx.fillStyle = hexToRgba(color, 0.18);
+            ctx.beginPath();
+            ctx.roundRect(cx0, bgmYTop + clipPadY, cw, clipH, 4);
+            ctx.fill();
+            ctx.strokeStyle = hexToRgba(color, 0.95);
+            ctx.lineWidth = 1.4;
+            ctx.stroke();
+
+            const peaks = clip.peaks ?? [];
+            if (peaks.length >= 16) {
+              const srcStart = Math.max(0, activeDraftBgm.sourceStartSec ?? clip.sourceStartSec ?? 0);
+              const rawFullDur =
+                typeof clip.durationSec === 'number' && clip.durationSec > 0.05
+                  ? clip.durationSec
+                  : typeof clip.sourceEndSec === 'number' && clip.sourceEndSec > 0.05
+                  ? clip.sourceEndSec
+                  : dDur;
+              const fullDur = Math.max(0.05, rawFullDur);
+              const srcEnd =
+                typeof (activeDraftBgm.sourceEndSec ?? clip.sourceEndSec) === 'number' &&
+                (activeDraftBgm.sourceEndSec ?? clip.sourceEndSec)! > srcStart + 0.05
+                  ? Math.min(fullDur, (activeDraftBgm.sourceEndSec ?? clip.sourceEndSec)!)
+                  : fullDur;
+              const sliceDur = Math.max(0.05, srcEnd - srcStart);
+              const stepBgm = visibleSecOverlay > 180 ? 2 : 1;
+              ctx.strokeStyle = hexToRgba(color, 0.65);
+              ctx.lineWidth = 0.85;
+              ctx.beginPath();
+              for (let bx = Math.max(0, cx0); bx <= Math.min(W, cx1); bx += stepBgm) {
+                const tSec = (effViewStart + (bx / Math.max(1, W)) * visibleSpan) * totalSec;
+                if (tSec < dStart || tSec > dEnd) continue;
+                const localT = tSec - dStart;
+                const srcTime = srcStart + (localT % sliceDur);
+                const pIdx = Math.min(
+                  peaks.length - 1,
+                  Math.max(0, Math.floor((srcTime / fullDur) * peaks.length))
+                );
+                const ampPx = peaks[pIdx] * bgmMaxHalf;
+                if (ampPx > 0.4) {
+                  const xa = Math.round(bx) + 0.5;
+                  ctx.moveTo(xa, bgmYMid - ampPx);
+                  ctx.lineTo(xa, bgmYMid + ampPx);
+                }
+              }
+              ctx.stroke();
+            }
+            if (cw >= 64 && bgmH >= 22) {
+              ctx.font = '600 9px -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif';
+              ctx.fillStyle = '#e0f2fe';
+              const shortName =
+                clip.fileName.length > 14 ? `${clip.fileName.slice(0, 12)}…` : clip.fileName;
+              ctx.fillText(
+                `🎵 #${clipIdx + 1} ${shortName} @${dStart.toFixed(1)}s · ${dDur.toFixed(1)}s`,
+                cx0 + 8,
+                bgmYTop + clipPadY + 9
+              );
+            }
+            ctx.restore();
+          }
+        }
+      }
+    }
+
+    // 7d. 选中剪辑点高亮（Layer 2 轻量覆层绘制，切换 inspectedCutId 不重绘 Base Canvas）
+    if (showCutMarkers && inspectedCutId && totalSec > 0) {
+      const inspectedCut = cutPoints.find((c) => c.id === inspectedCutId);
+      if (inspectedCut) {
+        const meta = CUT_CATEGORY_META[inspectedCut.category];
+        const { startSec, endSec, isSpan } = computeTimelineCutIntervalSec(
+          inspectedCut,
+          bodyOffsetSec
+        );
+        const r1 = Math.max(0, Math.min(1, startSec / totalSec));
+        const r2 = Math.max(r1, Math.min(1, endSec / totalSec));
+        if (r2 >= effViewStart - 0.02 && r1 <= viewEndRatio + 0.02) {
+          const x1Raw = ratioToX(r1);
+          const x2Raw = ratioToX(r2);
+          let zoneTop = RULER_H + 1;
+          let zoneH = Math.max(1, speakerAreaH - 2);
+          if (inspectedCut.category === 'track_mute') {
+            const laneIdx = speakerTracks.findIndex((t) => t.id === inspectedCut.speakerId);
+            if (laneIdx >= 0) {
+              zoneTop = RULER_H + laneIdx * speakerLaneH + 1;
+              zoneH = Math.max(1, speakerLaneH - 2);
+            }
+          }
+          const spanW = isSpan ? Math.max(6, x2Raw - x1Raw) : 6;
+          const boxX = isSpan ? x1Raw : x1Raw - 3;
+          ctx.save();
+          ctx.fillStyle = hexToRgba(meta.color, 0.22);
+          ctx.fillRect(boxX, zoneTop, spanW, zoneH);
+          ctx.strokeStyle = hexToRgba(meta.color, 0.98);
+          ctx.lineWidth = 1.6;
+          if (isSpan) {
+            ctx.strokeRect(
+              boxX + 0.5,
+              zoneTop + 0.5,
+              Math.max(1, spanW - 1),
+              Math.max(1, zoneH - 1)
+            );
+          } else {
+            const sx = Math.round(x1Raw) + 0.5;
+            ctx.beginPath();
+            ctx.moveTo(sx, zoneTop);
+            ctx.lineTo(sx, zoneTop + zoneH);
+            ctx.stroke();
+          }
+          if (x1Raw >= 4 && x1Raw <= W - 12) {
+            const cutLabel = `✂️ ${meta.shortLabel}`;
+            ctx.font = '600 9px -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif';
+            const lw = ctx.measureText(cutLabel).width;
+            const pillW = lw + 8;
+            const pillH = 14;
+            const px = Math.min(
+              W - pillW - 4,
+              Math.max(2, (isSpan ? x1Raw + spanW / 2 : x1Raw) - pillW / 2)
+            );
+            const py = RULER_H + 5;
+            ctx.fillStyle = meta.color;
+            ctx.beginPath();
+            ctx.roundRect(px, py, pillW, pillH, 3);
+            ctx.fill();
+            ctx.fillStyle = '#09090b';
+            ctx.textBaseline = 'middle';
+            ctx.fillText(cutLabel, px + 4, py + pillH / 2 + 0.5);
+          }
+          ctx.restore();
+        }
+      }
+    }
+
     // 8. DAW Playhead Cursor (Distinct color & shape for Snap vs Free selection modes)
     const playRatio = playheadSec / totalSec;
     if (playRatio >= effViewStart - 0.002 && playRatio <= viewEndRatio + 0.002) {
@@ -6639,7 +6605,6 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
     wordTimelineMode,
     hasTwoBandRuler,
     rulerHeightPx,
-    visibleWordAnnotations,
     selectionMode,
     selStartRatio,
     selEndRatio,
@@ -6665,6 +6630,11 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
     isMainStage,
     focusedTurn,
     focusedBlockOverlay,
+    inspectedCutId,
+    cutPoints,
+    showCutMarkers,
+    hasBgmTrack,
+    effectiveBgmClips,
   ]);
 
   drawOverlayRef.current = drawOverlayCanvas;
@@ -6675,7 +6645,11 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
 
   useEffect(() => {
     const unsub = subscribePlayhead(() => {
-      scheduleOverlayDraw();
+      if (isPlayingRef.current && overlayDrawRafRef.current === null) {
+        drawOverlayRef.current();
+      } else {
+        scheduleOverlayDraw();
+      }
     });
     return () => {
       unsub();
@@ -6686,7 +6660,7 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
     };
   }, []);
 
-  const extractCanvasPos = (clientX: number, clientY: number) => {
+  const extractCanvasPos = (clientX: number, clientY: number, forceRefresh = false) => {
     const canvas = canvasRef.current;
     if (!canvas) {
       return {
@@ -6699,13 +6673,22 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
         rectHeight: 0,
       };
     }
-    const rect = canvas.getBoundingClientRect();
+    let rect = !forceRefresh ? canvasRectRef.current : null;
+    if (!rect || rect.width <= 0) {
+      rect = canvas.getBoundingClientRect();
+      if (rect.width > 0) {
+        canvasRectRef.current = rect;
+      }
+    }
     const RULER_H = rulerHeightPx;
     const localX = Math.max(0, Math.min(rect.width, clientX - rect.left));
     const localY = Math.max(0, Math.min(rect.height, clientY - rect.top));
 
+    const effViewStart = smoothScrollAnimRef.current.active
+      ? visualViewStartRatioRef.current
+      : viewStartRatio;
     const normInView = rect.width > 0 ? localX / rect.width : 0;
-    const ratio = Math.max(0, Math.min(1, viewStartRatio + normInView / zoom));
+    const ratio = Math.max(0, Math.min(1, effViewStart + normInView / zoom));
 
     const bodyH = Math.max(1, rect.height - RULER_H);
     const bgmLaneH = hasBgmTrack ? Math.min(BGM_LANE_COMPACT_H, Math.max(26, Math.round(bodyH * 0.2))) : 0;
@@ -6979,7 +6962,76 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
       return;
     }
     centerFocusedTurnInDeck(playheadDragging || scrubbing ? 'auto' : 'smooth');
-  }, [isMainStage, deckCollapsed, deckFlowMode, focusTurnIdx, activeTokenId, playheadDragging, scrubbing]);
+  }, [isMainStage, deckCollapsed, deckFlowMode, focusTurnIdx, playheadDragging, scrubbing]);
+
+  // O(1) DOM 属性同步当前正在播放的词高亮及卡内舒适区间滚动，避免每秒 3~6 次 React 全组件重渲染
+  const prevActiveDeckTokenElRef = useRef<HTMLElement | null>(null);
+  useEffect(() => {
+    const syncDeckActiveTokenDom = () => {
+      const nextId = activeTokenIdProp ?? getActiveTokenId();
+      const prevEl = prevActiveDeckTokenElRef.current;
+      if (prevEl && prevEl.dataset.tokenId === nextId && prevEl.isConnected) {
+        return;
+      }
+      if (prevEl) {
+        prevEl.removeAttribute('data-active-token');
+        prevActiveDeckTokenElRef.current = null;
+      }
+      const container = deckScrollRef.current;
+      if (!nextId || !container || !isMainStage || deckCollapsed) return;
+      const escapedId =
+        typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+          ? CSS.escape(nextId)
+          : nextId.replace(/["\\]/g, '\\$&');
+      const nextEl = container.querySelector<HTMLElement>(
+        `[data-deck-token="1"][data-token-id="${escapedId}"]`
+      );
+      if (!nextEl) return;
+      nextEl.setAttribute('data-active-token', '1');
+      prevActiveDeckTokenElRef.current = nextEl;
+
+      if (
+        !hasValidRange &&
+        !playheadDragging &&
+        !scrubbing &&
+        Date.now() < manualScrollLockUntilRef.current
+      ) {
+        return;
+      }
+      const tokenStream = nextEl.closest<HTMLElement>('[data-token-stream="1"]');
+      if (tokenStream && tokenStream.scrollHeight > tokenStream.clientHeight + 2) {
+        const streamRect = tokenStream.getBoundingClientRect();
+        const tokenRect = nextEl.getBoundingClientRect();
+        const isComfortablyVisible =
+          tokenRect.top >= streamRect.top + 8 &&
+          tokenRect.bottom <= streamRect.bottom - 20;
+        if (!isComfortablyVisible) {
+          const tokenOffsetInStream = tokenRect.top - streamRect.top + tokenStream.scrollTop;
+          const desiredTop = Math.max(0, tokenOffsetInStream - tokenStream.clientHeight * 0.25);
+          const behavior: ScrollBehavior = playheadDragging || scrubbing ? 'auto' : 'smooth';
+          if (typeof tokenStream.scrollTo === 'function') {
+            tokenStream.scrollTo({ top: desiredTop, behavior });
+          } else {
+            tokenStream.scrollTop = desiredTop;
+          }
+        }
+      }
+    };
+
+    syncDeckActiveTokenDom();
+    if (activeTokenIdProp !== undefined) return;
+    return subscribeActiveTarget(syncDeckActiveTokenDom);
+  }, [
+    activeTokenIdProp,
+    isMainStage,
+    deckCollapsed,
+    focusTurnIdx,
+    deckVisibleRange,
+    speakerDeckTurns,
+    hasValidRange,
+    playheadDragging,
+    scrubbing,
+  ]);
 
   const resolveDeckRangeStartSec = (idxA: number, idxB: number, fallbackSec: number): number => {
     const lo = Math.min(idxA, idxB);
@@ -7507,7 +7559,7 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
           <div className="px-3 py-1.5 border-b border-zinc-800/80 bg-zinc-900 flex items-center justify-between gap-2 text-xs flex-wrap shrink-0">
             <div className="flex items-center gap-2 min-w-0">
               <span className="px-1.5 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/35 text-emerald-300 text-[10px] font-semibold shrink-0">
-                💬 发言块滚动聚焦
+                💬 发言块
               </span>
               {focusedTurn && (
                 <>
@@ -7526,83 +7578,16 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
                       · {focusedTurn.chapterTitle}
                     </span>
                   )}
-                  <button
-                    type="button"
-                    onClick={() => {
-                      manualScrollLockUntilRef.current = 0;
-                      centerFocusedTurnInDeck('smooth');
-                    }}
-                    title="将当前编辑发言块重新居中并显示前后发言人上下文"
-                    className="px-1.5 py-0.5 rounded border border-zinc-700/80 bg-zinc-800/80 hover:bg-zinc-700 text-zinc-300 text-[10px] cursor-pointer shrink-0 transition"
-                  >
-                    定位当前段
-                  </button>
                 </>
+              )}
+              {selectedCount > 0 && (
+                <span className="text-[10px] text-sky-300 shrink-0">
+                  已选 {selectedCount} 词（按 Delete 删除）
+                </span>
               )}
             </div>
 
             <div className="flex items-center gap-1 flex-wrap shrink-0">
-              {onApplyPreferenceSmartCut && (
-                <button
-                  type="button"
-                  onClick={onApplyPreferenceSmartCut}
-                  title="执行对谈偏好精剪（消解口吃重说、剔除卡壳口癖、保护自然捧场词与紧凑停顿）"
-                  className="px-2 py-0.5 rounded border border-purple-500/60 bg-purple-500/15 hover:bg-purple-500/25 text-purple-200 text-[11px] font-medium inline-flex items-center gap-1 cursor-pointer transition shadow-xs"
-                >
-                  <Sparkles className="w-3 h-3 text-purple-300" />
-                  <span>偏好精剪</span>
-                </button>
-              )}
-              {onCleanMouthClicks && (
-                <button
-                  type="button"
-                  onClick={onCleanMouthClicks}
-                  title="去除气口咂嘴/口水音瞬态"
-                  className="px-2 py-0.5 rounded border border-zinc-700 bg-zinc-800/80 hover:bg-zinc-700 text-zinc-200 text-[11px] cursor-pointer"
-                >
-                  💧 去口水音
-                </button>
-              )}
-              {onOpenAsrSettings && (
-                <button
-                  type="button"
-                  onClick={onOpenAsrSettings}
-                  title="切换本地 SenseVoice / 配置 DeepSeek 语音识别 API Key"
-                  className={`px-2 py-0.5 rounded border text-[11px] inline-flex items-center gap-1 cursor-pointer transition ${
-                    state.asrConfig?.provider === 'deepseek'
-                      ? 'border-cyan-500/60 bg-cyan-500/15 text-cyan-200 hover:bg-cyan-500/25'
-                      : 'border-zinc-700 bg-zinc-800/80 text-zinc-200 hover:bg-zinc-700'
-                  }`}
-                >
-                  <Cloud className="w-3 h-3 text-cyan-400" />
-                  <span>
-                    {state.asrConfig?.provider === 'deepseek' ? 'DeepSeek识别' : '本地识别'}
-                  </span>
-                </button>
-              )}
-              {onRetranscribe && (
-                <button
-                  type="button"
-                  onClick={onRetranscribe}
-                  title="使用当前语音识别引擎（本地或 DeepSeek ASR）重新识别全部音轨"
-                  className="px-2 py-0.5 rounded border border-cyan-500/40 bg-cyan-600/20 hover:bg-cyan-600/35 text-cyan-100 text-[11px] inline-flex items-center gap-1 cursor-pointer transition"
-                >
-                  <RefreshCw className="w-3 h-3" />
-                  <span>重识别</span>
-                </button>
-              )}
-              {onUndo && (
-                <button
-                  type="button"
-                  onClick={onUndo}
-                  disabled={!canUndo}
-                  title="撤销上一步剪辑 (⌘Z)"
-                  className="px-2 py-0.5 rounded border border-zinc-700 bg-zinc-800/80 hover:bg-zinc-700 text-zinc-200 text-[11px] inline-flex items-center gap-1 disabled:opacity-40 cursor-pointer disabled:cursor-default"
-                >
-                  <Undo2 className="w-3 h-3" />
-                  <span>撤销</span>
-                </button>
-              )}
               <button
                 type="button"
                 onClick={() =>
@@ -7892,9 +7877,6 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
                         showChapter={showChapter}
                         deckFlowMode={deckFlowMode}
                         bodyOffsetSec={bodyOffsetSec}
-                        activeTokenIdInTurn={
-                          idx === activeTokenTurnIdx ? (activeTokenId ?? null) : null
-                        }
                         selectedTokenIdsInTurn={turnSelection}
                         proofreadMapInTurn={pendingProofreadByTurn.get(idx) ?? EMPTY_DECK_PROOFREAD_MAP}
                         waveRangeStartSec={isRangeHit ? rangeStartSec : null}
@@ -8821,7 +8803,7 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
         </span>
       </div>
 
-      {/* 剪辑热力图（时间轴底部：根据各位置监听次数着色，直观体现剪辑时长与进度） */}
+      {/* 剪辑热力图（时间轴底部：根据各位置工作停留时长倍数着色，直观体现剪辑投入与进度） */}
       {hasLoadedTimeline && (
         <div
           className="mb-1 px-2.5 py-1 rounded-lg bg-zinc-950/85 border border-zinc-800/80 flex items-center gap-2.5 select-none shrink-0"
@@ -8831,21 +8813,25 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
             <span>热力图</span>
           </span>
           <div className="flex-1 h-2.5 flex items-stretch gap-[1px] rounded overflow-hidden">
-            {heatmapStats.buckets.map((count, idx) => {
+            {heatmapStats.ratios.map((ratio, idx) => {
+              const bucketCount = heatmapStats.ratios.length;
               const bucketStartSec =
-                (idx / heatmapStats.buckets.length) * timeline.totalEditedDurationSec;
+                (idx / bucketCount) * timeline.totalEditedDurationSec;
               const bucketEndSec =
-                ((idx + 1) / heatmapStats.buckets.length) * timeline.totalEditedDurationSec;
-              const colorCls =
-                count === 0
-                  ? 'bg-zinc-800/75 hover:bg-zinc-700'
-                  : count === 1
-                  ? 'bg-emerald-500/45 hover:bg-emerald-400/75'
-                  : count === 2
-                  ? 'bg-amber-400/70 hover:bg-amber-300/90'
-                  : count <= 4
-                  ? 'bg-orange-500/85 hover:bg-orange-400'
-                  : 'bg-rose-500/90 hover:bg-rose-400';
+                ((idx + 1) / bucketCount) * timeline.totalEditedDurationSec;
+              const isSecondsMode = heatmapStats.mode === 'seconds';
+              const workSec = heatmapStats.workSeconds[idx] ?? 0;
+              const legacyCount = heatmapStats.legacyCounts[idx] ?? 0;
+              const visual = isSecondsMode
+                ? getHeatmapBucketVisualByRatio(ratio)
+                : getHeatmapBucketVisualByCount(legacyCount);
+              const detailText = isSecondsMode
+                ? workSec > 0
+                  ? `${visual.label} · 停留 ${formatListeningDuration(workSec)}（${ratio.toFixed(1)}x）`
+                  : '尚未停留'
+                : legacyCount > 0
+                ? `${visual.label} · 已监听 ${legacyCount} 次`
+                : '尚未监听';
               return (
                 <button
                   key={idx}
@@ -8854,20 +8840,23 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
                     const targetTime = (bucketStartSec + bucketEndSec) / 2;
                     onSeekToSec(Math.max(0, targetTime - bodyOffsetSec));
                   }}
-                  title={`${formatMmSs(bucketStartSec)} - ${formatMmSs(bucketEndSec)} · ${
-                    count > 0 ? `已监听 ${count} 次` : '尚未监听'
-                  }`}
-                  className={`flex-1 min-w-[2px] h-full transition-colors cursor-pointer ${colorCls}`}
+                  title={`${formatMmSs(bucketStartSec)} - ${formatMmSs(bucketEndSec)} · ${detailText}`}
+                  className={`flex-1 min-w-[2px] h-full transition-colors cursor-pointer ${visual.colorClass}`}
                 />
               );
             })}
           </div>
           <div className="w-20 shrink-0 flex items-center justify-end gap-1 text-[9.5px] font-mono text-zinc-400">
-            <span className="inline-block w-1.5 h-1.5 rounded-xs bg-zinc-800" title="0次" />
-            <span className="inline-block w-1.5 h-1.5 rounded-xs bg-emerald-500/60" title="1次" />
-            <span className="inline-block w-1.5 h-1.5 rounded-xs bg-amber-400/80" title="2次" />
-            <span className="inline-block w-1.5 h-1.5 rounded-xs bg-orange-500" title="3-4次" />
-            <span className="inline-block w-1.5 h-1.5 rounded-xs bg-rose-500" title="5+次" />
+            {(heatmapStats.mode === 'seconds'
+              ? HEATMAP_RATIO_LEGEND_ITEMS
+              : HEATMAP_COUNT_LEGEND_ITEMS
+            ).map((item) => (
+              <span
+                key={item.level}
+                className={`inline-block w-1.5 h-1.5 rounded-xs ${item.legendColorClass}`}
+                title={item.title}
+              />
+            ))}
             <span className="ml-0.5 text-amber-300 font-semibold">
               {heatmapStats.coveragePercent}%
             </span>
@@ -9229,11 +9218,18 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
           )}
           <canvas
             ref={canvasRef}
+            onPointerEnter={() => {
+              const r = canvasRef.current?.getBoundingClientRect();
+              if (r && r.width > 0) {
+                canvasRectRef.current = r;
+              }
+            }}
             onPointerDown={(e) => {
               if (e.button !== 0) return;
               const { ratio, laneIdx, hoveredLaneIdx, localX, localY, rectWidth, rectHeight } = extractCanvasPos(
                 e.clientX,
-                e.clientY
+                e.clientY,
+                true
               );
               const zone = detectCanvasHoverZone(localX, localY, rectWidth, rectHeight);
               manualScrollLockUntilRef.current = 0;
@@ -9549,6 +9545,7 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
                   );
                 });
                 draftColdGroupStartsRef.current = nextStarts;
+                scheduleBaseDraw();
                 scheduleOverlayDraw();
                 return;
               }
@@ -9595,6 +9592,7 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
                   sourceEndMs: nextSrcEndMs,
                   introStartSec: nextIntroStart,
                 };
+                scheduleBaseDraw();
                 scheduleOverlayDraw();
                 return;
               }
@@ -9660,30 +9658,47 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
 
               if (bgmClipDragRef.current) {
                 const d = bgmClipDragRef.current;
+                const effStartRatio = smoothScrollAnimRef.current.active
+                  ? visualViewStartRatioRef.current
+                  : viewStartRatio;
                 const unclampedRatio =
-                  rectWidth > 0 ? viewStartRatio + localX / rectWidth / zoom : effectiveRatio;
+                  rectWidth > 0 ? effStartRatio + localX / rectWidth / zoom : effectiveRatio;
                 const dragSec = Math.max(0, unclampedRatio * totalSec);
                 if (d.mode === 'left') {
                   const origEnd = d.origStartSec + d.origDurSec;
-                  const nextStart = Math.max(0, Math.min(origEnd - 1.5, dragSec));
+                  const minStart = Math.max(0, d.origStartSec - d.origSourceStartSec);
+                  const nextStart = Math.max(minStart, Math.min(origEnd - 1.5, dragSec));
                   const nextDur = Math.max(1.5, origEnd - nextStart);
+                  const delta = nextStart - d.origStartSec;
+                  const nextSrcStart = Math.max(
+                    0,
+                    Math.min(d.origFileDurationSec - 0.5, d.origSourceStartSec + delta)
+                  );
                   const nextDraft = {
                     clipId: d.clip.id,
                     startOffsetSec: Number(nextStart.toFixed(1)),
                     durationSec: Number(nextDur.toFixed(1)),
+                    sourceStartSec: Number(nextSrcStart.toFixed(2)),
+                    sourceEndSec: d.origSourceEndSec,
                   };
                   draftBgmClipRef.current = nextDraft;
-                  setDraftBgmClip(nextDraft);
+                  scheduleOverlayDraw();
                   setHoverZoneFast('bgm_clip_left');
                 } else if (d.mode === 'right') {
                   const nextDur = Math.max(1.5, dragSec - d.origStartSec);
+                  const nextSrcEnd = Math.max(
+                    d.origSourceStartSec + 0.5,
+                    Math.min(d.origFileDurationSec, d.origSourceStartSec + nextDur)
+                  );
                   const nextDraft = {
                     clipId: d.clip.id,
                     startOffsetSec: Number(d.origStartSec.toFixed(1)),
                     durationSec: Number(nextDur.toFixed(1)),
+                    sourceStartSec: d.origSourceStartSec,
+                    sourceEndSec: Number(nextSrcEnd.toFixed(2)),
                   };
                   draftBgmClipRef.current = nextDraft;
-                  setDraftBgmClip(nextDraft);
+                  scheduleOverlayDraw();
                   setHoverZoneFast('bgm_clip_right');
                 } else {
                   const nextStart = Math.max(0, dragSec - d.grabOffsetSec);
@@ -9691,9 +9706,11 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
                     clipId: d.clip.id,
                     startOffsetSec: Number(nextStart.toFixed(1)),
                     durationSec: Number(d.origDurSec.toFixed(1)),
+                    sourceStartSec: d.origSourceStartSec,
+                    sourceEndSec: d.origSourceEndSec,
                   };
                   draftBgmClipRef.current = nextDraft;
-                  setDraftBgmClip(nextDraft);
+                  scheduleOverlayDraw();
                   setHoverZoneFast('bgm_clip_move');
                 }
                 return;
@@ -9702,13 +9719,17 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
               if (bgmDragRef.current) {
                 const d = bgmDragRef.current;
                 // 允许 BGM 向右拖出当前画布末尾以延长节目时长
+                const effStartRatio = smoothScrollAnimRef.current.active
+                  ? visualViewStartRatioRef.current
+                  : viewStartRatio;
                 const unclampedRatio =
-                  rectWidth > 0 ? viewStartRatio + localX / rectWidth / zoom : effectiveRatio;
+                  rectWidth > 0 ? effStartRatio + localX / rectWidth / zoom : effectiveRatio;
                 const dragSec = Math.max(0, unclampedRatio * totalSec);
                 if (d.slot === 'outro') {
                   if (d.mode === 'left') {
                     const origEnd = d.origStartSec + d.origDurSec;
-                    const nextStart = Math.max(0, Math.min(origEnd - 1.5, dragSec));
+                    const minStart = Math.max(0, d.origStartSec - (d.origSourceStartSec ?? 0));
+                    const nextStart = Math.max(minStart, Math.min(origEnd - 1.5, dragSec));
                     const nextDur = Math.max(1.5, origEnd - nextStart);
                     setDraftOutroStartSec(Number(nextStart.toFixed(1)));
                     setDraftOutroDurationSec(Number(nextDur.toFixed(1)));
@@ -9729,7 +9750,8 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
                 if (d.slot === 'intro') {
                   if (d.mode === 'left') {
                     const origEnd = d.origStartSec + d.origDurSec;
-                    const nextStart = Math.max(0, Math.min(origEnd - 1.5, dragSec));
+                    const minStart = Math.max(0, d.origStartSec - (d.origSourceStartSec ?? 0));
+                    const nextStart = Math.max(minStart, Math.min(origEnd - 1.5, dragSec));
                     const nextDur = Math.max(1.5, origEnd - nextStart);
                     setDraftIntroBgm({
                       startOffsetSec: Number(nextStart.toFixed(1)),
@@ -9853,6 +9875,7 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
                   onNotify?.(`⭐ 已整体移动片头金句组至 @${minNew.toFixed(1)}s`);
                 }
                 setHoverZoneFast(detectCanvasHoverZone(localX, localY, rectWidth, rectHeight));
+                scheduleBaseDraw();
                 scheduleOverlayDraw();
                 return;
               }
@@ -9899,6 +9922,7 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
                   );
                 }
                 setHoverZoneFast(detectCanvasHoverZone(localX, localY, rectWidth, rectHeight));
+                scheduleBaseDraw();
                 scheduleOverlayDraw();
                 return;
               }
@@ -9948,6 +9972,7 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
                 draftBgmClipRef.current = null;
                 setOutroTrimDragging(false);
                 setDraftBgmClip(null);
+                scheduleOverlayDraw();
                 if (finalDraft) {
                   const effStart = finalDraft.startOffsetSec;
                   const effDur = finalDraft.durationSec;
@@ -10162,11 +10187,13 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
               if (coldGroupDragRef.current) {
                 coldGroupDragRef.current = null;
                 draftColdGroupStartsRef.current = null;
+                scheduleBaseDraw();
                 scheduleOverlayDraw();
               }
               if (coldHighlightDragRef.current) {
                 coldHighlightDragRef.current = null;
                 draftColdHighlightRef.current = null;
+                scheduleBaseDraw();
                 scheduleOverlayDraw();
               }
               if (highlightDragRef.current) {
@@ -10677,10 +10704,10 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
 
         <div
           className="flex items-center gap-1.5 px-2 py-0.5 rounded-lg bg-zinc-950/90 border border-zinc-800 text-[10.5px] font-mono tabular-nums text-zinc-300"
-          title={`累计剪辑/监听时长 ${formatListeningDuration(heatmapStats.totalListeningSec)} · 热力图审听进度 ${heatmapStats.coveragePercent}%（${heatmapStats.visitedBuckets}/${heatmapStats.buckets.length} 区间）`}
+          title={`累计监听时长 ${formatListeningDuration(heatmapStats.totalListeningSec)} · 热力图审听进度 ${heatmapStats.coveragePercent}%（${heatmapStats.visitedBuckets}/${heatmapStats.ratios.length} 区间）`}
         >
           <Clock className="w-3 h-3 text-amber-300 shrink-0" />
-          <span>剪辑 {formatListeningDuration(heatmapStats.totalListeningSec)}</span>
+          <EditingTimeBadge storedPreciseSec={state.editingPreciseSec ?? 0} />
           <span className="text-zinc-600">·</span>
           <span className="text-amber-300 font-semibold">
             进度 {heatmapStats.coveragePercent}%

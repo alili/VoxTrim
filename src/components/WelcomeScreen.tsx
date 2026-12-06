@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  ArrowUpRight,
   BookOpen,
   ChevronDown,
   ChevronRight,
@@ -24,17 +25,29 @@ import {
   savePlanningStudioState,
   selectActiveShow,
 } from '../engine/planningStore';
+import { LIFECYCLE_STAGE_MAP } from '../engine/planningCalendar';
+import { resolveShowNearestTask } from '../engine/planningUrgency';
+import { peekPodcraftProjectFromPathOrUrl } from '../engine/tauriBridge';
 import { loadRecentLiveSessions, useLiveSession } from '../engine/liveSessionStore';
 import { formatLiveMmSs } from '../engine/liveMinutesExporter';
+import type { EpisodeLifecycleStage, EpisodePlan } from '../types/planningAndPublish';
+import type { PodcastProjectState } from '../types/podcast';
 import type { PlanningNavTab } from './PlanningWorkspace';
 
 export type RecordingScenarioMode = 'dialogue' | 'chat' | 'listen' | 'diary';
 
 interface WelcomeScreenProps {
+  allowMultiScenario?: boolean;
+  openProjects?: PodcastProjectState[];
   onOpenPlanning: (
     tab?: PlanningNavTab,
-    options?: { showId?: string; openCreateShow?: boolean }
+    options?: { showId?: string; planId?: string; openCreateShow?: boolean }
   ) => void;
+  onOpenNearestTask?: (payload: {
+    showId: string;
+    plan: EpisodePlan;
+    stage: EpisodeLifecycleStage;
+  }) => void | Promise<void>;
   onOpenRecordingMode: (scenario: RecordingScenarioMode) => void;
   onOpenRecordingHome: () => void;
   onImportAudioFiles: () => void;
@@ -100,7 +113,10 @@ const RECORDING_MODE_OPTIONS: Array<{
 ];
 
 export const WelcomeScreen: React.FC<WelcomeScreenProps> = ({
+  allowMultiScenario = false,
+  openProjects = [],
   onOpenPlanning,
+  onOpenNearestTask,
   onOpenRecordingMode,
   onOpenRecordingHome,
   onImportAudioFiles,
@@ -146,6 +162,60 @@ export const WelcomeScreen: React.FC<WelcomeScreenProps> = ({
 
   const [showPickerOpen, setShowPickerOpen] = useState(false);
   const showPickerRef = useRef<HTMLDivElement | null>(null);
+  const peekedProjectsRef = useRef<Map<string, PodcastProjectState>>(new Map());
+  const [peekedRev, setPeekedRev] = useState(0);
+
+  useEffect(() => {
+    const handleStudioUpdated = () => {
+      setPlanningState(loadPlanningStudioState());
+    };
+    window.addEventListener('podcraft:planning-studio-updated', handleStudioUpdated);
+    return () => {
+      window.removeEventListener('podcraft:planning-studio-updated', handleStudioUpdated);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!primaryShow) return;
+    const pathsToPeek: string[] = [];
+    for (const pl of primaryShow.plans) {
+      const lp = pl.linkedProjectPath?.trim() || '';
+      if (!lp) continue;
+      const inOpen = openProjects.some(
+        (proj) => proj.linkedPlanId === pl.id || proj.projectFilePath === lp
+      );
+      if (inOpen) continue;
+      if (!peekedProjectsRef.current.has(lp) && !pathsToPeek.includes(lp)) {
+        pathsToPeek.push(lp);
+      }
+    }
+    if (pathsToPeek.length === 0) return;
+    let cancelled = false;
+    void Promise.allSettled(
+      pathsToPeek.map(async (p) => {
+        const parsed = await peekPodcraftProjectFromPathOrUrl(p);
+        if (!cancelled && parsed) {
+          peekedProjectsRef.current.set(p, parsed);
+          setPeekedRev((r) => r + 1);
+        }
+      })
+    );
+    return () => {
+      cancelled = true;
+    };
+  }, [primaryShow, openProjects]);
+
+  const nearestTask = useMemo(() => {
+    if (!primaryShow) return null;
+    return resolveShowNearestTask(primaryShow.show, primaryShow.plans, (pl) => {
+      const lp = pl.linkedProjectPath?.trim() || '';
+      const openMatched = openProjects.find(
+        (proj) => proj.linkedPlanId === pl.id || (Boolean(lp) && proj.projectFilePath === lp)
+      );
+      if (openMatched) return openMatched;
+      return lp ? peekedProjectsRef.current.get(lp) : null;
+    });
+  }, [primaryShow, openProjects, peekedRev]);
 
   useEffect(() => {
     if (!showPickerOpen) return;
@@ -537,6 +607,80 @@ export const WelcomeScreen: React.FC<WelcomeScreenProps> = ({
               })}
             </div>
           )}
+
+          {hasShows && primaryShow && (
+            <div className="pt-2.5 border-t border-zinc-800/70">
+              {nearestTask ? (
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (onOpenNearestTask) {
+                      void onOpenNearestTask({
+                        showId: primaryShow.show.id,
+                        plan: nearestTask.plan,
+                        stage: nearestTask.stage,
+                      });
+                    } else {
+                      onOpenPlanning('plan', {
+                        showId: primaryShow.show.id,
+                        planId: nearestTask.plan.id,
+                      });
+                    }
+                  }}
+                  title={nearestTask.urgency.reason}
+                  className="group w-full px-3 py-2 rounded-xl border border-indigo-500/25 bg-zinc-950/75 hover:bg-zinc-900 hover:border-indigo-400/50 text-left flex items-center justify-between gap-3 transition cursor-pointer"
+                >
+                  <div className="flex items-center gap-2 min-w-0 flex-1">
+                    <span
+                      className={`w-2 h-2 rounded-full shrink-0 ${
+                        LIFECYCLE_STAGE_MAP[nearestTask.stage].dotCls
+                      }`}
+                    />
+                    <span className="text-[11px] text-zinc-400 shrink-0">最近任务</span>
+                    <div className="flex items-center gap-1.5 min-w-0 flex-1">
+                      <span className="text-xs font-semibold text-zinc-100 group-hover:text-white truncate">
+                        {nearestTask.episodeTitle}
+                      </span>
+                      <span className="text-xs text-zinc-500 shrink-0">/</span>
+                      <span
+                        className={`px-1.5 py-0.5 rounded-md border text-[10.5px] font-medium shrink-0 ${
+                          LIFECYCLE_STAGE_MAP[nearestTask.stage].badgeCls
+                        }`}
+                      >
+                        {nearestTask.stageLabel}
+                      </span>
+                    </div>
+                    {nearestTask.urgency.badgeLabel ? (
+                      <span className="hidden sm:inline-flex px-1.5 py-0.5 rounded-full border border-rose-500/35 bg-rose-500/15 text-[10px] font-medium text-rose-200 shrink-0">
+                        {nearestTask.urgency.badgeLabel}
+                      </span>
+                    ) : nearestTask.scheduleHint ? (
+                      <span className="hidden sm:inline-flex text-[10.5px] text-zinc-400 shrink-0">
+                        {nearestTask.scheduleHint}
+                      </span>
+                    ) : null}
+                  </div>
+                  <span className="text-[11px] font-medium text-indigo-300 group-hover:text-indigo-200 inline-flex items-center gap-1 shrink-0">
+                    <span>快速打开</span>
+                    <ArrowUpRight className="w-3.5 h-3.5 group-hover:translate-x-0.5 group-hover:-translate-y-0.5 transition-transform" />
+                  </span>
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => onOpenPlanning('plan', { showId: primaryShow.show.id })}
+                  className="w-full px-3 py-2 rounded-xl border border-dashed border-zinc-800 bg-zinc-950/45 hover:bg-zinc-900/70 hover:border-zinc-700 text-left flex items-center justify-between gap-2 transition cursor-pointer"
+                >
+                  <span className="text-[11px] text-zinc-400">
+                    当前节目暂无待办任务
+                  </span>
+                  <span className="text-[11px] font-medium text-indigo-300 hover:text-indigo-200 shrink-0">
+                    新建规划 →
+                  </span>
+                </button>
+              )}
+            </div>
+          )}
         </section>
 
         {/* 下方主任务二选一：选择录制 或 已有音频直接剪辑 */}
@@ -552,9 +696,11 @@ export const WelcomeScreen: React.FC<WelcomeScreenProps> = ({
                   <div>
                     <div className="flex items-center gap-2">
                       <h2 className="text-base font-bold text-zinc-100">开始录制</h2>
-                      <span className="text-[10px] font-medium px-2 py-0.5 rounded-full bg-rose-500/15 text-rose-300 border border-rose-500/30">
-                        4 种现场模式
-                      </span>
+                      {allowMultiScenario && (
+                        <span className="text-[10px] font-medium px-2 py-0.5 rounded-full bg-rose-500/15 text-rose-300 border border-rose-500/30">
+                          4 种现场模式
+                        </span>
+                      )}
                     </div>
                     <p className="text-[11.5px] text-zinc-400 mt-0.5">
                       现场分轨录音 · 实时转写与 AI 现场助手
@@ -575,8 +721,14 @@ export const WelcomeScreen: React.FC<WelcomeScreenProps> = ({
                 )}
               </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                {RECORDING_MODE_OPTIONS.map((mode) => {
+              <div
+                className={`grid gap-2.5 ${
+                  allowMultiScenario ? 'grid-cols-1 sm:grid-cols-2' : 'grid-cols-1'
+                }`}
+              >
+                {RECORDING_MODE_OPTIONS.filter(
+                  (mode) => allowMultiScenario || mode.id === 'dialogue'
+                ).map((mode) => {
                   const Icon = mode.icon;
                   return (
                     <button
@@ -597,9 +749,9 @@ export const WelcomeScreen: React.FC<WelcomeScreenProps> = ({
                               <span className="text-xs font-bold text-zinc-100 group-hover:text-white">
                                 {mode.title}
                               </span>
-                              {(mode.id === 'chat' || mode.id === 'listen') && (
-                                <span className="px-1.5 py-0.5 rounded-full border border-amber-400/35 bg-amber-500/15 text-[10px] font-semibold text-amber-300">
-                                  Ultra
+                              {(mode.id === 'chat' || mode.id === 'listen' || mode.id === 'diary') && (
+                                <span className="px-1.5 py-0.5 rounded-full border border-emerald-400/35 bg-emerald-500/15 text-[10px] font-semibold text-emerald-300">
+                                  Dev
                                 </span>
                               )}
                             </div>

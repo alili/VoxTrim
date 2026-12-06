@@ -210,6 +210,194 @@ interface TextEditorModeWorkspaceProps {
   onOpenWechatLogin?: () => void;
 }
 
+function formatDocumentSec(sec: number): string {
+  const m = Math.floor(sec / 60);
+  const s = Math.floor(sec % 60);
+  return `${m.toString().padStart(2, '0')}:${s.toString().padStart(2, '0')}`;
+}
+
+interface MemoizedDocumentParagraphProps {
+  para: NaturalParagraph;
+  colorMode: 'colored' | 'monochrome';
+  tokenVisualMap: ReturnType<typeof buildDocumentTokenVisualMap>;
+  onParagraphContextMenu: (e: React.MouseEvent, para: NaturalParagraph) => void;
+  onWordClick: (
+    e: React.MouseEvent,
+    startSec: number,
+    endSec: number,
+    speakerId: string
+  ) => void;
+}
+
+const MemoizedDocumentParagraph: React.FC<MemoizedDocumentParagraphProps> = React.memo(
+  ({ para, colorMode, tokenVisualMap, onParagraphContextMenu, onWordClick }) => (
+    <div
+      id={para.id}
+      data-paragraph-id={para.id}
+      data-custom-context-menu="true"
+      style={{ contentVisibility: 'auto', containIntrinsicSize: 'auto 120px' }}
+      onContextMenu={(e) => onParagraphContextMenu(e, para)}
+      className="group relative -mx-3 px-3 py-1.5 rounded-lg transition-colors hover:bg-zinc-800/25"
+    >
+      {/* 段落正文：段内不同发言人用字体颜色自然区分，字间距彻底归零 */}
+      <p className="select-text text-left font-sans p-0 m-0 [letter-spacing:0] [word-spacing:0]">
+        {para.spans.map((sp, spanIdx) => {
+          const showSpeakerTag =
+            spanIdx === 0 || para.spans[spanIdx - 1]?.speakerId !== sp.speakerId;
+          const textColor = colorMode === 'colored' ? sp.speakerColor : '#e4e4e7';
+
+          return (
+            <React.Fragment key={sp.id}>
+              {showSpeakerTag && (
+                <span
+                  className="inline-flex items-center text-[12px] font-semibold mr-1 px-1.5 py-0.5 rounded-full select-none"
+                  style={{
+                    color: sp.speakerColor,
+                    backgroundColor: `${sp.speakerColor}18`,
+                  }}
+                  title={`发言人: ${sp.speakerName}`}
+                >
+                  {sp.speakerName}
+                </span>
+              )}
+
+              {/* 纯净成稿文字：携带高精度时间与发言人元数据，无多余字间距 */}
+              <span
+                data-span-id={sp.id}
+                data-speaker-id={sp.speakerId}
+                data-start-sec={sp.startSec}
+                data-end-sec={sp.endSec}
+                style={{ color: textColor }}
+                className="inline p-0 m-0 border-0 [letter-spacing:0] [word-spacing:0]"
+              >
+                {sp.tokens && sp.tokens.length > 0 ? (
+                  sp.tokens.map((tok, tokIdx) => {
+                    const vis = tokenVisualMap.get(tok.tokenId);
+                    const nextTok =
+                      tokIdx + 1 < sp.tokens.length ? sp.tokens[tokIdx + 1] : null;
+                    const nextVis = nextTok ? tokenVisualMap.get(nextTok.tokenId) : undefined;
+                    const showEndAuthorTag = Boolean(
+                      vis?.primaryTagKey &&
+                        vis.primaryTagLabel &&
+                        nextVis?.primaryTagKey !== vis.primaryTagKey
+                    );
+
+                    const prevTok = tokIdx > 0 ? sp.tokens[tokIdx - 1] : null;
+                    let cleanText = tok.text;
+                    if (
+                      prevTok &&
+                      /[\u4e00-\u9fa5]$/.test(prevTok.text) &&
+                      cleanText.startsWith(' ')
+                    ) {
+                      cleanText = cleanText.replace(/^ +/, '');
+                    }
+
+                    const colorMarkClass = (() => {
+                      const cm = vis?.colorMarkAnnotation;
+                      if (!cm) return '';
+                      const c = cm.markColor;
+                      if (cm.markStyle === 'underline') {
+                        if (c === 'amber') return 'underline decoration-amber-400 decoration-2 underline-offset-4';
+                        if (c === 'emerald') return 'underline decoration-emerald-400 decoration-2 underline-offset-4';
+                        if (c === 'rose') return 'underline decoration-rose-400 decoration-2 underline-offset-4';
+                        if (c === 'purple') return 'underline decoration-purple-400 decoration-2 underline-offset-4';
+                        return 'underline decoration-sky-400 decoration-2 underline-offset-4';
+                      }
+                      if (c === 'amber') return 'bg-amber-400/20 text-amber-100 rounded-xs';
+                      if (c === 'emerald') return 'bg-emerald-500/18 text-emerald-100 rounded-xs';
+                      if (c === 'rose') return 'bg-rose-500/18 text-rose-100 rounded-xs';
+                      if (c === 'purple') return 'bg-purple-500/18 text-purple-100 rounded-xs';
+                      return 'bg-sky-500/18 text-sky-100 rounded-xs';
+                    })();
+
+                    const tokenStateClass = vis?.confirmedDeleted
+                      ? 'bg-zinc-800/85 text-zinc-500 line-through decoration-red-500/90 decoration-solid rounded-xs px-0.5'
+                      : vis?.pendingDeleteAnnotation
+                        ? 'bg-rose-500/15 text-rose-100/95 line-through decoration-rose-400/90 decoration-dashed border-b border-dashed border-rose-400/60 rounded-xs hover:bg-rose-500/25'
+                        : vis?.confirmedHighlight
+                          ? 'bg-purple-500/22 underline decoration-purple-400 decoration-solid decoration-2 underline-offset-4 hover:bg-purple-500/32 rounded-xs'
+                          : vis?.pendingHighlightAnnotation
+                            ? 'bg-amber-400/12 underline decoration-amber-400/85 decoration-dashed decoration-2 underline-offset-4 hover:bg-amber-400/22 rounded-xs'
+                            : vis?.confirmedBleeped
+                              ? 'bg-amber-500/15 border-b border-amber-400/80 text-amber-100 rounded-xs'
+                              : colorMarkClass || 'hover:text-white';
+
+                    const tokenTitle = vis?.confirmedDeleted
+                      ? `✓ 剪辑台已确认剪除 · 提出人：${vis.confirmedDeletedBy} @${formatDocumentSec(tok.startSec)}`
+                      : vis?.pendingDeleteAnnotation
+                        ? `待确认建议删除（未剪辑）· 提出人：${vis.pendingDeleteAnnotation.authorName} @${formatDocumentSec(tok.startSec)}`
+                        : vis?.confirmedHighlight
+                          ? `✓ 剪辑台已确认金句 · 提出人：${vis.confirmedHighlight.proposedBy || '剪辑台'} @${formatDocumentSec(tok.startSec)}`
+                          : vis?.pendingHighlightAnnotation
+                            ? `待确认建议金句 · 提出人：${vis.pendingHighlightAnnotation.authorName} @${formatDocumentSec(tok.startSec)}`
+                            : vis?.confirmedBleeped
+                              ? `✓ 剪辑台已消音（保留原文对照） @${formatDocumentSec(tok.startSec)}`
+                              : vis?.colorMarkAnnotation
+                                ? `校对标注（提出人：${vis.colorMarkAnnotation.authorName}${vis.colorMarkAnnotation.note ? ` · ${vis.colorMarkAnnotation.note}` : ''}）@${formatDocumentSec(tok.startSec)}`
+                                : `点击跳转下方播放台 @${formatDocumentSec(tok.startSec)}`;
+
+                    return (
+                      <React.Fragment key={tok.tokenId}>
+                        <span
+                          data-token-id={tok.tokenId}
+                          data-speaker-id={tok.speakerId}
+                          data-start-sec={tok.startSec}
+                          data-end-sec={tok.endSec}
+                          data-source-start-ms={tok.sourceStartMs}
+                          data-source-end-ms={tok.sourceEndMs}
+                          onClick={(e) => {
+                            const sel = window.getSelection();
+                            if (sel && !sel.isCollapsed && sel.toString().trim().length > 0) {
+                              return;
+                            }
+                            onWordClick(e, tok.startSec, tok.endSec, tok.speakerId);
+                          }}
+                          title={tokenTitle}
+                          className={`cursor-pointer inline p-0 m-0 border-0 ${tokenStateClass}`}
+                        >
+                          {cleanText}
+                        </span>
+                        {showEndAuthorTag && vis?.primaryTagLabel && (
+                          <sup
+                            className={`select-none inline-flex items-center ml-0.5 mr-1 px-1 py-0 rounded text-[9px] leading-[13px] font-medium align-super ${
+                              vis.primaryTagVariant === 'confirmed_delete'
+                                ? 'bg-zinc-800 border border-zinc-600 text-zinc-300'
+                                : vis.primaryTagVariant === 'pending_delete'
+                                  ? 'bg-rose-500/18 border border-dashed border-rose-400/75 text-rose-200'
+                                  : vis.primaryTagVariant === 'confirmed_highlight'
+                                    ? 'bg-purple-600/35 border border-purple-400/70 text-purple-100'
+                                    : vis.primaryTagVariant === 'pending_highlight'
+                                      ? 'bg-amber-500/18 border border-dashed border-amber-400/75 text-amber-200'
+                                      : vis.primaryTagVariant === 'confirmed_bleep'
+                                        ? 'bg-amber-600/30 border border-amber-400/70 text-amber-100'
+                                        : 'bg-sky-500/18 border border-dashed border-sky-400/70 text-sky-200'
+                            }`}
+                            title={tokenTitle}
+                          >
+                            {vis.primaryTagLabel}
+                          </sup>
+                        )}
+                      </React.Fragment>
+                    );
+                  })
+                ) : (
+                  <span
+                    onClick={(e) => onWordClick(e, sp.startSec, sp.endSec, sp.speakerId)}
+                    className="cursor-pointer hover:text-white p-0 m-0 inline border-0"
+                    title={`点击跳转下方播放台 @${formatDocumentSec(sp.startSec)}`}
+                  >
+                    {sp.text}
+                  </span>
+                )}
+              </span>
+            </React.Fragment>
+          );
+        })}
+      </p>
+    </div>
+  )
+);
+
 export const TextEditorModeWorkspace: React.FC<TextEditorModeWorkspaceProps> = React.memo(({
   state,
   timeline,
@@ -1619,6 +1807,186 @@ export const TextEditorModeWorkspace: React.FC<TextEditorModeWorkspaceProps> = R
     onFocusWaveformBlock?.(startSec, endSec, speakerId, startSec, true);
   };
 
+  const handleWordClickRef = useRef(handleWordClick);
+  handleWordClickRef.current = handleWordClick;
+  const stableWordClick = useCallback(
+    (e: React.MouseEvent, startSec: number, endSec: number, speakerId: string) => {
+      handleWordClickRef.current(e, startSec, endSec, speakerId);
+    },
+    []
+  );
+
+  const handleParagraphContextMenu = (e: React.MouseEvent, para: NaturalParagraph) => {
+    const sel = window.getSelection();
+    const selText = sel && !sel.isCollapsed ? sel.toString().trim() : '';
+    const isTextSelected = selText.length > 0;
+    const timeInfo = resolveSelectionTimeInfo(
+      para,
+      isTextSelected ? selText : para.spans.map((s) => s.text).join(''),
+      isTextSelected ? sel : null
+    );
+    if (timeInfo.text.length === 0) return;
+    const spName =
+      speakerMap[timeInfo.speakerId]?.name || para.spans[0]?.speakerName || '发言人';
+
+    const items: ContextMenuItem[] = [
+      {
+        type: 'header',
+        id: `hdr-para-${para.id}`,
+        label: isTextSelected ? `选中文本 · ${spName}` : `当前段落 · ${spName}`,
+        meta: `@${formatSec(timeInfo.startSec)}`,
+      },
+      {
+        type: 'action',
+        id: 'para-play',
+        label: '从此处播放审听',
+        icon: Play,
+        tone: 'emerald',
+        onSelect: () => handleJumpAndPlay(timeInfo.startSec),
+      },
+    ];
+
+    if (onJumpToMultitrackSpan) {
+      items.push({
+        type: 'action',
+        id: 'para-locate-wave',
+        label: '在音轨波形中定位',
+        icon: Clock,
+        tone: 'primary',
+        onSelect: () =>
+          onJumpToMultitrackSpan(
+            timeInfo.sourceStartMs / 1000,
+            timeInfo.sourceEndMs / 1000,
+            timeInfo.speakerId
+          ),
+      });
+    }
+
+    items.push(
+      { type: 'separator', id: 'sep-para-1' },
+      {
+        type: 'action',
+        id: 'para-copy-plain',
+        label: isTextSelected ? '复制选中纯文本' : '复制本段文本',
+        icon: Copy,
+        onSelect: () => {
+          void copyTextToClipboard(timeInfo.text).then((ok) => {
+            if (ok) onNotify?.('已复制文本内容');
+          });
+        },
+      },
+      {
+        type: 'action',
+        id: 'para-copy-quote',
+        label: '复制带时间戳引文',
+        icon: Quote,
+        onSelect: () => {
+          const quoted = `[${formatSec(timeInfo.startSec)}] ${spName}：${timeInfo.text}`;
+          void copyTextToClipboard(quoted).then((ok) => {
+            if (ok) onNotify?.('已复制带时间戳引文');
+          });
+        },
+      },
+      { type: 'separator', id: 'sep-para-2' }
+    );
+
+    if (timeInfo.keptTokenIds.length > 0 && onUpdateState) {
+      items.push({
+        type: 'action',
+        id: 'para-suggest-delete',
+        label: '建议删除（联动剪辑台）',
+        icon: Trash2,
+        tone: 'danger',
+        onSelect: () =>
+          handleSuggestDeleteTokens({
+            keptTokenIds: timeInfo.keptTokenIds,
+            sourceStartMs: timeInfo.sourceStartMs,
+            sourceEndMs: timeInfo.sourceEndMs,
+            speakerId: timeInfo.speakerId,
+            text: timeInfo.text,
+          }),
+      });
+      items.push({
+        type: 'action',
+        id: 'para-suggest-highlight',
+        label: '建议金句（待剪辑台确认）',
+        icon: Sparkles,
+        tone: 'amber',
+        onSelect: () =>
+          handleSuggestHighlightTokens({
+            tokenIds: timeInfo.keptTokenIds,
+            sourceStartMs: timeInfo.sourceStartMs,
+            sourceEndMs: timeInfo.sourceEndMs,
+            speakerId: timeInfo.speakerId,
+            text: timeInfo.text,
+          }),
+      });
+    }
+    if (onUpdateState) {
+      items.push({
+        type: 'action',
+        id: 'para-color-mark',
+        label: '标色 / 划线重点',
+        icon: Highlighter,
+        tone: 'primary',
+        onSelect: () =>
+          handleColorMarkTokens(
+            {
+              tokenIds: timeInfo.tokenIds,
+              sourceStartMs: timeInfo.sourceStartMs,
+              sourceEndMs: timeInfo.sourceEndMs,
+              speakerId: timeInfo.speakerId,
+              text: timeInfo.text,
+            },
+            'amber',
+            'highlight',
+            '重点标色'
+          ),
+      });
+      items.push({
+        type: 'action',
+        id: 'para-split-outline',
+        label: '从此划分大纲模块…',
+        icon: Scissors,
+        tone: 'amber',
+        onSelect: () => handleOpenSplitOutlineModal(timeInfo.startSec, timeInfo.text),
+      });
+    }
+    items.push({
+      type: 'action',
+      id: 'para-comment',
+      label: '添加批注…',
+      icon: MessageSquare,
+      onSelect: () => {
+        setSelectionRange({
+          text: timeInfo.text,
+          paragraphId: para.id,
+          startSec: timeInfo.startSec,
+          endSec: timeInfo.endSec,
+          sourceStartMs: timeInfo.sourceStartMs,
+          sourceEndMs: timeInfo.sourceEndMs,
+          speakerId: timeInfo.speakerId,
+          tokenIds: timeInfo.tokenIds,
+          deletedTokenIds: timeInfo.deletedTokenIds,
+          keptTokenIds: timeInfo.keptTokenIds,
+          x: e.clientX,
+          y: e.clientY,
+        });
+        setShowCommentInput(true);
+      },
+    });
+
+    openContextMenuFromEvent(e, items, { widthClass: 'min-w-[228px]' });
+  };
+  const handleParagraphContextMenuRef = useRef(handleParagraphContextMenu);
+  handleParagraphContextMenuRef.current = handleParagraphContextMenu;
+  const stableParagraphContextMenu = useCallback(
+    (e: React.MouseEvent, para: NaturalParagraph) => {
+      handleParagraphContextMenuRef.current(e, para);
+    },
+    []
+  );
+
   const totalChars = documentSections.reduce((sum, s) => sum + s.wordCount, 0);
   const unresolvedCommentsCount = comments.filter((c) => !c.resolved).length;
 
@@ -2610,352 +2978,14 @@ export const TextEditorModeWorkspace: React.FC<TextEditorModeWorkspaceProps> = R
                   {/* 自然段列表（零字间距紧凑排版，像正常小说/出版物一样连贯阅读） */}
                   <div className="space-y-6 text-[16px] leading-[1.85] text-left font-sans select-text [letter-spacing:0] [word-spacing:0]">
                     {sec.paragraphs.map((para) => (
-                      <div
+                      <MemoizedDocumentParagraph
                         key={para.id}
-                        id={para.id}
-                        data-paragraph-id={para.id}
-                        data-custom-context-menu="true"
-                        style={{ contentVisibility: 'auto', containIntrinsicSize: 'auto 120px' }}
-                        onContextMenu={(e) => {
-                          const sel = window.getSelection();
-                          const selText = sel && !sel.isCollapsed ? sel.toString().trim() : '';
-                          const isTextSelected = selText.length > 0;
-                          const timeInfo = resolveSelectionTimeInfo(
-                            para,
-                            isTextSelected ? selText : para.spans.map((s) => s.text).join(''),
-                            isTextSelected ? sel : null
-                          );
-                          if (timeInfo.text.length === 0) return;
-                          const spName =
-                            speakerMap[timeInfo.speakerId]?.name ||
-                            para.spans[0]?.speakerName ||
-                            '发言人';
-
-                          const items: ContextMenuItem[] = [
-                            {
-                              type: 'header',
-                              id: `hdr-para-${para.id}`,
-                              label: isTextSelected ? `选中文本 · ${spName}` : `当前段落 · ${spName}`,
-                              meta: `@${formatSec(timeInfo.startSec)}`,
-                            },
-                            {
-                              type: 'action',
-                              id: 'para-play',
-                              label: '从此处播放审听',
-                              icon: Play,
-                              tone: 'emerald',
-                              onSelect: () => handleJumpAndPlay(timeInfo.startSec),
-                            },
-                          ];
-
-                          if (onJumpToMultitrackSpan) {
-                            items.push({
-                              type: 'action',
-                              id: 'para-locate-wave',
-                              label: '在音轨波形中定位',
-                              icon: Clock,
-                              tone: 'primary',
-                              onSelect: () =>
-                                onJumpToMultitrackSpan(
-                                  timeInfo.sourceStartMs / 1000,
-                                  timeInfo.sourceEndMs / 1000,
-                                  timeInfo.speakerId
-                                ),
-                            });
-                          }
-
-                          items.push(
-                            { type: 'separator', id: 'sep-para-1' },
-                            {
-                              type: 'action',
-                              id: 'para-copy-plain',
-                              label: isTextSelected ? '复制选中纯文本' : '复制本段文本',
-                              icon: Copy,
-                              onSelect: () => {
-                                void copyTextToClipboard(timeInfo.text).then((ok) => {
-                                  if (ok) onNotify?.('已复制文本内容');
-                                });
-                              },
-                            },
-                            {
-                              type: 'action',
-                              id: 'para-copy-quote',
-                              label: '复制带时间戳引文',
-                              icon: Quote,
-                              onSelect: () => {
-                                const quoted = `[${formatSec(timeInfo.startSec)}] ${spName}：${timeInfo.text}`;
-                                void copyTextToClipboard(quoted).then((ok) => {
-                                  if (ok) onNotify?.('已复制带时间戳引文');
-                                });
-                              },
-                            },
-                            { type: 'separator', id: 'sep-para-2' }
-                          );
-
-                          if (timeInfo.keptTokenIds.length > 0 && onUpdateState) {
-                            items.push({
-                              type: 'action',
-                              id: 'para-suggest-delete',
-                              label: '建议删除（联动剪辑台）',
-                              icon: Trash2,
-                              tone: 'danger',
-                              onSelect: () =>
-                                handleSuggestDeleteTokens({
-                                  keptTokenIds: timeInfo.keptTokenIds,
-                                  sourceStartMs: timeInfo.sourceStartMs,
-                                  sourceEndMs: timeInfo.sourceEndMs,
-                                  speakerId: timeInfo.speakerId,
-                                  text: timeInfo.text,
-                                }),
-                            });
-                            items.push({
-                              type: 'action',
-                              id: 'para-suggest-highlight',
-                              label: '建议金句（待剪辑台确认）',
-                              icon: Sparkles,
-                              tone: 'amber',
-                              onSelect: () =>
-                                handleSuggestHighlightTokens({
-                                  tokenIds: timeInfo.keptTokenIds,
-                                  sourceStartMs: timeInfo.sourceStartMs,
-                                  sourceEndMs: timeInfo.sourceEndMs,
-                                  speakerId: timeInfo.speakerId,
-                                  text: timeInfo.text,
-                                }),
-                            });
-                          }
-                          if (onUpdateState) {
-                            items.push({
-                              type: 'action',
-                              id: 'para-color-mark',
-                              label: '标色 / 划线重点',
-                              icon: Highlighter,
-                              tone: 'primary',
-                              onSelect: () =>
-                                handleColorMarkTokens(
-                                  {
-                                    tokenIds: timeInfo.tokenIds,
-                                    sourceStartMs: timeInfo.sourceStartMs,
-                                    sourceEndMs: timeInfo.sourceEndMs,
-                                    speakerId: timeInfo.speakerId,
-                                    text: timeInfo.text,
-                                  },
-                                  'amber',
-                                  'highlight',
-                                  '重点标色'
-                                ),
-                            });
-                            items.push({
-                              type: 'action',
-                              id: 'para-split-outline',
-                              label: '从此划分大纲模块…',
-                              icon: Scissors,
-                              tone: 'amber',
-                              onSelect: () =>
-                                handleOpenSplitOutlineModal(timeInfo.startSec, timeInfo.text),
-                            });
-                          }
-                          items.push({
-                            type: 'action',
-                            id: 'para-comment',
-                            label: '添加批注…',
-                            icon: MessageSquare,
-                            onSelect: () => {
-                              setSelectionRange({
-                                text: timeInfo.text,
-                                paragraphId: para.id,
-                                startSec: timeInfo.startSec,
-                                endSec: timeInfo.endSec,
-                                sourceStartMs: timeInfo.sourceStartMs,
-                                sourceEndMs: timeInfo.sourceEndMs,
-                                speakerId: timeInfo.speakerId,
-                                tokenIds: timeInfo.tokenIds,
-                                deletedTokenIds: timeInfo.deletedTokenIds,
-                                keptTokenIds: timeInfo.keptTokenIds,
-                                x: e.clientX,
-                                y: e.clientY,
-                              });
-                              setShowCommentInput(true);
-                            },
-                          });
-
-                          openContextMenuFromEvent(e, items, { widthClass: 'min-w-[228px]' });
-                        }}
-                        className="group relative -mx-3 px-3 py-1.5 rounded-lg transition-colors hover:bg-zinc-800/25"
-                      >
-                        {/* 段落正文：段内不同发言人用字体颜色自然区分，字间距彻底归零 */}
-                        <p className="select-text text-left font-sans p-0 m-0 [letter-spacing:0] [word-spacing:0]">
-                          {para.spans.map((sp, spanIdx) => {
-                            // 当跨发言人或者段首时，展示轻量的行内彩色发言人标签
-                            const showSpeakerTag =
-                              spanIdx === 0 ||
-                              para.spans[spanIdx - 1]?.speakerId !== sp.speakerId;
-
-                            const textColor =
-                              colorMode === 'colored' ? sp.speakerColor : '#e4e4e7';
-
-                            return (
-                              <React.Fragment key={sp.id}>
-                                {showSpeakerTag && (
-                                  <span
-                                    className="inline-flex items-center text-[12px] font-semibold mr-1 px-1.5 py-0.5 rounded-full select-none"
-                                    style={{
-                                      color: sp.speakerColor,
-                                      backgroundColor: `${sp.speakerColor}18`,
-                                    }}
-                                    title={`发言人: ${sp.speakerName}`}
-                                  >
-                                    {sp.speakerName}
-                                  </span>
-                                )}
-
-                                {/* 纯净成稿文字：携带高精度时间与发言人元数据，无多余字间距 */}
-                                <span
-                                  data-span-id={sp.id}
-                                  data-speaker-id={sp.speakerId}
-                                  data-start-sec={sp.startSec}
-                                  data-end-sec={sp.endSec}
-                                  style={{ color: textColor }}
-                                  className="inline p-0 m-0 border-0 [letter-spacing:0] [word-spacing:0]"
-                                >
-                                  {sp.tokens && sp.tokens.length > 0 ? (
-                                    sp.tokens.map((tok, tokIdx) => {
-                                      const vis = tokenVisualMap.get(tok.tokenId);
-                                      const nextTok =
-                                        tokIdx + 1 < sp.tokens.length ? sp.tokens[tokIdx + 1] : null;
-                                      const nextVis = nextTok
-                                        ? tokenVisualMap.get(nextTok.tokenId)
-                                        : undefined;
-                                      const showEndAuthorTag = Boolean(
-                                        vis?.primaryTagKey &&
-                                          vis.primaryTagLabel &&
-                                          nextVis?.primaryTagKey !== vis.primaryTagKey
-                                      );
-
-                                      const prevTok = tokIdx > 0 ? sp.tokens[tokIdx - 1] : null;
-                                      let cleanText = tok.text;
-                                      // 中文字符间多余空格剥离，确保汉字自然无缝连接
-                                      if (
-                                        prevTok &&
-                                        /[\u4e00-\u9fa5]$/.test(prevTok.text) &&
-                                        cleanText.startsWith(' ')
-                                      ) {
-                                        cleanText = cleanText.replace(/^ +/, '');
-                                      }
-
-                                      const colorMarkClass = (() => {
-                                        const cm = vis?.colorMarkAnnotation;
-                                        if (!cm) return '';
-                                        const c = cm.markColor;
-                                        if (cm.markStyle === 'underline') {
-                                          if (c === 'amber') return 'underline decoration-amber-400 decoration-2 underline-offset-4';
-                                          if (c === 'emerald') return 'underline decoration-emerald-400 decoration-2 underline-offset-4';
-                                          if (c === 'rose') return 'underline decoration-rose-400 decoration-2 underline-offset-4';
-                                          if (c === 'purple') return 'underline decoration-purple-400 decoration-2 underline-offset-4';
-                                          return 'underline decoration-sky-400 decoration-2 underline-offset-4';
-                                        }
-                                        if (c === 'amber') return 'bg-amber-400/20 text-amber-100 rounded-xs';
-                                        if (c === 'emerald') return 'bg-emerald-500/18 text-emerald-100 rounded-xs';
-                                        if (c === 'rose') return 'bg-rose-500/18 text-rose-100 rounded-xs';
-                                        if (c === 'purple') return 'bg-purple-500/18 text-purple-100 rounded-xs';
-                                        return 'bg-sky-500/18 text-sky-100 rounded-xs';
-                                      })();
-
-                                      const tokenStateClass = vis?.confirmedDeleted
-                                        ? 'bg-zinc-800/85 text-zinc-500 line-through decoration-red-500/90 decoration-solid rounded-xs px-0.5'
-                                        : vis?.pendingDeleteAnnotation
-                                          ? 'bg-rose-500/15 text-rose-100/95 line-through decoration-rose-400/90 decoration-dashed border-b border-dashed border-rose-400/60 rounded-xs hover:bg-rose-500/25'
-                                          : vis?.confirmedHighlight
-                                            ? 'bg-purple-500/22 underline decoration-purple-400 decoration-solid decoration-2 underline-offset-4 hover:bg-purple-500/32 rounded-xs'
-                                            : vis?.pendingHighlightAnnotation
-                                              ? 'bg-amber-400/12 underline decoration-amber-400/85 decoration-dashed decoration-2 underline-offset-4 hover:bg-amber-400/22 rounded-xs'
-                                              : vis?.confirmedBleeped
-                                                ? 'bg-amber-500/15 border-b border-amber-400/80 text-amber-100 rounded-xs'
-                                                : colorMarkClass || 'hover:text-white';
-
-                                      const tokenTitle = vis?.confirmedDeleted
-                                        ? `✓ 剪辑台已确认剪除 · 提出人：${vis.confirmedDeletedBy} @${formatSec(tok.startSec)}`
-                                        : vis?.pendingDeleteAnnotation
-                                          ? `待确认建议删除（未剪辑）· 提出人：${vis.pendingDeleteAnnotation.authorName} @${formatSec(tok.startSec)}`
-                                          : vis?.confirmedHighlight
-                                            ? `✓ 剪辑台已确认金句 · 提出人：${vis.confirmedHighlight.proposedBy || '剪辑台'} @${formatSec(tok.startSec)}`
-                                            : vis?.pendingHighlightAnnotation
-                                              ? `待确认建议金句 · 提出人：${vis.pendingHighlightAnnotation.authorName} @${formatSec(tok.startSec)}`
-                                              : vis?.confirmedBleeped
-                                                ? `✓ 剪辑台已消音（保留原文对照） @${formatSec(tok.startSec)}`
-                                                : vis?.colorMarkAnnotation
-                                                  ? `校对标注（提出人：${vis.colorMarkAnnotation.authorName}${vis.colorMarkAnnotation.note ? ` · ${vis.colorMarkAnnotation.note}` : ''}）@${formatSec(tok.startSec)}`
-                                                  : `点击跳转下方播放台 @${formatSec(tok.startSec)}`;
-
-                                      return (
-                                        <React.Fragment key={tok.tokenId}>
-                                          <span
-                                            data-token-id={tok.tokenId}
-                                            data-speaker-id={tok.speakerId}
-                                            data-start-sec={tok.startSec}
-                                            data-end-sec={tok.endSec}
-                                            data-source-start-ms={tok.sourceStartMs}
-                                            data-source-end-ms={tok.sourceEndMs}
-                                            onClick={(e) => {
-                                              const sel = window.getSelection();
-                                              if (sel && !sel.isCollapsed && sel.toString().trim().length > 0) {
-                                                return;
-                                              }
-                                              handleWordClick(
-                                                e,
-                                                tok.startSec,
-                                                tok.endSec,
-                                                tok.speakerId
-                                              );
-                                            }}
-                                            title={tokenTitle}
-                                            className={`cursor-pointer inline p-0 m-0 border-0 ${tokenStateClass}`}
-                                          >
-                                            {cleanText}
-                                          </span>
-                                          {showEndAuthorTag && vis?.primaryTagLabel && (
-                                            <sup
-                                              className={`select-none inline-flex items-center ml-0.5 mr-1 px-1 py-0 rounded text-[9px] leading-[13px] font-medium align-super ${
-                                                vis.primaryTagVariant === 'confirmed_delete'
-                                                  ? 'bg-zinc-800 border border-zinc-600 text-zinc-300'
-                                                  : vis.primaryTagVariant === 'pending_delete'
-                                                    ? 'bg-rose-500/18 border border-dashed border-rose-400/75 text-rose-200'
-                                                    : vis.primaryTagVariant === 'confirmed_highlight'
-                                                      ? 'bg-purple-600/35 border border-purple-400/70 text-purple-100'
-                                                      : vis.primaryTagVariant === 'pending_highlight'
-                                                        ? 'bg-amber-500/18 border border-dashed border-amber-400/75 text-amber-200'
-                                                        : vis.primaryTagVariant === 'confirmed_bleep'
-                                                          ? 'bg-amber-600/30 border border-amber-400/70 text-amber-100'
-                                                          : 'bg-sky-500/18 border border-dashed border-sky-400/70 text-sky-200'
-                                              }`}
-                                              title={tokenTitle}
-                                            >
-                                              {vis.primaryTagLabel}
-                                            </sup>
-                                          )}
-                                        </React.Fragment>
-                                      );
-                                    })
-                                  ) : (
-                                    <span
-                                      onClick={(e) =>
-                                        handleWordClick(
-                                          e,
-                                          sp.startSec,
-                                          sp.endSec,
-                                          sp.speakerId
-                                        )
-                                      }
-                                      className="cursor-pointer hover:text-white p-0 m-0 inline border-0"
-                                      title={`点击跳转下方播放台 @${formatSec(sp.startSec)}`}
-                                    >{sp.text}</span>
-                                  )}
-                                </span>
-                              </React.Fragment>
-                            );
-                          })}
-                        </p>
-                      </div>
+                        para={para}
+                        colorMode={colorMode}
+                        tokenVisualMap={tokenVisualMap}
+                        onParagraphContextMenu={stableParagraphContextMenu}
+                        onWordClick={stableWordClick}
+                      />
                     ))}
                   </div>
                 </section>

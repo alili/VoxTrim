@@ -12,6 +12,12 @@ import {
   hitTestSelectionEdge,
 } from '../engine/timelineEngine';
 import { resolveEditedPlayheadToSource } from '../engine/audioPreviewEngine';
+import {
+  buildWaveformLodPyramid,
+  sampleCalibratedWaveformRangeMs,
+  sampleEditedIntervalWaveform,
+  TrackAcousticCalibration,
+} from '../engine/waveformEnvelopeLoader';
 import type { PodcastProjectState } from '../types/podcast';
 
 type Interval = [number, number];
@@ -267,5 +273,140 @@ describe('waveformCutAccuracy (free-mode source audio fidelity)', () => {
     expect(computeResizedSelectionRange('right', 0.2, 0.1, 0.02)).toEqual([0.2, 0.22]);
     expect(computeResizedSelectionRange('right', 0.2, 1.2, 0.02)).toEqual([0.2, 1]);
     expect(computeResizedSelectionRange('left', 0.6, -0.3, 0.02)).toEqual([0, 0.6]);
+  });
+
+  it('Span-Clamped 采样在精细/中景/全景窗口下绝不向已删除区间泄漏幽灵波峰', () => {
+    // 构造 6 秒 5ms/bin WENV：[0..2s] 与 [4..6s] 静音（0），仅被删区间 [2.0..4.0s] 含 1.0 强峰值
+    const binMs = 5;
+    const numBins = 1200; // 6000ms
+    const triples = new Uint16Array(numBins * 3);
+    for (let i = 0; i < numBins; i++) {
+      const tMs = i * binMs;
+      const inDeletedRegion = tMs >= 2000 && tMs < 4000;
+      const val = inDeletedRegion ? 65535 : 0;
+      triples[i * 3] = val;
+      triples[i * 3 + 1] = val;
+      triples[i * 3 + 2] = inDeletedRegion ? 40000 : 0;
+    }
+    const hiRes = {
+      binMs,
+      numBins,
+      durationMs: 6000,
+      triples,
+      lodLevels: buildWaveformLodPyramid(triples, numBins),
+      noiseFloorPeak: 0.005,
+      noiseFloorRms: 0.003,
+      p95Peak: 0.9,
+      p992Peak: 0.98,
+    };
+    const calibration: TrackAcousticCalibration = {
+      noiseFloorPeak: 0.005,
+      noiseFloorRms: 0.003,
+      p95Peak: 0.9,
+      p992Peak: 0.98,
+    };
+    // 删掉 [2.0s, 4.0s] 后的连续 playbackSpans：span0=[0..2s]->src[0..2s], span1=[2..4s]->src[4..6s]
+    const playbackSpans = [
+      { editedStartSec: 0, editedEndSec: 2, sourceStartSec: 0, sourceEndSec: 2 },
+      { editedStartSec: 2, editedEndSec: 4, sourceStartSec: 4, sourceEndSec: 6 },
+    ];
+
+    for (const halfWinSec of [0.002, 0.05, 0.5]) {
+      const ptLeft = sampleEditedIntervalWaveform({
+        hiRes,
+        legacyPeaks: [],
+        trackDurMs: 6000,
+        trackOffsetMs: 0,
+        colStartSec: 2.0 - halfWinSec,
+        colEndSec: 2.0,
+        playbackSpans,
+        coldOpenEnabled: false,
+        coldOpenDurationSec: 0,
+        coldClipWindows: [],
+        introVoiceoverStartSec: 0,
+        introVoiceoverDurationSec: 0,
+        gainLinear: 1,
+        calibration,
+        sharedRefCeiling: 1,
+      });
+      const ptCross = sampleEditedIntervalWaveform({
+        hiRes,
+        legacyPeaks: [],
+        trackDurMs: 6000,
+        trackOffsetMs: 0,
+        colStartSec: 2.0 - halfWinSec * 0.5,
+        colEndSec: 2.0 + halfWinSec * 0.5,
+        playbackSpans,
+        coldOpenEnabled: false,
+        coldOpenDurationSec: 0,
+        coldClipWindows: [],
+        introVoiceoverStartSec: 0,
+        introVoiceoverDurationSec: 0,
+        gainLinear: 1,
+        calibration,
+        sharedRefCeiling: 1,
+      });
+      expect(ptLeft.posPeak).toBe(0);
+      expect(ptLeft.negPeak).toBe(0);
+      expect(ptCross.posPeak).toBe(0);
+      expect(ptCross.negPeak).toBe(0);
+    }
+  });
+
+  it('sampleCalibratedWaveformRangeMs 中心对齐且完整捕获孤立 5ms 尖峰无漏采', () => {
+    const binMs = 5;
+    const numBins = 200; // 1000ms
+    const triples = new Uint16Array(numBins * 3);
+    // 仅第 100 个 bin ([500ms, 505ms)) 存在尖峰
+    triples[100 * 3] = 65535;
+    triples[100 * 3 + 1] = 65535;
+    triples[100 * 3 + 2] = 45000;
+    const hiRes = {
+      binMs,
+      numBins,
+      durationMs: 1000,
+      triples,
+      lodLevels: buildWaveformLodPyramid(triples, numBins),
+      noiseFloorPeak: 0.005,
+      noiseFloorRms: 0.003,
+      p95Peak: 0.9,
+      p992Peak: 0.98,
+    };
+    const calibration: TrackAcousticCalibration = {
+      noiseFloorPeak: 0.005,
+      noiseFloorRms: 0.003,
+      p95Peak: 0.9,
+      p992Peak: 0.98,
+    };
+
+    // 精确中心对齐：落在 [500ms, 505ms] 时必须命中峰值中心而非偏移 0.5 bin
+    const exactPt = sampleCalibratedWaveformRangeMs(
+      hiRes,
+      [],
+      500,
+      505,
+      1000,
+      1,
+      calibration,
+      1
+    );
+    expect(exactPt.posPeak).toBeGreaterThan(0.9);
+
+    // 连续 10ms 像素列覆盖整条 1000ms 必须 100% 捕获该 5ms 尖峰
+    let maxCaptured = 0;
+    for (let ms = 0; ms < 1000; ms += 10) {
+      const pt = sampleCalibratedWaveformRangeMs(
+        hiRes,
+        [],
+        ms,
+        ms + 10,
+        1000,
+        1,
+        calibration,
+        1
+      );
+      if (pt.posPeak > maxCaptured) maxCaptured = pt.posPeak;
+    }
+    expect(maxCaptured).toBeGreaterThan(0.65);
   });
 });

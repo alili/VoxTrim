@@ -172,6 +172,7 @@ interface PlanningWorkspaceProps {
     tab: PlanningNavTab;
     seq: number;
     showId?: string;
+    planId?: string;
     openCreateShow?: boolean;
   } | null;
   onSyncPlanToPublish: (payload: {
@@ -451,6 +452,12 @@ export const PlanningWorkspace: React.FC<PlanningWorkspaceProps> = ({
     if (initialTabRequest?.showId && shows.some((s) => s.id === initialTabRequest.showId)) {
       loaded = selectActiveShow(loaded, initialTabRequest.showId);
     }
+    if (
+      initialTabRequest?.planId &&
+      loaded.plans.some((p) => p.id === initialTabRequest.planId)
+    ) {
+      loaded = { ...loaded, activePlanId: initialTabRequest.planId };
+    }
     const activeShow = getActiveShow(loaded);
     if (activeShow) {
       const showPlans = getPlansForShow(loaded, activeShow.id);
@@ -501,6 +508,7 @@ export const PlanningWorkspace: React.FC<PlanningWorkspaceProps> = ({
 
     if (initialTabRequest.showId) {
       const targetShowId = initialTabRequest.showId;
+      const targetPlanId = initialTabRequest.planId;
       setStudio((prev) => {
         const next = selectActiveShow(prev, targetShowId);
         const sp = getPlansForShow(next, targetShowId);
@@ -511,6 +519,9 @@ export const PlanningWorkspace: React.FC<PlanningWorkspaceProps> = ({
             showId: targetShowId,
             hostIds: targetShow?.hostIds || [],
           });
+        }
+        if (targetPlanId && sp.some((p) => p.id === targetPlanId)) {
+          return { ...next, activePlanId: targetPlanId };
         }
         return next;
       });
@@ -524,6 +535,15 @@ export const PlanningWorkspace: React.FC<PlanningWorkspaceProps> = ({
       );
       setCreateShowModalOpen(false);
       return;
+    }
+
+    if (initialTabRequest.planId) {
+      const targetPlanId = initialTabRequest.planId;
+      setStudio((prev) =>
+        prev.plans.some((p) => p.id === targetPlanId)
+          ? { ...prev, activePlanId: targetPlanId }
+          : prev
+      );
     }
 
     if (initialTabRequest.tab === 'people') {

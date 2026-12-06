@@ -260,16 +260,19 @@ async function decodeBlobToHiResEnvelope(
     const audioBuf = await ctx.decodeAudioData(arrBuf);
     const ch0 = audioBuf.getChannelData(0);
     const ch1 = audioBuf.numberOfChannels > 1 ? audioBuf.getChannelData(1) : null;
-    const binSamples = Math.max(1, Math.round((audioBuf.sampleRate * binMs) / 1000));
-    const numBins = Math.max(1, Math.ceil(ch0.length / binSamples));
+    const samplesPerBinExact = (audioBuf.sampleRate * binMs) / 1000;
+    const numBins = Math.max(1, Math.ceil(ch0.length / samplesPerBinExact));
     const triples = new Uint16Array(numBins * 3);
     const sampleStride = Math.max(1, Math.floor(numBins / 8192));
     const peakSamples: number[] = [];
     const rmsSamples: number[] = [];
 
     for (let b = 0; b < numBins; b++) {
-      const start = b * binSamples;
-      const end = Math.min(ch0.length, start + binSamples);
+      const start = Math.min(ch0.length, Math.round(b * samplesPerBinExact));
+      const end = Math.min(
+        ch0.length,
+        Math.max(start + 1, Math.round((b + 1) * samplesPerBinExact))
+      );
       let posMax = 0;
       let negMax = 0;
       let sumSq = 0;
@@ -579,5 +582,369 @@ export function sampleCalibratedWaveformPoint(
   target.negPeak = negPeak;
   target.rms = rms;
   target.rawPeak = rawPeak;
+  return target;
+}
+
+/**
+ * 精确毫秒区间波形采样：直接按 [srcStartMs, srcEndMs] 映射到 WENV 5ms bin（中心对齐插值），
+ * 消除 `sourceRatio * (numBins - 1)` 的 0.5-bin 偏移与百分比折算误差。
+ */
+export function sampleCalibratedWaveformRangeMs(
+  hiRes: HiResWaveformEnvelope | undefined,
+  legacyPeaks: number[],
+  srcStartMs: number,
+  srcEndMs: number,
+  trackDurMs: number,
+  gainLinear: number,
+  calibration: TrackAcousticCalibration,
+  sharedRefCeiling: number,
+  out?: SampledBipolarPoint
+): SampledBipolarPoint {
+  const target = out ?? { posPeak: 0, negPeak: 0, rms: 0, rawPeak: 0 };
+  const clampedStart = Math.max(0, Math.min(srcStartMs, srcEndMs));
+  const clampedEnd = Math.max(clampedStart, srcEndMs);
+
+  const useHiRes = Boolean(hiRes && hiRes.numBins > 0);
+  const numBins = useHiRes ? hiRes!.numBins : legacyPeaks.length;
+  if (numBins === 0) {
+    target.posPeak = 0;
+    target.negPeak = 0;
+    target.rms = 0;
+    target.rawPeak = 0;
+    return target;
+  }
+
+  const maxIdx = numBins - 1;
+  let fStart = 0;
+  let fEnd = 0;
+  if (useHiRes) {
+    const binMs = hiRes!.binMs;
+    const totalMs = numBins * binMs;
+    if (clampedStart >= totalMs || clampedEnd <= 0) {
+      target.posPeak = 0;
+      target.negPeak = 0;
+      target.rms = 0;
+      target.rawPeak = 0;
+      return target;
+    }
+    fStart = Math.max(0, clampedStart / binMs);
+    fEnd = Math.min(numBins, clampedEnd / binMs);
+  } else {
+    if (trackDurMs <= 0 || clampedStart >= trackDurMs || clampedEnd <= 0) {
+      target.posPeak = 0;
+      target.negPeak = 0;
+      target.rms = 0;
+      target.rawPeak = 0;
+      return target;
+    }
+    fStart = Math.max(0, (clampedStart / trackDurMs) * numBins);
+    fEnd = Math.min(numBins, (clampedEnd / trackDurMs) * numBins);
+  }
+
+  const spanBins = Math.max(0, fEnd - fStart);
+  let rawPos = 0;
+  let rawNeg = 0;
+  let rawRms = 0;
+
+  if (spanBins <= 1.3) {
+    // 精细放大：以区间中心对齐 bin 中心 (idx + 0.5) 进行严格线性插值，并钳位到合法区间尾 bin 防止越界混入邻 bin
+    const minAllowedIdx = Math.max(0, Math.min(maxIdx, Math.floor(fStart)));
+    const maxAllowedIdx = Math.max(minAllowedIdx, Math.min(maxIdx, Math.ceil(fEnd) - 1));
+    const center = Math.max(minAllowedIdx, Math.min(maxAllowedIdx, (fStart + fEnd) * 0.5 - 0.5));
+    const i0 = Math.floor(center);
+    const i1 = Math.min(maxAllowedIdx, i0 + 1);
+    const frac = center - i0;
+    if (useHiRes) {
+      const t = hiRes!.triples;
+      const b0 = i0 * 3;
+      const b1 = i1 * 3;
+      rawPos = (t[b0] * (1 - frac) + t[b1] * frac) * INV_U16_MAX;
+      rawNeg = (t[b0 + 1] * (1 - frac) + t[b1 + 1] * frac) * INV_U16_MAX;
+      rawRms = (t[b0 + 2] * (1 - frac) + t[b1 + 2] * frac) * INV_U16_MAX;
+    } else {
+      const v = (legacyPeaks[i0] || 0) * (1 - frac) + (legacyPeaks[i1] || 0) * frac;
+      rawPos = v;
+      rawNeg = v;
+      rawRms = v * 0.62;
+    }
+  } else {
+    const b0 = Math.max(0, Math.min(maxIdx, Math.floor(fStart)));
+    const b1 = Math.max(b0, Math.min(maxIdx, Math.ceil(fEnd) - 1));
+    const halfBins = spanBins * 0.5;
+    let minPeak = Infinity;
+    let sumRmsSq = 0;
+    let cnt = 0;
+
+    if (useHiRes) {
+      const lodLevels = hiRes!.lodLevels;
+      let selectedLod: WaveformLodLevel | undefined;
+      if (halfBins > 5.5 && lodLevels && lodLevels.length > 0) {
+        for (let l = lodLevels.length - 1; l >= 0; l--) {
+          if (lodLevels[l].factor <= halfBins) {
+            selectedLod = lodLevels[l];
+            break;
+          }
+        }
+      }
+
+      if (selectedLod) {
+        const t = selectedLod.triples;
+        const l0 = Math.max(0, Math.min(selectedLod.numBins - 1, Math.floor(b0 / selectedLod.factor)));
+        const l1 = Math.max(
+          l0,
+          Math.min(selectedLod.numBins - 1, Math.floor(b1 / selectedLod.factor))
+        );
+        for (let b = l0; b <= l1; b++) {
+          const base = b * 3;
+          const p = t[base] * INV_U16_MAX;
+          const n = t[base + 1] * INV_U16_MAX;
+          const r = t[base + 2] * INV_U16_MAX;
+          if (p > rawPos) rawPos = p;
+          if (n > rawNeg) rawNeg = n;
+          sumRmsSq += r * r;
+          cnt++;
+        }
+      } else {
+        const t = hiRes!.triples;
+        for (let b = b0; b <= b1; b++) {
+          const base = b * 3;
+          const p = t[base] * INV_U16_MAX;
+          const n = t[base + 1] * INV_U16_MAX;
+          const r = t[base + 2] * INV_U16_MAX;
+          if (p > rawPos) rawPos = p;
+          if (n > rawNeg) rawNeg = n;
+          const binPk = p > n ? p : n;
+          if (binPk < minPeak) minPeak = binPk;
+          sumRmsSq += r * r;
+          cnt++;
+        }
+      }
+    } else {
+      for (let b = b0; b <= b1; b++) {
+        const v = Math.max(0, legacyPeaks[b] || 0);
+        if (v > rawPos) rawPos = v;
+        if (v > rawNeg) rawNeg = v;
+        if (v < minPeak) minPeak = v;
+        const r = v * 0.62;
+        sumRmsSq += r * r;
+        cnt++;
+      }
+    }
+
+    rawRms = cnt > 0 ? Math.sqrt(sumRmsSq / cnt) : 0;
+
+    const maxPeak = Math.max(rawPos, rawNeg);
+    if (halfBins <= 5.5 && maxPeak > 1e-5 && Number.isFinite(minPeak)) {
+      const valleyRatio = minPeak / maxPeak;
+      if (valleyRatio < 0.25) {
+        const weight = (0.25 - valleyRatio) / 0.25;
+        const notchKeep = 0.34 + 0.66 * Math.min(1, (rawRms / maxPeak) * 1.15);
+        const scale = 1 - weight + weight * notchKeep;
+        rawPos *= scale;
+        rawNeg *= scale;
+      }
+    }
+  }
+
+  const rawPeak = Math.max(rawPos, rawNeg);
+  const posPeak = mapCalibratedAmplitude(
+    rawPos,
+    gainLinear,
+    calibration.noiseFloorPeak,
+    sharedRefCeiling
+  );
+  const negPeak = mapCalibratedAmplitude(
+    rawNeg,
+    gainLinear,
+    calibration.noiseFloorPeak,
+    sharedRefCeiling
+  );
+  const rmsMapped = mapCalibratedAmplitude(
+    rawRms,
+    gainLinear,
+    calibration.noiseFloorRms,
+    sharedRefCeiling
+  );
+  const rms = Math.min(rmsMapped, Math.max(posPeak, negPeak) * 0.92);
+
+  target.posPeak = posPeak;
+  target.negPeak = negPeak;
+  target.rms = rms;
+  target.rawPeak = rawPeak;
+  return target;
+}
+
+export interface EditedIntervalWaveformSpan {
+  editedStartSec: number;
+  editedEndSec: number;
+  sourceStartSec: number;
+  sourceEndSec: number;
+}
+
+export interface EditedIntervalColdClipWindow {
+  startSec: number;
+  endSec: number;
+  highlight: { sourceStartMs: number; sourceEndMs: number };
+}
+
+export interface SampleEditedIntervalWaveformParams {
+  hiRes: HiResWaveformEnvelope | undefined;
+  legacyPeaks: number[];
+  trackDurMs: number;
+  trackOffsetMs: number;
+  colStartSec: number;
+  colEndSec: number;
+  playbackSpans: ReadonlyArray<EditedIntervalWaveformSpan>;
+  coldOpenEnabled: boolean;
+  coldOpenDurationSec: number;
+  coldClipWindows: ReadonlyArray<EditedIntervalColdClipWindow>;
+  introVoiceoverStartSec: number;
+  introVoiceoverDurationSec: number;
+  gainLinear: number;
+  calibration: TrackAcousticCalibration;
+  sharedRefCeiling: number;
+  spanCursorRef?: { idx: number };
+  out?: SampledBipolarPoint;
+  scratch?: SampledBipolarPoint;
+}
+
+/**
+ * Span-Clamped 区间波形采样：严格仅在保留的 playbackSpans 与片头金句窗口内采样，
+ * 绝不向已删除音频区间越界读取，彻底消除剪辑接缝处的“幽灵波峰”。
+ */
+export function sampleEditedIntervalWaveform(
+  params: SampleEditedIntervalWaveformParams
+): SampledBipolarPoint {
+  const {
+    hiRes,
+    legacyPeaks,
+    trackDurMs,
+    trackOffsetMs,
+    colStartSec,
+    colEndSec,
+    playbackSpans,
+    coldOpenEnabled,
+    coldOpenDurationSec,
+    coldClipWindows,
+    introVoiceoverStartSec,
+    introVoiceoverDurationSec,
+    gainLinear,
+    calibration,
+    sharedRefCeiling,
+    spanCursorRef,
+  } = params;
+
+  const target = params.out ?? { posPeak: 0, negPeak: 0, rms: 0, rawPeak: 0 };
+  target.posPeak = 0;
+  target.negPeak = 0;
+  target.rms = 0;
+  target.rawPeak = 0;
+
+  if (trackDurMs <= 0 || colEndSec <= colStartSec) {
+    return target;
+  }
+
+  const subOut = params.scratch ?? { posPeak: 0, negPeak: 0, rms: 0, rawPeak: 0 };
+  let maxPos = 0;
+  let maxNeg = 0;
+  let maxRaw = 0;
+  let sumRmsSqDur = 0;
+  let totalMatchedDur = 0;
+
+  // 1. 片头金句区间交集
+  if (coldOpenEnabled && coldOpenDurationSec > 0 && colStartSec < coldOpenDurationSec) {
+    const coldColEnd = Math.min(colEndSec, coldOpenDurationSec);
+    for (let i = 0; i < coldClipWindows.length; i++) {
+      const w = coldClipWindows[i];
+      if (w.endSec <= colStartSec || w.startSec >= coldColEnd) continue;
+      const subS = Math.max(colStartSec, w.startSec);
+      const subE = Math.min(coldColEnd, w.endSec);
+      if (subE <= subS) continue;
+      const srcStartMs = w.highlight.sourceStartMs + (subS - w.startSec) * 1000 - trackOffsetMs;
+      const srcEndMs = w.highlight.sourceStartMs + (subE - w.startSec) * 1000 - trackOffsetMs;
+      if (srcEndMs <= 0 || srcStartMs >= trackDurMs) continue;
+      const pt = sampleCalibratedWaveformRangeMs(
+        hiRes,
+        legacyPeaks,
+        srcStartMs,
+        srcEndMs,
+        trackDurMs,
+        gainLinear,
+        calibration,
+        sharedRefCeiling,
+        subOut
+      );
+      const dur = subE - subS;
+      if (pt.posPeak > maxPos) maxPos = pt.posPeak;
+      if (pt.negPeak > maxNeg) maxNeg = pt.negPeak;
+      if (pt.rawPeak > maxRaw) maxRaw = pt.rawPeak;
+      sumRmsSqDur += pt.rms * pt.rms * dur;
+      totalMatchedDur += dur;
+    }
+  }
+
+  // 2. 跳过固定片头口播静音窗口，在正片 playbackSpans 内聚合交集
+  const voEndSec =
+    introVoiceoverDurationSec > 0 ? introVoiceoverStartSec + introVoiceoverDurationSec : -1;
+  const bodyMinSec = Math.max(
+    coldOpenEnabled && coldOpenDurationSec > 0 ? coldOpenDurationSec : 0,
+    voEndSec > 0 ? voEndSec : 0
+  );
+
+  if (colEndSec > bodyMinSec && playbackSpans.length > 0) {
+    let idx = spanCursorRef ? spanCursorRef.idx : 0;
+    if (idx >= playbackSpans.length) idx = Math.max(0, playbackSpans.length - 1);
+    while (idx > 0 && playbackSpans[idx].editedStartSec > colStartSec) {
+      idx--;
+    }
+    while (idx < playbackSpans.length && playbackSpans[idx].editedEndSec <= colStartSec) {
+      idx++;
+    }
+    if (spanCursorRef) {
+      spanCursorRef.idx = idx;
+    }
+
+    for (let i = idx; i < playbackSpans.length; i++) {
+      const sp = playbackSpans[i];
+      if (sp.editedStartSec >= colEndSec) break;
+      if (sp.editedEndSec <= bodyMinSec) continue;
+      const subS = Math.max(colStartSec, bodyMinSec, sp.editedStartSec);
+      const subE = Math.min(colEndSec, sp.editedEndSec);
+      if (subE <= subS) continue;
+      const clampedSrcStartSec = Math.max(
+        sp.sourceStartSec,
+        Math.min(sp.sourceEndSec, sp.sourceStartSec + (subS - sp.editedStartSec))
+      );
+      const clampedSrcEndSec = Math.max(
+        clampedSrcStartSec,
+        Math.min(sp.sourceEndSec, sp.sourceStartSec + (subE - sp.editedStartSec))
+      );
+      const srcStartMs = clampedSrcStartSec * 1000 - trackOffsetMs;
+      const srcEndMs = clampedSrcEndSec * 1000 - trackOffsetMs;
+      if (srcEndMs <= 0 || srcStartMs >= trackDurMs) continue;
+      const pt = sampleCalibratedWaveformRangeMs(
+        hiRes,
+        legacyPeaks,
+        srcStartMs,
+        srcEndMs,
+        trackDurMs,
+        gainLinear,
+        calibration,
+        sharedRefCeiling,
+        subOut
+      );
+      const dur = subE - subS;
+      if (pt.posPeak > maxPos) maxPos = pt.posPeak;
+      if (pt.negPeak > maxNeg) maxNeg = pt.negPeak;
+      if (pt.rawPeak > maxRaw) maxRaw = pt.rawPeak;
+      sumRmsSqDur += pt.rms * pt.rms * dur;
+      totalMatchedDur += dur;
+    }
+  }
+
+  target.posPeak = maxPos;
+  target.negPeak = maxNeg;
+  target.rawPeak = maxRaw;
+  target.rms = totalMatchedDur > 0 ? Math.sqrt(sumRmsSqDur / totalMatchedDur) : 0;
   return target;
 }

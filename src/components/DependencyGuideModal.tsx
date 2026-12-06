@@ -3,8 +3,10 @@ import {
   AlertTriangle,
   CheckCircle2,
   Cloud,
+  Copy,
   Cpu,
   Download,
+  ExternalLink,
   FolderOpen,
   HardDrive,
   Info,
@@ -19,6 +21,7 @@ import {
   ModelDownloadProgressDto,
   getDependenciesStatus,
   listenModelDownloadProgress,
+  openExternalUrl,
   setCustomModelsDir,
   startDownloadLocalModels,
 } from '../engine/tauriBridge';
@@ -144,6 +147,18 @@ export const DependencyGuideModal: React.FC<DependencyGuideModalProps> = ({
 
   const currentProvider = state.asrConfig?.provider ?? 'local_sensevoice';
   const isModelsReady = Boolean(status?.modelsReady);
+  const hasFfmpeg = status ? status.hasFfmpeg : true;
+  const isWindows = typeof navigator !== 'undefined' && /windows/i.test(navigator.userAgent);
+  const installCmd = isWindows ? 'winget install Gyan.FFmpeg' : 'brew install ffmpeg';
+
+  const handleCopyInstallCmd = async (cmd: string) => {
+    try {
+      await navigator.clipboard.writeText(cmd);
+      onNotify?.(`已复制安装命令：${cmd}`);
+    } catch {
+      onNotify?.(`请手动复制命令：${cmd}`);
+    }
+  };
 
   return (
     <div
@@ -193,15 +208,33 @@ export const DependencyGuideModal: React.FC<DependencyGuideModalProps> = ({
         <div className="flex-1 overflow-y-auto p-6 space-y-5 text-sm">
           {/* 系统环境概览条 */}
           <div className="p-3 rounded-xl bg-zinc-950/70 border border-zinc-800/90 text-xs flex flex-wrap items-center justify-between gap-2.5 text-zinc-300">
-            <div className="flex items-center gap-2">
-              <Terminal className="w-4 h-4 text-zinc-400" />
-              <span>Python 引擎：</span>
-              <span className="font-mono text-zinc-200">{status?.pythonBin || '检测中...'}</span>
-              {status?.hasPython ? (
-                <span className="text-emerald-400 text-[11px]">✓ 可用</span>
-              ) : (
-                <span className="text-amber-400 text-[11px]">未找到外部 python3 (使用内置)</span>
-              )}
+            <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5">
+              <div className="flex items-center gap-1.5">
+                <Terminal className="w-4 h-4 text-zinc-400" />
+                <span>FFmpeg：</span>
+                {status ? (
+                  status.hasFfmpeg ? (
+                    <span className="text-emerald-400 text-[11px] font-medium">
+                      ✓ 已就绪 ({status.ffmpegBin})
+                    </span>
+                  ) : (
+                    <span className="text-rose-400 text-[11px] font-semibold">
+                      ✗ 未安装（需安装）
+                    </span>
+                  )
+                ) : (
+                  <span className="text-zinc-400 text-[11px]">检测中...</span>
+                )}
+              </div>
+              <div className="flex items-center gap-1.5">
+                <span>Python：</span>
+                <span className="font-mono text-zinc-200">{status?.pythonBin || '检测中...'}</span>
+                {status?.hasPython ? (
+                  <span className="text-emerald-400 text-[11px]">✓ 可用</span>
+                ) : (
+                  <span className="text-amber-400 text-[11px]">未找到外部 python3 (使用内置)</span>
+                )}
+              </div>
             </div>
             <button
               type="button"
@@ -213,6 +246,50 @@ export const DependencyGuideModal: React.FC<DependencyGuideModalProps> = ({
               <span>重新检测</span>
             </button>
           </div>
+
+          {/* 缺少 FFmpeg 时的安装引导卡片 */}
+          {status && !hasFfmpeg && (
+            <div className="p-4 rounded-xl border border-rose-500/50 bg-rose-500/10 space-y-3">
+              <div className="flex items-start justify-between gap-3">
+                <div className="space-y-1">
+                  <h3 className="font-semibold text-rose-200 flex items-center gap-1.5 text-sm">
+                    <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0" />
+                    <span>检测到本地未安装 FFmpeg（核心音频组件）</span>
+                  </h3>
+                  <p className="text-xs text-rose-100/80 leading-relaxed">
+                    声裁依赖 FFmpeg 进行多格式音轨解码、波形提取与 MP3 成片导出。建议先安装 FFmpeg，再点击「重新检测」确认就绪。
+                  </p>
+                </div>
+              </div>
+
+              <div className="p-2.5 rounded-lg bg-zinc-950/80 border border-rose-500/25 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                <div className="space-y-0.5 min-w-0">
+                  <div className="text-[11px] text-zinc-400">
+                    {isWindows ? 'Windows 终端安装命令 (winget)：' : 'macOS 终端安装命令 (Homebrew)：'}
+                  </div>
+                  <code className="block font-mono text-xs text-cyan-300 truncate">{installCmd}</code>
+                </div>
+                <div className="flex items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => void handleCopyInstallCmd(installCmd)}
+                    className="flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-zinc-200 text-xs font-medium transition cursor-pointer"
+                  >
+                    <Copy className="w-3.5 h-3.5" />
+                    <span>复制命令</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void openExternalUrl('https://ffmpeg.org/download.html')}
+                    className="flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-rose-600/80 hover:bg-rose-500 text-white text-xs font-medium transition cursor-pointer"
+                  >
+                    <ExternalLink className="w-3.5 h-3.5" />
+                    <span>官网下载</span>
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
 
           {/* 方案 A：云端大模型模式（免下载） */}
           <div
@@ -397,8 +474,10 @@ export const DependencyGuideModal: React.FC<DependencyGuideModalProps> = ({
               onChange={(e) => {
                 if (e.target.checked) {
                   localStorage.setItem('tapwave_dep_guide_seen', 'true');
+                  localStorage.setItem('tapwave_ffmpeg_guide_seen', 'true');
                 } else {
                   localStorage.removeItem('tapwave_dep_guide_seen');
+                  localStorage.removeItem('tapwave_ffmpeg_guide_seen');
                 }
               }}
               className="rounded border-zinc-700 bg-zinc-900 text-cyan-500 focus:ring-0"

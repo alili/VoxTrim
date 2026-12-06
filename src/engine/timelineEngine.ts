@@ -157,6 +157,139 @@ export function computeColdOpenDurationSec(state: PodcastProjectState): number {
   return Number((2.0 + clipsSum + gaps + 2.0).toFixed(2));
 }
 
+export interface EvenlyDistributedIntroLayout {
+  highlightStartById: Record<string, number>;
+  introVoiceoverStartSec?: number;
+  gapSec: number;
+  spanStartSec: number;
+  spanEndSec: number;
+  itemCount: number;
+}
+
+/**
+ * Evenly distributes enabled intro highlights and intro voiceover across the intro span
+ * (preferring the active intro BGM window when available).
+ */
+export function computeEvenlyDistributedIntroLayout(
+  state: PodcastProjectState
+): EvenlyDistributedIntroLayout {
+  const gapDefault = resolveEffectiveHighlightGapSec(state);
+  const coldEnabled = Boolean(state.coldOpenEnabled) && state.highlights.length > 0;
+  const coldWins = coldEnabled ? resolveColdOpenClipWindows(state.highlights, gapDefault) : [];
+
+  const voEnabled = Boolean(
+    state.introVoiceover?.enabled &&
+      ((state.introVoiceover.filePath && state.introVoiceover.filePath.trim().length > 0) ||
+        (state.introVoiceover.audioUrl && state.introVoiceover.audioUrl.trim().length > 0))
+  );
+  const voDur = voEnabled
+    ? Math.max(1, Number((state.introVoiceover?.durationSec ?? 5).toFixed(2)))
+    : 0;
+  const coldDur = computeColdOpenDurationSec(state);
+  const voCurStart = voEnabled
+    ? typeof state.introVoiceover?.startOffsetSec === 'number' &&
+      Number.isFinite(state.introVoiceover.startOffsetSec) &&
+      state.introVoiceover.startOffsetSec >= 0
+      ? state.introVoiceover.startOffsetSec
+      : coldDur
+    : 0;
+
+  type IntroItem =
+    | { kind: 'highlight'; id: string; startSec: number; durationSec: number; order: number }
+    | { kind: 'voiceover'; startSec: number; durationSec: number; order: number };
+
+  const items: IntroItem[] = [];
+  coldWins.forEach((w, idx) => {
+    items.push({
+      kind: 'highlight',
+      id: w.highlight.id,
+      startSec: w.startSec,
+      durationSec: Math.max(0.05, w.endSec - w.startSec),
+      order: idx,
+    });
+  });
+  if (voEnabled) {
+    items.push({
+      kind: 'voiceover',
+      startSec: voCurStart,
+      durationSec: voDur,
+      order: coldWins.length,
+    });
+  }
+
+  if (items.length === 0) {
+    return {
+      highlightStartById: {},
+      introVoiceoverStartSec: undefined,
+      gapSec: 0,
+      spanStartSec: 0,
+      spanEndSec: 0,
+      itemCount: 0,
+    };
+  }
+
+  items.sort((a, b) => (a.startSec !== b.startSec ? a.startSec - b.startSec : a.order - b.order));
+
+  const totalVoiceDur = items.reduce((sum, it) => sum + it.durationSec, 0);
+  const bgmDur = computeIntroBgmDurationSec(state);
+  const bgmStart = bgmDur > 0 ? Math.max(0, state.introBgm?.startOffsetSec ?? 0) : 0;
+  const bgmEnd = bgmDur > 0 ? bgmStart + bgmDur : 0;
+
+  let spanStartSec = 0;
+  let spanEndSec = 0;
+  let gapSec = 0;
+
+  if (bgmDur > 0) {
+    spanStartSec = bgmStart;
+    if (bgmDur > totalVoiceDur) {
+      spanEndSec = bgmEnd;
+      gapSec = (bgmDur - totalVoiceDur) / (items.length + 1);
+    } else {
+      gapSec = items.length > 1 ? 0.5 : 0;
+      spanEndSec = spanStartSec + totalVoiceDur + (items.length + 1) * gapSec;
+    }
+  } else {
+    const currentVoiceEnd = Math.max(coldDur, voEnabled ? voCurStart + voDur : 0);
+    const currentSpan = Math.max(
+      currentVoiceEnd,
+      typeof state.mainContentStartSec === 'number' && Number.isFinite(state.mainContentStartSec)
+        ? state.mainContentStartSec
+        : 0
+    );
+    spanStartSec = 0;
+    if (currentSpan > totalVoiceDur + 0.2) {
+      spanEndSec = currentSpan;
+      gapSec = (currentSpan - totalVoiceDur) / (items.length + 1);
+    } else {
+      gapSec = 1.0;
+      spanEndSec = totalVoiceDur + (items.length + 1) * gapSec;
+    }
+  }
+
+  const highlightStartById: Record<string, number> = {};
+  let introVoiceoverStartSec: number | undefined;
+  let cursor = spanStartSec + gapSec;
+
+  for (const item of items) {
+    const assignedStart = Number(Math.max(0, cursor).toFixed(2));
+    if (item.kind === 'highlight') {
+      highlightStartById[item.id] = assignedStart;
+    } else {
+      introVoiceoverStartSec = assignedStart;
+    }
+    cursor += item.durationSec + gapSec;
+  }
+
+  return {
+    highlightStartById,
+    introVoiceoverStartSec,
+    gapSec: Number(gapSec.toFixed(2)),
+    spanStartSec: Number(spanStartSec.toFixed(2)),
+    spanEndSec: Number(spanEndSec.toFixed(2)),
+    itemCount: items.length,
+  };
+}
+
 export function computeBgmClipDurationSec(clip: BgmTrackAsset): number {
   if (typeof clip.customDurationSec === 'number' && Number.isFinite(clip.customDurationSec) && clip.customDurationSec > 0) {
     return Number(clip.customDurationSec.toFixed(2));

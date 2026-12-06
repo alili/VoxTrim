@@ -874,7 +874,7 @@ export const AccountLoginModal: React.FC<AccountLoginModalProps> = ({
                                 </div>
                                 <ul className="mt-2 space-y-1 text-[10px] text-zinc-300 leading-snug">
                                   <li className="whitespace-nowrap">• 限 1 档节目，无限嘉宾与策划</li>
-                                  <li className="whitespace-nowrap">• 播客/声音日记不限轨数与时长</li>
+                                  <li className="whitespace-nowrap">• 播客不限轨数与时长</li>
                                   <li className="whitespace-nowrap">• -16 LUFS 母带与 Reaper .rpp</li>
                                   <li className="whitespace-nowrap">• 旗舰模型与火山豆包分轨</li>
                                 </ul>
@@ -927,7 +927,7 @@ export const AccountLoginModal: React.FC<AccountLoginModalProps> = ({
                                 </div>
                                 <ul className="mt-2 space-y-1 text-[10px] text-zinc-300 leading-snug">
                                   <li className="whitespace-nowrap">• 无限节目与跨节目模板复用</li>
-                                  <li className="whitespace-nowrap">• 全场景（播客 / 聊天 / 演讲 / 日记）</li>
+                                  <li className="whitespace-nowrap">• 播客多轨 + AI 逻辑导图</li>
                                   <li className="whitespace-nowrap">• 公众号长文生成与一键排版</li>
                                   <li className="whitespace-nowrap">• 开放 BYOK 免扣声望 + 云端 9 折</li>
                                 </ul>
@@ -1040,15 +1040,15 @@ export const AccountLoginModal: React.FC<AccountLoginModalProps> = ({
                                   多轨录制 &amp; 场景副驾
                                 </td>
                                 <td className="py-2 px-2.5 align-top whitespace-nowrap">
-                                  <div>播客 &amp; 声音日记</div>
+                                  <div>播客分轨录制</div>
                                   <div className="text-[10px] text-zinc-400">≤2 轨 · ≤30 分钟</div>
                                 </td>
                                 <td className="py-2 px-2.5 align-top whitespace-nowrap">
-                                  <div>播客 &amp; 声音日记</div>
+                                  <div>播客多轨录制</div>
                                   <div className="text-[10px] text-zinc-400">AI 逻辑导图 · 不限轨/时长</div>
                                 </td>
                                 <td className="py-2 px-2.5 text-amber-300 font-semibold align-top whitespace-nowrap">
-                                  <div>全场景（播客/日记/聊天/演讲）</div>
+                                  <div>播客多轨 + 高级风格导出</div>
                                   <div className="text-[10px] font-normal text-amber-200/80">不限轨数 · 不限时</div>
                                 </td>
                               </tr>

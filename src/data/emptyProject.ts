@@ -858,11 +858,20 @@ export function parsePodcraftProjectJson(
       Number.isFinite(rawProject.previewLastPositionSec)
         ? Math.max(0, rawProject.previewLastPositionSec)
         : base.previewLastPositionSec ?? 0,
+    editingPreciseSec:
+      typeof rawProject.editingPreciseSec === 'number' && Number.isFinite(rawProject.editingPreciseSec)
+        ? Math.max(0, rawProject.editingPreciseSec)
+        : base.editingPreciseSec ?? 0,
     listeningHeatmapBuckets: Array.isArray(rawProject.listeningHeatmapBuckets)
       ? rawProject.listeningHeatmapBuckets.map((n) =>
           typeof n === 'number' && Number.isFinite(n) && n > 0 ? Math.floor(n) : 0
         )
       : base.listeningHeatmapBuckets,
+    listeningHeatmapSeconds: Array.isArray(rawProject.listeningHeatmapSeconds)
+      ? rawProject.listeningHeatmapSeconds.map((n) =>
+          typeof n === 'number' && Number.isFinite(n) && n > 0 ? Number(n.toFixed(2)) : 0
+        )
+      : base.listeningHeatmapSeconds,
     autoCruiseEnabled:
       typeof rawProject.autoCruiseEnabled === 'boolean'
         ? rawProject.autoCruiseEnabled

@@ -776,4 +776,110 @@ describe('Shownotes 一键生成与持久化引擎', () => {
     expect(mergedMeta.confirmedSteps?.meta).toBe(false);
     expect(mergedMeta.confirmedSteps?.timeline).toBe(true);
   });
+
+  it('从规划同步嘉宾时不会拉入未选中的人物库嘉宾，且会移除不在当前规划中的多余人物', () => {
+    const project = buildSampleEditedProject();
+    project.planningSnapshot = {
+      planId: 'plan_solo',
+      showTitle: '声裁对谈',
+      episodeNumber: 43,
+      hostIds: ['p_host'],
+      guestIds: [],
+      people: [
+        {
+          id: 'p_host',
+          name: '林深',
+          role: 'host',
+          title: '主理人',
+          organization: '声裁FM',
+          bio: '关注效率与声音创作',
+          expertiseTags: [],
+          notableWorks: '',
+          socialAccounts: [],
+          contact: '',
+          notes: '',
+          avatarColor: '#3b82f6',
+          createdAt: '2026-01-01',
+          updatedAt: '2026-01-01',
+        },
+        {
+          id: 'p_other_host',
+          name: '多余主播',
+          role: 'co_host',
+          title: '',
+          organization: '',
+          bio: '',
+          expertiseTags: [],
+          notableWorks: '',
+          socialAccounts: [],
+          contact: '',
+          notes: '',
+          avatarColor: '#6366f1',
+          createdAt: '2026-01-01',
+          updatedAt: '2026-01-01',
+        },
+        {
+          id: 'p_other_guest',
+          name: '历史嘉宾A',
+          role: 'guest',
+          title: '',
+          organization: '',
+          bio: '',
+          expertiseTags: [],
+          notableWorks: '',
+          socialAccounts: [],
+          contact: '',
+          notes: '',
+          avatarColor: '#10b981',
+          createdAt: '2026-01-01',
+          updatedAt: '2026-01-01',
+        },
+      ],
+    };
+
+    // 1. 仅配置了主播、guestIds 为空时，不能把全局人物库里的 guest 全量拉入
+    const syncedSolo = buildGuestsFromPlanning(project, []);
+    expect(syncedSolo.map((g) => g.name)).toEqual(['林深']);
+
+    // 2. existingGuests 中包含音轨默认人物或已从规划删除的人物时，同步后只保留当前规划中的人物
+    const existingWithExtras = [
+      {
+        id: 'guest_track_1',
+        name: '音轨默认嘉宾',
+        roleLabel: '嘉宾',
+        bio: '',
+        contact: '',
+        socialAccount: '',
+        avatarStyle: 'mic' as const,
+        avatarBgColor: '#3b82f6',
+        avatarSeed: 'track1',
+      },
+      {
+        id: 'plan_person_p_other_guest',
+        name: '历史嘉宾A',
+        roleLabel: '嘉宾',
+        bio: '',
+        contact: '',
+        socialAccount: '',
+        avatarStyle: 'mic' as const,
+        avatarBgColor: '#10b981',
+        avatarSeed: 'g1',
+      },
+      {
+        id: 'plan_person_p_host',
+        name: '林深',
+        roleLabel: '主播',
+        bio: '手动补充的简介',
+        contact: '',
+        socialAccount: '',
+        avatarStyle: 'mic' as const,
+        avatarBgColor: '#3b82f6',
+        avatarSeed: 'h1',
+      },
+    ];
+    const syncedCleaned = buildGuestsFromPlanning(project, existingWithExtras);
+    expect(syncedCleaned).toHaveLength(1);
+    expect(syncedCleaned[0].name).toBe('林深');
+    expect(syncedCleaned[0].bio).toBe('手动补充的简介');
+  });
 });

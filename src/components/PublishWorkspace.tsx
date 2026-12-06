@@ -490,6 +490,62 @@ export const PublishWorkspace: React.FC<PublishWorkspaceProps> = ({
     [onUpdateState]
   );
 
+  // 进入发布页或规划嘉宾/微信号更新时，自动同步规划中的主播与嘉宾（含微信号）
+  const lastAutoSyncedGuestsSigRef = useRef<string>('');
+  useEffect(() => {
+    const planningBase = buildGuestsFromPlanning(state, []);
+    if (planningBase.length === 0) return;
+    const planningSig = JSON.stringify(
+      planningBase.map((g) => [
+        g.id,
+        g.name,
+        g.contact,
+        g.socialAccounts,
+        g.roleTitle,
+        g.company,
+        g.bio,
+      ])
+    );
+    if (planningSig === lastAutoSyncedGuestsSigRef.current) return;
+    lastAutoSyncedGuestsSigRef.current = planningSig;
+
+    const synced = buildGuestsFromPlanning(state, shownotes.guests);
+    if (synced.length === 0) return;
+
+    const currentGuestsJson = JSON.stringify(
+      shownotes.guests.map((g) => [
+        g.id,
+        g.name,
+        g.contact,
+        g.socialAccounts,
+        g.roleTitle,
+        g.company,
+        g.bio,
+      ])
+    );
+    const syncedGuestsJson = JSON.stringify(
+      synced.map((g) => [
+        g.id,
+        g.name,
+        g.contact,
+        g.socialAccounts,
+        g.roleTitle,
+        g.company,
+        g.bio,
+      ])
+    );
+    if (currentGuestsJson === syncedGuestsJson) return;
+
+    updateShownotes((sn) => ({
+      ...sn,
+      guests: buildGuestsFromPlanning(state, sn.guests),
+    }));
+  }, [
+    state,
+    shownotes.guests,
+    updateShownotes,
+  ]);
+
   const handleApplyTemplate = useCallback(
     (tpl: ShownotesModuleTemplate) => {
       updateShownotes((sn) => applyTemplateToShownotes(sn, tpl));

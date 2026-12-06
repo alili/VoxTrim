@@ -518,14 +518,16 @@ export const RecordingWorkspace: React.FC<RecordingWorkspaceProps> = ({
   const liveChannelLevels = useLiveChannelLevels();
   const liveTrackStatus = useLiveTrackStatus();
 
+  const canUseMultiScenario = canUseModuleFeature(entitlements, 'multi_scenario_record');
+
   const [form, setForm] = useState<StoredPrepForm>(() => {
     const base = loadStoredPrep();
-    if (!initialScenarioRequest) return base;
-    const target = initialScenarioRequest.scenario;
+    const rawTarget = initialScenarioRequest ? initialScenarioRequest.scenario : base.scenario;
+    const target = canUseMultiScenario ? rawTarget : 'dialogue';
     return {
       ...base,
       scenario: target,
-      speakerCount: target === 'listen' ? 1 : Math.max(2, base.speakerCount <= 1 ? 2 : base.speakerCount),
+      speakerCount: target === 'listen' || target === 'diary' ? 1 : Math.max(2, base.speakerCount <= 1 ? 2 : base.speakerCount),
     };
   });
   const [prepStep, setPrepStep] = useState<'pick_type' | 'configure'>(() =>
@@ -534,11 +536,21 @@ export const RecordingWorkspace: React.FC<RecordingWorkspaceProps> = ({
   const lastScenarioSeqRef = useRef<number | null>(initialScenarioRequest?.seq ?? null);
 
   useEffect(() => {
+    if (snap.phase === 'idle' && !canUseMultiScenario && form.scenario !== 'dialogue') {
+      setForm((f) => ({
+        ...f,
+        scenario: 'dialogue',
+        speakerCount: Math.max(2, f.speakerCount <= 1 ? 2 : f.speakerCount),
+      }));
+    }
+  }, [canUseMultiScenario, form.scenario, snap.phase]);
+
+  useEffect(() => {
     if (!initialScenarioRequest) return;
     if (lastScenarioSeqRef.current === initialScenarioRequest.seq) return;
     lastScenarioSeqRef.current = initialScenarioRequest.seq;
     if (snap.phase === 'idle') {
-      const target = initialScenarioRequest.scenario;
+      const target = canUseMultiScenario ? initialScenarioRequest.scenario : 'dialogue';
       setForm((f) => {
         const nextBase = target === 'dialogue' ? clearPodcastPrepContent(f) : f;
         return {
@@ -1245,8 +1257,6 @@ export const RecordingWorkspace: React.FC<RecordingWorkspaceProps> = ({
       onNotify(`麦克风测试失败: ${err instanceof Error ? err.message : String(err)}`);
     }
   };
-
-  const canUseMultiScenario = canUseModuleFeature(entitlements, 'multi_scenario_record');
 
   const promptStudioScenarioUpgrade = (scenario: 'chat' | 'listen' | 'diary') => {
     const label =
@@ -2045,9 +2055,13 @@ export const RecordingWorkspace: React.FC<RecordingWorkspaceProps> = ({
                   <Mic className="w-5 h-5" />
                 </div>
                 <div className="min-w-0">
-                  <h2 className="text-base font-bold text-zinc-100">创建实时录制 · 选择录制模式</h2>
+                  <h2 className="text-base font-bold text-zinc-100">
+                    {canUseMultiScenario ? '创建实时录制 · 选择录制模式' : '创建实时录制'}
+                  </h2>
                   <p className="text-xs text-zinc-400">
-                    请先选择本次录制分类，下一步将进入该模式专属的准备与设备配置流程
+                    {canUseMultiScenario
+                      ? '请先选择本次录制分类，下一步将进入该模式专属的准备与设备配置流程'
+                      : '进入播客模式准备与设备配置流程'}
                   </p>
                 </div>
               </div>
@@ -2071,8 +2085,16 @@ export const RecordingWorkspace: React.FC<RecordingWorkspaceProps> = ({
               </div>
             </div>
 
-            <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-4">
-              {MODE_CARDS.map((card) => {
+            <div
+              className={`grid gap-4 ${
+                canUseMultiScenario
+                  ? 'grid-cols-1 md:grid-cols-2 xl:grid-cols-4'
+                  : 'grid-cols-1 max-w-md'
+              }`}
+            >
+              {MODE_CARDS.filter(
+                (card) => canUseMultiScenario || card.id === 'dialogue'
+              ).map((card) => {
                 const Icon = card.icon;
                 const isLastSelected = form.scenario === card.id;
                 const isDevOnly = card.id === 'chat' || card.id === 'listen' || card.id === 'diary';
@@ -2244,46 +2266,43 @@ export const RecordingWorkspace: React.FC<RecordingWorkspaceProps> = ({
               </div>
             </div>
 
-            <div className="flex items-center bg-zinc-950 p-1 rounded-lg border border-zinc-800 shrink-0">
-              {(
-                [
-                  { id: 'dialogue', label: '播客' },
-                  { id: 'chat', label: '聊天' },
-                  { id: 'listen', label: '演讲' },
-                ] as const
-              ).map((item) => (
-                <button
-                  key={item.id}
-                  type="button"
-                  onClick={() => {
-                    if ((item.id === 'chat' || item.id === 'listen') && !canUseMultiScenario) {
-                      promptStudioScenarioUpgrade(item.id);
-                      return;
-                    }
-                    setForm((f) => ({
-                      ...f,
-                      scenario: item.id,
-                      speakerCount:
-                        item.id === 'listen'
-                          ? 1
-                          : Math.max(2, f.speakerCount <= 1 ? 2 : f.speakerCount),
-                    }));
-                  }}
-                  className={`px-3 py-1 rounded-md text-xs font-semibold transition cursor-pointer inline-flex items-center ${
-                    form.scenario === item.id
-                      ? 'bg-rose-600 text-white shadow'
-                      : 'text-zinc-400 hover:text-zinc-200'
-                  }`}
-                >
-                  <span>{item.label}</span>
-                  {item.id !== 'dialogue' && !canUseMultiScenario && (
-                    <span className="text-[9px] px-1 py-0.2 rounded bg-amber-500/20 text-amber-300 ml-1">
-                      Ultra
-                    </span>
-                  )}
-                </button>
-              ))}
-            </div>
+            {canUseMultiScenario && (
+              <div className="flex items-center bg-zinc-950 p-1 rounded-lg border border-zinc-800 shrink-0">
+                {(
+                  [
+                    { id: 'dialogue', label: '播客' },
+                    { id: 'chat', label: '聊天' },
+                    { id: 'listen', label: '演讲' },
+                  ] as const
+                ).map((item) => (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() => {
+                      if ((item.id === 'chat' || item.id === 'listen') && !canUseMultiScenario) {
+                        promptStudioScenarioUpgrade(item.id);
+                        return;
+                      }
+                      setForm((f) => ({
+                        ...f,
+                        scenario: item.id,
+                        speakerCount:
+                          item.id === 'listen'
+                            ? 1
+                            : Math.max(2, f.speakerCount <= 1 ? 2 : f.speakerCount),
+                      }));
+                    }}
+                    className={`px-3 py-1 rounded-md text-xs font-semibold transition cursor-pointer inline-flex items-center ${
+                      form.scenario === item.id
+                        ? 'bg-rose-600 text-white shadow'
+                        : 'text-zinc-400 hover:text-zinc-200'
+                    }`}
+                  >
+                    <span>{item.label}</span>
+                  </button>
+                ))}
+              </div>
+            )}
           </div>
 
           {/* 主体横向两栏 */}

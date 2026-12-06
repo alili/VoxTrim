@@ -8,7 +8,7 @@ pub mod video_export;
 pub mod wechat_auth;
 
 use audio_dsp::{
-    find_ffmpeg_bin, inspect_and_align_project_with_progress,
+    check_ffmpeg_available, find_ffmpeg_bin, inspect_and_align_project_with_progress,
     render_master_podcast_mix_with_progress,
 };
 use live_mix_stream::{get_live_mix, register_live_mix, stream_live_mix_range, LiveMixSpec, MIX_SAMPLE_RATE};
@@ -56,6 +56,8 @@ struct UiLoadProgressEvent {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DependenciesStatusDto {
+    pub has_ffmpeg: bool,
+    pub ffmpeg_bin: String,
     pub has_python: bool,
     pub python_bin: String,
     pub has_sidecar: bool,
@@ -752,6 +754,7 @@ async fn run_ai_sidecar(app: AppHandle, payload_json: String) -> Result<String, 
 
 #[tauri::command]
 async fn get_dependencies_status(app: AppHandle) -> Result<DependenciesStatusDto, String> {
+    let (has_ffmpeg, ffmpeg_bin) = check_ffmpeg_available();
     let py_bin = find_python_bin();
     let has_python = Command::new(&py_bin).arg("--version").output().is_ok();
     let script_res = find_sidecar_script(&app);
@@ -783,6 +786,8 @@ async fn get_dependencies_status(app: AppHandle) -> Result<DependenciesStatusDto
     };
 
     Ok(DependenciesStatusDto {
+        has_ffmpeg,
+        ffmpeg_bin,
         has_python,
         python_bin: py_bin,
         has_sidecar,
@@ -1049,7 +1054,7 @@ pub(crate) fn transcode_to_cached_proxy_wav(input_path: &str, gain_db: f64) -> R
     let gain_tenths = (clamped_gain_db * 10.0).round() as i64;
 
     let mut hasher = DefaultHasher::new();
-    "px_v3".hash(&mut hasher);
+    "px_v4".hash(&mut hasher);
     input_path.hash(&mut hasher);
     meta.len().hash(&mut hasher);
     mtime.hash(&mut hasher);
@@ -1088,7 +1093,7 @@ pub(crate) fn transcode_to_cached_proxy_wav(input_path: &str, gain_db: f64) -> R
     if clamped_gain_db.abs() >= 0.05 {
         args.push("-af".into());
         args.push(format!(
-            "aresample=16000,highpass=f=70,volume={:.2}dB,alimiter=limit=0.89:attack=7:release=100:level=disabled",
+            "aresample=16000,highpass=f=70,volume={:.2}dB,alimiter=limit=0.89:attack=7:release=100:level=disabled:latency=enabled",
             clamped_gain_db
         ));
     }
@@ -1187,7 +1192,7 @@ pub(crate) fn transcode_to_cached_wav_with_gain(input_path: &str, gain_db: f64) 
 
     let mut hasher = DefaultHasher::new();
     if gain_tenths != 0 {
-        "pb_v2".hash(&mut hasher);
+        "pb_v3".hash(&mut hasher);
         gain_tenths.hash(&mut hasher);
     }
     input_path.hash(&mut hasher);
@@ -1227,7 +1232,7 @@ pub(crate) fn transcode_to_cached_wav_with_gain(input_path: &str, gain_db: f64) 
     if clamped_gain_db.abs() >= 0.05 {
         args.push("-af".into());
         args.push(format!(
-            "highpass=f=70,volume={:.2}dB,alimiter=limit=0.89:attack=7:release=100:level=disabled",
+            "highpass=f=70,volume={:.2}dB,alimiter=limit=0.89:attack=7:release=100:level=disabled:latency=enabled",
             clamped_gain_db
         ));
     }

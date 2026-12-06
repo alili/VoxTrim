@@ -8,6 +8,7 @@ import {
   buildBgmVoiceWindows,
   computeColdOpenDurationSec,
   computeEditedTimeline,
+  computeEvenlyDistributedIntroLayout,
   computeIntroBgmDurationSec,
   computeIntroBgmDuckMultiplier,
   resolveColdOpenClipWindows,
@@ -1064,5 +1065,64 @@ describe('金句起止时间段、自动间隔、固定口播与片头 BGM 人�
     // 4. 片尾正片结束之后，BGM 才自然浮起恢复至 1.0
     const afterBodySec = tl.prefixDurationSec + tl.editedBodyDurationSec + 1.0;
     expect(computeIntroBgmDuckMultiplier(afterBodySec, voiceWindows, fadeInSec, fadeOutSec, duckRatio)).toBeCloseTo(1.0, 4);
+  });
+
+  it('片头（金句+口播）一键均分：开启片头 BGM 时在 BGM 区间内等距排布，未开启 BGM 时按片头跨度等距排布', () => {
+    const state = createEmptyProjectState();
+    state.coldOpenEnabled = true;
+    state.highlights = [
+      {
+        id: 'hl_1',
+        speakerId: 'sp_1',
+        speakerName: '主播',
+        text: '金句一',
+        sourceStartMs: 10000,
+        sourceEndMs: 13000,
+        durationSec: 3.0,
+        selectionSource: 'manual_pick',
+      },
+      {
+        id: 'hl_2',
+        speakerId: 'sp_1',
+        speakerName: '主播',
+        text: '金句二',
+        sourceStartMs: 20000,
+        sourceEndMs: 23000,
+        durationSec: 3.0,
+        selectionSource: 'manual_pick',
+      },
+    ];
+    state.introVoiceover = {
+      fileName: 'intro-vo.mp3',
+      filePath: '/path/to/intro-vo.mp3',
+      durationSec: 4.0,
+      enabled: true,
+    };
+    state.introBgm = {
+      fileName: 'intro-bgm.mp3',
+      filePath: '/path/to/intro-bgm.mp3',
+      durationSec: 30.0,
+      customDurationSec: 20.0,
+      startOffsetSec: 0,
+      enabled: true,
+    };
+
+    // 总人声 3 + 3 + 4 = 10s，BGM 20s，4 个间隙 => 间隔 2.5s
+    const layout = computeEvenlyDistributedIntroLayout(state);
+    expect(layout.itemCount).toBe(3);
+    expect(layout.gapSec).toBeCloseTo(2.5, 2);
+    expect(layout.highlightStartById.hl_1).toBeCloseTo(2.5, 2);
+    expect(layout.highlightStartById.hl_2).toBeCloseTo(8.0, 2);
+    expect(layout.introVoiceoverStartSec).toBeCloseTo(13.5, 2);
+
+    // 未开启片头 BGM 时，同样能完成均分
+    state.introBgm.enabled = false;
+    state.mainContentStartSec = 18.0;
+    const layoutNoBgm = computeEvenlyDistributedIntroLayout(state);
+    // 18s 区间，总人声 10s，4 个间隙 => 间隔 2.0s
+    expect(layoutNoBgm.gapSec).toBeCloseTo(2.0, 2);
+    expect(layoutNoBgm.highlightStartById.hl_1).toBeCloseTo(2.0, 2);
+    expect(layoutNoBgm.highlightStartById.hl_2).toBeCloseTo(7.0, 2);
+    expect(layoutNoBgm.introVoiceoverStartSec).toBeCloseTo(12.0, 2);
   });
 });

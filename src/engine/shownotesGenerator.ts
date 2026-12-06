@@ -901,16 +901,29 @@ export function buildGuestsFromPlanning(
   let people = snap?.people ?? [];
   let hostIds = snap?.hostIds ?? [];
   let guestIds = snap?.guestIds ?? [];
+  let matchedPlan = false;
 
   if (typeof window !== 'undefined' && window.localStorage) {
     try {
       const studio = loadPlanningStudioState();
+      const linkedPlan = state.linkedPlanId
+        ? studio.plans.find((p) => p.id === state.linkedPlanId)
+        : undefined;
+      const snapPlan =
+        !linkedPlan && snap?.planId
+          ? studio.plans.find((p) => p.id === snap.planId)
+          : undefined;
+      // 若工程已绑定 linkedPlanId 且自带 planningSnapshot 人物快照但本地库找不到该规划，不回退到其他规划
+      const hasOwnSnapshot = Boolean(state.linkedPlanId && (snap?.people?.length ?? 0) > 0);
       const targetPlan =
-        (state.linkedPlanId && studio.plans.find((p) => p.id === state.linkedPlanId)) ||
-        (snap?.planId && studio.plans.find((p) => p.id === snap.planId)) ||
-        (studio.activePlanId && studio.plans.find((p) => p.id === studio.activePlanId)) ||
-        studio.plans[0];
+        linkedPlan ||
+        snapPlan ||
+        (!hasOwnSnapshot
+          ? (studio.activePlanId && studio.plans.find((p) => p.id === studio.activePlanId)) ||
+            studio.plans[0]
+          : undefined);
       if (targetPlan && studio.people.length > 0) {
+        matchedPlan = true;
         people = studio.people;
         hostIds = targetPlan.hostIds;
         guestIds = targetPlan.guestIds;
@@ -924,14 +937,33 @@ export function buildGuestsFromPlanning(
 
   if (people.length === 0) return [];
 
-  const hosts = hostIds.length > 0
-    ? people.filter((p) => hostIds.includes(p.id))
-    : people.filter((p) => p.role === 'host' || p.role === 'co_host');
-  const guests = guestIds.length > 0
-    ? people.filter((p) => guestIds.includes(p.id) && !hostIds.includes(p.id))
-    : people.filter((p) => p.role === 'guest');
+  const hasExplicitPlan =
+    matchedPlan ||
+    Boolean(
+      snap &&
+        (snap.planId || (snap.hostIds?.length ?? 0) > 0 || (snap.guestIds?.length ?? 0) > 0)
+    );
 
-  const orderedPeople = [...hosts, ...guests];
+  const personById = new Map(people.map((p) => [p.id, p]));
+  const hosts = hasExplicitPlan
+    ? hostIds
+        .map((id) => personById.get(id))
+        .filter((p): p is NonNullable<typeof p> => Boolean(p))
+    : people.filter((p) => p.role === 'host' || p.role === 'co_host');
+  const hostIdSet = new Set(hosts.map((p) => p.id));
+  const guests = hasExplicitPlan
+    ? guestIds
+        .filter((id) => !hostIdSet.has(id))
+        .map((id) => personById.get(id))
+        .filter((p): p is NonNullable<typeof p> => Boolean(p))
+    : people.filter((p) => p.role === 'guest' && !hostIdSet.has(p.id));
+
+  const seenPersonIds = new Set<string>();
+  const orderedPeople = [...hosts, ...guests].filter((p) => {
+    if (seenPersonIds.has(p.id)) return false;
+    seenPersonIds.add(p.id);
+    return true;
+  });
   if (orderedPeople.length === 0) return [];
 
   const existingById = new Map(existingGuests.map((g) => [g.id, g]));
@@ -943,8 +975,8 @@ export function buildGuestsFromPlanning(
     if (!prev) return converted;
     return {
       ...converted,
-      contact: prev.contact || converted.contact,
-      socialAccount: prev.socialAccount || converted.socialAccount,
+      contact: converted.contact || prev.contact,
+      socialAccount: converted.socialAccount || prev.socialAccount,
       socialAccounts:
         converted.socialAccounts && converted.socialAccounts.length > 0
           ? converted.socialAccounts
@@ -962,7 +994,7 @@ export function buildGuestsFromPlanning(
     return convertedList;
   }
 
-  // 保留用户已调整的排序，并把规划中新增的人物（如汤圆）追加在末尾
+  // 保留用户已调整的排序，移除不在当前规划中的多余人物，并将规划新增人物追加在末尾
   const convertedById = new Map(convertedList.map((g) => [g.id, g]));
   const convertedByName = new Map(convertedList.map((g) => [g.name.trim(), g]));
   const usedIds = new Set<string>();
@@ -970,15 +1002,14 @@ export function buildGuestsFromPlanning(
 
   for (const prev of existingGuests) {
     const matched = convertedById.get(prev.id) ?? convertedByName.get(prev.name.trim());
-    if (matched) {
+    if (matched && !usedIds.has(matched.id)) {
       usedIds.add(matched.id);
       result.push(matched);
-    } else {
-      result.push(prev);
     }
   }
   for (const item of convertedList) {
     if (!usedIds.has(item.id)) {
+      usedIds.add(item.id);
       result.push(item);
     }
   }
