@@ -54,10 +54,14 @@ function detectCodesignIdentity() {
 }
 
 function signAppBundle(targetPath, identity) {
+  const entitlementsPath = path.join(ROOT_DIR, 'src-tauri', 'entitlements.plist');
+  const entitlementsArg = fs.existsSync(entitlementsPath)
+    ? ` --entitlements "${entitlementsPath}"`
+    : '';
   if (identity) {
-    run(`codesign --force --deep --options runtime --timestamp --sign "${identity}" "${targetPath}"`);
+    run(`codesign --force --deep --options runtime${entitlementsArg} --timestamp --sign "${identity}" "${targetPath}"`);
   } else {
-    run(`codesign --force --deep --sign - "${targetPath}"`);
+    run(`codesign --force --deep${entitlementsArg} --sign - "${targetPath}"`);
   }
 }
 

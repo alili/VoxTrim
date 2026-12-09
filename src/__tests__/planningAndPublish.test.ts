@@ -24,6 +24,8 @@ import {
   loadPlanningStudioState,
   migratePlanningStudioState,
   personProfileToShownotesGuest,
+  recordPlanOperation,
+  resolveOperationForWorkspaceLayout,
   savePlanningStudioState,
   selectActiveShow,
   syncRecordingArtifactsToPlan,
@@ -657,12 +659,22 @@ describe('planningStore & wavpubClient', () => {
       recordingFiles: ['/tmp/recordings/ep1/host.wav', '/tmp/recordings/ep1/guest.wav'],
       projectFilePath: '/tmp/recordings/ep1/ep1.podcraft',
       projectTitle: 'ep1.podcraft',
+      operation: {
+        stage: 'recording',
+        label: '保存录制',
+        at: '2026-12-01T10:00:00.000Z',
+      },
     });
     expect(synced).toBe(true);
 
     const reloaded = loadPlanningStudioState();
     const updatedPlan = reloaded.plans.find((p) => p.id === 'plan-dep-1')!;
     expect(updatedPlan.status).toBe('recording');
+    expect(updatedPlan.lastOperation).toEqual({
+      stage: 'recording',
+      label: '保存录制',
+      at: '2026-12-01T10:00:00.000Z',
+    });
     expect(updatedPlan.linkedRecordingDir).toBe('/tmp/recordings/ep1');
     expect(updatedPlan.linkedRecordingFiles).toEqual([
       '/tmp/recordings/ep1/host.wav',
@@ -675,6 +687,29 @@ describe('planningStore & wavpubClient', () => {
     expect(getLifecycleStageDependency(updatedPlan, 'editing').satisfied).toBe(true);
     expect(getLifecycleStageDependency(updatedPlan, 'review').satisfied).toBe(true);
     expect(getLifecycleStageDependency(updatedPlan, 'published').satisfied).toBe(true);
+
+    const opById = recordPlanOperation(
+      { planId: 'plan-dep-1' },
+      { stage: 'outline', label: '保存大纲', at: '2026-12-01T11:00:00.000Z' }
+    );
+    expect(opById).toBe(true);
+    expect(loadPlanningStudioState().plans.find((p) => p.id === 'plan-dep-1')?.lastOperation).toEqual({
+      stage: 'outline',
+      label: '保存大纲',
+      at: '2026-12-01T11:00:00.000Z',
+    });
+
+    const layoutOp = resolveOperationForWorkspaceLayout('multitrack');
+    const opByPath = recordPlanOperation(
+      { projectFilePath: '/tmp/recordings/ep1/ep1.podcraft' },
+      { ...layoutOp, at: '2026-12-01T12:00:00.000Z' }
+    );
+    expect(opByPath).toBe(true);
+    expect(loadPlanningStudioState().plans.find((p) => p.id === 'plan-dep-1')?.lastOperation).toEqual({
+      stage: 'editing',
+      label: '保存剪辑',
+      at: '2026-12-01T12:00:00.000Z',
+    });
   });
 
   it('resolves plan tab title and show logo instead of untitled project title', () => {

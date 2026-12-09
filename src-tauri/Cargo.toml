@@ -1,6 +1,6 @@
 [package]
 name = "podcraft-studio"
-version = "0.10.2"
+version = "0.11.0"
 description = "声裁 VoxTrim"
 authors = ["VoxTrim Team"]
 edition = "2021"

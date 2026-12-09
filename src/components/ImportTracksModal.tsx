@@ -13,6 +13,7 @@ import {
   GripVertical,
   KeyRound,
   RefreshCw,
+  Trash2,
   Users,
   X,
 } from 'lucide-react';
@@ -34,6 +35,7 @@ interface ImportTracksModalProps {
   onRequestUpgrade?: (reason: string, tab?: 'plans' | 'wallet') => void;
   onClose: () => void;
   onUpdateState: (updater: (prev: PodcastProjectState) => PodcastProjectState) => void;
+  onDeleteTrack?: (trackId: string) => void;
   onPickNativeAudioFiles: () => void;
   onPickBrowserAudioFiles: (files: FileList) => void;
   onOpenProjectFile: () => void;
@@ -50,6 +52,7 @@ export const ImportTracksModal: React.FC<ImportTracksModalProps> = ({
   state,
   onClose,
   onUpdateState,
+  onDeleteTrack,
   onPickNativeAudioFiles,
   onPickBrowserAudioFiles,
   onOpenProjectFile,
@@ -314,6 +317,16 @@ export const ImportTracksModal: React.FC<ImportTracksModalProps> = ({
                               <ArrowDown className="w-3 h-3" />
                             </button>
                           </>
+                        )}
+                        {onDeleteTrack && (
+                          <button
+                            type="button"
+                            onClick={() => onDeleteTrack(tr.id)}
+                            title="删除该文件与音轨（不删磁盘原文件）"
+                            className="p-1 rounded bg-zinc-800 text-zinc-400 hover:text-rose-300 hover:bg-rose-500/15 cursor-pointer transition"
+                          >
+                            <Trash2 className="w-3 h-3" />
+                          </button>
                         )}
                       </div>
                     </div>

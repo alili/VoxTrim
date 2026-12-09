@@ -104,6 +104,41 @@ export function normalizeAccountUser(
 }
 
 /**
+ * 安全解析 3 段式 JWT payload 中的 exp（秒级时间戳转换为毫秒）。
+ * 非 JWT 或格式异常时返回 undefined。
+ */
+export function decodeJwtExpMs(token: string): number | undefined {
+  try {
+    const parts = token.trim().split('.');
+    if (parts.length !== 3) return undefined;
+    const payloadPart = parts[1];
+    if (!payloadPart) return undefined;
+    const normalized = payloadPart.replace(/-/g, '+').replace(/_/g, '/');
+    const padded = normalized + '==='.slice((normalized.length + 3) % 4);
+    let jsonStr = '';
+    if (typeof atob === 'function') {
+      const binary = atob(padded);
+      const bytes = new Uint8Array(binary.length);
+      for (let i = 0; i < binary.length; i += 1) {
+        bytes[i] = binary.charCodeAt(i);
+      }
+      jsonStr = new TextDecoder().decode(bytes);
+    } else if (typeof Buffer !== 'undefined') {
+      jsonStr = Buffer.from(padded, 'base64').toString('utf8');
+    } else {
+      return undefined;
+    }
+    const payload = JSON.parse(jsonStr) as { exp?: unknown };
+    if (typeof payload.exp === 'number' && Number.isFinite(payload.exp) && payload.exp > 0) {
+      return payload.exp * 1000;
+    }
+    return undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
  * 规范化本地存储的会话对象
  */
 export function normalizeAccountSession(raw: unknown): AccountAuthSession | null {
@@ -122,7 +157,8 @@ export function normalizeAccountSession(raw: unknown): AccountAuthSession | null
   if (!user) return null;
 
   const loggedInAt = typeof obj.loggedInAt === 'number' ? obj.loggedInAt : Date.now();
-  const expiresAt = typeof obj.expiresAt === 'number' ? obj.expiresAt : undefined;
+  const expiresAt =
+    typeof obj.expiresAt === 'number' ? obj.expiresAt : decodeJwtExpMs(token);
   if (expiresAt && expiresAt <= Date.now()) {
     return null;
   }
@@ -144,7 +180,11 @@ export function loadAccountSession(): AccountAuthSession | null {
     if (typeof window === 'undefined' || !window.localStorage) return null;
     const raw = window.localStorage.getItem(ACCOUNT_SESSION_STORAGE_KEY);
     if (!raw) return null;
-    return normalizeAccountSession(JSON.parse(raw));
+    const session = normalizeAccountSession(JSON.parse(raw));
+    if (!session) {
+      window.localStorage.removeItem(ACCOUNT_SESSION_STORAGE_KEY);
+    }
+    return session;
   } catch {
     return null;
   }

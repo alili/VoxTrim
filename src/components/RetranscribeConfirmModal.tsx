@@ -11,6 +11,7 @@ import {
   HelpCircle,
   Coins,
   Star,
+  Trash2,
 } from 'lucide-react';
 import {
   AsrConfig,
@@ -38,6 +39,7 @@ interface RetranscribeConfirmModalProps {
   pendingTrackPaths?: string[];
   pendingBrowserFiles?: File[];
   onClose: () => void;
+  onRemovePendingTrack?: (index: number) => void;
   onConfirm: (selectedAsrConfig: AsrConfig) => void;
 }
 
@@ -52,6 +54,7 @@ export const RetranscribeConfirmModal: React.FC<RetranscribeConfirmModalProps> =
   pendingTrackPaths,
   pendingBrowserFiles,
   onClose,
+  onRemovePendingTrack,
   onConfirm,
 }) => {
   const currentConfig: AsrConfig = state.asrConfig ?? {
@@ -380,6 +383,23 @@ export const RetranscribeConfirmModal: React.FC<RetranscribeConfirmModalProps> =
                           }`}
                         >
                           {isMix ? '已设为合并轨 (仅识别/对齐)' : '设为合并轨'}
+                        </button>
+                      )}
+                      {isImportMode && onRemovePendingTrack && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setDesignatedMixTrackIndex((prev) => {
+                              if (prev === null) return null;
+                              if (prev === idx) return null;
+                              return prev > idx ? prev - 1 : prev;
+                            });
+                            onRemovePendingTrack(idx);
+                          }}
+                          title="从待导入列表中移除该文件"
+                          className="p-0.5 rounded text-zinc-500 hover:text-rose-300 hover:bg-rose-500/15 shrink-0 transition cursor-pointer"
+                        >
+                          <Trash2 className="w-3 h-3" />
                         </button>
                       )}
                     </li>

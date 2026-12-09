@@ -8,11 +8,10 @@ import {
   LIFECYCLE_STAGE_MAP,
   formatLocalDateKey,
   getLifecycleStageDependency,
-  isPlanPastPublishTime,
   normalizePlanToLifecycleStage,
   parseToDateKey,
 } from './planningCalendar';
-import { getPlanFormattedTitle } from './planningStore';
+import { getPlanFormattedTitle, resolveOperationForWorkspaceLayout } from './planningStore';
 import { getShownotesStepProgress } from './shownotesGenerator';
 
 export type PlanUrgencyLevel = 'critical' | 'high' | 'medium' | 'normal' | 'done';
@@ -425,69 +424,117 @@ export function comparePlansByUrgency(
   return (b.createdAt || '').localeCompare(a.createdAt || '');
 }
 
-export interface ShowNearestTask {
+export interface ShowRecentTask {
   show: ShowProfile;
   plan: EpisodePlan;
   episodeTitle: string;
   stage: EpisodeLifecycleStage;
   stageLabel: string;
-  urgency: PlanUrgencyAssessment;
-  scheduleHint?: string;
+  actionLabel: string;
+  operatedAt: string;
+  operatedAtMs: number;
 }
 
-function formatScheduleHint(daysToTarget: number | null): string | undefined {
-  if (daysToTarget === null) return undefined;
-  if (daysToTarget < 0) return `已超期 ${Math.abs(daysToTarget)} 天`;
-  if (daysToTarget === 0) return '今天';
-  if (daysToTarget === 1) return '明天';
-  if (daysToTarget === 2) return '后天';
-  return `${daysToTarget} 天后`;
+export type ShowNearestTask = ShowRecentTask;
+
+function parseValidIsoMs(raw?: string | null): number | null {
+  if (!raw || typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const ms = Date.parse(trimmed);
+  return Number.isFinite(ms) ? ms : null;
+}
+
+function getFallbackActionLabelForStage(stage: EpisodeLifecycleStage): string {
+  switch (stage) {
+    case 'outline':
+      return '编辑大纲';
+    case 'recording':
+      return '录制准备';
+    case 'transcript':
+      return '对稿整理';
+    case 'editing':
+      return '剪辑处理';
+    case 'review':
+      return '编辑 Shownotes';
+    case 'published':
+      return '发布单集';
+  }
 }
 
 /**
- * 解析某档节目当前最近（最紧急/待推进）的一次待办任务。
- * 自动排除已过发布时间及已完成发布的单集；无排期时优先选择最近编辑的策划单。
+ * 解析某档节目最近一次有实际操作（如保存剪辑、保存大纲、保存对稿、保存录制、确认 Shownotes、发布等）的任务。
+ * 优先级：plan.lastOperation.at 与 linkedProj.lastSavedAt 中的最新时间；均缺失时回退至 updatedAt / createdAt。
  */
-export function resolveShowNearestTask(
+export function resolveShowRecentTask(
   show: ShowProfile,
   plans: EpisodePlan[],
   getLinkedProj?: (plan: EpisodePlan) => PodcastProjectState | null | undefined,
   now: Date = new Date()
-): ShowNearestTask | null {
-  const nowMs = now.getTime();
-  const candidates = plans
-    .map((plan) => {
-      const linkedProj = getLinkedProj ? getLinkedProj(plan) : null;
-      if (isPlanPastPublishTime(plan, linkedProj, nowMs)) {
-        return null;
-      }
-      const urgency = assessPlanUrgency(plan, linkedProj, now);
-      if (urgency.bottleneck === 'completed' || urgency.tier === 3) {
-        return null;
-      }
-      return { plan, urgency };
-    })
-    .filter((item): item is { plan: EpisodePlan; urgency: PlanUrgencyAssessment } => item !== null);
-
-  if (candidates.length === 0) {
+): ShowRecentTask | null {
+  if (!plans || plans.length === 0) {
     return null;
   }
 
+  const candidates = plans.map((plan) => {
+    const linkedProj = getLinkedProj ? getLinkedProj(plan) : null;
+    const explicitMs = parseValidIsoMs(plan.lastOperation?.at);
+    const projSavedMs = parseValidIsoMs(linkedProj?.lastSavedAt);
+
+    let stage: EpisodeLifecycleStage;
+    let actionLabel: string;
+    let operatedAt: string;
+    let operatedAtMs: number;
+
+    if (explicitMs !== null || projSavedMs !== null) {
+      if (
+        projSavedMs !== null &&
+        (explicitMs === null || projSavedMs >= explicitMs)
+      ) {
+        const urgencyStage = assessPlanUrgency(plan, linkedProj, now).stage;
+        const resolved = resolveOperationForWorkspaceLayout(
+          linkedProj?.workspaceLayout,
+          urgencyStage
+        );
+        stage = resolved.stage;
+        actionLabel = resolved.label;
+        operatedAt = linkedProj!.lastSavedAt!;
+        operatedAtMs = projSavedMs;
+      } else {
+        stage = plan.lastOperation!.stage;
+        actionLabel = plan.lastOperation!.label;
+        operatedAt = plan.lastOperation!.at;
+        operatedAtMs = explicitMs!;
+      }
+    } else {
+      const urgency = assessPlanUrgency(plan, linkedProj, now);
+      stage = urgency.stage;
+      actionLabel = getFallbackActionLabelForStage(stage);
+      const fallbackRaw = plan.updatedAt || plan.createdAt || '';
+      const fallbackMs = parseValidIsoMs(fallbackRaw);
+      operatedAt = fallbackRaw;
+      operatedAtMs = fallbackMs ?? 0;
+    }
+
+    return {
+      plan,
+      stage,
+      actionLabel,
+      operatedAt,
+      operatedAtMs,
+    };
+  });
+
   candidates.sort((a, b) => {
-    const ua = a.urgency;
-    const ub = b.urgency;
-    if (ua.tier !== ub.tier) return ua.tier - ub.tier;
-    if (Math.abs(ua.sortScore - ub.sortScore) > 0.001) return ua.sortScore - ub.sortScore;
-    const da = ua.daysToTarget ?? Number.MAX_SAFE_INTEGER;
-    const db = ub.daysToTarget ?? Number.MAX_SAFE_INTEGER;
-    if (da !== db) return da - db;
+    if (b.operatedAtMs !== a.operatedAtMs) {
+      return b.operatedAtMs - a.operatedAtMs;
+    }
     return (b.plan.updatedAt || b.plan.createdAt || '').localeCompare(
       a.plan.updatedAt || a.plan.createdAt || ''
     );
   });
 
   const best = candidates[0];
-  const stage = best.urgency.stage;
   return {
     show,
     plan: best.plan,
@@ -496,9 +543,12 @@ export function resolveShowNearestTask(
       show,
       best.plan.selectedTopicTitle || best.plan.title || '未命名规划'
     ),
-    stage,
-    stageLabel: LIFECYCLE_STAGE_MAP[stage].label,
-    urgency: best.urgency,
-    scheduleHint: formatScheduleHint(best.urgency.daysToTarget),
+    stage: best.stage,
+    stageLabel: LIFECYCLE_STAGE_MAP[best.stage].label,
+    actionLabel: best.actionLabel,
+    operatedAt: best.operatedAt,
+    operatedAtMs: best.operatedAtMs,
   };
 }
+
+export const resolveShowNearestTask = resolveShowRecentTask;

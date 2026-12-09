@@ -434,7 +434,20 @@ export interface ParsedBillingError {
 }
 
 export function parseBillingError(errMsg: string): ParsedBillingError {
-  const msg = String(errMsg || '');
+  let msg = String(errMsg || '');
+  const trimmed = msg.trim();
+  if (trimmed.startsWith('{')) {
+    try {
+      const parsed = JSON.parse(trimmed) as { error?: unknown; message?: unknown };
+      if (typeof parsed.error === 'string' && parsed.error.trim()) {
+        msg = parsed.error.trim();
+      } else if (typeof parsed.message === 'string' && parsed.message.trim()) {
+        msg = parsed.message.trim();
+      }
+    } catch {
+      // keep original message
+    }
+  }
   if (msg.includes('AUTH_401') || msg.includes('请先登录')) {
     return {
       kind: 'auth',

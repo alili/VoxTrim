@@ -1,13 +1,13 @@
 <div align="center">
   <img src="public/icon.png" alt="声裁 VoxTrim Logo" width="88" height="88" />
-  <h1>声裁 VoxTrim (v0.10.2)</h1>
+  <h1>声裁 VoxTrim (v0.11.0)</h1>
   <p><strong>录声入稿，即裁定音 —— 专为播客与口播打造的多轨录制、文字改稿与波形精剪桌面工作站</strong></p>
   <p>
     <img src="https://img.shields.io/badge/Platform-macOS%20Apple%20Silicon-09090b?style=flat-square&logo=apple" alt="macOS" />
     <img src="https://img.shields.io/badge/Frontend-React%2019%20%2B%20TypeScript-2563eb?style=flat-square" alt="React 19" />
     <img src="https://img.shields.io/badge/Core-Tauri%20v2%20%2B%20Rust%20DSP-f97316?style=flat-square" alt="Tauri v2" />
     <img src="https://img.shields.io/badge/Cloud-Cloudflare%20Pages%20%2B%20D1-f38020?style=flat-square" alt="Cloudflare Pages" />
-    <img src="https://img.shields.io/badge/Version-v0.10.2-10b981?style=flat-square" alt="v0.10.2" />
+    <img src="https://img.shields.io/badge/Version-v0.11.0-10b981?style=flat-square" alt="v0.11.0" />
   </p>
   <p>
     <a href="#界面截图">界面截图</a> ·

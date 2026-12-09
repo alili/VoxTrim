@@ -883,9 +883,11 @@ export const TopStudioBar: React.FC<TopStudioBarProps> = React.memo(({
                     {onUpdateState && (() => {
                       const scrollMode: WaveformAutoScrollMode =
                         state.autoScrollMode ?? 'half_page';
-                      const triggerPct = state.autoScrollTriggerPct ?? 75;
-                      const landingPct = state.autoScrollLandingPct ?? 25;
+                      const triggerPct = state.autoScrollTriggerPct ?? 82;
+                      const landingPct = state.autoScrollLandingPct ?? 30;
                       const smoothMs = state.autoScrollSmoothMs ?? 280;
+                      const editHoldEnabled = state.autoScrollEditHoldEnabled !== false;
+                      const lookbackSec = state.autoScrollLookbackSec ?? 2.5;
                       return (
                         <div className="w-full px-2 py-1.5 rounded-lg bg-zinc-950/40 border border-zinc-800/80 text-xs text-zinc-200 space-y-1.5">
                           <div className="flex items-center justify-between gap-2">
@@ -925,7 +927,7 @@ export const TopStudioBar: React.FC<TopStudioBarProps> = React.memo(({
                               <div className="flex items-center justify-between text-[10px] text-zinc-400 pt-1 border-t border-zinc-800/60">
                                 <span>触发位置:</span>
                                 <div className="flex items-center gap-1">
-                                  {[65, 75, 85].map((pct) => (
+                                  {[75, 82, 88].map((pct) => (
                                     <button
                                       key={pct}
                                       type="button"
@@ -949,7 +951,7 @@ export const TopStudioBar: React.FC<TopStudioBarProps> = React.memo(({
                               <div className="flex items-center justify-between text-[10px] text-zinc-400 pt-1 border-t border-zinc-800/60">
                                 <span>滚动落点:</span>
                                 <div className="flex items-center gap-1">
-                                  {[15, 25, 35].map((pct) => (
+                                  {[20, 30, 38].map((pct) => (
                                     <button
                                       key={pct}
                                       type="button"
@@ -1003,6 +1005,63 @@ export const TopStudioBar: React.FC<TopStudioBarProps> = React.memo(({
                                 ))}
                               </div>
                             </div>
+                          )}
+
+                          {scrollMode !== 'off' && (
+                            <>
+                              <div className="flex items-center justify-between text-[10px] text-zinc-400 pt-1 border-t border-zinc-800/60">
+                                <span title="翻页或跟随后游标左侧最少保留的听觉反应回看秒数，防止高倍精剪时刚听过的剪辑点被切出屏幕">
+                                  左侧回看留白:
+                                </span>
+                                <div className="flex items-center gap-1">
+                                  {[
+                                    { sec: 0, label: '关' },
+                                    { sec: 2, label: '2s' },
+                                    { sec: 2.5, label: '2.5s' },
+                                    { sec: 4, label: '4s' },
+                                  ].map((opt) => (
+                                    <button
+                                      key={opt.sec}
+                                      type="button"
+                                      onClick={() =>
+                                        onUpdateState((p) => ({
+                                          ...p,
+                                          autoScrollLookbackSec: opt.sec,
+                                        }))
+                                      }
+                                      className={`px-1.5 py-0.5 rounded cursor-pointer transition ${
+                                        Math.abs(lookbackSec - opt.sec) < 0.05
+                                          ? 'bg-indigo-500/25 border border-indigo-500/60 text-indigo-200 font-medium'
+                                          : 'bg-zinc-800 border border-zinc-700 text-zinc-400 hover:text-zinc-200'
+                                      }`}
+                                    >
+                                      {opt.label}
+                                    </button>
+                                  ))}
+                                </div>
+                              </div>
+                              <div className="flex items-center justify-between text-[10px] text-zinc-400 pt-1 border-t border-zinc-800/60">
+                                <span title="播放中检测到鼠标瞄准波形/发言块、存在选区或手动滚轮回看时暂停自动滑动，防止剪辑点突然滑走">
+                                  防滑走保护:
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    onUpdateState((p) => ({
+                                      ...p,
+                                      autoScrollEditHoldEnabled: !editHoldEnabled,
+                                    }))
+                                  }
+                                  className={`px-2 py-0.5 rounded border cursor-pointer transition ${
+                                    editHoldEnabled
+                                      ? 'bg-emerald-500/20 border-emerald-500/50 text-emerald-200 font-medium'
+                                      : 'bg-zinc-800 border-zinc-700 text-zinc-400 hover:text-zinc-200'
+                                  }`}
+                                >
+                                  {editHoldEnabled ? '已开启' : '已关闭'}
+                                </button>
+                              </div>
+                            </>
                           )}
                         </div>
                       );

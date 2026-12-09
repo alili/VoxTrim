@@ -17,6 +17,7 @@ import {
   computeEditedTimeline,
   computeStripSilenceDurationSec,
   computeAutoScrollViewStartRatio,
+  shouldHoldAutoScroll,
   computeWaveformFocusViewport,
   computeWordGapSnapPointsSec,
   findParagraphHintAtSec,
@@ -2804,6 +2805,158 @@ describe('PodCraft Clean Workspace, Project Persistence & Timeline Engine', () =
     });
     expect(customHalf).toBeGreaterThan(0);
     expect((6.6 / totalSec - customHalf) * zoom).toBeCloseTo(0.15, 2);
+  });
+
+  it('preserves minLookbackSec safety margin when zoomed in and prevents trigger/landing inversion', () => {
+    const totalSec = 600;
+    const zoom = 100; // 6s 精剪视窗 (span = 0.01)
+
+    // 游标走到第 5.2s（视窗 86.7% 位置 >= 82% 触发线）时翻页：
+    // 默认 anchorFraction=0.30 只留 1.8s，传入 minLookbackSec=2.5 后应保证左侧至少留足 2.5s (2.5/6 = 41.7% <= 45%)
+    const nextStart = computeAutoScrollViewStartRatio({
+      playheadSec: 5.2,
+      totalSec,
+      zoom,
+      currentViewStartRatio: 0,
+      isPlaying: true,
+      triggerRightFraction: 0.82,
+      anchorFraction: 0.3,
+      minLookbackSec: 2.5,
+    });
+    expect(nextStart).toBeGreaterThan(0);
+    const leftLookbackSec = (5.2 / totalSec - nextStart) * totalSec;
+    expect(leftLookbackSec).toBeCloseTo(2.5, 2);
+
+    // 当视窗极小（例如 3s 视窗，2.5s 超过 45%）时受 maxLandingFraction=0.45 约束，且 triggerRight 不低于 landing+0.15
+    const tightZoom = 200; // 3s 视窗
+    const tightNoJump = computeAutoScrollViewStartRatio({
+      playheadSec: 1.5, // 50% 位置（< effectiveTriggerRight=0.60），不应反复触发跳页
+      totalSec,
+      zoom: tightZoom,
+      currentViewStartRatio: 0,
+      isPlaying: true,
+      triggerRightFraction: 0.55,
+      anchorFraction: 0.3,
+      minLookbackSec: 2.5,
+      maxLandingFraction: 0.45,
+    });
+    expect(tightNoJump).toBe(0);
+
+    // continuous 模式下也遵守左侧回看安全区（受 0.45 上限约束）
+    const contStart = computeAutoScrollViewStartRatio({
+      playheadSec: 40,
+      totalSec,
+      zoom, // 6s 视窗，minLookbackSec=2.5 -> 41.7%
+      currentViewStartRatio: 40 / totalSec - 0.005,
+      isPlaying: true,
+      mode: 'continuous',
+      minLookbackSec: 2.5,
+    });
+    const contLookbackSec = (40 / totalSec - contStart) * totalSec;
+    expect(contLookbackSec).toBeCloseTo(2.5, 2);
+  });
+
+  it('does not jump viewport on justPaused when playhead is still inside visible window', () => {
+    const totalSec = 100;
+    const zoom = 10; // [40s, 50s]
+    // 游标在 49.6s（96% 位置，已超过 94% 边界）刚按下空格暂停：必须定格在 0.4，禁止跳页！
+    expect(
+      computeAutoScrollViewStartRatio({
+        playheadSec: 49.6,
+        totalSec,
+        zoom,
+        currentViewStartRatio: 0.4,
+        isPlaying: false,
+        justPaused: true,
+      })
+    ).toBe(0.4);
+
+    // 暂停状态下主动 Seek 到视窗外（75s）仍正常跳转
+    const seeked = computeAutoScrollViewStartRatio({
+      playheadSec: 75,
+      totalSec,
+      zoom,
+      currentViewStartRatio: 0.4,
+      isPlaying: false,
+      justPaused: false,
+    });
+    expect(seeked).toBeGreaterThan(0.4);
+  });
+
+  it('evaluates shouldHoldAutoScroll across selection lock, manual pan, active aiming hold, and scrubbing override', () => {
+    expect(
+      shouldHoldAutoScroll({
+        editHoldEnabled: true,
+        isPlaying: true,
+        scrubbing: false,
+        hasSelectionOrEditLock: true,
+        manualFollowPaused: false,
+        nowMs: 1000,
+        aimHoldUntilMs: 0,
+      })
+    ).toEqual({ held: true, reason: 'selection' });
+
+    expect(
+      shouldHoldAutoScroll({
+        editHoldEnabled: true,
+        isPlaying: true,
+        scrubbing: false,
+        hasSelectionOrEditLock: false,
+        manualFollowPaused: true,
+        nowMs: 1000,
+        aimHoldUntilMs: 0,
+      })
+    ).toEqual({ held: true, reason: 'manual_pan' });
+
+    expect(
+      shouldHoldAutoScroll({
+        editHoldEnabled: true,
+        isPlaying: true,
+        scrubbing: false,
+        hasSelectionOrEditLock: false,
+        manualFollowPaused: false,
+        nowMs: 1000,
+        aimHoldUntilMs: 2500,
+      })
+    ).toEqual({ held: true, reason: 'aiming' });
+
+    // 关闭防滑走保护时，普通移动瞄准不再冻结（仍保留选区/手动锁），且瞄准超时后恢复跟随
+    expect(
+      shouldHoldAutoScroll({
+        editHoldEnabled: false,
+        isPlaying: true,
+        scrubbing: false,
+        hasSelectionOrEditLock: false,
+        manualFollowPaused: false,
+        nowMs: 1000,
+        aimHoldUntilMs: 2500,
+      })
+    ).toEqual({ held: false, reason: 'none' });
+
+    expect(
+      shouldHoldAutoScroll({
+        editHoldEnabled: true,
+        isPlaying: true,
+        scrubbing: false,
+        hasSelectionOrEditLock: false,
+        manualFollowPaused: false,
+        nowMs: 3000,
+        aimHoldUntilMs: 2500,
+      })
+    ).toEqual({ held: false, reason: 'none' });
+
+    // 主动拖拽进度条 scrub 时始终允许跟随
+    expect(
+      shouldHoldAutoScroll({
+        editHoldEnabled: true,
+        isPlaying: true,
+        scrubbing: true,
+        hasSelectionOrEditLock: true,
+        manualFollowPaused: true,
+        nowMs: 1000,
+        aimHoldUntilMs: 2500,
+      })
+    ).toEqual({ held: false, reason: 'none' });
   });
 
   it('keeps playhead anchored on original source content after deleting or undoing earlier/later tokens', () => {

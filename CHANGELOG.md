@@ -4,6 +4,15 @@
 
 ---
 
+### [v0.11.0] - 2026-12-09
+- **新增**：支持从当前工程或待导入列表删除指定文件与音轨（`emptyProject`、`audioPreviewEngine`、`LeftTrackAndChapterPane`、`ImportTracksModal`、`WaveformEditorBar`、`RetranscribeConfirmModal`、`App`），同步清理关联文稿、金句、静音区间与预览缓存且支持撤销恢复；节目工作台新增「往期节目（工作台产出）」分组与 RSS 置顶展示（`planningCalendar`、`PlanningWorkspace`），并将首页「我的节目 · 最近任务」重构为按用户最近实际操作记录排序展示（`planningStore`、`planningUrgency`、`WelcomeScreen`）
+- **优化**：将剪辑主舞台顶部文字块全面升级为「波形优先 · 剪辑提词驾驶舱」（`editingHudEngine`、`EditingHudDeck`、`WaveformEditorBar`、`timelineEngine`、`ShortcutsModal`、`index.css`）：提供默认 1:1 等高「提词聚焦」大字视图与居中展示、零回流纯数学自适应字号与容器高度撑开（最低 `11.5px`）、零碎语气词过滤与精简顶栏；内置字号调节与金句标定、波形悬停零跳动透视、框选切后衔接预演及剪辑雷达导航，并统一划选/整段/校对删除与缩短停顿触发自动回听审听
+- **优化**：全面优化长播客剪辑与波形时间轴交互流畅度（`WaveformEditorBar`、`waveformZoomMath`、`timelineEngine`、`cutAnalysisEngine`、`TextEditorModeWorkspace`、`RightAiWorkbench`、`TopStudioBar`、`App`）：引入 GPU 缩放 Blit 与 `1.9x` 离屏平移缓存、打开工程默认 `200x` 缩放视窗，并升级「左侧回看留白（2.5s）」与三态防滑走自动滑动保护；将 3 万词全轨切除重构为写时复制局部扫描，吸附点与切点投影降至 $O(C \log S)$ 并按需惰性缓存，大幅消除缩放、切除与播放期主线程顿挫
+- **优化**：升级「吸附剪辑」智能切口定位与全链路波形平滑处理（`timelineEngine`、`waveformEnvelopeLoader`、`audioPreviewEngine`、`WaveformEditorBar`、`live_mix_stream.rs`）：新增单字防切半与 `optimizeSnapCutSourceMs` 5ms 高分辨率声学波谷逃逸算法，放大检视波形施加接缝升余弦视觉平滑，实时试听与 Rust 混音流升级等功率重叠交叉淡化、跨静音平滑淡入淡出与瞬态防漏保护
+- **修复**：全面加固播放与变速试听的声音-游标强一致性（`audioPreviewEngine`、`App`、`IntroEditorModal`、`OutroEditorView`、`HighlightEditModal`）：新增 `calibratePlayheadForStart` 统一校准起播与播放中 `seekToSec`；建立 WebAudio / `<audio>` 严格起播门控与跨切点（`spanIndex`）门控，移除单向死区全面支持向单调硬件可听时钟的双向即时回正对齐；修复手动/自动挡倍速切换 `startTransition` 竞态回写、`AudioContext` 唤醒与解码窗口抢播、高延迟切缝重播叠音、WebAudio 回退 `<audio>` 基线对齐并收紧漂移容差
+- **修复**：修复 macOS 正式签名开启 Hardened Runtime 后无法采集麦克风信号及录音准备页「测试电平」无显示的问题（`entitlements.plist`、`tauri.conf.json`、`package.mjs`、`release.yml`、`liveAudioCapture`、`RecordingWorkspace`）：新增 `src-tauri/entitlements.plist` 声明 `com.apple.security.device.audio-input` 等授权并在本地与 CI 签名流程传入 `--entitlements`；Tauri 桌面端「测试电平」统一启用原生 CoreAudio 采集、对数 dB 映射及 WebView 回退兜底
+- **修复**：修复波形精剪被误归类或覆盖为「停顿收紧」的问题（`cutAnalysisEngine`、`timelineEngine`、`preferenceCutEngine`），以及打开历史工程或凭证过期后云端 AI 误报 `AUTH_401` 与原始 JSON 错误透出的问题（`accountAuth`、`aiPlatformConfig`、`billingClient`、`podcraft_ai`、`PublishWorkspace`、`emptyProject`）
+
 ### [v0.10.2] - 2026-12-06
 - **优化**：实现波形与声音的亚毫秒级严格对齐并全面优化剪辑监听流畅度（`lib.rs`、`waveformEnvelopeLoader`、`audioPreviewEngine`、`WaveformEditorBar`、`TextEditorModeWorkspace`、`wsolaTimeStretch`、`App`、`index.css`）：为后端 FFmpeg `alimiter` 补齐 `latency=enabled` 零延迟补偿并升级代理缓存版本；新增精确毫秒区间与 Span-Clamped 波形采样消除接缝“幽灵波峰”与采样漂移，修正 1.9x 预绘画布窗口与像素中心对齐；为 WebAudio 增加样本级前瞻切点预排期并下沉 BGM 源时间波形至 Layer 2 预览；将发言块切词高亮改为 `subscribeActiveTarget` + `data-active-token` $O(1)$ DOM 更新、进度条改用 GPU `scaleX` 合成、引入 TypedArray 零 GC 缓冲池与 `canvasRectRef` 缓存、优化 WSOLA 窗缓存/异步预热、抽离 `MemoizedDocumentParagraph` 并在播放期避让自动保存草稿
 - **修复**：彻底修复剪辑回听重复卡顿、起播无声及切换音频输出设备后静音的问题（`audioPreviewEngine`、`native_audio.rs`、`tauriBridge`、`WaveformEditorBar`、`App`）：确保 WebAudio `getAudibleCtxTime` 单调递增并为纯漂移重同步增加冷却与容差以消除时钟抖动触发的重复起播；修正 `findBodyPlaybackSpan` 二分边界与非代理 URL 30 秒分片错位、移除分片末尾 `needsResync` 重播死循环并提前预解码下一分片；新增 `AudioContext` 停滞自动降级 `<audio>` 播放、解除 `webAudioPendingResume` 预解锁竞态静音、防抖抑制重复 `devicechange` 打断并同步 CoreAudio 系统提示音输出

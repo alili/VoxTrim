@@ -579,4 +579,70 @@ describe('cutAnalysisEngine', () => {
     expect(report.previewListenProgress.lastPositionSec).toBe(2);
     expect(report.previewListenProgress.coveragePct).toBe(50);
   });
+
+  it('keeps waveform-trimmed silence as waveform_cut rather than pause_tighten and restores it on undo', () => {
+    const base = createEmptyProjectState();
+    const state: PodcastProjectState = {
+      ...base,
+      tracks: [
+        {
+          id: 'sp1',
+          name: '主播',
+          role: 'host',
+          roleLabel: '主持人 Host',
+          color: '#3b82f6',
+          durationMs: 4000,
+          rawLufs: -18,
+          autoGainDb: 0,
+          syncOffsetMs: 0,
+          roomToneStartMs: 0,
+          roomToneEndMs: 0,
+          peaks: [],
+          solo: false,
+          muted: false,
+        },
+      ],
+      blocks: [
+        {
+          blockId: 'b1',
+          speakerId: 'sp1',
+          chapterTitle: '正题',
+          tokens: [
+            {
+              id: 'w1',
+              type: 'word',
+              text: '你好',
+              sourceStartMs: 0,
+              sourceEndMs: 1000,
+              durationSec: 1.0,
+              origDurationSec: 1.0,
+            },
+            {
+              id: 's_wave',
+              type: 'silence',
+              text: '[空白 1.5s]',
+              sourceStartMs: 1500,
+              sourceEndMs: 2500,
+              durationSec: 1.0,
+              origDurationSec: 1.5,
+              subwordTrimmed: true,
+            },
+          ],
+        },
+      ],
+    };
+
+    const timeline = computeEditedTimeline(state);
+    const cuts = extractAllCutPoints(state, timeline);
+    expect(cuts).toHaveLength(1);
+    expect(cuts[0].category).toBe('waveform_cut');
+    expect(cuts[0].categoryLabel).toBe('波形精剪');
+    expect(cuts[0].removedDurationSec).toBeCloseTo(0.5, 2);
+
+    const restoredState = undoCutPoint(state, cuts[0]);
+    const restoredTok = restoredState.blocks[0].tokens[1];
+    expect(restoredTok.durationSec).toBeCloseTo(1.5, 2);
+    expect(restoredTok.sourceStartMs).toBe(1000);
+    expect(restoredTok.subwordTrimmed).toBe(false);
+  });
 });

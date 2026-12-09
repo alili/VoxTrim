@@ -509,7 +509,7 @@ export async function runPythonSidecarTranscribe(
           mergedTrackAsr: Boolean(asrConfig.mergedTrackAsr),
           useSavedXfyunVoiceprints: asrConfig.useSavedXfyunVoiceprints ?? true,
           cloudProxyUrl: asrConfig.cloudProxyUrl || getCloudBaseUrl(),
-          authToken: asrConfig.authToken || loadAccountSession()?.token || '',
+          authToken: loadAccountSession()?.token?.trim() || asrConfig.authToken?.trim() || '',
           allowByok: Boolean(asrConfig.allowByok ?? (getCachedAllowByok() && getCachedAiPlatformConfig()?.byokEnabled)),
         }
       : undefined,
@@ -641,7 +641,7 @@ function resolveSidecarLlmConfig(
   const hasKey = Boolean(fallbackLlm.apiKey?.trim());
   const allowByok = fallbackLlm.allowByok ?? hasKey;
   const preferCloudProxy = fallbackLlm.preferCloudProxy ?? (!hasKey || !allowByok);
-  const authToken = fallbackLlm.authToken || loadAccountSession()?.token || undefined;
+  const authToken = loadAccountSession()?.token?.trim() || fallbackLlm.authToken?.trim() || undefined;
   return {
     ...fallbackLlm,
     apiKey: allowByok && !preferCloudProxy ? fallbackLlm.apiKey : '',

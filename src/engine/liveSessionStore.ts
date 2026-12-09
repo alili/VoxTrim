@@ -80,7 +80,7 @@ import {
 } from './liveToProjectBuilder';
 import { computeSubtitleContentHash, parseSubtitleDocument } from './subtitleAligner';
 import { recordRecentProject, resolveRecentProjectDurationSec } from './recentProjects';
-import { notifyWalletBalanceChanged } from './accountAuth';
+import { loadAccountSession, notifyWalletBalanceChanged } from './accountAuth';
 import { notifyAiUsageUpdated } from './aiUsageStore';
 
 export function createInitialLiveSnapshot(): LiveSessionSnapshot {
@@ -1528,6 +1528,7 @@ export async function saveLiveReportAndMinutes(
       recordingFiles,
       projectFilePath,
       projectTitle: enrichedSnap.title,
+      operation: { stage: 'recording', label: '保存录制' },
     });
   }
 
@@ -1776,7 +1777,7 @@ export async function startLiveSession(opts: {
     llmConfig,
     correctionLlmConfig,
     hotwords,
-    authToken: asrConfig.authToken || llmConfig.authToken || '',
+    authToken: loadAccountSession()?.token?.trim() || asrConfig.authToken || llmConfig.authToken || '',
     allowByok: Boolean(asrConfig.allowByok || llmConfig.allowByok),
     budgetPointsCap: (opts.prep as { budgetPointsCap?: number }).budgetPointsCap ?? 3000,
   };
@@ -3405,7 +3406,7 @@ export function updateLiveLlmService(provider?: LlmFeatureProvider): {
         type: 'update_llm_config',
         llmConfig,
         correctionLlmConfig,
-        authToken: llmConfig.authToken || correctionLlmConfig.authToken || '',
+        authToken: loadAccountSession()?.token?.trim() || llmConfig.authToken || correctionLlmConfig.authToken || '',
         allowByok: Boolean(llmConfig.allowByok || correctionLlmConfig.allowByok),
         enableStreamCorrection: snapshot.prep?.enableStreamCorrection ?? true,
       },

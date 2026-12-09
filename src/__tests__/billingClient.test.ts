@@ -188,6 +188,12 @@ describe('billingClient entitlements and 100 points = 1 CNY rules', () => {
     expect(parseBillingError('BILLING_402: 声望余额不足').kind).toBe('insufficient_points');
     expect(parseBillingError('声点余额不足').kind).toBe('insufficient_points');
     expect(parseBillingError('ENTITLEMENT_403: Pro+ 专属').kind).toBe('upgrade_required');
+
+    const jsonErr = parseBillingError(
+      '{"error":"AUTH_401: 请先登录声裁账号后再使用云端 AI 服务","code":"AUTH_401"}'
+    );
+    expect(jsonErr.kind).toBe('auth');
+    expect(jsonErr.message).toBe('请先登录声裁账号后再使用云端 AI 服务');
   });
 
   it('estimates podcast production workload for tiers, packs, and wallet balances', () => {

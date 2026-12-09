@@ -603,6 +603,10 @@ export interface PodcastProjectState {
   autoScrollLandingPct?: number;
   /** 平滑滚动过渡时长（ms，0~600，默认 280） */
   autoScrollSmoothMs?: number;
+  /** 播放中检测到光标瞄准、已有选区或手动回看时自动暂停跟随，防止剪辑点滑走（默认 true） */
+  autoScrollEditHoldEnabled?: boolean;
+  /** 自动翻页/跟随后游标左侧最少保留的听觉回看秒数（0~6，默认 2.5） */
+  autoScrollLookbackSec?: number;
   hideDeletedTokens: boolean;
   recordingMode: RecordingMode;
   autoSoloMode: AutoSoloMode;

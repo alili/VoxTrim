@@ -987,7 +987,7 @@ export function buildAsrConfigFromPlatform(
   const ds = config.providers.deepseek;
   const allowStudioByok = Boolean(options?.allowByok ?? cachedAllowByok);
   const useByok = Boolean(allowStudioByok && config.byokEnabled);
-  const authToken = existing?.authToken || loadAccountSession()?.token || '';
+  const authToken = loadAccountSession()?.token?.trim() || existing?.authToken?.trim() || '';
 
   if (isCustomGatewayId(config.routing.asrProvider)) {
     const gw = getCustomGatewayById(config, config.routing.asrProvider);
@@ -1090,7 +1090,7 @@ export function buildLlmConfigForFeature(
       forceLocalOnly: true,
     };
   }
-  const authToken = fallback?.authToken || loadAccountSession()?.token || '';
+  const authToken = loadAccountSession()?.token?.trim() || fallback?.authToken?.trim() || '';
   const allowStudioByok = Boolean(options?.allowByok ?? cachedAllowByok);
   const canByok = Boolean(allowStudioByok && config.byokEnabled);
 
@@ -1189,7 +1189,7 @@ export function applyPlatformConfigToProjectState(
       model: nextLlm.model,
       cloudProxyUrl: nextLlm.cloudProxyUrl || getCloudBaseUrl(),
       preferCloudProxy: nextLlm.preferCloudProxy ?? true,
-      authToken: nextLlm.authToken || loadAccountSession()?.token || undefined,
+      authToken: loadAccountSession()?.token?.trim() || nextLlm.authToken?.trim() || undefined,
       allowByok: Boolean(nextLlm.allowByok),
     },
   };

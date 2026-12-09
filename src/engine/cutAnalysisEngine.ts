@@ -11,6 +11,7 @@ import {
 import { computeSpeakerRadarProfiles, RadarDimensionScore } from './speakerRadarEngine';
 import {
   formatMmSs,
+  PlaybackSpan,
   projectSourceRangesMsToEditedRatios,
   TimelineComputation,
 } from './timelineEngine';
@@ -269,6 +270,63 @@ export function computeTimelineCutIntervalSec(
   return { startSec, endSec: startSec, isSpan: false };
 }
 
+interface CutSeamLookupIndex {
+  seams: Array<{
+    gapStart: number;
+    gapEnd: number;
+    gapMid: number;
+    editedSec: number;
+  }>;
+  prefixMaxGapEnd: Float64Array;
+  spansBySource: PlaybackSpan[];
+  prefixMaxSourceEnd: Float64Array;
+}
+
+const cutSeamLookupCache = new WeakMap<TimelineComputation, CutSeamLookupIndex>();
+
+function getCutSeamLookupIndex(timeline: TimelineComputation): CutSeamLookupIndex {
+  const cached = cutSeamLookupCache.get(timeline);
+  if (cached) return cached;
+
+  const spans = timeline.playbackSpans;
+  const seams: CutSeamLookupIndex['seams'] = [];
+  for (let i = 1; i < spans.length; i++) {
+    const prev = spans[i - 1];
+    const curr = spans[i];
+    if (curr.sourceStartSec <= prev.sourceEndSec + 0.005) continue;
+    seams.push({
+      gapStart: prev.sourceEndSec - 0.04,
+      gapEnd: curr.sourceStartSec + 0.04,
+      gapMid: (prev.sourceEndSec + curr.sourceStartSec) / 2,
+      editedSec: prev.editedEndSec,
+    });
+  }
+  seams.sort((a, b) => a.gapStart - b.gapStart);
+  const prefixMaxGapEnd = new Float64Array(seams.length);
+  let maxGapEnd = -Infinity;
+  for (let i = 0; i < seams.length; i++) {
+    if (seams[i].gapEnd > maxGapEnd) maxGapEnd = seams[i].gapEnd;
+    prefixMaxGapEnd[i] = maxGapEnd;
+  }
+
+  const spansBySource = [...spans].sort((a, b) => a.sourceStartSec - b.sourceStartSec);
+  const prefixMaxSourceEnd = new Float64Array(spansBySource.length);
+  let maxSrcEnd = -Infinity;
+  for (let i = 0; i < spansBySource.length; i++) {
+    if (spansBySource[i].sourceEndSec > maxSrcEnd) maxSrcEnd = spansBySource[i].sourceEndSec;
+    prefixMaxSourceEnd[i] = maxSrcEnd;
+  }
+
+  const idx: CutSeamLookupIndex = {
+    seams,
+    prefixMaxGapEnd,
+    spansBySource,
+    prefixMaxSourceEnd,
+  };
+  cutSeamLookupCache.set(timeline, idx);
+  return idx;
+}
+
 /**
  * 将已剪除或压缩的源码毫秒区间，结合 playbackSpans 精确映射为编辑态时间轴上的接缝秒数。
  * 避免在存在 __gapkeep_ 或跨轨重叠时，因 mappedTokens 循环位置导致的标注偏移。
@@ -294,28 +352,38 @@ function resolveSourceRangeToEditedSec(
     return Number(spans[0].editedStartSec.toFixed(3));
   }
 
-  // 1. 优先匹配相邻 playbackSpan 之间的真实剪辑接缝
+  const { seams, prefixMaxGapEnd, spansBySource, prefixMaxSourceEnd } =
+    getCutSeamLookupIndex(timeline);
+
+  // 1. 优先匹配相邻 playbackSpan 之间的真实剪辑接缝（O(log S) 二分定位）
   let bestSeamEditedSec: number | null = null;
   let bestMidDist = Infinity;
   let bestFallbackDist = Infinity;
-  for (let i = 1; i < spans.length; i++) {
-    const prev = spans[i - 1];
-    const curr = spans[i];
-    if (curr.sourceStartSec <= prev.sourceEndSec + 0.005) continue;
-
-    const gapStart = prev.sourceEndSec - 0.04;
-    const gapEnd = curr.sourceStartSec + 0.04;
-    if (srcEndSec >= gapStart && srcStartSec <= gapEnd) {
-      const gapMid = (prev.sourceEndSec + curr.sourceStartSec) / 2;
-      const midDist = Math.abs(srcMidSec - gapMid);
-      const fallbackDist = Math.abs(prev.editedEndSec - fallbackEditedSec);
-      if (
-        midDist < bestMidDist - 0.001 ||
-        (Math.abs(midDist - bestMidDist) <= 0.001 && fallbackDist < bestFallbackDist)
-      ) {
-        bestMidDist = midDist;
-        bestFallbackDist = fallbackDist;
-        bestSeamEditedSec = prev.editedEndSec;
+  if (seams.length > 0) {
+    let lo = 0;
+    let hi = seams.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (prefixMaxGapEnd[mid] < srcStartSec) {
+        lo = mid + 1;
+      } else {
+        hi = mid;
+      }
+    }
+    for (let i = lo; i < seams.length; i++) {
+      const seam = seams[i];
+      if (seam.gapStart > srcEndSec) break;
+      if (srcEndSec >= seam.gapStart && srcStartSec <= seam.gapEnd) {
+        const midDist = Math.abs(srcMidSec - seam.gapMid);
+        const fallbackDist = Math.abs(seam.editedSec - fallbackEditedSec);
+        if (
+          midDist < bestMidDist - 0.001 ||
+          (Math.abs(midDist - bestMidDist) <= 0.001 && fallbackDist < bestFallbackDist)
+        ) {
+          bestMidDist = midDist;
+          bestFallbackDist = fallbackDist;
+          bestSeamEditedSec = seam.editedSec;
+        }
       }
     }
   }
@@ -327,8 +395,20 @@ function resolveSourceRangeToEditedSec(
     return Number(spans[spans.length - 1].editedEndSec.toFixed(3));
   }
 
-  // 2. 若落在某条连续 span 内（例如副轨重叠删除词），线性投影到该 span 内
-  for (const span of spans) {
+  // 2. 若落在某条连续 span 内（例如副轨重叠删除词），O(log S) 二分线性投影到该 span 内
+  let sLo = 0;
+  let sHi = spansBySource.length;
+  while (sLo < sHi) {
+    const mid = (sLo + sHi) >>> 1;
+    if (prefixMaxSourceEnd[mid] < srcStartSec - 0.02) {
+      sLo = mid + 1;
+    } else {
+      sHi = mid;
+    }
+  }
+  for (let i = sLo; i < spansBySource.length; i++) {
+    const span = spansBySource[i];
+    if (span.sourceStartSec > srcStartSec + 0.02) break;
     if (srcStartSec >= span.sourceStartSec - 0.02 && srcStartSec <= span.sourceEndSec + 0.02) {
       const clampedSrc = Math.max(span.sourceStartSec, Math.min(span.sourceEndSec, srcStartSec));
       return Number((span.editedStartSec + (clampedSrc - span.sourceStartSec)).toFixed(3));
@@ -474,7 +554,7 @@ export function extractAllCutPoints(
         continue;
       }
 
-      // Non-deleted silence token that was shortened/tightened
+      // Non-deleted silence token that was shortened (waveform trim vs pause_tighten)
       if (
         tok.type === 'silence' &&
         tok.origDurationSec - tok.durationSec > 0.05
@@ -487,11 +567,14 @@ export function extractAllCutPoints(
         const editedEndSec = mapped
           ? mapped.editedEndSec
           : Number((editedSec + Math.max(0.05, tok.durationSec)).toFixed(3));
+        const isWaveformTrim = Boolean(tok.subwordTrimmed);
 
         cuts.push({
-          id: `cut_tight_${tok.id}`,
-          category: 'pause_tighten',
-          categoryLabel: CATEGORY_LABELS.pause_tighten,
+          id: isWaveformTrim ? `cut_wave_trim_${tok.id}` : `cut_tight_${tok.id}`,
+          category: isWaveformTrim ? 'waveform_cut' : 'pause_tighten',
+          categoryLabel: isWaveformTrim
+            ? CATEGORY_LABELS.waveform_cut
+            : CATEGORY_LABELS.pause_tighten,
           speakerId: block.speakerId,
           speakerName,
           speakerRole,
@@ -505,8 +588,12 @@ export function extractAllCutPoints(
           removedSilenceSec: saved,
           removedWordCount: 0,
           removedText: '',
-          summaryText: `停顿压缩 ${tok.origDurationSec.toFixed(2)}s → ${tok.durationSec.toFixed(2)}s（省 ${saved.toFixed(2)}s）`,
-          reason: `将过长句间/句内停顿收紧至 ${tok.durationSec.toFixed(2)}s，兼顾呼吸感与节奏`,
+          summaryText: isWaveformTrim
+            ? `波形裁剪空白 ${tok.origDurationSec.toFixed(2)}s → ${tok.durationSec.toFixed(2)}s（切 ${saved.toFixed(2)}s）`
+            : `停顿压缩 ${tok.origDurationSec.toFixed(2)}s → ${tok.durationSec.toFixed(2)}s（省 ${saved.toFixed(2)}s）`,
+          reason: isWaveformTrim
+            ? '多轨波形精剪局部裁短停顿空白'
+            : `将过长句间/句内停顿收紧至 ${tok.durationSec.toFixed(2)}s，兼顾呼吸感与节奏`,
           tokenIds: [tok.id],
           origDurationSec: tok.origDurationSec,
           keptDurationSec: tok.durationSec,
@@ -597,14 +684,24 @@ export function undoCutPoint(
           const nextTokens = block.tokens.map((tok) => {
             if (!tokenIdSet.has(tok.id)) return tok;
             changed = true;
+            const restoredDur =
+              tok.origDurationSec > 0 ? tok.origDurationSec : tok.durationSec;
+            const restoredStartMs =
+              tok.subwordTrimmed &&
+              tok.type === 'silence' &&
+              tok.origDurationSec > 0 &&
+              tok.sourceEndMs - tok.sourceStartMs < Math.round(tok.origDurationSec * 1000) - 10
+                ? Math.max(0, tok.sourceEndMs - Math.round(tok.origDurationSec * 1000))
+                : tok.sourceStartMs;
             return {
               ...tok,
               deleted: false,
               trackMuted: false,
               cutByWaveform: false,
               mouthClickCleaned: false,
-              durationSec:
-                tok.origDurationSec > 0 ? tok.origDurationSec : tok.durationSec,
+              subwordTrimmed: false,
+              sourceStartMs: restoredStartMs,
+              durationSec: restoredDur,
             };
           });
           return changed ? { ...block, tokens: nextTokens } : block;

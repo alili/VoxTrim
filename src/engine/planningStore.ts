@@ -10,6 +10,7 @@ import {
   PersonProfile,
   PersonRole,
   PlanInterviewTips,
+  PlanLastOperation,
   PlanMaterialItem,
   PlanQuestionItem,
   PlanQuestionStage,
@@ -20,7 +21,7 @@ import {
   ShowProfile,
 } from '../types/planningAndPublish';
 import { LiveSessionPrep } from '../types/liveSession';
-import { ShownotesGuest, SpeakerTrack } from '../types/podcast';
+import { ShownotesGuest, SpeakerTrack, WorkspaceLayoutMode } from '../types/podcast';
 
 export const PLANNING_STUDIO_STORAGE_KEY = 'podcraft.planningStudio.v1';
 export const PLANNING_LIVE_PREP_HANDOFF_KEY = 'podcraft.planningToLivePrep.v1';
@@ -378,6 +379,7 @@ export function getPlanningStudioLatestTimestamp(
   }
   for (const p of st.plans || []) {
     if (p.updatedAt) times.push(p.updatedAt);
+    if (p.lastOperation?.at) times.push(p.lastOperation.at);
   }
   for (const person of st.people || []) {
     if (person.updatedAt) times.push(person.updatedAt);
@@ -611,14 +613,21 @@ export function addPlanToState(
   state: PlanningStudioState,
   partial?: Partial<EpisodePlan>
 ): PlanningStudioState {
+  const now = new Date().toISOString();
   const newPlan = createEmptyEpisodePlan({
     ...partial,
     showId: partial?.showId ?? state.activeShowId ?? undefined,
+    lastOperation: partial?.lastOperation ?? {
+      stage: 'outline',
+      label: '新建规划',
+      at: now,
+    },
   });
   return {
     ...state,
     plans: [newPlan, ...state.plans],
     activePlanId: newPlan.id,
+    updatedAt: now,
   };
 }
 
@@ -998,6 +1007,7 @@ export function createEmptyEpisodePlan(partial?: Partial<EpisodePlan>): EpisodeP
     materials: partial?.materials || [],
     guestNotes: partial?.guestNotes || '',
     shareRecord: partial?.shareRecord,
+    ...(partial?.lastOperation ? { lastOperation: partial.lastOperation } : {}),
     createdAt: partial?.createdAt || now,
     updatedAt: now,
   };
@@ -1750,6 +1760,89 @@ export function buildLivePrepFromEpisodePlan(
 }
 
 /**
+ * 根据工程当前所处的工作区布局或生命周期阶段，映射为最近一次操作记录。
+ */
+export function resolveOperationForWorkspaceLayout(
+  layout?: WorkspaceLayoutMode,
+  fallbackStage?: EpisodeLifecycleStage
+): { stage: EpisodeLifecycleStage; label: string } {
+  switch (layout) {
+    case 'plan':
+      return { stage: 'outline', label: '保存大纲' };
+    case 'record':
+      return { stage: 'recording', label: '保存录制' };
+    case 'transcript':
+      return { stage: 'transcript', label: '保存对稿' };
+    case 'publish':
+      return { stage: 'review', label: '保存 Shownotes' };
+    case 'multitrack':
+    case 'intro':
+    case 'outro':
+      return { stage: 'editing', label: '保存剪辑' };
+    default:
+      break;
+  }
+
+  switch (fallbackStage) {
+    case 'outline':
+      return { stage: 'outline', label: '保存大纲' };
+    case 'recording':
+      return { stage: 'recording', label: '保存录制' };
+    case 'transcript':
+      return { stage: 'transcript', label: '保存对稿' };
+    case 'editing':
+      return { stage: 'editing', label: '保存剪辑' };
+    case 'review':
+      return { stage: 'review', label: '保存 Shownotes' };
+    case 'published':
+      return { stage: 'published', label: '发布单集' };
+    default:
+      return { stage: 'editing', label: '保存剪辑' };
+  }
+}
+
+/**
+ * 为指定策划单（优先按 planId，其次按 linkedProjectPath 回退匹配）记录最近一次操作，并持久化刷新首页。
+ */
+export function recordPlanOperation(
+  target: { planId?: string | null; projectFilePath?: string | null },
+  operation: { stage: EpisodeLifecycleStage; label: string; at?: string }
+): boolean {
+  const cleanPlanId = (target.planId || '').trim();
+  const cleanProjectPath = (target.projectFilePath || '').trim();
+  if (!cleanPlanId && !cleanProjectPath) return false;
+
+  const studio = loadPlanningStudioState();
+  let idx = cleanPlanId ? studio.plans.findIndex((p) => p.id === cleanPlanId) : -1;
+  if (idx < 0 && cleanProjectPath) {
+    idx = studio.plans.findIndex(
+      (p) => (p.linkedProjectPath || '').trim() === cleanProjectPath
+    );
+  }
+  if (idx < 0) return false;
+
+  const nowIso = operation.at?.trim() || new Date().toISOString();
+  const nextOp: PlanLastOperation = {
+    stage: operation.stage,
+    label: operation.label,
+    at: nowIso,
+  };
+  const nextPlans = [...studio.plans];
+  nextPlans[idx] = {
+    ...studio.plans[idx],
+    lastOperation: nextOp,
+    updatedAt: nowIso,
+  };
+
+  savePlanningStudioState({
+    ...studio,
+    plans: nextPlans,
+    updatedAt: nowIso,
+  });
+  return true;
+}
+
+/**
  * 将录制阶段产生的文件夹、录制文件与工程路径同步回写到对应的节目规划单。
  */
 export function syncRecordingArtifactsToPlan(
@@ -1760,12 +1853,19 @@ export function syncRecordingArtifactsToPlan(
     projectFilePath?: string | null;
     projectTitle?: string | null;
     advanceStageTo?: EpisodeLifecycleStage;
+    operation?: { stage: EpisodeLifecycleStage; label: string; at?: string };
   }
 ): boolean {
   const cleanPlanId = (planId || '').trim();
-  if (!cleanPlanId) return false;
+  const cleanProjectPath = (payload.projectFilePath || '').trim();
+  if (!cleanPlanId && !cleanProjectPath) return false;
   const studio = loadPlanningStudioState();
-  const idx = studio.plans.findIndex((p) => p.id === cleanPlanId);
+  let idx = cleanPlanId ? studio.plans.findIndex((p) => p.id === cleanPlanId) : -1;
+  if (idx < 0 && cleanProjectPath) {
+    idx = studio.plans.findIndex(
+      (p) => (p.linkedProjectPath || '').trim() === cleanProjectPath
+    );
+  }
   if (idx < 0) return false;
 
   const target = studio.plans[idx];
@@ -1794,7 +1894,7 @@ export function syncRecordingArtifactsToPlan(
   const nextStatus =
     payload.advanceStageTo ?? (shouldAdvanceToRecording ? 'recording' : target.status);
 
-  const nowIso = new Date().toISOString();
+  const nowIso = payload.operation?.at?.trim() || new Date().toISOString();
   const updatedPlan: EpisodePlan = {
     ...target,
     linkedRecordingDir: nextDir,
@@ -1802,6 +1902,15 @@ export function syncRecordingArtifactsToPlan(
     linkedProjectPath: nextProjectPath,
     linkedProjectTitle: nextProjectTitle,
     status: nextStatus,
+    ...(payload.operation
+      ? {
+          lastOperation: {
+            stage: payload.operation.stage,
+            label: payload.operation.label,
+            at: nowIso,
+          },
+        }
+      : {}),
     updatedAt: nowIso,
   };
 

@@ -168,6 +168,12 @@ export interface InterviewMapData {
   notes?: string;
 }
 
+export interface PlanLastOperation {
+  stage: EpisodeLifecycleStage;
+  label: string;
+  at: string; // ISO 时间戳
+}
+
 export interface EpisodePlan {
   id: string;
   showId?: string;
@@ -198,6 +204,7 @@ export interface EpisodePlan {
   materials: PlanMaterialItem[];
   guestNotes: string;
   shareRecord?: EpisodePlanShareRecord;
+  lastOperation?: PlanLastOperation;
   createdAt: string;
   updatedAt: string;
 }

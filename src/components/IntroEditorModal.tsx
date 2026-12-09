@@ -30,7 +30,7 @@ import {
   resolveWaveformZoomShortcutAction,
   TimelineComputation,
 } from '../engine/timelineEngine';
-import { audioPreview } from '../engine/audioPreviewEngine';
+import { audioPreview, calibratePlayheadForStart } from '../engine/audioPreviewEngine';
 import { BgmSourceTrimmer } from './BgmSourceTrimmer';
 import { cloneBgmAssetForSlot, isSameBgmSource } from '../engine/globalAuxLibrary';
 import {
@@ -1127,11 +1127,12 @@ export const IntroEditorModal: React.FC<IntroEditorModalProps> = ({
     let startAt = playheadRef.current;
     if (startAt >= maxIntro - 0.05) {
       startAt = 0;
-      playheadRef.current = 0;
-      setPlayheadSec(0);
-      updatePlayheadDom(0);
     }
-    audioPreview.startFromUserGesture(state, timeline, startAt, onNotify);
+    const calibrated = calibratePlayheadForStart(state, timeline, startAt).calibratedPlayheadSec;
+    playheadRef.current = calibrated;
+    setPlayheadSec(calibrated);
+    updatePlayheadDom(calibrated);
+    audioPreview.startFromUserGesture(state, timeline, calibrated, onNotify);
     setIsPlaying(true);
   };
   togglePlayRef.current = togglePlay;

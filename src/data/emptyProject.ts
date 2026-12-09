@@ -7,6 +7,7 @@ import {
   ProjectPublishConfig,
   SpeakerRole,
   SpeakerTrack,
+  TranscriptBlock,
   WorkspaceLayoutMode,
 } from '../types/podcast';
 import type {
@@ -250,6 +251,127 @@ export function applySpeakerTrackProfileUpdate(
   };
 }
 
+/**
+ * Removes a speaker/reference track from the project and cleans up all associated blocks,
+ * overlap notes, highlights, mute ranges, proofread annotations, speaker filters, shownotes
+ * guests, and ASR designated mix track index. Does not revoke blob URLs so Undo remains valid.
+ */
+export function removeSpeakerTrackFromProject(
+  prev: PodcastProjectState,
+  trackId: string
+): PodcastProjectState {
+  const targetIdx = prev.tracks.findIndex((t) => t.id === trackId);
+  if (targetIdx === -1) return prev;
+
+  const nextTracks = prev.tracks.filter((t) => t.id !== trackId);
+
+  const removedTokenIds = new Set<string>();
+  const nextBlocks: TranscriptBlock[] = [];
+  for (const blk of prev.blocks) {
+    if (blk.speakerId === trackId) {
+      for (const tok of blk.tokens) {
+        removedTokenIds.add(tok.id);
+      }
+      continue;
+    }
+    if (blk.overlapNote?.speakerId === trackId) {
+      nextBlocks.push({ ...blk, overlapNote: undefined });
+    } else {
+      nextBlocks.push(blk);
+    }
+  }
+
+  const removedHighlightIds = new Set<string>();
+  const nextHighlights = prev.highlights
+    .filter((hl) => {
+      if (hl.speakerId === trackId) {
+        removedHighlightIds.add(hl.id);
+        return false;
+      }
+      return true;
+    })
+    .map((hl) => {
+      const hasMutedTrack = hl.mutedTrackIds?.includes(trackId);
+      const hasPartialMute = hl.partiallyMutedRanges?.some((r) => r.trackId === trackId);
+      if (!hasMutedTrack && !hasPartialMute) return hl;
+      return {
+        ...hl,
+        ...(hasMutedTrack
+          ? { mutedTrackIds: hl.mutedTrackIds?.filter((id) => id !== trackId) }
+          : {}),
+        ...(hasPartialMute
+          ? {
+              partiallyMutedRanges: hl.partiallyMutedRanges?.filter(
+                (r) => r.trackId !== trackId
+              ),
+            }
+          : {}),
+      };
+    });
+
+  const nextTrackMuteRanges = prev.trackMuteRanges
+    ? prev.trackMuteRanges.filter((mr) => mr.trackId !== trackId)
+    : undefined;
+
+  const nextDocumentAnnotations = prev.documentAnnotations
+    ? prev.documentAnnotations
+        .map((ann) => {
+          if (ann.speakerId === trackId) return null;
+          let nextAnn = ann;
+          if (ann.tokenIds.length > 0 && removedTokenIds.size > 0) {
+            const filteredTokenIds = ann.tokenIds.filter((id) => !removedTokenIds.has(id));
+            if (filteredTokenIds.length === 0) return null;
+            if (filteredTokenIds.length !== ann.tokenIds.length) {
+              nextAnn = { ...nextAnn, tokenIds: filteredTokenIds };
+            }
+          }
+          if (ann.linkedHighlightId && removedHighlightIds.has(ann.linkedHighlightId)) {
+            nextAnn = { ...nextAnn, linkedHighlightId: undefined };
+          }
+          return nextAnn;
+        })
+        .filter((ann): ann is NonNullable<typeof ann> => ann !== null)
+    : undefined;
+
+  const nextSpeakerFilter = prev.speakerFilter === trackId ? 'all' : prev.speakerFilter;
+
+  const nextShownotes = prev.shownotes
+    ? {
+        ...prev.shownotes,
+        guests: prev.shownotes.guests.filter((g) => g.trackId !== trackId),
+      }
+    : undefined;
+
+  const prevMixIdx = prev.asrConfig?.designatedMixTrackIndex;
+  let nextMixIdx = prevMixIdx;
+  if (typeof prevMixIdx === 'number') {
+    if (prevMixIdx === targetIdx) {
+      nextMixIdx = null;
+    } else if (prevMixIdx > targetIdx) {
+      nextMixIdx = prevMixIdx - 1;
+    }
+  }
+  const nextAsrConfig =
+    nextMixIdx !== prevMixIdx && prev.asrConfig
+      ? { ...prev.asrConfig, designatedMixTrackIndex: nextMixIdx }
+      : prev.asrConfig;
+
+  return {
+    ...prev,
+    tracks: nextTracks,
+    blocks: nextBlocks,
+    highlights: nextHighlights,
+    ...(prev.trackMuteRanges !== undefined ? { trackMuteRanges: nextTrackMuteRanges } : {}),
+    ...(prev.documentAnnotations !== undefined
+      ? { documentAnnotations: nextDocumentAnnotations }
+      : {}),
+    speakerFilter: nextSpeakerFilter,
+    ...(prev.shownotes !== undefined ? { shownotes: nextShownotes } : {}),
+    asrConfig: nextAsrConfig,
+    ...(nextTracks.length === 0 ? { savedPlayheadSec: 0 } : {}),
+  };
+}
+
 export const DEFAULT_UNTITLED_PROJECT_PREFIX = '未命名播客工程';
 
 /**
@@ -286,9 +408,11 @@ export function createEmptyProjectState(): PodcastProjectState {
     autoCruiseDelaySec: 5,
     autoCruiseTargetRate: 1.5,
     autoScrollMode: 'half_page',
-    autoScrollTriggerPct: 75,
-    autoScrollLandingPct: 25,
+    autoScrollTriggerPct: 82,
+    autoScrollLandingPct: 30,
     autoScrollSmoothMs: 280,
+    autoScrollEditHoldEnabled: true,
+    autoScrollLookbackSec: 2.5,
     hideDeletedTokens: true,
     recordingMode: 'same_room_sync',
     autoSoloMode: 'natural_ducking',
@@ -699,6 +823,7 @@ export function serializeProjectToPodcraftJson(
       llmConfig: {
         ...state.llmConfig,
         apiKey: '', // Never write secret API keys in plain text to project files
+        authToken: undefined, // Never persist account auth tokens inside project files
       },
       asrConfig: {
         ...(state.asrConfig ?? {
@@ -711,6 +836,7 @@ export function serializeProjectToPodcraftJson(
           enableSingleFileSpeakerSep: true,
         }),
         apiKey: '', // Never write secret API keys in plain text to project files
+        authToken: undefined, // Never persist account auth tokens inside project files
         volcSecretAccessKey: '',
         volcApiKey: '',
         volcAccessToken: '',
@@ -896,17 +1022,26 @@ export function parsePodcraftProjectJson(
       typeof rawProject.autoScrollTriggerPct === 'number' &&
       Number.isFinite(rawProject.autoScrollTriggerPct)
         ? Math.max(55, Math.min(95, Math.round(rawProject.autoScrollTriggerPct)))
-        : base.autoScrollTriggerPct ?? 75,
+        : base.autoScrollTriggerPct ?? 82,
     autoScrollLandingPct:
       typeof rawProject.autoScrollLandingPct === 'number' &&
       Number.isFinite(rawProject.autoScrollLandingPct)
         ? Math.max(5, Math.min(45, Math.round(rawProject.autoScrollLandingPct)))
-        : base.autoScrollLandingPct ?? 25,
+        : base.autoScrollLandingPct ?? 30,
     autoScrollSmoothMs:
       typeof rawProject.autoScrollSmoothMs === 'number' &&
       Number.isFinite(rawProject.autoScrollSmoothMs)
         ? Math.max(0, Math.min(600, Math.round(rawProject.autoScrollSmoothMs)))
         : base.autoScrollSmoothMs ?? 280,
+    autoScrollEditHoldEnabled:
+      typeof rawProject.autoScrollEditHoldEnabled === 'boolean'
+        ? rawProject.autoScrollEditHoldEnabled
+        : base.autoScrollEditHoldEnabled ?? true,
+    autoScrollLookbackSec:
+      typeof rawProject.autoScrollLookbackSec === 'number' &&
+      Number.isFinite(rawProject.autoScrollLookbackSec)
+        ? Math.max(0, Math.min(6, Number(rawProject.autoScrollLookbackSec.toFixed(1))))
+        : base.autoScrollLookbackSec ?? 2.5,
     projectFilePath: loadedFilePath ?? rawProject.projectFilePath,
     linkedPlanId: rawProject.linkedPlanId ?? rawProject.planningSnapshot?.planId,
     planningSnapshot: rawProject.planningSnapshot,
@@ -938,10 +1073,12 @@ export function parsePodcraftProjectJson(
     llmConfig: {
       ...base.llmConfig,
       ...(rawProject.llmConfig ?? {}),
+      authToken: undefined,
     },
     asrConfig: {
       ...base.asrConfig,
       ...(rawProject.asrConfig ?? {}),
+      authToken: undefined,
       provider:
         rawProject.asrConfig?.provider === 'deepseek'
           ? 'deepseek'

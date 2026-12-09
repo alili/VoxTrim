@@ -124,4 +124,78 @@ describe('liveAudioCapture WebView constraints fallback', () => {
     const cap = await probeAudioInputDevice('built-in-mic');
     expect(cap.channelCount).toBe(1);
   });
+
+  it('falls back to ScriptProcessorNode when audioWorklet.addModule fails', async () => {
+    const track = {
+      stop: vi.fn(),
+      getSettings: () => ({ channelCount: 1, sampleRate: 48000 }),
+    };
+    const fakeStream = {
+      getAudioTracks: () => [track],
+      getTracks: () => [track],
+    } as unknown as MediaStream;
+
+    const fakeProc = {
+      connect: vi.fn(),
+      disconnect: vi.fn(),
+      onaudioprocess: null as ((ev: { inputBuffer: { getChannelData: (ch: number) => Float32Array } }) => void) | null,
+    };
+    const fakeSource = {
+      channelCount: 1,
+      connect: vi.fn(),
+      disconnect: vi.fn(),
+    };
+    const fakeGain = {
+      gain: { value: 0 },
+      connect: vi.fn(),
+      disconnect: vi.fn(),
+    };
+
+    class WorkletFailingAudioContext {
+      state = 'running';
+      sampleRate = 48000;
+      destination = {};
+      audioWorklet = {
+        addModule: vi.fn(async () => {
+          throw new Error('Blocked blob AudioWorklet');
+        }),
+      };
+      resume = vi.fn(async () => {});
+      close = vi.fn(async () => {});
+      createMediaStreamSource = vi.fn(() => fakeSource);
+      createScriptProcessor = vi.fn(() => fakeProc);
+      createGain = vi.fn(() => fakeGain);
+    }
+
+    vi.stubGlobal('AudioContext', WorkletFailingAudioContext);
+    vi.stubGlobal('URL', {
+      createObjectURL: vi.fn(() => 'blob:mock-worklet'),
+      revokeObjectURL: vi.fn(),
+    });
+    vi.stubGlobal('navigator', {
+      mediaDevices: {
+        getUserMedia: vi.fn(async () => fakeStream),
+        enumerateDevices: vi.fn(async () => []),
+      },
+    });
+
+    const onLevel = vi.fn();
+    const handle = await startLiveAudioCapture({
+      captureMode: 'mono',
+      onLevel,
+    });
+
+    expect(fakeProc.onaudioprocess).toBeTypeOf('function');
+    // Push enough non-zero samples (48kHz -> 16kHz needs >= 4800 input samples for 1600 output samples)
+    const buf = new Float32Array(5120).fill(0.25);
+    fakeProc.onaudioprocess?.({
+      inputBuffer: {
+        getChannelData: () => buf,
+      },
+    });
+    expect(onLevel).toHaveBeenCalled();
+    expect(onLevel.mock.calls[0][0]).toBeGreaterThan(0.2);
+
+    await handle.stop();
+  });
 });

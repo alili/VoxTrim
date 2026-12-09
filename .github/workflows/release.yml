@@ -137,9 +137,9 @@ jobs:
           # 签名（若配置了 Developer ID 证书则使用正式签名 + Hardened Runtime，否则回退 ad-hoc）
           SIGN_IDENTITY="${{ steps.import_cert.outputs.identity }}"
           if [ -n "$SIGN_IDENTITY" ]; then
-            codesign --force --deep --options runtime --timestamp --sign "$SIGN_IDENTITY" "$APP_BUNDLE"
+            codesign --force --deep --options runtime --entitlements src-tauri/entitlements.plist --timestamp --sign "$SIGN_IDENTITY" "$APP_BUNDLE"
           else
-            codesign --force --deep --sign - "$APP_BUNDLE"
+            codesign --force --deep --entitlements src-tauri/entitlements.plist --sign - "$APP_BUNDLE"
           fi
           xattr -cr "$APP_BUNDLE" || true
 

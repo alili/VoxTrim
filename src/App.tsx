@@ -26,7 +26,8 @@ import {
   SmartCutActionItem,
 } from './engine/preferenceCutEngine';
 import { SmartCutConfirmModal } from './components/SmartCutConfirmModal';
-import { ConfirmDialogHost } from './components/ConfirmDialog';
+import { ConfirmDialogHost, requestConfirm } from './components/ConfirmDialog';
+import { resolveTrackDisplayFileName } from './engine/trackOrder';
 import { HighlightEditModal } from './components/HighlightEditModal';
 import { CutDetailPopover } from './components/CutDetailPopover';
 import {
@@ -54,6 +55,7 @@ import {
   formatDefaultUntitledProjectTitle,
   isDefaultUntitledProjectTitle,
   mergePlanningSnapshotIntoStudio,
+  removeSpeakerTrackFromProject,
   SPEAKER_ROLE_LABELS,
 } from './data/emptyProject';
 import {
@@ -62,6 +64,8 @@ import {
   loadPlanningStudioState,
   migratePlanningStudioState,
   personProfileToShownotesGuest,
+  recordPlanOperation,
+  resolveOperationForWorkspaceLayout,
   savePlanningStudioState,
   selectActiveShow,
   syncRecordingArtifactsToPlan,
@@ -131,11 +135,13 @@ import {
 } from './engine/waveformEnvelopeLoader';
 import {
   audioPreview,
+  calibratePlayheadForStart,
   ResolvedPlayheadTarget,
   resolveEditedPlayheadToSource,
   resolveUiPlaybackTarget,
 } from './engine/audioPreviewEngine';
 import {
+  getPlayheadSec as getGlobalPlayheadSec,
   setActivePlaybackTarget,
   setPlayheadSec as setGlobalPlayheadSec,
 } from './engine/playheadStore';
@@ -252,6 +258,7 @@ import {
   getEntitlementsForTier,
   getRequiredTierForGate,
   loadCachedUserEntitlements,
+  parseBillingError,
   saveCachedUserEntitlements,
 } from './engine/billingClient';
 import { RetranscribeConfirmModal } from './components/RetranscribeConfirmModal';
@@ -528,6 +535,7 @@ export const App: React.FC = () => {
     seq: number;
   } | null>(null);
   const [undoDepth, setUndoDepth] = useState(0);
+  const [projectOpenRev, setProjectOpenRev] = useState(0);
   const [importModalOpen, setImportModalOpen] = useState(false);
   const [retranscribeModalOpen, setRetranscribeModalOpen] = useState(false);
   const [pendingImportFiles, setPendingImportFiles] = useState<
@@ -714,6 +722,14 @@ function attachLatestLifecycleSnapshots(baseState: PodcastProjectState): Podcast
             }));
             setIsDirty(false);
             setLastAutoSavedAt(Date.now());
+            const op = resolveOperationForWorkspaceLayout(stateToSave.workspaceLayout);
+            recordPlanOperation(
+              {
+                planId: stateToSave.linkedPlanId || stateToSave.planningSnapshot?.planId,
+                projectFilePath: res.savedPath,
+              },
+              { ...op, at: res.savedAt }
+            );
           }
         } else if (!isPlayingRef.current) {
           const persistDraft = () => {
@@ -1108,7 +1124,7 @@ function attachLatestLifecycleSnapshots(baseState: PodcastProjectState): Podcast
 
   const seekToSec = useCallback((sec: number) => {
     const maxDur = Math.max(0, timelineRef.current.totalEditedDurationSec);
-    const clamped = Math.max(0, Math.min(maxDur, Number(sec.toFixed(3))));
+    let targetSec = Math.max(0, Math.min(maxDur, Number(sec.toFixed(3))));
     if (hoverScrubActiveRef.current) {
       hoverScrubActiveRef.current = false;
       wasPlayingBeforeHoverScrubRef.current = false;
@@ -1116,34 +1132,41 @@ function attachLatestLifecycleSnapshots(baseState: PodcastProjectState): Podcast
       audioPreview.stopSkim(true);
     }
     resetAutoCruiseTimerAndRestoreBaseRate({ liveAudio: true });
-    playheadRef.current = clamped;
+    if (isPlayingRef.current) {
+      targetSec = calibratePlayheadForStart(
+        stateRef.current,
+        timelineRef.current,
+        targetSec
+      ).calibratedPlayheadSec;
+    }
+    playheadRef.current = targetSec;
     audioPreview.requestSeek();
     if (isPlayingRef.current) {
       audioPreview.syncMultiTrackPlayback(
         stateRef.current,
         timelineRef.current,
-        clamped,
+        targetSec,
         true
       );
     } else {
       audioPreview.preSeekWhenPaused(
         stateRef.current,
         timelineRef.current,
-        clamped
+        targetSec
       );
     }
     const resolved = resolveEditedPlayheadToSource(
       stateRef.current,
       timelineRef.current,
-      clamped
+      targetSec
     );
     syncActiveTargetForPlayhead(
       stateRef.current,
       timelineRef.current,
-      clamped,
+      targetSec,
       resolved
     );
-    setGlobalPlayheadSec(clamped);
+    setGlobalPlayheadSec(targetSec);
   }, [resetAutoCruiseTimerAndRestoreBaseRate]);
 
   const hoverScrubActiveRef = useRef<boolean>(false);
@@ -1304,6 +1327,11 @@ function attachLatestLifecycleSnapshots(baseState: PodcastProjectState): Podcast
       const wasAutoCruise = Boolean(stateRef.current.autoCruiseEnabled);
       autoCruiseElapsedRealSecRef.current = 0;
       autoCruiseBoostedRef.current = false;
+      stateRef.current = {
+        ...stateRef.current,
+        playbackRate: clamped,
+        autoCruiseEnabled: false,
+      };
       if (isPlayingRef.current) {
         audioPreview.setLivePlaybackRate(clamped);
       }
@@ -1452,6 +1480,26 @@ function attachLatestLifecycleSnapshots(baseState: PodcastProjectState): Podcast
     [mutateProject]
   );
 
+  const reconcilePlayheadBeforePlay = useCallback(
+    (
+      targetState: PodcastProjectState,
+      targetTimeline: TimelineComputation,
+      rawSec: number
+    ) => {
+      const cal = calibratePlayheadForStart(
+        targetState,
+        targetTimeline,
+        rawSec,
+        getGlobalPlayheadSec()
+      );
+      playheadRef.current = cal.calibratedPlayheadSec;
+      setGlobalPlayheadSec(cal.calibratedPlayheadSec);
+      setActivePlaybackTarget(cal.uiTarget.activeBlockId, cal.uiTarget.activeTokenId);
+      return cal;
+    },
+    []
+  );
+
   const playFromCutSeamPreroll = useCallback(
     (
       nextState: PodcastProjectState,
@@ -1503,12 +1551,10 @@ function attachLatestLifecycleSnapshots(baseState: PodcastProjectState): Podcast
         hoverScrubActiveRef.current = false;
         wasPlayingBeforeHoverScrubRef.current = false;
         audioPreview.stopSkim();
-        playheadRef.current = prerollSec;
-        setPlayheadSec(prerollSec);
+        const calPreroll = reconcilePlayheadBeforePlay(nextState, nextTimeline, prerollSec);
+        const startPrerollSec = calPreroll.calibratedPlayheadSec;
         audioPreview.requestSeek();
-        const resolved = resolveEditedPlayheadToSource(nextState, nextTimeline, prerollSec);
-        syncActiveTargetForPlayhead(nextState, nextTimeline, prerollSec, resolved);
-        if (prerollSec >= maxDur - 0.05) {
+        if (startPrerollSec >= maxDur - 0.05) {
           isPlayingRef.current = false;
           audioPreview.pauseMultiTrackPlayback();
           setIsPlaying(false);
@@ -1531,7 +1577,7 @@ function attachLatestLifecycleSnapshots(baseState: PodcastProjectState): Podcast
           });
         }
         lastLiveSyncedStateRef.current = reviewState;
-        audioPreview.startFromUserGesture(reviewState, nextTimeline, prerollSec, notify);
+        audioPreview.startFromUserGesture(reviewState, nextTimeline, startPrerollSec, notify);
         setIsPlaying(true);
         return;
       }
@@ -1547,18 +1593,17 @@ function attachLatestLifecycleSnapshots(baseState: PodcastProjectState): Podcast
             ? remapPlayheadAfterTimelineEdit(prevTimeline, nextTimeline, playheadRef.current)
             : clampedSeam;
         const clamped = Math.max(0, Math.min(maxDur, remapped));
-        playheadRef.current = clamped;
-        setPlayheadSec(clamped);
+        const calCont = reconcilePlayheadBeforePlay(nextState, nextTimeline, clamped);
+        const startContSec = calCont.calibratedPlayheadSec;
         audioPreview.requestSeek();
-        const resolved = resolveEditedPlayheadToSource(nextState, nextTimeline, clamped);
-        syncActiveTargetForPlayhead(nextState, nextTimeline, clamped, resolved);
-        if (clamped >= maxDur - 0.05) {
+        if (startContSec >= maxDur - 0.05) {
           isPlayingRef.current = false;
           audioPreview.pauseMultiTrackPlayback();
           setIsPlaying(false);
           return;
         }
-        audioPreview.startFromUserGesture(nextState, nextTimeline, clamped, notify);
+        lastLiveSyncedStateRef.current = nextState;
+        audioPreview.startFromUserGesture(nextState, nextTimeline, startContSec, notify);
         setIsPlaying(true);
         return;
       }
@@ -1568,12 +1613,10 @@ function attachLatestLifecycleSnapshots(baseState: PodcastProjectState): Podcast
           ? nextState.cutPrerollSec
           : 3.0;
       const prerollSec = Math.max(0, Number((clampedSeam - backSec).toFixed(3)));
-      playheadRef.current = prerollSec;
-      setPlayheadSec(prerollSec);
+      const calActivePreroll = reconcilePlayheadBeforePlay(nextState, nextTimeline, prerollSec);
+      const startActivePrerollSec = calActivePreroll.calibratedPlayheadSec;
       audioPreview.requestSeek();
-      const resolved = resolveEditedPlayheadToSource(nextState, nextTimeline, prerollSec);
-      syncActiveTargetForPlayhead(nextState, nextTimeline, prerollSec, resolved);
-      if (prerollSec >= maxDur - 0.05) {
+      if (startActivePrerollSec >= maxDur - 0.05) {
         isPlayingRef.current = false;
         audioPreview.pauseMultiTrackPlayback();
         setIsPlaying(false);
@@ -1595,10 +1638,10 @@ function attachLatestLifecycleSnapshots(baseState: PodcastProjectState): Podcast
         });
       }
       lastLiveSyncedStateRef.current = reviewState;
-      audioPreview.startFromUserGesture(reviewState, nextTimeline, prerollSec, notify);
+      audioPreview.startFromUserGesture(reviewState, nextTimeline, startActivePrerollSec, notify);
       setIsPlaying(true);
     },
-    [notify]
+    [notify, reconcilePlayheadBeforePlay]
   );
 
   const lastLiveSyncedStateRef = useRef<PodcastProjectState | null>(null);
@@ -1632,11 +1675,15 @@ function attachLatestLifecycleSnapshots(baseState: PodcastProjectState): Podcast
       notify('⚠️ 当前工程可播放时长不足，请先导入音频');
       return;
     }
-    const startSec = playheadRef.current;
+    const cal = reconcilePlayheadBeforePlay(
+      stateRef.current,
+      timelineRef.current,
+      playheadRef.current
+    );
+    const startSec = cal.calibratedPlayheadSec;
     if (startSec >= timelineRef.current.totalEditedDurationSec - 0.05) {
       const endSec = Number(timelineRef.current.totalEditedDurationSec.toFixed(3));
-      playheadRef.current = endSec;
-      setPlayheadSec(endSec);
+      reconcilePlayheadBeforePlay(stateRef.current, timelineRef.current, endSec);
       notify('⏹ 已到达结尾（如需从头播放，请按 0 / Home 回到片头）');
       return;
     }
@@ -1647,7 +1694,7 @@ function attachLatestLifecycleSnapshots(baseState: PodcastProjectState): Podcast
     lastLiveSyncedStateRef.current = stateRef.current;
     audioPreview.startFromUserGesture(stateRef.current, timelineRef.current, startSec, notify);
     setIsPlaying(true);
-  }, [notify]);
+  }, [notify, reconcilePlayheadBeforePlay]);
 
   const handleRenameSpeakerTrack = useCallback(
     (trackId: string, newName?: string, newRole?: SpeakerRole) => {
@@ -1670,6 +1717,91 @@ function attachLatestLifecycleSnapshots(baseState: PodcastProjectState): Podcast
       }
     },
     [mutateProject, notify]
+  );
+
+  const handleDeleteSpeakerTrack = useCallback(
+    async (trackId: string) => {
+      const target = stateRef.current.tracks.find((t) => t.id === trackId);
+      if (!target) return;
+      const displayFile = resolveTrackDisplayFileName(
+        target.sourceFilePath || target.filePath,
+        target.sourceFileName || target.name
+      );
+      const relatedBlocksCount = stateRef.current.blocks.filter(
+        (b) => b.speakerId === trackId
+      ).length;
+      const relatedHighlightsCount = stateRef.current.highlights.filter(
+        (h) => h.speakerId === trackId
+      ).length;
+      const isLastTrack = stateRef.current.tracks.length <= 1;
+
+      const details: string[] = [];
+      if (relatedBlocksCount > 0) {
+        details.push(`${relatedBlocksCount} 段关联文稿`);
+      }
+      if (relatedHighlightsCount > 0) {
+        details.push(`${relatedHighlightsCount} 条关联金句`);
+      }
+      const detailLine =
+        details.length > 0 ? `\n将同步移除 ${details.join('与')}。` : '';
+      const lastTrackHint = isLastTrack
+        ? '\n这是工程中最后一条音轨，移除后工程音轨将清空。'
+        : '';
+
+      const confirmed = await requestConfirm({
+        title: '确认删除文件与音轨',
+        message: `确定要从当前工程中移除音轨「${target.name}」（文件：${displayFile}）吗？${detailLine}${lastTrackHint}\n\n不会删除磁盘上的原始音频文件，支持 ⌘/Ctrl+Z 撤销。`,
+        confirmText: '确认移除',
+        cancelText: '取消',
+        danger: true,
+      });
+      if (!confirmed) return;
+
+      const latestState = stateRef.current;
+      const latestTarget = latestState.tracks.find((t) => t.id === trackId);
+      if (!latestTarget) return;
+
+      audioPreview.stopSkim();
+      audioPreview.stopAll();
+      isPlayingRef.current = false;
+      setIsPlaying(false);
+      hiResEnvelopesRef.current.delete(trackId);
+      for (const sig of Array.from(hiResRefinedSigRef.current)) {
+        if (sig.includes(`::${trackId}::`)) {
+          hiResRefinedSigRef.current.delete(sig);
+        }
+      }
+      setSelectedIds(new Set());
+      setInspectedCutState(null);
+
+      const nextStatePreview = removeSpeakerTrackFromProject(latestState, trackId);
+      const nextTimeline = getCachedEditedTimeline(nextStatePreview);
+      const clampedPlayhead = Math.max(
+        0,
+        Math.min(playheadRef.current, nextTimeline.totalEditedDurationSec)
+      );
+
+      mutateProject((prev) => removeSpeakerTrackFromProject(prev, trackId), true);
+
+      if (playheadRef.current > nextTimeline.totalEditedDurationSec) {
+        playheadRef.current = clampedPlayhead;
+        setPlayheadSec(clampedPlayhead);
+        const resolved = resolveEditedPlayheadToSource(
+          nextStatePreview,
+          nextTimeline,
+          clampedPlayhead
+        );
+        syncActiveTargetForPlayhead(
+          nextStatePreview,
+          nextTimeline,
+          clampedPlayhead,
+          resolved
+        );
+      }
+      audioPreview.requestSeek();
+      notify(`🗑️ 已移除音轨「${latestTarget.name}」（${displayFile}），可按 ⌘/Ctrl+Z 撤销`);
+    },
+    [mutateProject, notify, syncActiveTargetForPlayhead]
   );
 
   // Load 5ms hi-res waveform envelopes and snap un-trimmed transcript tokens to real vocal onsets/offsets
@@ -1724,6 +1856,8 @@ function attachLatestLifecycleSnapshots(baseState: PodcastProjectState): Podcast
       } else {
         audioPreview.preloadTracks(state);
       }
+    } else {
+      audioPreview.preloadTracks(state);
     }
   }, [
     state.tracks,
@@ -1826,7 +1960,19 @@ function attachLatestLifecycleSnapshots(baseState: PodcastProjectState): Podcast
       lastFrameMs = nowMs;
 
       let curState = stateRef.current;
-      if (curState.autoCruiseEnabled && !hoverScrubActiveRef.current) {
+      const curTimeline = timelineRef.current;
+      const {
+        nextPlayheadSec: nextSec,
+        resolved,
+        holdingForAudio,
+      } = audioPreview.advanceAndSyncPlayback(
+        curState,
+        curTimeline,
+        playheadRef.current,
+        dtRealSec
+      );
+
+      if (curState.autoCruiseEnabled && !hoverScrubActiveRef.current && !holdingForAudio) {
         autoCruiseElapsedRealSecRef.current += dtRealSec;
         if (
           shouldTriggerAutoCruiseBoost({
@@ -1850,13 +1996,6 @@ function attachLatestLifecycleSnapshots(baseState: PodcastProjectState): Podcast
           });
         }
       }
-      const curTimeline = timelineRef.current;
-      const { nextPlayheadSec: nextSec, resolved } = audioPreview.advanceAndSyncPlayback(
-        curState,
-        curTimeline,
-        playheadRef.current,
-        dtRealSec
-      );
 
       if (nextSec >= curTimeline.totalEditedDurationSec) {
         if (playheadRef.current >= curTimeline.totalEditedDurationSec - 0.08) {
@@ -2119,7 +2258,7 @@ function attachLatestLifecycleSnapshots(baseState: PodcastProjectState): Podcast
       seekToSec(0);
     } else if (e.key === '[' || e.key === '【') {
       e.preventDefault();
-      const curr = state.playbackRate || 1.0;
+      const curr = stateRef.current.playbackRate || 1.0;
       const prevIdx = Math.max(
         0,
         PLAYBACK_RATES.findIndex((r) => r >= curr - 0.01) - 1
@@ -2127,7 +2266,7 @@ function attachLatestLifecycleSnapshots(baseState: PodcastProjectState): Podcast
       handleChangePlaybackRate(PLAYBACK_RATES[prevIdx]);
     } else if (e.key === ']' || e.key === '】') {
       e.preventDefault();
-      const curr = state.playbackRate || 1.0;
+      const curr = stateRef.current.playbackRate || 1.0;
       const curIdx = PLAYBACK_RATES.findIndex((r) => r >= curr - 0.01);
       const nextIdx = Math.min(
         PLAYBACK_RATES.length - 1,
@@ -2197,6 +2336,45 @@ function attachLatestLifecycleSnapshots(baseState: PodcastProjectState): Podcast
     [notify]
   );
 
+  const syncProjectAuthTokens = useCallback((nextToken?: string) => {
+    const cleanToken = nextToken?.trim() || undefined;
+    const patchProjectAuth = (proj: PodcastProjectState): PodcastProjectState => ({
+      ...proj,
+      llmConfig: proj.llmConfig ? { ...proj.llmConfig, authToken: cleanToken } : proj.llmConfig,
+      asrConfig: proj.asrConfig ? { ...proj.asrConfig, authToken: cleanToken } : proj.asrConfig,
+    });
+    setState((prev) => patchProjectAuth(prev));
+    setProjectTabs((prevTabs) => {
+      const nextTabs = prevTabs.map((t) => ({
+        ...t,
+        state: patchProjectAuth(t.state),
+      }));
+      projectTabsRef.current = nextTabs;
+      return nextTabs;
+    });
+  }, []);
+
+  const handleAccountAuthExpired = useCallback(
+    (reason?: string) => {
+      clearAccountSession();
+      setAccountSession(null);
+      setWalletBalancePoints(null);
+      setWalletTransactions([]);
+      setEntitlements(DEFAULT_FREE_ENTITLEMENTS);
+      setSubscriptionInfo(null);
+      setCachedAllowByok(false);
+      saveCachedUserEntitlements(null);
+      syncProjectAuthTokens(undefined);
+      const cleanReason =
+        reason?.trim() || '登录状态已过期或未登录，请重新登录声裁账号后使用云端 AI 服务';
+      setAccountModalTab('plans');
+      setAccountBannerMsg(cleanReason);
+      setAccountLoginModalOpen(true);
+      notify(`🔐 ${cleanReason}`);
+    },
+    [notify, syncProjectAuthTokens]
+  );
+
   useEffect(() => {
     let cancelled = false;
     if (!accountSession || accountSession.provider === 'demo' || !accountSession.token) {
@@ -2243,6 +2421,20 @@ function attachLatestLifecycleSnapshots(baseState: PodcastProjectState): Podcast
           setSubscriptionInfo(sub);
           setEntitlements(derivedEnt);
           saveCachedUserEntitlements(derivedEnt, accountSession.user.id);
+        } else if (walletRes.status === 'rejected' && entRes.status === 'rejected') {
+          const wErr = parseBillingError(String(walletRes.reason || ''));
+          const eErr = parseBillingError(String(entRes.reason || ''));
+          if (wErr.kind === 'auth' || eErr.kind === 'auth') {
+            handleAccountAuthExpired('登录状态已过期，请重新登录声裁账号');
+            return;
+          }
+          if (allowRetry) {
+            retryTimer = setTimeout(() => {
+              if (!cancelled) {
+                refreshWallet(false);
+              }
+            }, 2500);
+          }
         } else if (allowRetry) {
           retryTimer = setTimeout(() => {
             if (!cancelled) {
@@ -2670,15 +2862,10 @@ function attachLatestLifecycleSnapshots(baseState: PodcastProjectState): Podcast
     async (nextSession: AccountAuthSession) => {
       saveAccountSession(nextSession);
       setAccountSession(nextSession);
-      setState((prev) => ({
-        ...prev,
-        llmConfig: prev.llmConfig
-          ? { ...prev.llmConfig, authToken: nextSession.token }
-          : prev.llmConfig,
-      }));
+      syncProjectAuthTokens(nextSession.token);
       notify(`账号登录成功：欢迎回来，${nextSession.user.nickname}`);
     },
-    [notify]
+    [notify, syncProjectAuthTokens]
   );
 
   const handleAccountSessionUpdated = useCallback(
@@ -2701,14 +2888,9 @@ function attachLatestLifecycleSnapshots(baseState: PodcastProjectState): Podcast
     setCachedAllowByok(false);
     saveCachedUserEntitlements(null);
     setAccountLoginModalOpen(false);
-    setState((prev) => ({
-      ...prev,
-      llmConfig: prev.llmConfig
-        ? { ...prev.llmConfig, authToken: undefined }
-        : prev.llmConfig,
-    }));
+    syncProjectAuthTokens(undefined);
     notify('已退出账号登录');
-  }, [notify]);
+  }, [notify, syncProjectAuthTokens]);
 
   // ==================== Project File Management (New / Open / Save / Save As) ====================
 
@@ -2771,6 +2953,7 @@ function attachLatestLifecycleSnapshots(baseState: PodcastProjectState): Podcast
       );
       stateRef.current = nextApplied;
       setState(nextApplied);
+      setProjectOpenRev((v) => v + 1);
       setIsDirty(false);
       const subInfo = loaded.mountedSubtitleInfo;
       const subMsg = subInfo
@@ -3041,13 +3224,20 @@ function attachLatestLifecycleSnapshots(baseState: PodcastProjectState): Podcast
         tracksCount: stateToSave.tracks?.length,
         durationSec: resolveRecentProjectDurationSec(stateToSave),
       });
+      const op = resolveOperationForWorkspaceLayout(stateToSave.workspaceLayout);
       const planIdToSync =
         stateToSave.linkedPlanId || stateToSave.planningSnapshot?.planId;
       if (planIdToSync && res.savedPath) {
         syncRecordingArtifactsToPlan(planIdToSync, {
           projectFilePath: res.savedPath,
           projectTitle: stateToSave.projectTitle,
+          operation: { ...op, at: res.savedAt },
         });
+      } else if (res.savedPath) {
+        recordPlanOperation(
+          { projectFilePath: res.savedPath },
+          { ...op, at: res.savedAt }
+        );
       }
       setRecentProjects(loadRecentProjects());
       setIsDirty(false);
@@ -3396,6 +3586,7 @@ function attachLatestLifecycleSnapshots(baseState: PodcastProjectState): Podcast
 
       const liveLinkedPlanId = liveSnap.prep?.linkedPlanId?.trim() || undefined;
       setActiveAdminPage('none');
+      setProjectOpenRev((v) => v + 1);
       setState((prev) => ({
         ...prev,
         linkedPlanId: liveLinkedPlanId ?? prev.linkedPlanId,
@@ -3433,6 +3624,7 @@ function attachLatestLifecycleSnapshots(baseState: PodcastProjectState): Podcast
           projectFilePath: linkedProjPath,
           projectTitle: built.projectTitle,
           advanceStageTo: isTranscriptTarget ? 'transcript' : 'editing',
+          operation: { stage: 'editing', label: '导入录制工程' },
         });
       }
       if (linkedProjPath) {
@@ -4046,6 +4238,13 @@ function attachLatestLifecycleSnapshots(baseState: PodcastProjectState): Podcast
         }),
         true
       );
+      recordPlanOperation(
+        {
+          planId: stateRef.current.linkedPlanId || stateRef.current.planningSnapshot?.planId,
+          projectFilePath: stateRef.current.projectFilePath,
+        },
+        { stage: 'transcript', label: '完成转写' }
+      );
 
       const recognizedCount = Object.values(sidecarRes?.tracks ?? {}).reduce(
         (sum, tr) => sum + (tr.tokens?.length ?? 0),
@@ -4148,22 +4347,38 @@ function attachLatestLifecycleSnapshots(baseState: PodcastProjectState): Podcast
       return;
     }
     let earliestStartSec = Number.POSITIVE_INFINITY;
-    for (const m of timelineRef.current.mappedTokens) {
+    let foundSelected = 0;
+    const mapped = timelineRef.current.mappedTokens;
+    for (let i = 0; i < mapped.length; i++) {
+      const m = mapped[i];
       if (!m.token.deleted && selectedIds.has(m.tokenId)) {
-        earliestStartSec = Math.min(earliestStartSec, m.editedStartSec);
+        if (m.editedStartSec < earliestStartSec) {
+          earliestStartSec = m.editedStartSec;
+        }
+        foundSelected++;
+        if (foundSelected >= selectedIds.size) break;
       }
     }
     const operatorName = accountSession?.user?.nickname?.trim() || '剪辑台';
     const nextState: PodcastProjectState = {
       ...state,
       blocks: state.blocks.map((b) => {
-        let changed = false;
-        const nextTokens = b.tokens.map((t) => {
-          if (!selectedIds.has(t.id)) return t;
-          changed = true;
-          return { ...t, deleted: true, cutByWaveform: false, deletedBy: t.deletedBy || operatorName };
-        });
-        return changed ? { ...b, tokens: nextTokens } : b;
+        let hasHit = false;
+        for (let i = 0; i < b.tokens.length; i++) {
+          if (selectedIds.has(b.tokens[i].id)) {
+            hasHit = true;
+            break;
+          }
+        }
+        if (!hasHit) return b;
+        return {
+          ...b,
+          tokens: b.tokens.map((t) =>
+            selectedIds.has(t.id)
+              ? { ...t, deleted: true, cutByWaveform: false, deletedBy: t.deletedBy || operatorName }
+              : t
+          ),
+        };
       }),
       documentAnnotations: markDeleteAnnotationsConfirmedForTokens(
         state.documentAnnotations,
@@ -4177,16 +4392,7 @@ function attachLatestLifecycleSnapshots(baseState: PodcastProjectState): Podcast
       ? earliestStartSec
       : remapPlayheadAfterTimelineEdit(timelineRef.current, nextTimeline, playheadRef.current);
 
-    const isSilentCut = areSelectedTokensEffectivelySilent(
-      state,
-      timelineRef.current,
-      selectedIds
-    );
-    const skipPreroll = shouldSkipCutPreroll(
-      nextState,
-      isSilentCut,
-      nextState.waveformSelectionMode ?? 'snap'
-    );
+    const skipPreroll = false;
     const wasPlaying = isPlayingRef.current;
     mutateProject(() => nextState, true);
     setSelectedIds(new Set());
@@ -4215,13 +4421,23 @@ function attachLatestLifecycleSnapshots(baseState: PodcastProjectState): Podcast
       (prev) => ({
         ...prev,
         blocks: prev.blocks.map((b) => {
-          let changed = false;
-          const nextTokens = b.tokens.map((t) => {
-            if (!(selectedIds.has(t.id) && t.type !== 'silence')) return t;
-            changed = true;
-            return { ...t, trackMuted: true };
-          });
-          return changed ? { ...b, tokens: nextTokens } : b;
+          let hasHit = false;
+          for (let i = 0; i < b.tokens.length; i++) {
+            const t = b.tokens[i];
+            if (selectedIds.has(t.id) && t.type !== 'silence') {
+              hasHit = true;
+              break;
+            }
+          }
+          if (!hasHit) return b;
+          return {
+            ...b,
+            tokens: b.tokens.map((t) =>
+              selectedIds.has(t.id) && t.type !== 'silence'
+                ? { ...t, trackMuted: true }
+                : t
+            ),
+          };
         }),
       }),
       true
@@ -4235,11 +4451,20 @@ function attachLatestLifecycleSnapshots(baseState: PodcastProjectState): Podcast
       return;
     }
 
-    const selTokens = timeline.mappedTokens.filter(
-      (m) => !m.token.deleted && selectedIds.has(m.tokenId) && m.token.type !== 'silence'
-    );
-    const allBleeped = selTokens.length > 0 && selTokens.every((m) => Boolean(m.token.bleeped));
-    const nextBleepVal = !allBleeped;
+    let selCount = 0;
+    let allBleeped = true;
+    const mapped = timeline.mappedTokens;
+    for (let i = 0; i < mapped.length; i++) {
+      const m = mapped[i];
+      if (!m.token.deleted && selectedIds.has(m.tokenId)) {
+        if (m.token.type !== 'silence') {
+          selCount++;
+          if (!m.token.bleeped) allBleeped = false;
+        }
+        if (selCount >= selectedIds.size) break;
+      }
+    }
+    const nextBleepVal = !(selCount > 0 && allBleeped);
 
     if (nextBleepVal) {
       audioPreview.playBleepTone();
@@ -4248,17 +4473,27 @@ function attachLatestLifecycleSnapshots(baseState: PodcastProjectState): Podcast
       (prev) => ({
         ...prev,
         blocks: prev.blocks.map((b) => {
-          let changed = false;
-          const nextTokens = b.tokens.map((t) => {
-            if (!(selectedIds.has(t.id) && t.type !== 'silence')) return t;
-            changed = true;
-            return {
-              ...t,
-              bleeped: nextBleepVal,
-              bleepStyle: nextBleepVal ? ('sine_1khz_bleep' as const) : undefined,
-            };
-          });
-          return changed ? { ...b, tokens: nextTokens } : b;
+          let hasHit = false;
+          for (let i = 0; i < b.tokens.length; i++) {
+            const t = b.tokens[i];
+            if (selectedIds.has(t.id) && t.type !== 'silence') {
+              hasHit = true;
+              break;
+            }
+          }
+          if (!hasHit) return b;
+          return {
+            ...b,
+            tokens: b.tokens.map((t) =>
+              selectedIds.has(t.id) && t.type !== 'silence'
+                ? {
+                    ...t,
+                    bleeped: nextBleepVal,
+                    bleepStyle: nextBleepVal ? ('sine_1khz_bleep' as const) : undefined,
+                  }
+                : t
+            ),
+          };
         }),
       }),
       true
@@ -4585,27 +4820,20 @@ function attachLatestLifecycleSnapshots(baseState: PodcastProjectState): Podcast
         Math.max(2.8, 0.8 + (item.durationSec || 0.4) + 1.5)
       );
 
-      playheadRef.current = prerollSec;
-      setPlayheadSec(prerollSec);
-      audioPreview.requestSeek();
-
-      const resolved = resolveEditedPlayheadToSource(
+      const calAudition = reconcilePlayheadBeforePlay(
         stateRef.current,
         timelineRef.current,
         prerollSec
       );
-      syncActiveTargetForPlayhead(
-        stateRef.current,
-        timelineRef.current,
-        prerollSec,
-        resolved
-      );
+      const calibratedAuditionSec = calAudition.calibratedPlayheadSec;
+      audioPreview.requestSeek();
 
       isPlayingRef.current = true;
+      lastLiveSyncedStateRef.current = stateRef.current;
       audioPreview.startFromUserGesture(
         stateRef.current,
         timelineRef.current,
-        prerollSec,
+        calibratedAuditionSec,
         notify
       );
       setIsPlaying(true);
@@ -4620,7 +4848,7 @@ function attachLatestLifecycleSnapshots(baseState: PodcastProjectState): Podcast
         cutAuditionTimerRef.current = null;
       }, Math.round(listenDurationSec * 1000));
     },
-    [auditioningCutItemId, handleStopCutAudition, notify]
+    [auditioningCutItemId, handleStopCutAudition, notify, reconcilePlayheadBeforePlay]
   );
 
   const handleCancelPreferenceSmartCut = useCallback(() => {
@@ -5135,23 +5363,27 @@ function attachLatestLifecycleSnapshots(baseState: PodcastProjectState): Podcast
       endSec,
       action,
       targetSpeakerId,
-      { mode: selectionMode }
+      { mode: selectionMode, hiResEnvelopes: hiResEnvelopesRef.current }
     );
 
     const prevTotalSec = timeline.totalEditedDurationSec;
     const operatorName = accountSession?.user?.nickname?.trim() || '剪辑台';
-    const prevDeletedIds = new Set<string>();
-    for (const b of state.blocks) {
-      for (const t of b.tokens) {
-        if (t.deleted) prevDeletedIds.add(t.id);
-      }
-    }
     const newlyDeletedIds = new Set<string>();
     const taggedBlocks = outcome.nextBlocks.map((b, bIdx) => {
-      if (b === state.blocks[bIdx]) return b;
+      const prevBlk =
+        state.blocks[bIdx]?.blockId === b.blockId
+          ? state.blocks[bIdx]
+          : state.blocks.find((x) => x.blockId === b.blockId);
+      if (b === prevBlk) return b;
+      const prevBlockDeletedIds = new Set<string>();
+      if (prevBlk) {
+        for (const pt of prevBlk.tokens) {
+          if (pt.deleted) prevBlockDeletedIds.add(pt.id);
+        }
+      }
       let blockChanged = false;
       const nextTokens = b.tokens.map((t) => {
-        if (t.deleted && !prevDeletedIds.has(t.id)) {
+        if (t.deleted && !prevBlockDeletedIds.has(t.id)) {
           newlyDeletedIds.add(t.id);
           if (!t.deletedBy) {
             blockChanged = true;
@@ -5189,12 +5421,16 @@ function attachLatestLifecycleSnapshots(baseState: PodcastProjectState): Podcast
         ? (nextState.cutPrerollEnabled ?? true)
         : (nextState.pauseCutJumpEnabled ?? true));
     const backSec = nextState.cutPrerollSec ?? 3;
+    const smartSeamTag =
+      selectionMode === 'snap' && (outcome.seamOptimizedCount ?? 0) > 0
+        ? ' · 智能护字平滑切口'
+        : '';
     notify(
       shouldPrerollPlay
-        ? `✂️ 已删除全轨选区并自动从 ${backSec}s 前播放审听 (-${removedSec.toFixed(2)}s · 整段 ${outcome.fullDeletedCount} 项 / 边界与间隙 ${outcome.subwordTrimmedCount} 项)`
+        ? `✂️ 已删除全轨选区并自动从 ${backSec}s 前播放审听 (-${removedSec.toFixed(2)}s · 整段 ${outcome.fullDeletedCount} 项 / 边界与间隙 ${outcome.subwordTrimmedCount} 项${smartSeamTag})`
         : isSilentCut
           ? `✂️ 已删除空白选区 (-${removedSec.toFixed(2)}s · 空白不触发回听)`
-          : `✂️ 已删除全轨选区并后续吸附 (-${removedSec.toFixed(2)}s · 整段 ${outcome.fullDeletedCount} 项 / 边界与间隙 ${outcome.subwordTrimmedCount} 项)`
+          : `✂️ 已删除全轨选区并后续吸附 (-${removedSec.toFixed(2)}s · 整段 ${outcome.fullDeletedCount} 项 / 边界与间隙 ${outcome.subwordTrimmedCount} 项${smartSeamTag})`
     );
   };
 
@@ -5337,6 +5573,13 @@ function attachLatestLifecycleSnapshots(baseState: PodcastProjectState): Podcast
       });
       const out = await exportMasteredPodcastAudio(state, format);
       notify(`🎧 ${format.toUpperCase()} 成片已完成多轨合并与二次音量标准化 (-16.0 LUFS): ${out}`);
+      recordPlanOperation(
+        {
+          planId: state.linkedPlanId || state.planningSnapshot?.planId,
+          projectFilePath: state.projectFilePath,
+        },
+        { stage: 'editing', label: format === 'wav' ? '导出 WAV' : '导出 MP3' }
+      );
       return isTauriRuntime() && out ? out : null;
     } catch (err) {
       const msg = String(err);
@@ -5765,12 +6008,23 @@ function attachLatestLifecycleSnapshots(baseState: PodcastProjectState): Podcast
         notify('⚠️ 当前工程可播放时长不足，请先导入音频');
         return;
       }
+      const cal = reconcilePlayheadBeforePlay(
+        stateRef.current,
+        timelineRef.current,
+        playheadRef.current
+      );
+      const startSec = cal.calibratedPlayheadSec;
       if (!isPlayingRef.current) {
-        audioPreview.startFromUserGesture(stateRef.current, timelineRef.current, targetSec, notify);
+        hoverScrubActiveRef.current = false;
+        wasPlayingBeforeHoverScrubRef.current = false;
+        audioPreview.stopSkim();
+        isPlayingRef.current = true;
+        lastLiveSyncedStateRef.current = stateRef.current;
+        audioPreview.startFromUserGesture(stateRef.current, timelineRef.current, startSec, notify);
         setIsPlaying(true);
       }
     },
-    [seekToSec, notify]
+    [seekToSec, notify, reconcilePlayheadBeforePlay]
   );
 
   const handleSaveHighlight = (updated: HighlightClip) => {
@@ -6047,6 +6301,9 @@ function attachLatestLifecycleSnapshots(baseState: PodcastProjectState): Podcast
     }))
   );
   const stableRenameSpeakerTrack = useLatestCallback(handleRenameSpeakerTrack);
+  const stableDeleteSpeakerTrack = useLatestCallback((trackId: string) => {
+    void handleDeleteSpeakerTrack(trackId);
+  });
   const stableReorderBlocks = useLatestCallback((newBlocks: TranscriptBlock[]) => {
     mutateProject((p) => ({ ...p, blocks: newBlocks }));
   });
@@ -6156,19 +6413,26 @@ function attachLatestLifecycleSnapshots(baseState: PodcastProjectState): Podcast
     );
   });
   const stableShortenSilence = useLatestCallback((tokenId: string) => {
-    audioPreview.requestSeek();
-    mutateProject(
-      (p) => ({
-        ...p,
-        blocks: p.blocks.map((b) => ({
-          ...b,
-          tokens: b.tokens.map((t) =>
-            t.id === tokenId && t.type === 'silence' ? { ...t, durationSec: 0.45 } : t
-          ),
-        })),
-      }),
-      true
+    const targetMapped = timelineRef.current.mappedTokens.find(
+      (m) => !m.token.deleted && m.tokenId === tokenId
     );
+    const nextState: PodcastProjectState = {
+      ...state,
+      blocks: state.blocks.map((b) => ({
+        ...b,
+        tokens: b.tokens.map((t) =>
+          t.id === tokenId && t.type === 'silence' ? { ...t, durationSec: 0.45 } : t
+        ),
+      })),
+    };
+    const nextTimeline = getCachedEditedTimeline(nextState);
+    const seamSec = targetMapped
+      ? targetMapped.editedStartSec
+      : remapPlayheadAfterTimelineEdit(timelineRef.current, nextTimeline, playheadRef.current);
+    mutateProject(() => nextState, true);
+    playFromCutSeamPreroll(nextState, nextTimeline, seamSec, undefined, {
+      skipPreroll: false,
+    });
   });
   const stableAcceptAllAiCorrections = useLatestCallback(handleAcceptAllAiCorrections);
   const stableApplyManualCorrection = useLatestCallback(handleApplyManualCorrection);
@@ -6634,16 +6898,7 @@ function attachLatestLifecycleSnapshots(baseState: PodcastProjectState): Podcast
       idSet.forEach((id) => next.delete(id));
       return next;
     });
-    const isSilentCut = areSelectedTokensEffectivelySilent(
-      state,
-      timelineRef.current,
-      idSet
-    );
-    const skipPreroll = shouldSkipCutPreroll(
-      nextState,
-      isSilentCut,
-      nextState.waveformSelectionMode ?? 'snap'
-    );
+    const skipPreroll = false;
     const wasPlaying = isPlayingRef.current;
     playFromCutSeamPreroll(nextState, nextTimeline, seamSec, undefined, {
       skipPreroll,
@@ -6703,14 +6958,8 @@ function attachLatestLifecycleSnapshots(baseState: PodcastProjectState): Podcast
     const seamSec = Number.isFinite(earliestStartSec)
       ? earliestStartSec
       : remapPlayheadAfterTimelineEdit(timelineRef.current, nextTimeline, playheadRef.current);
-    const isSilentCut = areSelectedTokensEffectivelySilent(state, timelineRef.current, idSet);
-    const skipPreroll = shouldSkipCutPreroll(
-      nextState,
-      isSilentCut,
-      nextState.waveformSelectionMode ?? 'snap'
-    );
     mutateProject(() => nextState, true);
-    playFromCutSeamPreroll(nextState, nextTimeline, seamSec, undefined, { skipPreroll });
+    playFromCutSeamPreroll(nextState, nextTimeline, seamSec, undefined, { skipPreroll: false });
     notify(`✓ 已确认剪除「${ann.authorName}」的删除建议（文稿同步标为已确认）`);
   });
 
@@ -6999,6 +7248,21 @@ function attachLatestLifecycleSnapshots(baseState: PodcastProjectState): Podcast
           setRetranscribeModalOpen(false);
           setPendingImportFiles(null);
         }}
+        onRemovePendingTrack={
+          pendingImportFiles
+            ? (index) => {
+                setPendingImportFiles((prev) => {
+                  if (!prev) return null;
+                  if (prev.kind === 'native') {
+                    const nextPaths = prev.paths.filter((_, i) => i !== index);
+                    return nextPaths.length > 0 ? { kind: 'native', paths: nextPaths } : null;
+                  }
+                  const nextFiles = prev.files.filter((_, i) => i !== index);
+                  return nextFiles.length > 0 ? { kind: 'browser', files: nextFiles } : null;
+                });
+              }
+            : undefined
+        }
         onConfirm={handleConfirmRetranscribe}
       />
 
@@ -7225,6 +7489,7 @@ function attachLatestLifecycleSnapshots(baseState: PodcastProjectState): Podcast
                   onToggleTrackSolo={stableToggleTrackSolo}
                   onToggleTrackMute={stableToggleTrackMute}
                   onRenameSpeakerTrack={stableRenameSpeakerTrack}
+                  onDeleteTrack={stableDeleteSpeakerTrack}
                   onSeekToHighlight={stableSeekToHighlight}
                   onRemoveHighlight={stableRemoveHighlight}
                   onAiAutoFillHighlights={stableAiAutoFillHighlights}
@@ -7355,6 +7620,10 @@ function attachLatestLifecycleSnapshots(baseState: PodcastProjectState): Podcast
                         lastSavedAt: res.savedAt,
                       }));
                       setIsDirty(false);
+                      recordPlanOperation(
+                        { planId: plan.id, projectFilePath: res.savedPath },
+                        { stage: 'outline', label: '保存大纲', at: res.savedAt }
+                      );
                     }
                   } catch {
                     // 已写入工程状态，定时自动保存会兜底
@@ -7773,6 +8042,7 @@ function attachLatestLifecycleSnapshots(baseState: PodcastProjectState): Podcast
                 return null;
               }}
               onRequestUpgrade={openBillingUpgradeModal}
+              onRequestLogin={handleAccountAuthExpired}
               onUpdateState={mutateProject}
               onSeekToSec={stableSeekToSec}
               onExportProjectAudio={handleExportMasterAudio}
@@ -8024,6 +8294,7 @@ function attachLatestLifecycleSnapshots(baseState: PodcastProjectState): Podcast
         ) : (
           <WaveformEditorBar
             isMainStage
+            projectOpenRev={projectOpenRev}
             onInsertSilenceAtPlayhead={stableInsertSilenceAtPlayhead}
             state={state}
             timeline={timeline}
@@ -8048,6 +8319,7 @@ function attachLatestLifecycleSnapshots(baseState: PodcastProjectState): Podcast
             onWaveformCutAction={stableWaveformCutAction}
             onToggleTrackSolo={stableToggleTrackSolo}
             onToggleTrackMute={stableToggleTrackMute}
+            onDeleteTrack={stableDeleteSpeakerTrack}
             onToggleBgmSolo={stableToggleBgmSolo}
             onToggleBgmMute={stableToggleBgmMute}
             onImportBgm={stableImportBgm}
@@ -8185,6 +8457,7 @@ function attachLatestLifecycleSnapshots(baseState: PodcastProjectState): Podcast
         hasWorkspaceContent &&
         (state.workspaceLayout ?? 'multitrack') === 'transcript' && (
         <WaveformEditorBar
+          projectOpenRev={projectOpenRev}
           state={state}
           timeline={timeline}
           isPlaying={isPlaying}
@@ -8202,6 +8475,7 @@ function attachLatestLifecycleSnapshots(baseState: PodcastProjectState): Podcast
           onWaveformCutAction={stableWaveformCutAction}
           onToggleTrackSolo={stableToggleTrackSolo}
           onToggleTrackMute={stableToggleTrackMute}
+          onDeleteTrack={stableDeleteSpeakerTrack}
           onToggleBgmSolo={stableToggleBgmSolo}
           onToggleBgmMute={stableToggleBgmMute}
           onImportBgm={stableImportBgm}
@@ -8231,6 +8505,7 @@ function attachLatestLifecycleSnapshots(baseState: PodcastProjectState): Podcast
             onRequestUpgrade={openBillingUpgradeModal}
             onClose={() => setImportModalOpen(false)}
             onUpdateState={mutateProject}
+            onDeleteTrack={stableDeleteSpeakerTrack}
             onPickNativeAudioFiles={() => void handlePickNativeAudioFiles()}
             onPickBrowserAudioFiles={(files) => void handlePickBrowserAudioFiles(files)}
             onOpenProjectFile={() => void handleOpenProjectFile()}

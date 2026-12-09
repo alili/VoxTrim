@@ -153,18 +153,79 @@ export const HighlightEditModal: React.FC<HighlightEditModalProps> = ({
 
     const startPerf = performance.now();
     const originMs = startMs;
+    const targetSec = Math.max(0, startMs / 1000);
+    let audioConfirmed = false;
+    let baselineSec = targetSec;
+    let lastRecalibratePerf = startPerf;
 
     const checkLoop = () => {
-      const elapsed = performance.now() - startPerf;
-      let currentMs = originMs + elapsed;
-      if (audio && !audio.paused && Number.isFinite(audio.currentTime) && audio.currentTime > 0) {
-        const audioPosMs = audio.currentTime * 1000;
-        if (Math.abs(audioPosMs - currentMs) < 600) {
-          currentMs = audioPosMs;
+      if (audio) {
+        const nowPerf = performance.now();
+        const isReadyPlaying =
+          !audio.paused && !audio.ended && !audio.seeking && audio.readyState >= 2;
+        if (!audioConfirmed) {
+          if (
+            isReadyPlaying &&
+            Number.isFinite(audio.currentTime) &&
+            audio.currentTime >= targetSec - 0.12 &&
+            audio.currentTime - baselineSec >= 0.006
+          ) {
+            audioConfirmed = true;
+            const confirmedMs = Math.max(originMs, audio.currentTime * 1000);
+            setPlayheadMs(confirmedMs);
+            if (confirmedMs >= endMs || audio.ended) {
+              stopAudio();
+              return;
+            }
+          } else {
+            // 音频尚未真正对齐并推进前，游标保持在起点不提前移动，必要时自动重校准
+            setPlayheadMs(originMs);
+            if (nowPerf - startPerf >= 350 && nowPerf - lastRecalibratePerf >= 400) {
+              lastRecalibratePerf = nowPerf;
+              if (
+                audio.readyState >= 1 &&
+                !audio.seeking &&
+                Math.abs(audio.currentTime - targetSec) > 0.15
+              ) {
+                try {
+                  audio.currentTime = targetSec;
+                  baselineSec =
+                    Math.abs(audio.currentTime - targetSec) <= 0.12
+                      ? Math.max(targetSec, audio.currentTime)
+                      : targetSec;
+                } catch {
+                  // Ignore transient seek race
+                }
+              }
+              if (audio.paused && !audio.ended && !audio.seeking) {
+                void audio.play().catch(() => {});
+              }
+            }
+          }
+          animFrameRef.current = requestAnimationFrame(checkLoop);
+          return;
         }
+
+        if (audio.ended) {
+          stopAudio();
+          return;
+        }
+        if (isReadyPlaying && Number.isFinite(audio.currentTime)) {
+          const currentMs = audio.currentTime * 1000;
+          setPlayheadMs(currentMs);
+          if (currentMs >= endMs) {
+            stopAudio();
+            return;
+          }
+        }
+        animFrameRef.current = requestAnimationFrame(checkLoop);
+        return;
       }
+
+      const elapsed = performance.now() - startPerf;
+      const currentMs = originMs + elapsed;
       setPlayheadMs(currentMs);
-      if (currentMs >= endMs || (audio && audio.ended)) {
+      if (currentMs >= endMs) {
         stopAudio();
       } else {
         animFrameRef.current = requestAnimationFrame(checkLoop);

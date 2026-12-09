@@ -7,11 +7,14 @@ import {
   getMonthGridDays,
   getNextLifecycleStage,
   getPlanStageRawDate,
+  getStudioPlanPublishDateKey,
   getUnscheduledPlans,
   groupCalendarEventsByDate,
+  isStudioPastPlan,
   normalizePlanToLifecycleStage,
   parseToDateKey,
   parseToTimePart,
+  partitionStudioPlans,
   updatePlanStageDateTime,
 } from '../engine/planningCalendar';
 import {
@@ -389,5 +392,83 @@ describe('planningCalendar & episode lifecycle', () => {
       byTemplateId: {},
       unassigned: 4,
     });
+  });
+
+  it('partitions studio active plans and past plans sorted by publish date desc', () => {
+    const nowMs = new Date('2026-12-07T09:00:00+08:00').getTime();
+
+    const activeEditing = createEmptyEpisodePlan({
+      id: 'p_active_edit',
+      title: '进行中剪辑',
+      status: 'editing',
+      plannedPublishDate: '2026-12-10',
+    });
+    const futureScheduled = createEmptyEpisodePlan({
+      id: 'p_future_sched',
+      title: '未来定时发布',
+      status: 'published',
+      plannedPublishDate: '2026-12-12 07:00',
+    });
+    const pastByDate = createEmptyEpisodePlan({
+      id: 'p_past_date',
+      title: '已过发布日',
+      status: 'editing',
+      plannedPublishDate: '2026-12-02',
+    });
+    const pastNoDatePublished = createEmptyEpisodePlan({
+      id: 'p_past_pub_nodate',
+      title: '无日期已发布',
+      status: 'published',
+      plannedPublishDate: '',
+      plannedRecordDate: '2026-12-04',
+    });
+    const pastByHistory = createEmptyEpisodePlan({
+      id: 'p_past_history',
+      title: '立即发布记录',
+      status: 'review',
+      plannedPublishDate: '2026-12-15',
+    });
+
+    const linkedMap = new Map([
+      [
+        futureScheduled.id,
+        {
+          publishConfig: {
+            episodeMeta: { scheduledAt: '2026-12-12T07:00' },
+            publishHistory: [{ status: 'success', mode: 'schedule', publishedAt: '2026-12-06T10:00:00Z' }],
+          },
+        },
+      ],
+      [
+        pastByHistory.id,
+        {
+          publishConfig: {
+            publishHistory: [{ status: 'success', mode: 'publish', publishedAt: '2026-12-06T12:00:00Z' }],
+          },
+        },
+      ],
+    ]);
+
+    expect(isStudioPastPlan(activeEditing, null, nowMs)).toBe(false);
+    expect(isStudioPastPlan(futureScheduled, linkedMap.get(futureScheduled.id), nowMs)).toBe(false);
+    expect(isStudioPastPlan(pastByDate, null, nowMs)).toBe(true);
+    expect(isStudioPastPlan(pastNoDatePublished, null, nowMs)).toBe(true);
+    expect(isStudioPastPlan(pastByHistory, linkedMap.get(pastByHistory.id), nowMs)).toBe(true);
+
+    expect(getStudioPlanPublishDateKey(pastByHistory, linkedMap.get(pastByHistory.id))).toBe('2026-12-06');
+    expect(getStudioPlanPublishDateKey(pastNoDatePublished, null)).toBe('2026-12-04');
+    expect(getStudioPlanPublishDateKey(pastByDate, null)).toBe('2026-12-02');
+
+    const { activePlans, pastPlans } = partitionStudioPlans(
+      [pastByDate, activeEditing, pastNoDatePublished, futureScheduled, pastByHistory],
+      (pl) => linkedMap.get(pl.id),
+      nowMs
+    );
+    expect(activePlans.map((p) => p.id)).toEqual(['p_active_edit', 'p_future_sched']);
+    expect(pastPlans.map((p) => p.id)).toEqual([
+      'p_past_history',
+      'p_past_pub_nodate',
+      'p_past_date',
+    ]);
   });
 });

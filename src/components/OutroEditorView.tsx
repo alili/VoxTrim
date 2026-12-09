@@ -22,7 +22,11 @@ import {
   resolveWaveformZoomShortcutAction,
   TimelineComputation,
 } from '../engine/timelineEngine';
-import { audioPreview, resolveEditedPlayheadToSource } from '../engine/audioPreviewEngine';
+import {
+  audioPreview,
+  calibratePlayheadForStart,
+  resolveEditedPlayheadToSource,
+} from '../engine/audioPreviewEngine';
 import {
   computeLegacyPeaksCalibration,
   computeSharedReferenceCeiling,
@@ -285,6 +289,7 @@ export const OutroEditorView: React.FC<OutroEditorViewProps> = ({
     playheadRef.current = clamped;
     setPlayheadSec(clamped);
     updatePlayheadDom(clamped);
+    audioPreview.requestSeek();
     if (isPlaying) {
       audioPreview.syncMultiTrackPlayback(stateRef.current, timelineRef.current, clamped, true);
     }
@@ -330,10 +335,15 @@ export const OutroEditorView: React.FC<OutroEditorViewProps> = ({
       setIsPlaying(false);
       return;
     }
-    const startAt =
+    const rawStartAt =
       playheadRef.current < viewStartSec || playheadRef.current >= totalEditedSec - 0.1
         ? outroStartSec
         : playheadRef.current;
+    const startAt = calibratePlayheadForStart(
+      stateRef.current,
+      timelineRef.current,
+      rawStartAt
+    ).calibratedPlayheadSec;
     playheadRef.current = startAt;
     setPlayheadSec(startAt);
     updatePlayheadDom(startAt);

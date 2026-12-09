@@ -26,7 +26,8 @@ import {
   selectActiveShow,
 } from '../engine/planningStore';
 import { LIFECYCLE_STAGE_MAP } from '../engine/planningCalendar';
-import { resolveShowNearestTask } from '../engine/planningUrgency';
+import { resolveShowRecentTask } from '../engine/planningUrgency';
+import { formatRecentTime } from '../engine/recentProjects';
 import { peekPodcraftProjectFromPathOrUrl } from '../engine/tauriBridge';
 import { loadRecentLiveSessions, useLiveSession } from '../engine/liveSessionStore';
 import { formatLiveMmSs } from '../engine/liveMinutesExporter';
@@ -205,9 +206,9 @@ export const WelcomeScreen: React.FC<WelcomeScreenProps> = ({
     };
   }, [primaryShow, openProjects]);
 
-  const nearestTask = useMemo(() => {
+  const recentTask = useMemo(() => {
     if (!primaryShow) return null;
-    return resolveShowNearestTask(primaryShow.show, primaryShow.plans, (pl) => {
+    return resolveShowRecentTask(primaryShow.show, primaryShow.plans, (pl) => {
       const lp = pl.linkedProjectPath?.trim() || '';
       const openMatched = openProjects.find(
         (proj) => proj.linkedPlanId === pl.id || (Boolean(lp) && proj.projectFilePath === lp)
@@ -610,55 +611,56 @@ export const WelcomeScreen: React.FC<WelcomeScreenProps> = ({
 
           {hasShows && primaryShow && (
             <div className="pt-2.5 border-t border-zinc-800/70">
-              {nearestTask ? (
+              {recentTask ? (
                 <button
                   type="button"
                   onClick={() => {
                     if (onOpenNearestTask) {
                       void onOpenNearestTask({
                         showId: primaryShow.show.id,
-                        plan: nearestTask.plan,
-                        stage: nearestTask.stage,
+                        plan: recentTask.plan,
+                        stage: recentTask.stage,
                       });
                     } else {
                       onOpenPlanning('plan', {
                         showId: primaryShow.show.id,
-                        planId: nearestTask.plan.id,
+                        planId: recentTask.plan.id,
                       });
                     }
                   }}
-                  title={nearestTask.urgency.reason}
+                  title={`最近操作：${recentTask.actionLabel}${
+                    recentTask.operatedAtMs > 0
+                      ? ` · ${formatRecentTime(recentTask.operatedAtMs)}`
+                      : ''
+                  }`}
                   className="group w-full px-3 py-2 rounded-xl border border-indigo-500/25 bg-zinc-950/75 hover:bg-zinc-900 hover:border-indigo-400/50 text-left flex items-center justify-between gap-3 transition cursor-pointer"
                 >
                   <div className="flex items-center gap-2 min-w-0 flex-1">
                     <span
                       className={`w-2 h-2 rounded-full shrink-0 ${
-                        LIFECYCLE_STAGE_MAP[nearestTask.stage].dotCls
+                        LIFECYCLE_STAGE_MAP[recentTask.stage].dotCls
                       }`}
                     />
                     <span className="text-[11px] text-zinc-400 shrink-0">最近任务</span>
                     <div className="flex items-center gap-1.5 min-w-0 flex-1">
                       <span className="text-xs font-semibold text-zinc-100 group-hover:text-white truncate">
-                        {nearestTask.episodeTitle}
+                        {recentTask.episodeTitle}
                       </span>
                       <span className="text-xs text-zinc-500 shrink-0">/</span>
                       <span
                         className={`px-1.5 py-0.5 rounded-md border text-[10.5px] font-medium shrink-0 ${
-                          LIFECYCLE_STAGE_MAP[nearestTask.stage].badgeCls
+                          LIFECYCLE_STAGE_MAP[recentTask.stage].badgeCls
                         }`}
                       >
-                        {nearestTask.stageLabel}
+                        {recentTask.stageLabel}
                       </span>
                     </div>
-                    {nearestTask.urgency.badgeLabel ? (
-                      <span className="hidden sm:inline-flex px-1.5 py-0.5 rounded-full border border-rose-500/35 bg-rose-500/15 text-[10px] font-medium text-rose-200 shrink-0">
-                        {nearestTask.urgency.badgeLabel}
-                      </span>
-                    ) : nearestTask.scheduleHint ? (
-                      <span className="hidden sm:inline-flex text-[10.5px] text-zinc-400 shrink-0">
-                        {nearestTask.scheduleHint}
-                      </span>
-                    ) : null}
+                    <span className="hidden sm:inline-flex text-[10.5px] text-zinc-400 shrink-0">
+                      {recentTask.actionLabel}
+                      {recentTask.operatedAtMs > 0
+                        ? ` · ${formatRecentTime(recentTask.operatedAtMs)}`
+                        : ''}
+                    </span>
                   </div>
                   <span className="text-[11px] font-medium text-indigo-300 group-hover:text-indigo-200 inline-flex items-center gap-1 shrink-0">
                     <span>快速打开</span>
@@ -672,7 +674,7 @@ export const WelcomeScreen: React.FC<WelcomeScreenProps> = ({
                   className="w-full px-3 py-2 rounded-xl border border-dashed border-zinc-800 bg-zinc-950/45 hover:bg-zinc-900/70 hover:border-zinc-700 text-left flex items-center justify-between gap-2 transition cursor-pointer"
                 >
                   <span className="text-[11px] text-zinc-400">
-                    当前节目暂无待办任务
+                    当前节目暂无最近任务
                   </span>
                   <span className="text-[11px] font-medium text-indigo-300 hover:text-indigo-200 shrink-0">
                     新建规划 →

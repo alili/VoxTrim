@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { requestConfirm } from './ConfirmDialog';
 import {
+  Archive,
   ArrowDown,
   ArrowUp,
   ArrowUpDown,
@@ -9,6 +10,8 @@ import {
   BookOpen,
   Calendar as CalendarIcon,
   Check,
+  ChevronDown,
+  ChevronRight,
   Cloud,
   CloudOff,
   Copy,
@@ -140,10 +143,11 @@ import {
   EPISODE_LIFECYCLE_STAGES,
   formatLocalDateKey,
   getLifecycleStageDependency,
+  getStudioPlanPublishDateKey,
   hasPlanRecordingFiles,
-  isPlanPastPublishTime,
   normalizePlanToLifecycleStage,
   parseToDateKey,
+  partitionStudioPlans,
 } from '../engine/planningCalendar';
 import {
   DEFAULT_FREE_ENTITLEMENTS,
@@ -578,6 +582,7 @@ export const PlanningWorkspace: React.FC<PlanningWorkspaceProps> = ({
   const [rawXmlDraft, setRawXmlDraft] = useState('');
   const [rssLoading, setRssLoading] = useState(false);
   const [rssSearch, setRssSearch] = useState('');
+  const [pastPlansExpanded, setPastPlansExpanded] = useState(true);
   const [expandedEpisodeId, setExpandedEpisodeId] = useState<string | null>(null);
 
   // 人物库状态
@@ -811,29 +816,32 @@ export const PlanningWorkspace: React.FC<PlanningWorkspaceProps> = ({
     [studio, activeShow?.id]
   );
 
-  const showPlans = useMemo(
-    () =>
-      rawShowPlans.filter((pl) => {
+  const { showPlans, pastShowPlans } = useMemo(() => {
+    const { activePlans, pastPlans } = partitionStudioPlans(
+      rawShowPlans,
+      (pl) => {
         const linkedPath = pl.linkedProjectPath?.trim() || '';
         const isCurrentEditorProj =
           projectState.linkedPlanId === pl.id ||
           (Boolean(linkedPath) && projectState.projectFilePath === linkedPath);
-        const linkedProj = isCurrentEditorProj
+        return isCurrentEditorProj
           ? projectState
           : (linkedPath ? parsedProjectCacheRef.current.get(linkedPath) : null) ||
-            (studio.activePlanId === pl.id ? loadedLinkedProject : null);
-        return !isPlanPastPublishTime(pl, linkedProj, nowMs);
-      }),
-    [rawShowPlans, projectState, loadedLinkedProject, studio.activePlanId, nowMs, peekedProjectRev]
-  );
+              (studio.activePlanId === pl.id ? loadedLinkedProject : null);
+      },
+      nowMs
+    );
+    return { showPlans: activePlans, pastShowPlans: pastPlans };
+  }, [rawShowPlans, projectState, loadedLinkedProject, studio.activePlanId, nowMs, peekedProjectRev]);
 
   const activePlan = useMemo(() => {
     return (
-      showPlans.find((p) => p.id === studio.activePlanId) ||
+      rawShowPlans.find((p) => p.id === studio.activePlanId) ||
       showPlans[0] ||
+      pastShowPlans[0] ||
       null
     );
-  }, [showPlans, studio.activePlanId]);
+  }, [rawShowPlans, showPlans, pastShowPlans, studio.activePlanId]);
 
   // 选中策划单时，自动加载其关联的（本地/云端）工程文件到当前工作区，后续可直接打开各步骤配置
   useEffect(() => {
@@ -928,13 +936,31 @@ export const PlanningWorkspace: React.FC<PlanningWorkspaceProps> = ({
 
   const updateActivePlan = (updater: (prev: EpisodePlan) => EpisodePlan) => {
     if (!activePlan) return;
+    const nowIso = new Date().toISOString();
     setStudio((prev) => ({
       ...prev,
-      plans: prev.plans.map((p) =>
-        p.id === activePlan.id
-          ? { ...updater(p), updatedAt: new Date().toISOString() }
-          : p
-      ),
+      updatedAt: nowIso,
+      plans: prev.plans.map((p) => {
+        if (p.id !== activePlan.id) return p;
+        const next = updater(p);
+        const linkedProjectChanged =
+          (next.linkedProjectPath || '').trim() !== (p.linkedProjectPath || '').trim() &&
+          Boolean((next.linkedProjectPath || '').trim());
+        const recordingChanged =
+          (next.linkedRecordingDir || '').trim() !== (p.linkedRecordingDir || '').trim() ||
+          JSON.stringify(next.linkedRecordingFiles || []) !==
+            JSON.stringify(p.linkedRecordingFiles || []);
+        const op = linkedProjectChanged
+          ? { stage: 'editing' as const, label: '关联工程', at: nowIso }
+          : recordingChanged
+          ? { stage: 'recording' as const, label: '关联录音', at: nowIso }
+          : { stage: 'outline' as const, label: '保存大纲', at: nowIso };
+        return {
+          ...next,
+          lastOperation: op,
+          updatedAt: nowIso,
+        };
+      }),
     }));
   };
 
@@ -1341,16 +1367,16 @@ export const PlanningWorkspace: React.FC<PlanningWorkspaceProps> = ({
   const [editingTemplateId, setEditingTemplateId] = useState<string | null>(null);
 
   const nextSuggestedEpisodeNumber = useMemo(
-    () => inferNextEpisodeNumber(activePastEpisodes, showPlans, activeEffectiveTemplate),
-    [activePastEpisodes, showPlans, activeEffectiveTemplate]
+    () => inferNextEpisodeNumber(activePastEpisodes, rawShowPlans, activeEffectiveTemplate),
+    [activePastEpisodes, rawShowPlans, activeEffectiveTemplate]
   );
 
   const filterSuggestedEpisodeNumber = useMemo(
     () =>
       activeFilterTemplate
-        ? inferNextEpisodeNumber(activePastEpisodes, showPlans, activeFilterTemplate)
+        ? inferNextEpisodeNumber(activePastEpisodes, rawShowPlans, activeFilterTemplate)
         : nextSuggestedEpisodeNumber,
-    [activeFilterTemplate, activePastEpisodes, showPlans, nextSuggestedEpisodeNumber]
+    [activeFilterTemplate, activePastEpisodes, rawShowPlans, nextSuggestedEpisodeNumber]
   );
 
   useEffect(() => {
@@ -1589,13 +1615,13 @@ export const PlanningWorkspace: React.FC<PlanningWorkspaceProps> = ({
     const orderedIds = filteredShowPlans.map((p) => p.id);
     setStudio((prev) => ({
       ...prev,
+      updatedAt: new Date().toISOString(),
       plans: prev.plans.map((p) => {
         const idx = orderedIds.indexOf(p.id);
         if (idx === -1) return p;
         return {
           ...p,
           episodeNumber: startNum + idx,
-          updatedAt: new Date().toISOString(),
         };
       }),
     }));
@@ -1613,6 +1639,25 @@ export const PlanningWorkspace: React.FC<PlanningWorkspaceProps> = ({
         ep.summary.toLowerCase().includes(q)
     );
   }, [activePastEpisodes, rssSearch]);
+
+  const filteredPastShowPlans = useMemo(() => {
+    const q = rssSearch.trim().toLowerCase();
+    if (!q) return pastShowPlans;
+    return pastShowPlans.filter((pl) => {
+      const formatted = getPlanFormattedTitle(pl, activeShow).toLowerCase();
+      const rawTitle = (pl.title || '').toLowerCase();
+      const topic = (pl.selectedTopicTitle || '').toLowerCase();
+      const notes = (pl.guestNotes || '').toLowerCase();
+      const dateKey = getStudioPlanPublishDateKey(pl, null).toLowerCase();
+      return (
+        formatted.includes(q) ||
+        rawTitle.includes(q) ||
+        topic.includes(q) ||
+        notes.includes(q) ||
+        dateKey.includes(q)
+      );
+    });
+  }, [pastShowPlans, rssSearch, activeShow]);
 
   const filteredPeople = useMemo(() => {
     const q = peopleSearch.trim().toLowerCase();
@@ -1896,7 +1941,7 @@ export const PlanningWorkspace: React.FC<PlanningWorkspaceProps> = ({
         title: '',
         titleTemplateId: nextTitleTemplateId,
         episodeNumber: targetTemplate
-          ? inferNextEpisodeNumber(activePastEpisodes, showPlans, targetTemplate)
+          ? inferNextEpisodeNumber(activePastEpisodes, rawShowPlans, targetTemplate)
           : null,
         showId: activeShow?.id,
         hostIds: defaultHostIds,
@@ -3347,7 +3392,9 @@ export const PlanningWorkspace: React.FC<PlanningWorkspaceProps> = ({
                       <Rss className="w-4 h-4" />
                       <span>节目 RSS 与过往单集</span>
                     </span>
-                    <span className="text-[11px] opacity-80">{activePastEpisodes.length}</span>
+                    <span className="text-[11px] opacity-80">
+                      {pastShowPlans.length + activePastEpisodes.length}
+                    </span>
                   </button>
 
                   {onOpenProjectFilePath && (
@@ -3844,6 +3891,119 @@ export const PlanningWorkspace: React.FC<PlanningWorkspaceProps> = ({
                     </div>
                   );
                 }))}
+
+                {pastShowPlans.length > 0 && (
+                  <div className="pt-2 mt-2 border-t border-zinc-800/80 space-y-1.5">
+                    <button
+                      type="button"
+                      onClick={() => setPastPlansExpanded((v) => !v)}
+                      className="w-full px-1.5 py-1 rounded-lg hover:bg-zinc-900/70 flex items-center justify-between gap-1.5 text-[11px] font-semibold text-zinc-400 hover:text-zinc-200 cursor-pointer transition"
+                    >
+                      <span className="flex items-center gap-1.5 min-w-0">
+                        <Archive className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                        <span className="truncate">往期节目</span>
+                        <span className="text-[10px] text-zinc-500 font-normal shrink-0">
+                          工作台产出
+                        </span>
+                      </span>
+                      <span className="flex items-center gap-1 shrink-0">
+                        <span className="px-1.5 py-0.2 rounded-full bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 text-[10px]">
+                          {pastShowPlans.length}
+                        </span>
+                        {pastPlansExpanded ? (
+                          <ChevronDown className="w-3.5 h-3.5 text-zinc-500" />
+                        ) : (
+                          <ChevronRight className="w-3.5 h-3.5 text-zinc-500" />
+                        )}
+                      </span>
+                    </button>
+
+                    {pastPlansExpanded && (
+                      <div className="space-y-1">
+                        {pastShowPlans.map((pl) => {
+                          const isActive =
+                            activePlan?.id === pl.id && workspaceSubView === 'plan';
+                          const displayTitle = getPlanFormattedTitle(pl, activeShow);
+                          const lp = pl.linkedProjectPath?.trim() || '';
+                          const linkedProj =
+                            projectState.linkedPlanId === pl.id ||
+                            (Boolean(lp) && projectState.projectFilePath === lp)
+                              ? projectState
+                              : (lp ? parsedProjectCacheRef.current.get(lp) : null) ||
+                                (studio.activePlanId === pl.id ? loadedLinkedProject : null);
+                          const pubDateKey = getStudioPlanPublishDateKey(pl, linkedProj);
+
+                          return (
+                            <div
+                              key={pl.id}
+                              onClick={() => {
+                                setStudio((prev) => ({ ...prev, activePlanId: pl.id }));
+                                setWorkspaceSubView('plan');
+                              }}
+                              className={`group p-2 rounded-xl border cursor-pointer transition ${
+                                isActive
+                                  ? 'bg-emerald-500/15 border-emerald-500/45 text-zinc-100'
+                                  : 'bg-zinc-950/60 border-zinc-800/80 text-zinc-300 hover:bg-zinc-900/70 hover:border-zinc-700'
+                              }`}
+                            >
+                              <div className="flex items-start justify-between gap-1.5">
+                                <div className="text-[11.5px] font-medium truncate flex-1">
+                                  {displayTitle}
+                                </div>
+                                {rawShowPlans.length > 1 && (
+                                  <button
+                                    type="button"
+                                    onClick={async (e) => {
+                                      e.stopPropagation();
+                                      const ok = await requestConfirm({
+                                        title: '确认删除往期节目记录',
+                                        message: `确定要删除工作台往期节目「${displayTitle}」吗？该操作不可恢复。`,
+                                      });
+                                      if (!ok) return;
+                                      setStudio((prev) => {
+                                        const restAll = prev.plans.filter((x) => x.id !== pl.id);
+                                        const restForShow = restAll.filter(
+                                          (x) => !x.showId || x.showId === activeShow.id
+                                        );
+                                        return {
+                                          ...prev,
+                                          plans: restAll,
+                                          activePlanId:
+                                            prev.activePlanId === pl.id
+                                              ? restForShow[0]?.id || null
+                                              : prev.activePlanId,
+                                        };
+                                      });
+                                    }}
+                                    className="opacity-0 group-hover:opacity-100 p-0.5 text-zinc-500 hover:text-rose-400 cursor-pointer shrink-0"
+                                    title="删除记录"
+                                  >
+                                    <Trash2 className="w-3 h-3" />
+                                  </button>
+                                )}
+                              </div>
+                              <div className="mt-1 flex items-center justify-between gap-1.5 text-[10px] text-zinc-400">
+                                <div className="flex items-center gap-1 min-w-0">
+                                  <span className="px-1.5 py-0.2 rounded bg-emerald-500/15 border border-emerald-500/35 text-emerald-200 font-medium shrink-0">
+                                    已发布
+                                  </span>
+                                  {Boolean(lp) && (
+                                    <span className="px-1 py-0.2 rounded bg-zinc-800 border border-zinc-700 text-zinc-300 shrink-0">
+                                      工程
+                                    </span>
+                                  )}
+                                </div>
+                                <span className="font-mono text-zinc-500 shrink-0">
+                                  {pubDateKey || '已归档'}
+                                </span>
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                )}
               </div>
               {planDragState?.active && (
                 <div
@@ -3869,11 +4029,21 @@ export const PlanningWorkspace: React.FC<PlanningWorkspaceProps> = ({
                     setWorkspaceSubView('plan');
                   }}
                   onUpdatePlan={(planId, updater) => {
+                    const nowIso = new Date().toISOString();
                     setStudio((prev) => ({
                       ...prev,
+                      updatedAt: nowIso,
                       plans: prev.plans.map((p) =>
                         p.id === planId
-                          ? { ...updater(p), updatedAt: new Date().toISOString() }
+                          ? {
+                              ...updater(p),
+                              lastOperation: {
+                                stage: 'outline',
+                                label: '更新排期',
+                                at: nowIso,
+                              },
+                              updatedAt: nowIso,
+                            }
                           : p
                       ),
                     }));
@@ -3921,8 +4091,10 @@ export const PlanningWorkspace: React.FC<PlanningWorkspaceProps> = ({
                       guests: targetGuests,
                       forcePickProjectFile: forcePick,
                       bindProjectFile: (filePath, title) => {
+                        const nowIso = new Date().toISOString();
                         setStudio((prev) => ({
                           ...prev,
+                          updatedAt: nowIso,
                           plans: prev.plans.map((p) =>
                             p.id === targetPlan.id
                               ? {
@@ -3932,7 +4104,12 @@ export const PlanningWorkspace: React.FC<PlanningWorkspaceProps> = ({
                                     title ||
                                     filePath.split(/[/\\]/).pop() ||
                                     p.linkedProjectTitle,
-                                  updatedAt: new Date().toISOString(),
+                                  lastOperation: {
+                                    stage: 'editing',
+                                    label: '关联工程',
+                                    at: nowIso,
+                                  },
+                                  updatedAt: nowIso,
                                 }
                               : p
                           ),
@@ -4035,7 +4212,7 @@ export const PlanningWorkspace: React.FC<PlanningWorkspaceProps> = ({
                   </div>
 
                   {/* 单集搜索与列表 */}
-                  <div className="space-y-3">
+                  <div className="space-y-4">
                     <div className="flex items-center justify-between gap-3">
                       <div className="relative flex-1 max-w-md">
                         <Search className="w-3.5 h-3.5 text-zinc-500 absolute left-3 top-1/2 -translate-y-1/2" />
@@ -4043,20 +4220,127 @@ export const PlanningWorkspace: React.FC<PlanningWorkspaceProps> = ({
                           type="text"
                           value={rssSearch}
                           onChange={(e) => setRssSearch(e.target.value)}
-                          placeholder="搜索过往单集标题或内容关键词..."
+                          placeholder="搜索工作台或 RSS 过往单集标题与关键词..."
                           className="w-full pl-8 pr-3 py-1.5 rounded-xl bg-zinc-900 border border-zinc-800 text-xs text-zinc-100 focus:outline-none focus:border-amber-500"
                         />
                       </div>
                       <span className="text-xs text-zinc-500">
-                        显示 {filteredEpisodes.length} / {activePastEpisodes.length} 期
+                        工作台 {filteredPastShowPlans.length}/{pastShowPlans.length} 期 · RSS{' '}
+                        {filteredEpisodes.length}/{activePastEpisodes.length} 期
                       </span>
                     </div>
 
-                    {filteredEpisodes.length === 0 ? (
-                      <div className="p-10 rounded-2xl border border-dashed border-zinc-800 text-center text-xs text-zinc-500">
-                        暂无过往单集记录，可在上方输入 RSS 地址并同步。
+                    {pastShowPlans.length > 0 && (
+                      <div className="space-y-2.5">
+                        <div className="flex items-center justify-between gap-2">
+                          <h3 className="text-xs font-bold text-emerald-300 flex items-center gap-1.5">
+                            <Archive className="w-3.5 h-3.5" />
+                            <span>工作台产出的往期节目</span>
+                          </h3>
+                          <span className="text-[11px] text-zinc-500">
+                            {filteredPastShowPlans.length} / {pastShowPlans.length} 期
+                          </span>
+                        </div>
+                        {filteredPastShowPlans.length === 0 ? (
+                          <div className="p-6 rounded-2xl border border-dashed border-zinc-800 text-center text-xs text-zinc-500">
+                            没有匹配当前搜索词的工作台往期节目。
+                          </div>
+                        ) : (
+                          <div className="space-y-2">
+                            {filteredPastShowPlans.map((pl) => {
+                              const displayTitle = getPlanFormattedTitle(pl, activeShow);
+                              const lp = pl.linkedProjectPath?.trim() || '';
+                              const linkedProj =
+                                projectState.linkedPlanId === pl.id ||
+                                (Boolean(lp) && projectState.projectFilePath === lp)
+                                  ? projectState
+                                  : (lp ? parsedProjectCacheRef.current.get(lp) : null) ||
+                                    (studio.activePlanId === pl.id ? loadedLinkedProject : null);
+                              const pubDateKey = getStudioPlanPublishDateKey(pl, linkedProj);
+
+                              return (
+                                <div
+                                  key={pl.id}
+                                  className="p-3.5 rounded-xl border border-emerald-500/25 bg-emerald-950/15 hover:border-emerald-500/45 transition"
+                                >
+                                  <div className="flex items-start justify-between gap-3">
+                                    <div
+                                      onClick={() => {
+                                        setStudio((prev) => ({ ...prev, activePlanId: pl.id }));
+                                        setWorkspaceSubView('plan');
+                                      }}
+                                      className="flex-1 min-w-0 cursor-pointer"
+                                    >
+                                      <div className="flex items-center gap-2 flex-wrap">
+                                        <span className="text-sm font-semibold text-zinc-100 hover:text-emerald-300">
+                                          {displayTitle}
+                                        </span>
+                                        <span className="px-2 py-0.5 rounded-full bg-emerald-500/15 border border-emerald-500/35 text-emerald-300 text-[10.5px] font-medium">
+                                          工作台产出
+                                        </span>
+                                      </div>
+                                      <div className="mt-1 flex items-center gap-3 text-[11px] text-zinc-400 flex-wrap">
+                                        {pubDateKey && <span>发布日期 {pubDateKey}</span>}
+                                        <span>
+                                          {pl.guestIds.length} 嘉宾 · {pl.questions.length} 题
+                                        </span>
+                                        {pl.linkedProjectTitle && (
+                                          <span className="text-zinc-500 truncate max-w-[220px]">
+                                            工程：{pl.linkedProjectTitle}
+                                          </span>
+                                        )}
+                                      </div>
+                                    </div>
+                                    <div className="flex items-center gap-1.5 shrink-0">
+                                      {lp && onOpenProjectFilePath && (
+                                        <button
+                                          type="button"
+                                          onClick={() => onOpenProjectFilePath(lp)}
+                                          className="px-2.5 py-1 rounded-lg border border-zinc-700 bg-zinc-900 hover:bg-zinc-800 text-zinc-200 text-[11px] font-medium cursor-pointer"
+                                        >
+                                          打开工程
+                                        </button>
+                                      )}
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          setStudio((prev) => ({ ...prev, activePlanId: pl.id }));
+                                          setWorkspaceSubView('plan');
+                                        }}
+                                        className="px-2.5 py-1 rounded-lg bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/40 text-emerald-200 text-[11px] font-medium cursor-pointer"
+                                      >
+                                        查看策划与流程
+                                      </button>
+                                    </div>
+                                  </div>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        )}
                       </div>
-                    ) : (
+                    )}
+
+                    <div className="space-y-2.5">
+                      {pastShowPlans.length > 0 && (
+                        <div className="flex items-center justify-between gap-2 pt-1">
+                          <h3 className="text-xs font-bold text-amber-300 flex items-center gap-1.5">
+                            <Rss className="w-3.5 h-3.5" />
+                            <span>RSS 同步的过往单集</span>
+                          </h3>
+                          <span className="text-[11px] text-zinc-500">
+                            {filteredEpisodes.length} / {activePastEpisodes.length} 期
+                          </span>
+                        </div>
+                      )}
+
+                      {filteredEpisodes.length === 0 ? (
+                        <div className="p-8 rounded-2xl border border-dashed border-zinc-800 text-center text-xs text-zinc-500">
+                          {activePastEpisodes.length === 0
+                            ? '暂无 RSS 过往单集记录，可在上方输入 RSS 地址并同步。'
+                            : '没有匹配当前搜索词的 RSS 单集。'}
+                        </div>
+                      ) : (
                       <div className="space-y-2">
                         {filteredEpisodes.map((ep) => {
                           const expanded = expandedEpisodeId === ep.id;
@@ -4107,6 +4391,7 @@ export const PlanningWorkspace: React.FC<PlanningWorkspaceProps> = ({
                         })}
                       </div>
                     )}
+                    </div>
                   </div>
                 </div>
               )}
@@ -4196,7 +4481,7 @@ export const PlanningWorkspace: React.FC<PlanningWorkspaceProps> = ({
                                 titleTemplateId: val,
                                 episodeNumber:
                                   prev.episodeNumber == null && nextTpl
-                                    ? inferNextEpisodeNumber(activePastEpisodes, showPlans, nextTpl)
+                                    ? inferNextEpisodeNumber(activePastEpisodes, rawShowPlans, nextTpl)
                                     : prev.episodeNumber,
                               }));
                             }}

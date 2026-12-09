@@ -235,7 +235,7 @@ export function applyPreferenceSmartCut(
     // C. Intra-clause pause tightening
     for (let i = 0; i < n; i++) {
       const tok = tokens[i];
-      if (tok.deleted || tok.type !== 'silence') continue;
+      if (tok.deleted || tok.type !== 'silence' || tok.subwordTrimmed) continue;
 
       const hasWordBefore = tokens.slice(0, i).some((t) => t.type === 'word' && !t.deleted);
       const hasWordAfter = tokens.slice(i + 1).some((t) => t.type === 'word' && !t.deleted);

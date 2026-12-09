@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { computeAnchoredZoomViewport } from '../components/WaveformEditorBar';
+import { computeAnchoredZoomViewport, DEFAULT_PROJECT_WAVEFORM_ZOOM } from '../components/WaveformEditorBar';
 import { resolveWaveformZoomShortcutAction } from '../engine/timelineEngine';
 
 describe('computeAnchoredZoomViewport', () => {
@@ -103,5 +103,9 @@ describe('resolveWaveformZoomShortcutAction', () => {
     expect(resolveWaveformZoomShortcutAction({ key: '-', ctrlKey: true })).toBeNull();
     expect(resolveWaveformZoomShortcutAction({ key: '=', altKey: true })).toBeNull();
     expect(resolveWaveformZoomShortcutAction({ key: 'a', code: 'KeyA' })).toBeNull();
+  });
+
+  it('打开工程默认采用 200x 缩放视图', () => {
+    expect(DEFAULT_PROJECT_WAVEFORM_ZOOM).toBe(200);
   });
 });

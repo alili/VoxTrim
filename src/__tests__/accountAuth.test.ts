@@ -5,6 +5,7 @@ import {
   confirmSandboxWechatOrder,
   createDemoAccountSession,
   createWechatRechargeOrder,
+  decodeJwtExpMs,
   fetchCurrentAccountUser,
   fetchUserWallet,
   loadAccountSession,
@@ -116,6 +117,48 @@ describe('accountAuth engine', () => {
 
     clearAccountSession();
     expect(loadAccountSession()).toBeNull();
+  });
+
+  it('decodes JWT exp and automatically rejects/clears expired JWT sessions', () => {
+    const localStorage = createMemoryStorage();
+    vi.stubGlobal('window', { localStorage });
+
+    const encodePart = (obj: unknown) =>
+      Buffer.from(JSON.stringify(obj), 'utf8').toString('base64url');
+    const expiredExp = Math.floor(Date.now() / 1000) - 60;
+    const validExp = Math.floor(Date.now() / 1000) + 3600;
+    const expiredJwt = `${encodePart({ alg: 'HS256', typ: 'JWT' })}.${encodePart({
+      sub: 'u_exp',
+      exp: expiredExp,
+    })}.sig`;
+    const validJwt = `${encodePart({ alg: 'HS256', typ: 'JWT' })}.${encodePart({
+      sub: 'u_ok',
+      exp: validExp,
+    })}.sig`;
+
+    expect(decodeJwtExpMs(expiredJwt)).toBe(expiredExp * 1000);
+    expect(decodeJwtExpMs('non_jwt_token')).toBeUndefined();
+
+    localStorage.setItem(
+      'tapwave_account_auth_session_v1',
+      JSON.stringify({
+        token: expiredJwt,
+        provider: 'email',
+        loggedInAt: Date.now() - 86400_000,
+        user: { id: 'u_exp', email: 'a@b.com', nickname: '过期用户' },
+      })
+    );
+    expect(loadAccountSession()).toBeNull();
+    expect(localStorage.getItem('tapwave_account_auth_session_v1')).toBeNull();
+
+    const validSess = normalizeAccountSession({
+      token: validJwt,
+      provider: 'email',
+      loggedInAt: Date.now(),
+      user: { id: 'u_ok', email: 'a@b.com', nickname: '有效用户' },
+    });
+    expect(validSess?.expiresAt).toBe(validExp * 1000);
+    expect(validSess?.token).toBe(validJwt);
   });
 
   it('validates email/password/nickname before sending login or register requests', async () => {

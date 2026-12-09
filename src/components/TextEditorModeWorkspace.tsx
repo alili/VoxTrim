@@ -435,6 +435,28 @@ export const TextEditorModeWorkspace: React.FC<TextEditorModeWorkspaceProps> = R
   const documentContainerRef = useRef<HTMLDivElement>(null);
   const prevPlayingTokenElRef = useRef<HTMLElement | null>(null);
   const manualScrollLockUntilRef = useRef<number>(0);
+  const docAimHoldUntilRef = useRef<number>(0);
+  const lastDocPointerPosRef = useRef<{ x: number; y: number } | null>(null);
+  const docManualPausedRef = useRef<boolean>(false);
+  const prevDocIsPlayingRef = useRef<boolean>(isPlaying);
+  const [docFollowPaused, setDocFollowPaused] = useState<boolean>(false);
+  const docIsPlayingLiveRef = useRef<boolean>(isPlaying);
+  docIsPlayingLiveRef.current = isPlaying;
+  const docEditHoldEnabledRef = useRef<boolean>(state.autoScrollEditHoldEnabled !== false);
+  docEditHoldEnabledRef.current = state.autoScrollEditHoldEnabled !== false;
+
+  useEffect(() => {
+    const wasPlaying = prevDocIsPlayingRef.current;
+    prevDocIsPlayingRef.current = isPlaying;
+    if (!wasPlaying && isPlaying) {
+      const selText = typeof window !== 'undefined' ? window.getSelection()?.toString().trim() : '';
+      if (!selText) {
+        docManualPausedRef.current = false;
+        manualScrollLockUntilRef.current = 0;
+        setDocFollowPaused(false);
+      }
+    }
+  }, [isPlaying]);
   // 配色模式：彩色发言人字体 vs 沉浸纯黑字体
   const [colorMode, setColorMode] = useState<'colored' | 'monochrome'>('colored');
   // 侧边栏折叠状态：大纲与批注
@@ -859,6 +881,7 @@ export const TextEditorModeWorkspace: React.FC<TextEditorModeWorkspaceProps> = R
   ]);
 
   useEffect(() => {
+    let scrollRafId: number | null = null;
     const syncActiveTokenHighlight = () => {
       const nextId = activeTokenIdProp ?? getActiveTokenId();
       const prevEl = prevPlayingTokenElRef.current;
@@ -875,38 +898,59 @@ export const TextEditorModeWorkspace: React.FC<TextEditorModeWorkspaceProps> = R
         nextEl.setAttribute('data-playing', '1');
         prevPlayingTokenElRef.current = nextEl;
 
-        const scrollContainer = documentScrollContainerRef.current;
-        if (
-          scrollContainer &&
-          Date.now() >= manualScrollLockUntilRef.current &&
-          scrollContainer.scrollHeight > scrollContainer.clientHeight + 4
-        ) {
-          const containerRect = scrollContainer.getBoundingClientRect();
-          const tokenRect = nextEl.getBoundingClientRect();
-          const outOfComfortZone =
-            tokenRect.top < containerRect.top + 48 ||
-            tokenRect.bottom > containerRect.bottom - 72;
-          if (outOfComfortZone) {
-            const targetTop = Math.max(
-              0,
-              scrollContainer.scrollTop +
-                (tokenRect.top - containerRect.top) -
-                scrollContainer.clientHeight * 0.35
-            );
-            if (typeof scrollContainer.scrollTo === 'function') {
-              scrollContainer.scrollTo({
-                top: targetTop,
-                behavior: isPlaying ? 'smooth' : 'auto',
-              });
-            } else {
-              scrollContainer.scrollTop = targetTop;
+        if (scrollRafId !== null) {
+          window.cancelAnimationFrame(scrollRafId);
+        }
+        scrollRafId = window.requestAnimationFrame(() => {
+          scrollRafId = null;
+          if (!nextEl.isConnected || !docIsPlayingLiveRef.current) return;
+          const scrollContainer = documentScrollContainerRef.current;
+          const hasTextSelection = Boolean(
+            typeof window !== 'undefined' && window.getSelection()?.toString().trim()
+          );
+          const nowMs = Date.now();
+          const aimHeld = docEditHoldEnabledRef.current && nowMs < docAimHoldUntilRef.current;
+          if (
+            scrollContainer &&
+            !hasTextSelection &&
+            !docManualPausedRef.current &&
+            !aimHeld &&
+            nowMs >= manualScrollLockUntilRef.current &&
+            scrollContainer.scrollHeight > scrollContainer.clientHeight + 4
+          ) {
+            const containerRect = scrollContainer.getBoundingClientRect();
+            const tokenRect = nextEl.getBoundingClientRect();
+            const outOfComfortZone =
+              tokenRect.top < containerRect.top + 48 ||
+              tokenRect.bottom > containerRect.bottom - 72;
+            if (outOfComfortZone) {
+              const targetTop = Math.max(
+                0,
+                scrollContainer.scrollTop +
+                  (tokenRect.top - containerRect.top) -
+                  scrollContainer.clientHeight * 0.38
+              );
+              if (typeof scrollContainer.scrollTo === 'function') {
+                scrollContainer.scrollTo({
+                  top: targetTop,
+                  behavior: 'smooth',
+                });
+              } else {
+                scrollContainer.scrollTop = targetTop;
+              }
             }
           }
-        }
+        });
       }
     };
     syncActiveTokenHighlight();
-    return subscribeActiveTarget(syncActiveTokenHighlight);
+    const unsub = subscribeActiveTarget(syncActiveTokenHighlight);
+    return () => {
+      unsub();
+      if (scrollRafId !== null) {
+        window.cancelAnimationFrame(scrollRafId);
+      }
+    };
   }, [activeTokenIdProp, documentSections, isPlaying]);
 
   // 校对标注 & 剪辑台已确认状态的双向视觉映射
@@ -2604,7 +2648,7 @@ export const TextEditorModeWorkspace: React.FC<TextEditorModeWorkspaceProps> = R
       )}
 
       {/* 2. 中间出版级沉浸正文画布（按 Section 组织，内容聚合成自然段） */}
-      <main className="flex-1 flex flex-col min-w-0 bg-zinc-950 overflow-hidden">
+      <main className="relative flex-1 flex flex-col min-w-0 bg-zinc-950 overflow-hidden">
         {/* 顶部轻量工具条 */}
         <div className="relative z-20 min-h-11 px-4 py-1.5 border-b border-zinc-800/80 bg-zinc-900/50 flex flex-wrap items-center justify-between shrink-0 gap-x-3 gap-y-1.5">
           <div className="flex items-center gap-2 flex-wrap min-w-0">
@@ -2847,9 +2891,29 @@ export const TextEditorModeWorkspace: React.FC<TextEditorModeWorkspaceProps> = R
           ref={documentScrollContainerRef}
           onWheel={() => {
             manualScrollLockUntilRef.current = Date.now() + 3000;
+            if (docIsPlayingLiveRef.current) {
+              docManualPausedRef.current = true;
+              setDocFollowPaused(true);
+            }
           }}
           onTouchStart={() => {
             manualScrollLockUntilRef.current = Date.now() + 3000;
+            if (docIsPlayingLiveRef.current) {
+              docManualPausedRef.current = true;
+              setDocFollowPaused(true);
+            }
+          }}
+          onPointerMove={(e) => {
+            if (!docIsPlayingLiveRef.current || !docEditHoldEnabledRef.current) return;
+            const prev = lastDocPointerPosRef.current;
+            lastDocPointerPosRef.current = { x: e.clientX, y: e.clientY };
+            if (!prev || Math.hypot(e.clientX - prev.x, e.clientY - prev.y) >= 4) {
+              docAimHoldUntilRef.current = Date.now() + 2200;
+            }
+          }}
+          onPointerLeave={() => {
+            docAimHoldUntilRef.current = 0;
+            lastDocPointerPosRef.current = null;
           }}
           className="flex-1 overflow-y-auto p-4 md:p-8 flex justify-center"
         >
@@ -3133,6 +3197,40 @@ export const TextEditorModeWorkspace: React.FC<TextEditorModeWorkspaceProps> = R
               </div>
             </div>
           </div>
+        )}
+        {isPlaying && docFollowPaused && (
+          <button
+            type="button"
+            onClick={() => {
+              docManualPausedRef.current = false;
+              manualScrollLockUntilRef.current = 0;
+              docAimHoldUntilRef.current = 0;
+              setDocFollowPaused(false);
+              const scrollContainer = documentScrollContainerRef.current;
+              const playingEl =
+                prevPlayingTokenElRef.current ??
+                documentContainerRef.current?.querySelector<HTMLElement>('[data-playing="1"]');
+              if (scrollContainer && playingEl && playingEl.isConnected) {
+                const containerRect = scrollContainer.getBoundingClientRect();
+                const tokenRect = playingEl.getBoundingClientRect();
+                const targetTop = Math.max(
+                  0,
+                  scrollContainer.scrollTop +
+                    (tokenRect.top - containerRect.top) -
+                    scrollContainer.clientHeight * 0.38
+                );
+                if (typeof scrollContainer.scrollTo === 'function') {
+                  scrollContainer.scrollTo({ top: targetTop, behavior: 'smooth' });
+                } else {
+                  scrollContainer.scrollTop = targetTop;
+                }
+              }
+            }}
+            title="恢复文稿自动跟随并定位到当前朗读位置"
+            className="absolute bottom-4 right-4 z-30 px-3 py-1.5 rounded-full border border-indigo-400/50 bg-zinc-950/90 hover:bg-indigo-600/85 text-indigo-100 text-xs font-medium shadow-xl backdrop-blur-sm inline-flex items-center gap-1.5 cursor-pointer transition"
+          >
+            <span>📍 回到当前朗读位置</span>
+          </button>
         )}
       </main>
 

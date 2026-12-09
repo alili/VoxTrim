@@ -1143,13 +1143,48 @@ function computeOverlapTimelineRegions(
  * Compiles non-deleted tokens into continuous EDL segments with adaptive equal-power crossfade
  * and smart cross-sentence natural micro-pause insertion.
  */
-export function buildEdlKeepSegments(state: PodcastProjectState): EdlKeepSegmentDto[] {
+export function buildEdlKeepSegments(
+  state: PodcastProjectState,
+  options?: { hiResEnvelopes?: Map<string, HiResWaveformEnvelope> }
+): EdlKeepSegmentDto[] {
   const segments: EdlKeepSegmentDto[] = [];
   let current: EdlKeepSegmentDto | null = null;
   let prevDeletedWasSentenceBreak = false;
   let sawCutSinceCurrent = false;
   let prevWasCompressed = false;
   let lastKeptText = '';
+  const hasAcoustic = hasUsableAcousticEnvelope(state.tracks, options?.hiResEnvelopes);
+  const candidates = hasAcoustic
+    ? getAcousticCandidateTracks(state.tracks, undefined, options?.hiResEnvelopes)
+    : [];
+  const { noiseFloor, speechRef } = hasAcoustic
+    ? resolveTrackCalibrationBounds(candidates, options?.hiResEnvelopes)
+    : { noiseFloor: 0.012, speechRef: 0.38 };
+  const activeSeamThresh = Math.max(
+    noiseFloor * 1.6,
+    noiseFloor + Math.max(0.02, speechRef - noiseFloor) * 0.18
+  );
+  const resolveAdaptiveSeamCrossfadeMs = (
+    prevEndMs: number,
+    nextStartMs: number,
+    isSentenceBreak: boolean
+  ): number => {
+    if (isSentenceBreak) return 48;
+    if (!hasAcoustic || candidates.length === 0) return 36;
+    const prevAmp = sampleCombinedAcousticEnvelopeMs(
+      candidates,
+      state.recordingMode,
+      Math.max(0, prevEndMs - 4),
+      options?.hiResEnvelopes
+    );
+    const nextAmp = sampleCombinedAcousticEnvelopeMs(
+      candidates,
+      state.recordingMode,
+      nextStartMs + 4,
+      options?.hiResEnvelopes
+    );
+    return Math.max(prevAmp, nextAmp) >= activeSeamThresh ? 44 : 36;
+  };
 
   for (const block of state.blocks) {
     for (const tok of block.tokens) {
@@ -1198,13 +1233,22 @@ export function buildEdlKeepSegments(state: PodcastProjectState): EdlKeepSegment
         explicitGapMs !== null ? Math.min(tok.sourceStartMs, explicitGapMs) : 0;
 
       if (!current) {
+        let seamCrossfadeMs = prevDeletedWasSentenceBreak ? 48 : 36;
         if (explicitGapMs !== null && segments.length > 0) {
           segments[segments.length - 1].pauseAfterMs = 0;
         }
+        const startMs = Math.max(0, tok.sourceStartMs - preRollMs);
+        if (segments.length > 0) {
+          seamCrossfadeMs = resolveAdaptiveSeamCrossfadeMs(
+            segments[segments.length - 1].sourceEndMs,
+            startMs,
+            prevDeletedWasSentenceBreak
+          );
+        }
         current = {
-          sourceStartMs: Math.max(0, tok.sourceStartMs - preRollMs),
+          sourceStartMs: startMs,
           sourceEndMs: effEndMs,
-          crossfadeMs: prevDeletedWasSentenceBreak ? 48 : 36,
+          crossfadeMs: seamCrossfadeMs,
           pauseAfterMs: 0,
         };
         prevDeletedWasSentenceBreak = false;
@@ -1222,11 +1266,17 @@ export function buildEdlKeepSegments(state: PodcastProjectState): EdlKeepSegment
           // Uncut natural inter-word breath, long music/pause, or turn overlap -> keep as ONE continuous master segment!
           current.sourceEndMs = Math.max(current.sourceEndMs, effEndMs);
         } else {
+          const startMs = Math.max(0, tok.sourceStartMs - preRollMs);
+          const seamCrossfadeMs = resolveAdaptiveSeamCrossfadeMs(
+            current.sourceEndMs,
+            startMs,
+            false
+          );
           segments.push(current);
           current = {
-            sourceStartMs: Math.max(0, tok.sourceStartMs - preRollMs),
+            sourceStartMs: startMs,
             sourceEndMs: effEndMs,
-            crossfadeMs: 36,
+            crossfadeMs: seamCrossfadeMs,
             pauseAfterMs: 0,
           };
         }
@@ -1314,11 +1364,12 @@ export function computeDeckVisualCharCount(text: string): number {
 }
 
 /**
- * 根据预览文本视觉长度（及是否存在重合条）计算横向发言块卡片自适应宽度 (px)。
+ * 根据预览文本视觉长度（及是否存在重合条、字号缩放）计算横向发言块卡片自适应宽度 (px)。
  */
 export function computeHorizontalDeckCardWidthPx(
   previewText: string,
-  hasOverlaps = false
+  hasOverlaps = false,
+  fontScale = 1
 ): number {
   const vChars = computeDeckVisualCharCount(previewText);
   let width: number;
@@ -1331,7 +1382,9 @@ export function computeHorizontalDeckCardWidthPx(
   } else {
     width = Math.min(320, Math.round(286 + (vChars - 55) * 0.8));
   }
-  return hasOverlaps ? Math.max(188, width) : width;
+  const baseWidth = hasOverlaps ? Math.max(188, width) : width;
+  if (fontScale <= 1) return baseWidth;
+  return Math.min(440, Math.round(baseWidth * fontScale));
 }
 
 function getTurnGroupStats(
@@ -1449,6 +1502,93 @@ export interface WaveformCutOutcome {
   subwordTrimmedCount: number;
   affectedText: string;
   sourceRangeMs: [number, number] | null;
+  newlyDeletedIds?: Set<string>;
+  seamOptimizedCount?: number;
+}
+
+function getAcousticCandidateTracks(
+  tracks: SpeakerTrack[],
+  speakerId?: string,
+  hiResEnvelopes?: Map<string, HiResWaveformEnvelope>
+): SpeakerTrack[] {
+  const isUsable = (t: SpeakerTrack): boolean => {
+    if (t.muted) return false;
+    const hr = hiResEnvelopes?.get(t.id);
+    if (hr && hr.numBins >= 16) return true;
+    return (t.durationMs ?? 0) > 0 && t.peaks.length >= 16;
+  };
+  if (speakerId) {
+    const preferred = tracks.filter((t) => t.id === speakerId && isUsable(t));
+    if (preferred.length > 0) return preferred;
+  }
+  return tracks.filter((t) => !t.isRef && isUsable(t));
+}
+
+function hasUsableAcousticEnvelope(
+  tracks: SpeakerTrack[],
+  hiResEnvelopes?: Map<string, HiResWaveformEnvelope>
+): boolean {
+  for (const t of tracks) {
+    if (t.isRef || t.muted) continue;
+    const hr = hiResEnvelopes?.get(t.id);
+    if (hr && hr.numBins >= 32) return true;
+    if ((t.durationMs ?? 0) > 0 && t.peaks.length >= 32 && t.durationMs! / t.peaks.length <= 60) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function sampleCombinedAcousticEnvelopeMs(
+  candidates: ReadonlyArray<SpeakerTrack>,
+  recordingMode: RecordingMode,
+  ms: number,
+  hiResEnvelopes?: Map<string, HiResWaveformEnvelope>
+): number {
+  let peak = 0;
+  for (let i = 0; i < candidates.length; i++) {
+    const tr = candidates[i];
+    const v = sampleTrackEnvelopeAtMs(tr, ms, recordingMode, hiResEnvelopes?.get(tr.id));
+    if (v > peak) peak = v;
+  }
+  return peak;
+}
+
+function resolveTrackCalibrationBounds(
+  candidates: ReadonlyArray<SpeakerTrack>,
+  hiResEnvelopes?: Map<string, HiResWaveformEnvelope>
+): { noiseFloor: number; speechRef: number } {
+  let noiseFloor = 0.012;
+  let speechRef = 0.38;
+  let hasCalibrated = false;
+  for (let i = 0; i < candidates.length; i++) {
+    const hr = hiResEnvelopes?.get(candidates[i].id);
+    if (hr && hr.numBins >= 32) {
+      const nf = Math.max(0.003, Math.min(0.08, hr.noiseFloorPeak || 0.012));
+      const sr = Math.max(nf + 0.05, hr.p95Peak || 0.35);
+      if (!hasCalibrated) {
+        noiseFloor = nf;
+        speechRef = sr;
+        hasCalibrated = true;
+      } else {
+        noiseFloor = Math.min(noiseFloor, nf);
+        speechRef = Math.max(speechRef, sr);
+      }
+    }
+  }
+  return { noiseFloor, speechRef };
+}
+
+/**
+ * 判断词元是否为不可从中间劈开的「原子单字 / 独立英文单词」。
+ */
+export function isAtomicIndivisibleWordToken(tok: TranscriptToken): boolean {
+  if (tok.type !== 'word' && tok.type !== 'laughter') return false;
+  const core = tok.text.replace(/[\s，。？！、；：“”‘’（）()【】\[\]《》,.?!;:'"~—\-…]+/g, '');
+  if (core.length === 0) return false;
+  if (core.length <= 1) return true;
+  if (/^[A-Za-z0-9']+$/.test(core) && core.length <= 16) return true;
+  return false;
 }
 
 /**
@@ -1461,30 +1601,27 @@ export function snapSourceMsToWaveformValley(
   recordingMode: RecordingMode,
   targetSourceMs: number,
   speakerId?: string,
-  searchRadiusMs = 26
+  searchRadiusMs = 26,
+  hiResEnvelopes?: Map<string, HiResWaveformEnvelope>
 ): number {
   const safeTarget = Math.max(0, Math.round(targetSourceMs));
-  const preferred = speakerId
-    ? tracks.filter(
-        (t) => t.id === speakerId && !t.muted && (t.durationMs ?? 0) > 0 && t.peaks.length >= 16
-      )
-    : [];
-  const candidates =
-    preferred.length > 0
-      ? preferred
-      : tracks.filter(
-          (t) => !t.isRef && !t.muted && (t.durationMs ?? 0) > 0 && t.peaks.length >= 16
-        );
+  const candidates = getAcousticCandidateTracks(tracks, speakerId, hiResEnvelopes);
   if (candidates.length === 0 || searchRadiusMs <= 0) {
     return safeTarget;
   }
 
+  const hasAnyHiRes = Boolean(
+    hiResEnvelopes && candidates.some((t) => (hiResEnvelopes.get(t.id)?.numBins ?? 0) >= 16)
+  );
   const sameRoom = recordingMode === 'same_room_sync';
   const stepMs = 2;
   const minMs = Math.max(0, safeTarget - searchRadiusMs);
   const maxMs = safeTarget + searchRadiusMs;
 
   const sampleCombinedPeak = (ms: number): number => {
+    if (hasAnyHiRes) {
+      return sampleCombinedAcousticEnvelopeMs(candidates, recordingMode, ms, hiResEnvelopes);
+    }
     let peak = 0;
     for (const tr of candidates) {
       const durMs = tr.durationMs!;
@@ -1520,50 +1657,492 @@ export function snapSourceMsToWaveformValley(
   return bestMs;
 }
 
+export interface SmartCutPointOptions {
+  tracks: SpeakerTrack[];
+  recordingMode: RecordingMode;
+  targetSourceMs: number;
+  role: 'left_keep_end' | 'right_keep_start';
+  minBoundMs: number;
+  maxBoundMs: number;
+  speakerId?: string;
+  hiResEnvelopes?: Map<string, HiResWaveformEnvelope>;
+  maxEscapeMs?: number;
+}
+
+/**
+ * 智能避字切口定位器：在 [minBoundMs, maxBoundMs] 合法边界内，结合 5ms HiRes 包络与本地峰谷，
+ * 将落在活跃音节/元音内部的切口推向最近真实声学波谷，同时优先保护保留侧单字的声母起音与韵母尾音。
+ */
+export function optimizeSnapCutSourceMs(opts: SmartCutPointOptions): {
+  sourceMs: number;
+  shiftedMs: number;
+  escapedActiveSyllable: boolean;
+  seamEnergyRatio: number;
+} {
+  const {
+    tracks,
+    recordingMode,
+    targetSourceMs,
+    role,
+    minBoundMs,
+    maxBoundMs,
+    speakerId,
+    hiResEnvelopes,
+    maxEscapeMs = 105,
+  } = opts;
+  const loBound = Math.max(0, Math.round(minBoundMs));
+  const hiBound = Math.max(loBound, Math.round(maxBoundMs));
+  const safeTarget = Math.max(loBound, Math.min(hiBound, Math.round(targetSourceMs)));
+
+  if (hiBound - loBound < 4 || !hasUsableAcousticEnvelope(tracks, hiResEnvelopes)) {
+    return {
+      sourceMs: safeTarget,
+      shiftedMs: 0,
+      escapedActiveSyllable: false,
+      seamEnergyRatio: 0,
+    };
+  }
+
+  const candidates = getAcousticCandidateTracks(tracks, speakerId, hiResEnvelopes);
+  if (candidates.length === 0) {
+    return {
+      sourceMs: safeTarget,
+      shiftedMs: 0,
+      escapedActiveSyllable: false,
+      seamEnergyRatio: 0,
+    };
+  }
+
+  const sample = (ms: number) =>
+    sampleCombinedAcousticEnvelopeMs(candidates, recordingMode, ms, hiResEnvelopes);
+
+  const { noiseFloor, speechRef } = resolveTrackCalibrationBounds(candidates, hiResEnvelopes);
+  const localWinMin = Math.max(loBound, safeTarget - 140);
+  const localWinMax = Math.min(hiBound, safeTarget + 140);
+  const stepMs = localWinMax - localWinMin <= 40 ? 2 : 4;
+
+  let localPeak = 0;
+  for (let t = localWinMin; t <= localWinMax; t += stepMs) {
+    const a = sample(t);
+    if (a > localPeak) localPeak = a;
+  }
+
+  const effRef = Math.max(localPeak, speechRef * 0.55);
+  const valleyThreshold = Math.max(
+    noiseFloor * 1.45,
+    noiseFloor + Math.max(0.02, effRef - noiseFloor) * 0.16
+  );
+
+  // 整片邻域均处于静音态：仅在 ±20ms 内选最安静点
+  if (localPeak <= Math.max(0.008, noiseFloor * 1.3)) {
+    const quietLo = Math.max(loBound, safeTarget - 20);
+    const quietHi = Math.min(hiBound, safeTarget + 20);
+    let bestMs = safeTarget;
+    let bestAmp = sample(safeTarget);
+    for (let t = quietLo; t <= quietHi; t += 2) {
+      const a = sample(t);
+      if (a < bestAmp - 1e-4) {
+        bestAmp = a;
+        bestMs = t;
+      }
+    }
+    return {
+      sourceMs: bestMs,
+      shiftedMs: bestMs - safeTarget,
+      escapedActiveSyllable: false,
+      seamEnergyRatio: localPeak > 1e-5 ? Math.min(1, bestAmp / localPeak) : 0,
+    };
+  }
+
+  const ampAtTarget = sample(safeTarget);
+  const scanStep = 4;
+
+  const scanDirectionForValley = (
+    dir: 1 | -1,
+    maxDistMs: number
+  ): { ms: number; amp: number; distMs: number } | null => {
+    if (maxDistMs < scanStep) return null;
+    for (let d = scanStep; d <= maxDistMs; d += scanStep) {
+      const t = safeTarget + dir * d;
+      const a = sample(t);
+      const nextA = sample(Math.max(loBound, Math.min(hiBound, t + dir * scanStep)));
+      const isDeepValley =
+        a < valleyThreshold || (a < ampAtTarget * 0.42 && nextA >= a - 0.004);
+      if (isDeepValley) {
+        // 给保留侧预留至多 12ms 自然释放/辅音起音余量，只要不重新抬升超过阈值
+        let cushionMs = t;
+        for (let extra = 4; extra <= 12; extra += 4) {
+          const cand = t + dir * extra;
+          if (cand < loBound || cand > hiBound) break;
+          const ca = sample(cand);
+          if (ca <= valleyThreshold && ca <= a * 1.25 + 0.004) {
+            cushionMs = cand;
+          } else {
+            break;
+          }
+        }
+        return {
+          ms: cushionMs,
+          amp: sample(cushionMs),
+          distMs: Math.abs(cushionMs - safeTarget),
+        };
+      }
+    }
+    return null;
+  };
+
+  let bestMs = safeTarget;
+  let escapedActiveSyllable = false;
+
+  if (ampAtTarget >= valleyThreshold) {
+    escapedActiveSyllable = true;
+    const maxForward = Math.min(role === 'left_keep_end' ? maxEscapeMs : 65, hiBound - safeTarget);
+    const maxBackward = Math.min(role === 'right_keep_start' ? maxEscapeMs : 65, safeTarget - loBound);
+    const forwardHit = scanDirectionForValley(1, maxForward);
+    const backwardHit = scanDirectionForValley(-1, maxBackward);
+
+    if (role === 'left_keep_end') {
+      if (forwardHit && !backwardHit) {
+        bestMs = forwardHit.ms;
+      } else if (!forwardHit && backwardHit) {
+        bestMs = backwardHit.ms;
+      } else if (forwardHit && backwardHit) {
+        const slopeRising = sample(Math.min(hiBound, safeTarget + 8)) > ampAtTarget * 1.15;
+        if (
+          backwardHit.distMs <= 32 &&
+          backwardHit.amp < valleyThreshold * 0.75 &&
+          (forwardHit.distMs > 44 || slopeRising)
+        ) {
+          bestMs = backwardHit.ms;
+        } else {
+          bestMs = forwardHit.ms;
+        }
+      } else {
+        // 双向均未跌破阈值：在搜索窗内选相对最低能量谷
+        const sLo = Math.max(loBound, safeTarget - 45);
+        const sHi = Math.min(hiBound, safeTarget + maxEscapeMs);
+        let bestScore = Number.POSITIVE_INFINITY;
+        for (let t = sLo; t <= sHi; t += scanStep) {
+          const a = sample(t);
+          const distNorm = Math.abs(t - safeTarget) / Math.max(1, maxEscapeMs);
+          const dirBias = t >= safeTarget ? 0 : localPeak * 0.08;
+          const score = a + localPeak * 0.14 * distNorm + dirBias;
+          if (score < bestScore) {
+            bestScore = score;
+            bestMs = t;
+          }
+        }
+      }
+    } else {
+      // role === 'right_keep_start'：镜像保护右侧保留字声母起音
+      if (backwardHit && !forwardHit) {
+        bestMs = backwardHit.ms;
+      } else if (!backwardHit && forwardHit) {
+        bestMs = forwardHit.ms;
+      } else if (backwardHit && forwardHit) {
+        const slopeFalling = sample(Math.max(loBound, safeTarget - 8)) > ampAtTarget * 1.15;
+        if (
+          forwardHit.distMs <= 32 &&
+          forwardHit.amp < valleyThreshold * 0.75 &&
+          (backwardHit.distMs > 44 || slopeFalling)
+        ) {
+          bestMs = forwardHit.ms;
+        } else {
+          bestMs = backwardHit.ms;
+        }
+      } else {
+        const sLo = Math.max(loBound, safeTarget - maxEscapeMs);
+        const sHi = Math.min(hiBound, safeTarget + 45);
+        let bestScore = Number.POSITIVE_INFINITY;
+        for (let t = sLo; t <= sHi; t += scanStep) {
+          const a = sample(t);
+          const distNorm = Math.abs(t - safeTarget) / Math.max(1, maxEscapeMs);
+          const dirBias = t <= safeTarget ? 0 : localPeak * 0.08;
+          const score = a + localPeak * 0.14 * distNorm + dirBias;
+          if (score < bestScore) {
+            bestScore = score;
+            bestMs = t;
+          }
+        }
+      }
+    }
+  } else {
+    // 落点已处于低能量间隙：在 ±26ms 精细寻最平滑波谷
+    const qLo = Math.max(loBound, safeTarget - 26);
+    const qHi = Math.min(hiBound, safeTarget + 26);
+    let bestScore = Number.POSITIVE_INFINITY;
+    for (let t = qLo; t <= qHi; t += 2) {
+      const a = sample(t);
+      const prevA = sample(Math.max(loBound, t - 4));
+      const nextA = sample(Math.min(hiBound, t + 4));
+      const localSlope = Math.abs(nextA - prevA) * 0.5;
+      const distNorm = Math.abs(t - safeTarget) / 26;
+      const score = a + 0.35 * localSlope + localPeak * 0.14 * distNorm;
+      if (score < bestScore) {
+        bestScore = score;
+        bestMs = t;
+      }
+    }
+  }
+
+  const finalAmp = sample(bestMs);
+  return {
+    sourceMs: bestMs,
+    shiftedMs: bestMs - safeTarget,
+    escapedActiveSyllable,
+    seamEnergyRatio: localPeak > 1e-5 ? Math.min(1, finalAmp / localPeak) : 0,
+  };
+}
+
+function findPlaybackSpanForEditedSec(
+  spans: ReadonlyArray<PlaybackSpan>,
+  editedSec: number
+): PlaybackSpan | null {
+  if (spans.length === 0) return null;
+  let lo = 0;
+  let hi = spans.length - 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    const sp = spans[mid];
+    if (editedSec < sp.editedStartSec) {
+      hi = mid - 1;
+    } else if (editedSec > sp.editedEndSec) {
+      lo = mid + 1;
+    } else {
+      return sp;
+    }
+  }
+  return null;
+}
+
+const MAX_ACOUSTIC_VALLEY_SLOTS = 4;
+const MAX_ACOUSTIC_VALLEY_ENTRIES_PER_SLOT = 65536;
+const acousticValleyCacheSlots: Array<{
+  key: string;
+  refs: unknown[];
+  cache: Map<string, number>;
+}> = [];
+
+function getAcousticValleyCache(
+  candidates: ReadonlyArray<SpeakerTrack>,
+  recordingMode: RecordingMode,
+  hiResEnvelopes?: Map<string, HiResWaveformEnvelope>
+): Map<string, number> {
+  const refs: unknown[] = new Array(candidates.length);
+  const keyParts: string[] = [recordingMode];
+  for (let i = 0; i < candidates.length; i++) {
+    const tr = candidates[i];
+    refs[i] = hiResEnvelopes?.get(tr.id) ?? tr.peaks;
+    keyParts.push(`${tr.id}:${tr.syncOffsetMs || 0}:${tr.durationMs ?? 0}`);
+  }
+  const slotKey = keyParts.join('|');
+
+  for (let i = 0; i < acousticValleyCacheSlots.length; i++) {
+    const slot = acousticValleyCacheSlots[i];
+    if (slot.key === slotKey && slot.refs.length === refs.length) {
+      let allMatch = true;
+      for (let j = 0; j < refs.length; j++) {
+        if (slot.refs[j] !== refs[j]) {
+          allMatch = false;
+          break;
+        }
+      }
+      if (allMatch) {
+        if (slot.cache.size >= MAX_ACOUSTIC_VALLEY_ENTRIES_PER_SLOT) {
+          slot.cache.clear();
+        }
+        return slot.cache;
+      }
+      // Same key but underlying envelope/peaks changed: invalidate in-place
+      slot.refs = refs;
+      slot.cache.clear();
+      return slot.cache;
+    }
+  }
+
+  const nextSlot = {
+    key: slotKey,
+    refs,
+    cache: new Map<string, number>(),
+  };
+  if (acousticValleyCacheSlots.length >= MAX_ACOUSTIC_VALLEY_SLOTS) {
+    acousticValleyCacheSlots.shift();
+  }
+  acousticValleyCacheSlots.push(nextSlot);
+  return nextSlot.cache;
+}
+
 /**
  * Extracts sorted, deduplicated word-gap snap timestamps (in edited timeline seconds)
  * from non-deleted word tokens so "吸附模式" can magnetically snap selections to
  * inter-word gaps and speech/silence boundaries.
  */
-export function computeWordGapSnapPointsSec(timeline: TimelineComputation): number[] {
+export function computeWordGapSnapPointsSec(
+  timeline: TimelineComputation,
+  acousticOpts?: {
+    tracks: SpeakerTrack[];
+    recordingMode: RecordingMode;
+    hiResEnvelopes?: Map<string, HiResWaveformEnvelope>;
+  }
+): number[] {
   const totalSec = Math.max(0, timeline.totalEditedDurationSec);
-  const words = timeline.mappedTokens.filter(
-    (m) => !m.token.deleted && m.token.type === 'word'
+  const mapped = timeline.mappedTokens;
+  const raw: number[] = [0];
+  let prevWord: MappedTokenTimeline | null = null;
+  let lastRaw = 0;
+  let alreadySorted = true;
+
+  const canRefineWithAudio = Boolean(
+    acousticOpts &&
+      timeline.playbackSpans.length > 0 &&
+      hasUsableAcousticEnvelope(acousticOpts.tracks, acousticOpts.hiResEnvelopes)
   );
-  if (words.length === 0) {
+  const acousticCandidates = canRefineWithAudio
+    ? getAcousticCandidateTracks(acousticOpts!.tracks, undefined, acousticOpts!.hiResEnvelopes)
+    : [];
+  const valleyCache =
+    canRefineWithAudio && acousticCandidates.length > 0
+      ? getAcousticValleyCache(
+          acousticCandidates,
+          acousticOpts!.recordingMode,
+          acousticOpts!.hiResEnvelopes
+        )
+      : null;
+
+  const spans = timeline.playbackSpans;
+  let spanCursor = 0;
+
+  const findSpanLinearOrBinary = (targetSec: number): PlaybackSpan | null => {
+    const len = spans.length;
+    if (len === 0) return null;
+    if (spanCursor < len && targetSec < spans[spanCursor].editedStartSec) {
+      return findPlaybackSpanForEditedSec(spans, targetSec);
+    }
+    while (spanCursor < len) {
+      const sp = spans[spanCursor];
+      if (targetSec < sp.editedEndSec - 1e-6) {
+        return targetSec >= sp.editedStartSec - 1e-6 ? sp : null;
+      }
+      if (spanCursor === len - 1 && Math.abs(targetSec - sp.editedEndSec) <= 1e-3) {
+        return sp;
+      }
+      spanCursor++;
+    }
+    return null;
+  };
+
+  const refineGapSecToAcousticValley = (
+    targetSec: number,
+    minBoundSec: number,
+    maxBoundSec: number
+  ): number => {
+    if (!canRefineWithAudio || acousticCandidates.length === 0) return targetSec;
+    if (maxBoundSec - minBoundSec < 0.008) return targetSec;
+    const sp = findSpanLinearOrBinary(targetSec);
+    if (!sp) return targetSec;
+    const safeMinSec = Math.max(sp.editedStartSec, minBoundSec, targetSec - 0.05);
+    const safeMaxSec = Math.min(sp.editedEndSec, maxBoundSec, targetSec + 0.05);
+    if (safeMaxSec - safeMinSec < 0.008) return targetSec;
+
+    const targetSrcMs = (sp.sourceStartSec + (targetSec - sp.editedStartSec)) * 1000;
+    const minSrcMs = (sp.sourceStartSec + (safeMinSec - sp.editedStartSec)) * 1000;
+    const maxSrcMs = (sp.sourceStartSec + (safeMaxSec - sp.editedStartSec)) * 1000;
+    const cacheKey = `${Math.round(targetSrcMs)}:${Math.round(minSrcMs)}:${Math.round(maxSrcMs)}`;
+    const cachedBestSrcMs = valleyCache?.get(cacheKey);
+    if (cachedBestSrcMs !== undefined) {
+      return sp.editedStartSec + (cachedBestSrcMs / 1000 - sp.sourceStartSec);
+    }
+
+    let bestSrcMs = targetSrcMs;
+    let bestScore = Number.POSITIVE_INFINITY;
+    for (let ms = minSrcMs; ms <= maxSrcMs; ms += 4) {
+      const amp = sampleCombinedAcousticEnvelopeMs(
+        acousticCandidates,
+        acousticOpts!.recordingMode,
+        ms,
+        acousticOpts!.hiResEnvelopes
+      );
+      const distNorm = Math.abs(ms - targetSrcMs) / 50;
+      const score = amp + 0.015 * distNorm;
+      if (score < bestScore) {
+        bestScore = score;
+        bestSrcMs = ms;
+      }
+    }
+    valleyCache?.set(cacheKey, bestSrcMs);
+    return sp.editedStartSec + (bestSrcMs / 1000 - sp.sourceStartSec);
+  };
+
+  const pushRaw = (v: number) => {
+    if (v < lastRaw) alreadySorted = false;
+    lastRaw = v;
+    raw.push(v);
+  };
+
+  for (let i = 0; i < mapped.length; i++) {
+    const curr = mapped[i];
+    if (curr.token.deleted || curr.token.type !== 'word') continue;
+    if (!prevWord) {
+      if (curr.editedStartSec > 0.01) {
+        pushRaw(
+          refineGapSecToAcousticValley(
+            curr.editedStartSec,
+            Math.max(0, curr.editedStartSec - 0.05),
+            Math.max(curr.editedStartSec, curr.editedEndSec - 0.04)
+          )
+        );
+      }
+    } else {
+      const gapStart = prevWord.editedEndSec;
+      const gapEnd = curr.editedStartSec;
+      const gap = gapEnd - gapStart;
+      if (gap <= 0.6) {
+        const midSec = (gapStart + gapEnd) * 0.5;
+        const minSafe = Math.min(midSec, prevWord.editedStartSec + 0.04);
+        const maxSafe = Math.max(midSec, curr.editedEndSec - 0.04);
+        pushRaw(refineGapSecToAcousticValley(midSec, minSafe, maxSafe));
+      } else {
+        pushRaw(
+          refineGapSecToAcousticValley(
+            gapStart,
+            Math.max(prevWord.editedStartSec + 0.04, gapStart - 0.04),
+            gapStart + 0.05
+          )
+        );
+        pushRaw((gapStart + gapEnd) * 0.5);
+        pushRaw(
+          refineGapSecToAcousticValley(
+            gapEnd,
+            gapEnd - 0.05,
+            Math.min(curr.editedEndSec - 0.04, gapEnd + 0.04)
+          )
+        );
+      }
+    }
+    prevWord = curr;
+  }
+
+  if (!prevWord) {
     return totalSec > 0 ? [0, Number(totalSec.toFixed(3))] : [0];
   }
 
-  const raw: number[] = [0];
-  if (words[0].editedStartSec > 0.01) {
-    raw.push(words[0].editedStartSec);
+  pushRaw(
+    refineGapSecToAcousticValley(
+      prevWord.editedEndSec,
+      Math.max(prevWord.editedStartSec + 0.04, prevWord.editedEndSec - 0.04),
+      Math.min(totalSec, prevWord.editedEndSec + 0.05)
+    )
+  );
+  if (totalSec > prevWord.editedEndSec + 0.01) {
+    pushRaw(totalSec);
   }
 
-  for (let i = 0; i < words.length - 1; i++) {
-    const prev = words[i];
-    const curr = words[i + 1];
-    const gapStart = prev.editedEndSec;
-    const gapEnd = curr.editedStartSec;
-    const gap = gapEnd - gapStart;
-    if (gap <= 0.005) {
-      raw.push((gapStart + gapEnd) * 0.5);
-    } else if (gap <= 0.6) {
-      raw.push((gapStart + gapEnd) * 0.5);
-    } else {
-      raw.push(gapStart, (gapStart + gapEnd) * 0.5, gapEnd);
-    }
+  if (!alreadySorted) {
+    raw.sort((a, b) => a - b);
   }
-
-  const last = words[words.length - 1];
-  raw.push(last.editedEndSec);
-  if (totalSec > last.editedEndSec + 0.01) {
-    raw.push(totalSec);
-  }
-
-  raw.sort((a, b) => a - b);
   const deduped: number[] = [];
-  for (const pt of raw) {
-    const rounded = Number(Math.max(0, Math.min(totalSec, pt)).toFixed(3));
+  for (let i = 0; i < raw.length; i++) {
+    const rounded = Number(Math.max(0, Math.min(totalSec, raw[i])).toFixed(3));
     if (deduped.length === 0 || rounded - deduped[deduped.length - 1] > 0.002) {
       deduped.push(rounded);
     }
@@ -1707,27 +2286,58 @@ export function applyWaveformSelectionToBlocks(
   rangeEndSec: number,
   action: 'ripple_all' | 'mute_lane' | 'bleep_range',
   targetSpeakerId?: string,
-  options?: { mode?: WaveformSelectionMode }
+  options?: {
+    mode?: WaveformSelectionMode;
+    operatorName?: string;
+    hiResEnvelopes?: Map<string, HiResWaveformEnvelope>;
+  }
 ): WaveformCutOutcome {
   const isFreeMode = options?.mode === 'free';
+  const operatorName = options?.operatorName;
+  const hiResEnvelopes = options?.hiResEnvelopes;
   const timeline = getCachedEditedTimeline(state);
   const start = Math.min(rangeStartSec, rangeEndSec);
   const end = Math.max(rangeStartSec, rangeEndSec);
 
-  const mappedById = new Map<string, MappedTokenTimeline>();
+  const affectedBlockIds = new Set<string>();
+  const affectedMappedById = new Map<string, MappedTokenTimeline>();
   const oldPosById = new Map<string, { editedStartSec: number; editedEndSec: number }>();
-  for (const m of timeline.mappedTokens) {
-    mappedById.set(m.tokenId, m);
-    if (!m.token.deleted) {
+  const minOvThresh = isFreeMode ? 0.002 : 0.008;
+
+  for (let i = 0; i < timeline.mappedTokens.length; i++) {
+    const m = timeline.mappedTokens[i];
+    if (m.editedStartSec >= end) break;
+    if (m.token.deleted) continue;
+    if (m.editedEndSec <= start) continue;
+    if (Math.min(end, m.editedEndSec) - Math.max(start, m.editedStartSec) > minOvThresh) {
+      affectedBlockIds.add(m.blockId);
+      affectedMappedById.set(m.tokenId, m);
       oldPosById.set(m.tokenId, {
         editedStartSec: m.editedStartSec,
         editedEndSec: m.editedEndSec,
       });
     }
   }
-  const hasHighResPeaks = state.tracks.some((t) => !t.isRef && t.peaks.length >= 32 && (t.durationMs ?? 0) > 0);
+
+  const hasHighResPeaks = state.tracks.some(
+    (t) => !t.isRef && t.peaks.length >= 32 && (t.durationMs ?? 0) > 0
+  );
+  const hasAcousticData =
+    hasUsableAcousticEnvelope(state.tracks, hiResEnvelopes) || hasHighResPeaks;
+  const acousticCandidates = hasAcousticData
+    ? getAcousticCandidateTracks(state.tracks, undefined, hiResEnvelopes)
+    : [];
+  const { noiseFloor: globalNoiseFloor, speechRef: globalSpeechRef } = hasAcousticData
+    ? resolveTrackCalibrationBounds(acousticCandidates, hiResEnvelopes)
+    : { noiseFloor: 0.012, speechRef: 0.38 };
+  const globalValleyThresh = Math.max(
+    globalNoiseFloor * 1.45,
+    globalNoiseFloor + Math.max(0.02, globalSpeechRef - globalNoiseFloor) * 0.16
+  );
+
   let fullDeletedCount = 0;
   let subwordTrimmedCount = 0;
+  let seamOptimizedCount = 0;
   const textParts: string[] = [];
   let minSrcMs = Number.MAX_SAFE_INTEGER;
   let maxSrcMs = 0;
@@ -1736,15 +2346,30 @@ export function applyWaveformSelectionToBlocks(
   let splitSeq = 0;
 
   const nextBlocks: TranscriptBlock[] = state.blocks.map((b) => {
-    const nextTokens = b.tokens.flatMap((tok): TranscriptToken[] => {
-      if (tok.deleted) return [tok];
-      const mapped = mappedById.get(tok.id);
-      if (!mapped) return [tok];
+    if (!affectedBlockIds.has(b.blockId)) {
+      return b;
+    }
+    const nextTokens: TranscriptToken[] = [];
+    let anyModified = false;
+    for (let ti = 0; ti < b.tokens.length; ti++) {
+      const tok = b.tokens[ti];
+      if (tok.deleted) {
+        nextTokens.push(tok);
+        continue;
+      }
+      const mapped = affectedMappedById.get(tok.id);
+      if (!mapped) {
+        nextTokens.push(tok);
+        continue;
+      }
 
       const ovStart = Math.max(start, mapped.editedStartSec);
       const ovEnd = Math.min(end, mapped.editedEndSec);
       const ovDur = ovEnd - ovStart;
-      if (ovDur <= (isFreeMode ? 0.002 : 0.008)) return [tok];
+      if (ovDur <= minOvThresh) {
+        nextTokens.push(tok);
+        continue;
+      }
 
       minSrcMs = Math.min(minSrcMs, tok.sourceStartMs);
       maxSrcMs = Math.max(maxSrcMs, tok.sourceEndMs);
@@ -1765,7 +2390,14 @@ export function applyWaveformSelectionToBlocks(
           if (shouldDeleteSilence) {
             fullDeletedCount++;
             newlyDeletedIds.add(tok.id);
-            return [{ ...tok, deleted: true, cutByWaveform: true }];
+            anyModified = true;
+            nextTokens.push({
+              ...tok,
+              deleted: true,
+              cutByWaveform: true,
+              ...(operatorName && !tok.deletedBy ? { deletedBy: operatorName } : {}),
+            });
+            continue;
           }
           subwordTrimmedCount++;
           if (trimsLeadingEdge) {
@@ -1794,60 +2426,66 @@ export function applyWaveformSelectionToBlocks(
                 )
               : rawStartMs;
           const nextRemDur = trimsLeadingEdge
-            ? Math.max(isFreeMode ? 0.015 : 0.06, Number(((effSilEndMs - snappedStartMs) / 1000).toFixed(3)))
+            ? Math.max(
+                isFreeMode ? 0.015 : 0.06,
+                Number(((effSilEndMs - snappedStartMs) / 1000).toFixed(3))
+              )
             : remDur;
-          return [
-            {
-              ...tok,
-              sourceStartMs: snappedStartMs,
-              durationSec: nextRemDur,
-              subwordTrimmed: true,
-            },
-          ];
+          anyModified = true;
+          nextTokens.push({
+            ...tok,
+            sourceStartMs: snappedStartMs,
+            durationSec: nextRemDur,
+            subwordTrimmed: true,
+          });
+          continue;
         }
 
+        const isAtomicWord = !isFreeMode && isAtomicIndivisibleWordToken(tok);
         const marginLeftSec = ovStart - mapped.editedStartSec;
         const marginRightSec = mapped.editedEndSec - ovEnd;
         const minSplitMargin = isFreeMode ? 0.015 : 0.06;
         const minSplitCut = isFreeMode ? 0.005 : 0.02;
-        if (marginLeftSec >= minSplitMargin && marginRightSec >= minSplitMargin && ovDur >= minSplitCut) {
+        if (
+          !isAtomicWord &&
+          marginLeftSec >= minSplitMargin &&
+          marginRightSec >= minSplitMargin &&
+          ovDur >= minSplitCut
+        ) {
           splitSeq++;
           const baseSrcStartMs = Math.round(mapped.effectiveSourceStartSec * 1000);
           const tokSrcEndMs = baseSrcStartMs + Math.round(mappedDur * 1000);
           const rawCutStartMs = baseSrcStartMs + Math.round(marginLeftSec * 1000);
           const rawCutEndMs = baseSrcStartMs + Math.round((ovEnd - mapped.editedStartSec) * 1000);
-          const cutStartMs =
-            !isFreeMode && hasHighResPeaks
-              ? Math.max(
-                  baseSrcStartMs + 50,
-                  Math.min(
-                    rawCutEndMs - 20,
-                    snapSourceMsToWaveformValley(
-                      state.tracks,
-                      state.recordingMode,
-                      rawCutStartMs,
-                      b.speakerId,
-                      22
-                    )
-                  )
-                )
-              : rawCutStartMs;
-          const cutEndMs =
-            !isFreeMode && hasHighResPeaks
-              ? Math.min(
-                  tokSrcEndMs - 50,
-                  Math.max(
-                    cutStartMs + 20,
-                    snapSourceMsToWaveformValley(
-                      state.tracks,
-                      state.recordingMode,
-                      rawCutEndMs,
-                      b.speakerId,
-                      22
-                    )
-                  )
-                )
-              : rawCutEndMs;
+          let cutStartMs = rawCutStartMs;
+          let cutEndMs = rawCutEndMs;
+          if (!isFreeMode && hasAcousticData) {
+            const optStart = optimizeSnapCutSourceMs({
+              tracks: state.tracks,
+              recordingMode: state.recordingMode,
+              targetSourceMs: rawCutStartMs,
+              role: 'left_keep_end',
+              minBoundMs: baseSrcStartMs + 50,
+              maxBoundMs: Math.max(baseSrcStartMs + 50, rawCutEndMs - 20),
+              speakerId: b.speakerId,
+              hiResEnvelopes,
+            });
+            cutStartMs = optStart.sourceMs;
+            if (optStart.shiftedMs !== 0) seamOptimizedCount++;
+
+            const optEnd = optimizeSnapCutSourceMs({
+              tracks: state.tracks,
+              recordingMode: state.recordingMode,
+              targetSourceMs: rawCutEndMs,
+              role: 'right_keep_start',
+              minBoundMs: Math.min(tokSrcEndMs - 50, cutStartMs + 20),
+              maxBoundMs: tokSrcEndMs - 50,
+              speakerId: b.speakerId,
+              hiResEnvelopes,
+            });
+            cutEndMs = optEnd.sourceMs;
+            if (optEnd.shiftedMs !== 0) seamOptimizedCount++;
+          }
           const leftDur = Number(((cutStartMs - baseSrcStartMs) / 1000).toFixed(3));
           const cutDur = Number(((cutEndMs - cutStartMs) / 1000).toFixed(3));
           const rightDur = Number(((tokSrcEndMs - cutEndMs) / 1000).toFixed(3));
@@ -1885,49 +2523,103 @@ export function applyWaveformSelectionToBlocks(
               editedEndSec: mapped.editedEndSec,
             });
             newlyDeletedIds.add(midId);
-            const leftTok: TranscriptToken = {
-              ...tok,
-              text: leftText,
-              sourceStartMs: baseSrcStartMs,
-              sourceEndMs: cutStartMs,
-              durationSec: leftDur,
-              origDurationSec: leftDur,
-              subwordTrimmed: true,
-            };
-            const midDeletedTok: TranscriptToken = {
-              ...tok,
-              id: midId,
-              text: '',
-              sourceStartMs: cutStartMs,
-              sourceEndMs: cutEndMs,
-              durationSec: cutDur,
-              origDurationSec: cutDur,
-              deleted: true,
-              cutByWaveform: true,
-            };
-            const rightTok: TranscriptToken = {
-              ...tok,
-              id: rightId,
-              text: rightText,
-              sourceStartMs: cutEndMs,
-              sourceEndMs: tokSrcEndMs,
-              durationSec: rightDur,
-              origDurationSec: rightDur,
-              subwordTrimmed: true,
-              gapBeforeSec: 0,
-            };
-            return [leftTok, midDeletedTok, rightTok];
+            anyModified = true;
+            nextTokens.push(
+              {
+                ...tok,
+                text: leftText,
+                sourceStartMs: baseSrcStartMs,
+                sourceEndMs: cutStartMs,
+                durationSec: leftDur,
+                origDurationSec: leftDur,
+                subwordTrimmed: true,
+              },
+              {
+                ...tok,
+                id: midId,
+                text: '',
+                sourceStartMs: cutStartMs,
+                sourceEndMs: cutEndMs,
+                durationSec: cutDur,
+                origDurationSec: cutDur,
+                deleted: true,
+                cutByWaveform: true,
+                ...(operatorName && !tok.deletedBy ? { deletedBy: operatorName } : {}),
+              },
+              {
+                ...tok,
+                id: rightId,
+                text: rightText,
+                sourceStartMs: cutEndMs,
+                sourceEndMs: tokSrcEndMs,
+                durationSec: rightDur,
+                origDurationSec: rightDur,
+                subwordTrimmed: true,
+                gapBeforeSec: 0,
+              }
+            );
+            continue;
           }
         }
 
         const shouldDeleteWholeToken = isFreeMode
           ? mappedDur - ovDur < 0.015
-          : coverage >= 0.55;
+          : isAtomicWord
+            ? coverage >= 0.45
+            : coverage >= 0.55;
         if (shouldDeleteWholeToken) {
           fullDeletedCount++;
           newlyDeletedIds.add(tok.id);
-          return [{ ...tok, deleted: true, cutByWaveform: true }];
+          anyModified = true;
+          nextTokens.push({
+            ...tok,
+            deleted: true,
+            cutByWaveform: true,
+            ...(operatorName && !tok.deletedBy ? { deletedBy: operatorName } : {}),
+          });
+          continue;
         } else {
+          if (isAtomicWord) {
+            let isPureSilenceMargin = false;
+            if (hasAcousticData && acousticCandidates.length > 0) {
+              const ovSrcStartMs = effBaseSrcStartMs + Math.round((ovStart - mapped.editedStartSec) * 1000);
+              const ovSrcEndMs = effBaseSrcStartMs + Math.round((ovEnd - mapped.editedStartSec) * 1000);
+              const effTokEndMs = effBaseSrcStartMs + Math.round(mappedDur * 1000);
+              const spkCands = getAcousticCandidateTracks(state.tracks, b.speakerId, hiResEnvelopes);
+              const cands = spkCands.length > 0 ? spkCands : acousticCandidates;
+              let ovMaxAmp = 0;
+              for (let ms = ovSrcStartMs; ms <= ovSrcEndMs; ms += 4) {
+                const a = sampleCombinedAcousticEnvelopeMs(
+                  cands,
+                  state.recordingMode,
+                  ms,
+                  hiResEnvelopes
+                );
+                if (a > ovMaxAmp) ovMaxAmp = a;
+              }
+              let tokPeak = 0;
+              for (let ms = effBaseSrcStartMs; ms <= effTokEndMs; ms += 8) {
+                const a = sampleCombinedAcousticEnvelopeMs(
+                  cands,
+                  state.recordingMode,
+                  ms,
+                  hiResEnvelopes
+                );
+                if (a > tokPeak) tokPeak = a;
+              }
+              const localThresh = Math.max(
+                globalValleyThresh,
+                globalNoiseFloor + Math.max(0.02, tokPeak - globalNoiseFloor) * 0.16
+              );
+              isPureSilenceMargin = tokPeak > localThresh && ovMaxAmp < localThresh;
+            }
+            if (!isPureSilenceMargin) {
+              // 原子单字被擦边覆盖 <45% 且选区已进入人声主体：保持单字完整不切半
+              nextTokens.push(tok);
+              continue;
+            }
+          }
+
           subwordTrimmedCount++;
           if (trimsLeadingEdge) {
             leadingTrimmedIds.add(tok.id);
@@ -1941,54 +2633,57 @@ export function applyWaveformSelectionToBlocks(
           const effTokEndMs = effBaseSrcStartMs + Math.round(mappedDur * 1000);
           let finalStartMs = rawStartMs;
           let finalDur = trimmedDur;
-          if (!isFreeMode && hasHighResPeaks) {
+          if (!isFreeMode && hasAcousticData) {
             if (trimsLeadingEdge) {
-              const snappedStart = snapSourceMsToWaveformValley(
-                state.tracks,
-                state.recordingMode,
-                rawStartMs,
-                b.speakerId,
-                22
-              );
-              finalStartMs = Math.max(
-                effBaseSrcStartMs,
-                Math.min(Math.max(effBaseSrcStartMs, effTokEndMs - 50), snappedStart)
-              );
+              const optLead = optimizeSnapCutSourceMs({
+                tracks: state.tracks,
+                recordingMode: state.recordingMode,
+                targetSourceMs: rawStartMs,
+                role: 'right_keep_start',
+                minBoundMs: effBaseSrcStartMs,
+                maxBoundMs: Math.max(effBaseSrcStartMs, effTokEndMs - 50),
+                speakerId: b.speakerId,
+                hiResEnvelopes,
+              });
+              finalStartMs = optLead.sourceMs;
+              if (optLead.shiftedMs !== 0) seamOptimizedCount++;
               finalDur = Math.max(
                 0.05,
                 Number(((effTokEndMs - finalStartMs) / 1000).toFixed(3))
               );
             } else {
               const rawKeepEndMs = rawStartMs + Math.round(trimmedDur * 1000);
-              const snappedEnd = snapSourceMsToWaveformValley(
-                state.tracks,
-                state.recordingMode,
-                rawKeepEndMs,
-                b.speakerId,
-                22
-              );
-              const boundedEnd = Math.max(
-                rawStartMs + 50,
-                Math.min(effTokEndMs, snappedEnd)
-              );
-              finalDur = Math.max(0.05, Number(((boundedEnd - rawStartMs) / 1000).toFixed(3)));
+              const optTail = optimizeSnapCutSourceMs({
+                tracks: state.tracks,
+                recordingMode: state.recordingMode,
+                targetSourceMs: rawKeepEndMs,
+                role: 'left_keep_end',
+                minBoundMs: Math.min(effTokEndMs, rawStartMs + 50),
+                maxBoundMs: effTokEndMs,
+                speakerId: b.speakerId,
+                hiResEnvelopes,
+              });
+              if (optTail.shiftedMs !== 0) seamOptimizedCount++;
+              finalDur = Math.max(0.05, Number(((optTail.sourceMs - rawStartMs) / 1000).toFixed(3)));
             }
           }
-          return [
-            {
-              ...tok,
-              sourceStartMs: finalStartMs,
-              durationSec: finalDur,
-              subwordTrimmed: true,
-            },
-          ];
+          anyModified = true;
+          nextTokens.push({
+            ...tok,
+            sourceStartMs: finalStartMs,
+            durationSec: finalDur,
+            subwordTrimmed: true,
+          });
+          continue;
         }
       } else if (action === 'mute_lane') {
         if ((!targetSpeakerId || b.speakerId === targetSpeakerId) && tok.type !== 'silence') {
           fullDeletedCount++;
-          return [{ ...tok, trackMuted: true }];
+          anyModified = true;
+          nextTokens.push({ ...tok, trackMuted: true });
+          continue;
         }
-        return [tok];
+        nextTokens.push(tok);
       } else {
         if (tok.type !== 'silence') {
           const isPartial =
@@ -2050,9 +2745,9 @@ export function applyWaveformSelectionToBlocks(
                   rightText = keepRight ? `${trimmedText}(续)` : '';
                 }
               }
-              const parts: TranscriptToken[] = [];
+              anyModified = true;
               if (keepLeft && leftDur >= 0.04) {
-                parts.push({
+                nextTokens.push({
                   ...tok,
                   id: `${tok.id}__bleep_l_${splitSeq}`,
                   text: leftText || tok.text,
@@ -2063,7 +2758,7 @@ export function applyWaveformSelectionToBlocks(
                   subwordTrimmed: true,
                 });
               }
-              parts.push({
+              nextTokens.push({
                 ...tok,
                 text: bleepText,
                 sourceStartMs: bleepStartMs,
@@ -2076,7 +2771,7 @@ export function applyWaveformSelectionToBlocks(
                 gapBeforeSec: keepLeft ? 0 : tok.gapBeforeSec,
               });
               if (keepRight && rightDur >= 0.04) {
-                parts.push({
+                nextTokens.push({
                   ...tok,
                   id: `${tok.id}__bleep_r_${splitSeq}`,
                   text: rightText || `${tok.text}(续)`,
@@ -2088,19 +2783,18 @@ export function applyWaveformSelectionToBlocks(
                   gapBeforeSec: 0,
                 });
               }
-              return parts;
+              continue;
             }
           }
           fullDeletedCount++;
-          return [{ ...tok, bleeped: true, bleepStyle: 'sine_1khz_bleep' }];
+          anyModified = true;
+          nextTokens.push({ ...tok, bleeped: true, bleepStyle: 'sine_1khz_bleep' });
+          continue;
         }
-        return [tok];
+        nextTokens.push(tok);
       }
-    });
-    if (
-      nextTokens.length === b.tokens.length &&
-      nextTokens.every((t, idx) => t === b.tokens[idx])
-    ) {
+    }
+    if (!anyModified) {
       return b;
     }
     return {
@@ -2110,7 +2804,8 @@ export function applyWaveformSelectionToBlocks(
   });
 
   if (action === 'ripple_all') {
-    const rawRemoved: Array<{ s: number; e: number }> = end > start + 0.002 ? [{ s: start, e: end }] : [];
+    const rawRemoved: Array<{ s: number; e: number }> =
+      end > start + 0.002 ? [{ s: start, e: end }] : [];
     for (const delId of newlyDeletedIds) {
       const pos = oldPosById.get(delId);
       if (pos && pos.editedEndSec > pos.editedStartSec + 0.001) {
@@ -2127,158 +2822,410 @@ export function applyWaveformSelectionToBlocks(
         prev.e = Math.max(prev.e, r.e);
       }
     }
-    const sumRemovedOverlap = (a: number, b: number): number => {
-      if (b <= a + 0.0005) return 0;
-      let total = 0;
-      for (const r of mergedRemoved) {
-        if (r.e <= a) continue;
-        if (r.s >= b) break;
-        total += Math.min(b, r.e) - Math.max(a, r.s);
+
+    if (mergedRemoved.length > 0 && nextBlocks.length > 0) {
+      const removedMin = mergedRemoved[0].s;
+      const removedMax = mergedRemoved[mergedRemoved.length - 1].e;
+
+      const blockIdxById = new Map<string, number>();
+      for (let bi = 0; bi < nextBlocks.length; bi++) {
+        blockIdxById.set(nextBlocks[bi].blockId, bi);
       }
-      return total;
-    };
-    const mapEditedRangeToSourcePieces = (
-      a: number,
-      b: number
-    ): Array<{ srcStartMs: number; durSec: number }> => {
-      const out: Array<{ srcStartMs: number; durSec: number }> = [];
-      const spans = timeline.playbackSpans;
-      const startIdx = findFirstSpanIndexByEditedEnd(spans, a);
-      for (let i = startIdx; i < spans.length; i++) {
-        const sp = spans[i];
-        if (sp.editedStartSec >= b) break;
-        const s = Math.max(a, sp.editedStartSec);
-        const e = Math.min(b, sp.editedEndSec);
-        if (e - s >= 0.01) {
-          out.push({
-            srcStartMs: Math.round((sp.sourceStartSec + (s - sp.editedStartSec)) * 1000),
-            durSec: Number((e - s).toFixed(3)),
-          });
+
+      let firstPass2BlockIdx = nextBlocks.length - 1;
+      let lastPass2BlockIdx = 0;
+      for (const bid of affectedBlockIds) {
+        const bi = blockIdxById.get(bid);
+        if (bi !== undefined) {
+          if (bi < firstPass2BlockIdx) firstPass2BlockIdx = bi;
+          if (bi > lastPass2BlockIdx) lastPass2BlockIdx = bi;
         }
       }
-      return out;
-    };
-    const keptSubIntervals = (gs: number, ge: number): Array<{ s: number; e: number }> => {
-      if (ge <= gs + 0.002) return [];
-      const res: Array<{ s: number; e: number }> = [];
-      let cur = gs;
-      for (const r of mergedRemoved) {
-        if (r.e <= cur + 0.0005) continue;
-        if (r.s >= ge - 0.0005) break;
-        if (r.s > cur + 0.002) {
-          res.push({ s: cur, e: Math.min(ge, r.s) });
+
+      let lastBeforeBlockIdx = -1;
+      let firstAfterBlockIdx = -1;
+      for (let i = 0; i < timeline.mappedTokens.length; i++) {
+        const m = timeline.mappedTokens[i];
+        if (m.token.deleted) continue;
+        if (m.editedEndSec <= removedMin + 0.002) {
+          const bi = blockIdxById.get(m.blockId);
+          if (bi !== undefined) lastBeforeBlockIdx = bi;
         }
-        cur = Math.max(cur, r.e);
-        if (cur >= ge - 0.002) break;
-      }
-      if (ge - cur > 0.002) {
-        res.push({ s: cur, e: ge });
-      }
-      return res;
-    };
-
-    let prevKept: TranscriptToken | null = null;
-    let sawNewlyDeletedBetween = false;
-
-    for (let bIdx = 0; bIdx < nextBlocks.length; bIdx++) {
-      const blk = nextBlocks[bIdx];
-      for (let tIdx = 0; tIdx < blk.tokens.length; tIdx++) {
-        const tok = blk.tokens[tIdx];
-        if (tok.deleted) {
-          if (newlyDeletedIds.has(tok.id)) {
-            sawNewlyDeletedBetween = true;
+        if (m.editedEndSec >= removedMin - 0.05 && m.editedStartSec <= removedMax + 0.05) {
+          if (!oldPosById.has(m.tokenId)) {
+            oldPosById.set(m.tokenId, {
+              editedStartSec: m.editedStartSec,
+              editedEndSec: m.editedEndSec,
+            });
           }
-          continue;
+          const bi = blockIdxById.get(m.blockId);
+          if (bi !== undefined) {
+            if (bi < firstPass2BlockIdx) firstPass2BlockIdx = bi;
+            if (bi > lastPass2BlockIdx) lastPass2BlockIdx = bi;
+          }
         }
-        if (prevKept) {
-          const oldPrev = oldPosById.get(prevKept.id);
-          const oldCurr = oldPosById.get(tok.id);
-          if (oldPrev && oldCurr) {
-            const prevGapDur = Math.max(0, oldCurr.editedStartSec - oldPrev.editedEndSec);
-            const cutOverlapDirect = Math.max(
-              0,
-              Math.min(end, oldCurr.editedStartSec) - Math.max(start, oldPrev.editedEndSec)
-            );
-            const shouldAssignExplicitGap =
-              cutOverlapDirect > 0.002 ||
-              sawNewlyDeletedBetween ||
-              leadingTrimmedIds.has(tok.id) ||
-              typeof tok.gapBeforeSec === 'number';
-            if (shouldAssignExplicitGap) {
-              const removedBetween = sumRemovedOverlap(oldPrev.editedEndSec, oldCurr.editedStartSec);
-              const keptGapSec = Number(Math.max(0, prevGapDur - removedBetween).toFixed(3));
-              if (cutOverlapDirect > 0.002 && fullDeletedCount === 0 && subwordTrimmedCount === 0) {
-                subwordTrimmedCount++;
-                const gapStartSrcMs = Math.max(
-                  0,
-                  prevKept.sourceEndMs + Math.round(Math.max(0, start - oldPrev.editedEndSec) * 1000)
+        if (m.editedStartSec > removedMax + 0.05) {
+          const bi = blockIdxById.get(m.blockId);
+          if (bi !== undefined) {
+            firstAfterBlockIdx = bi;
+            if (!oldPosById.has(m.tokenId)) {
+              oldPosById.set(m.tokenId, {
+                editedStartSec: m.editedStartSec,
+                editedEndSec: m.editedEndSec,
+              });
+            }
+          }
+          break;
+        }
+      }
+
+      if (lastBeforeBlockIdx >= 0 && lastBeforeBlockIdx < firstPass2BlockIdx) {
+        firstPass2BlockIdx = lastBeforeBlockIdx;
+      }
+      if (firstAfterBlockIdx >= 0 && firstAfterBlockIdx > lastPass2BlockIdx) {
+        lastPass2BlockIdx = firstAfterBlockIdx;
+      }
+      if (firstPass2BlockIdx > lastPass2BlockIdx) {
+        firstPass2BlockIdx = 0;
+        lastPass2BlockIdx = -1;
+      }
+
+      // 补充局部窗口内未进入 oldPosById 的非删除 token 映射，保证 prevKept 衔接完整
+      if (firstPass2BlockIdx <= lastPass2BlockIdx) {
+        const windowBlockIds = new Set<string>();
+        for (let bi = firstPass2BlockIdx; bi <= lastPass2BlockIdx; bi++) {
+          windowBlockIds.add(nextBlocks[bi].blockId);
+        }
+        for (let i = 0; i < timeline.mappedTokens.length; i++) {
+          const m = timeline.mappedTokens[i];
+          if (!m.token.deleted && windowBlockIds.has(m.blockId) && !oldPosById.has(m.tokenId)) {
+            oldPosById.set(m.tokenId, {
+              editedStartSec: m.editedStartSec,
+              editedEndSec: m.editedEndSec,
+            });
+          }
+        }
+      }
+
+      const sumRemovedOverlap = (a: number, b: number): number => {
+        if (b <= a + 0.0005) return 0;
+        let total = 0;
+        for (const r of mergedRemoved) {
+          if (r.e <= a) continue;
+          if (r.s >= b) break;
+          total += Math.min(b, r.e) - Math.max(a, r.s);
+        }
+        return total;
+      };
+      const mapEditedRangeToSourcePieces = (
+        a: number,
+        b: number
+      ): Array<{ srcStartMs: number; durSec: number }> => {
+        const out: Array<{ srcStartMs: number; durSec: number }> = [];
+        const spans = timeline.playbackSpans;
+        const startIdx = findFirstSpanIndexByEditedEnd(spans, a);
+        for (let i = startIdx; i < spans.length; i++) {
+          const sp = spans[i];
+          if (sp.editedStartSec >= b) break;
+          const s = Math.max(a, sp.editedStartSec);
+          const e = Math.min(b, sp.editedEndSec);
+          if (e - s >= 0.01) {
+            out.push({
+              srcStartMs: Math.round((sp.sourceStartSec + (s - sp.editedStartSec)) * 1000),
+              durSec: Number((e - s).toFixed(3)),
+            });
+          }
+        }
+        return out;
+      };
+      const keptSubIntervals = (gs: number, ge: number): Array<{ s: number; e: number }> => {
+        if (ge <= gs + 0.002) return [];
+        const res: Array<{ s: number; e: number }> = [];
+        let cur = gs;
+        for (const r of mergedRemoved) {
+          if (r.e <= cur + 0.0005) continue;
+          if (r.s >= ge - 0.0005) break;
+          if (r.s > cur + 0.002) {
+            res.push({ s: cur, e: Math.min(ge, r.s) });
+          }
+          cur = Math.max(cur, r.e);
+          if (cur >= ge - 0.002) break;
+        }
+        if (ge - cur > 0.002) {
+          res.push({ s: cur, e: ge });
+        }
+        return res;
+      };
+
+      const clonedForPass2 = new Set<number>();
+      const ensureMutableBlock = (bIdx: number): TranscriptBlock => {
+        if (!clonedForPass2.has(bIdx)) {
+          const cur = nextBlocks[bIdx];
+          const cloned: TranscriptBlock = { ...cur, tokens: [...cur.tokens] };
+          nextBlocks[bIdx] = cloned;
+          clonedForPass2.add(bIdx);
+          return cloned;
+        }
+        return nextBlocks[bIdx];
+      };
+
+      let prevKept: TranscriptToken | null = null;
+      let sawNewlyDeletedBetween = false;
+
+      for (let bIdx = firstPass2BlockIdx; bIdx <= lastPass2BlockIdx; bIdx++) {
+        let blk = nextBlocks[bIdx];
+        for (let tIdx = 0; tIdx < blk.tokens.length; tIdx++) {
+          const tok = blk.tokens[tIdx];
+          if (tok.deleted) {
+            if (newlyDeletedIds.has(tok.id)) {
+              sawNewlyDeletedBetween = true;
+            }
+            continue;
+          }
+          if (prevKept) {
+            const oldPrev = oldPosById.get(prevKept.id);
+            const oldCurr = oldPosById.get(tok.id);
+            if (oldPrev && oldCurr) {
+              const prevGapDur = Math.max(0, oldCurr.editedStartSec - oldPrev.editedEndSec);
+              const cutOverlapDirect = Math.max(
+                0,
+                Math.min(end, oldCurr.editedStartSec) - Math.max(start, oldPrev.editedEndSec)
+              );
+              const shouldAssignExplicitGap =
+                cutOverlapDirect > 0.002 ||
+                sawNewlyDeletedBetween ||
+                leadingTrimmedIds.has(tok.id) ||
+                typeof tok.gapBeforeSec === 'number';
+              if (shouldAssignExplicitGap) {
+                const removedBetween = sumRemovedOverlap(
+                  oldPrev.editedEndSec,
+                  oldCurr.editedStartSec
                 );
-                const gapEndSrcMs = Math.max(
-                  gapStartSrcMs + 10,
-                  gapStartSrcMs + Math.round(cutOverlapDirect * 1000)
-                );
-                if (minSrcMs === Number.MAX_SAFE_INTEGER) {
-                  minSrcMs = gapStartSrcMs;
-                  maxSrcMs = gapEndSrcMs;
-                } else {
-                  minSrcMs = Math.min(minSrcMs, gapStartSrcMs);
-                  maxSrcMs = Math.max(maxSrcMs, gapEndSrcMs);
-                }
-              }
-              const gs = oldPrev.editedEndSec;
-              const ge = oldCurr.editedStartSec;
-              const kept = keptSubIntervals(gs, ge);
-              const lastKept = kept[kept.length - 1];
-              const hasContiguousTail =
-                !!lastKept &&
-                Math.abs(lastKept.e - ge) <= 0.002 &&
-                !leadingTrimmedIds.has(tok.id);
-              const tailGapSec = hasContiguousTail
-                ? Number((lastKept.e - lastKept.s).toFixed(3))
-                : 0;
-              const nonTailKept = hasContiguousTail ? kept.slice(0, -1) : kept;
-              if (nonTailKept.length === 0) {
-                blk.tokens[tIdx] = { ...tok, gapBeforeSec: keptGapSec };
-              } else {
-                const inserted: TranscriptToken[] = [];
-                for (const iv of nonTailKept) {
-                  for (const piece of mapEditedRangeToSourcePieces(iv.s, iv.e)) {
-                    splitSeq++;
-                    inserted.push({
-                      id: `${tok.id}__gapkeep_${splitSeq}`,
-                      type: 'silence',
-                      text: '',
-                      sourceStartMs: piece.srcStartMs,
-                      sourceEndMs: piece.srcStartMs + Math.round(piece.durSec * 1000),
-                      durationSec: piece.durSec,
-                      origDurationSec: piece.durSec,
-                      gapBeforeSec: 0,
-                    });
+                const keptGapSec = Number(Math.max(0, prevGapDur - removedBetween).toFixed(3));
+                if (cutOverlapDirect > 0.002 && fullDeletedCount === 0 && subwordTrimmedCount === 0) {
+                  subwordTrimmedCount++;
+                  const gapStartSrcMs = Math.max(
+                    0,
+                    prevKept.sourceEndMs +
+                      Math.round(Math.max(0, start - oldPrev.editedEndSec) * 1000)
+                  );
+                  const gapEndSrcMs = Math.max(
+                    gapStartSrcMs + 10,
+                    gapStartSrcMs + Math.round(cutOverlapDirect * 1000)
+                  );
+                  if (minSrcMs === Number.MAX_SAFE_INTEGER) {
+                    minSrcMs = gapStartSrcMs;
+                    maxSrcMs = gapEndSrcMs;
+                  } else {
+                    minSrcMs = Math.min(minSrcMs, gapStartSrcMs);
+                    maxSrcMs = Math.max(maxSrcMs, gapEndSrcMs);
                   }
                 }
-                blk.tokens[tIdx] = { ...tok, gapBeforeSec: tailGapSec };
-                if (inserted.length > 0) {
-                  blk.tokens.splice(tIdx, 0, ...inserted);
-                  tIdx += inserted.length;
+                const gs = oldPrev.editedEndSec;
+                const ge = oldCurr.editedStartSec;
+                const kept = keptSubIntervals(gs, ge);
+                const lastKept = kept[kept.length - 1];
+                const hasContiguousTail =
+                  !!lastKept &&
+                  Math.abs(lastKept.e - ge) <= 0.002 &&
+                  !leadingTrimmedIds.has(tok.id);
+                const tailGapSec = hasContiguousTail
+                  ? Number((lastKept.e - lastKept.s).toFixed(3))
+                  : 0;
+                const nonTailKept = hasContiguousTail ? kept.slice(0, -1) : kept;
+                if (nonTailKept.length === 0) {
+                  if (tok.gapBeforeSec !== keptGapSec) {
+                    blk = ensureMutableBlock(bIdx);
+                    blk.tokens[tIdx] = { ...tok, gapBeforeSec: keptGapSec };
+                  }
+                } else {
+                  const inserted: TranscriptToken[] = [];
+                  for (const iv of nonTailKept) {
+                    for (const piece of mapEditedRangeToSourcePieces(iv.s, iv.e)) {
+                      splitSeq++;
+                      inserted.push({
+                        id: `${tok.id}__gapkeep_${splitSeq}`,
+                        type: 'silence',
+                        text: '',
+                        sourceStartMs: piece.srcStartMs,
+                        sourceEndMs: piece.srcStartMs + Math.round(piece.durSec * 1000),
+                        durationSec: piece.durSec,
+                        origDurationSec: piece.durSec,
+                        gapBeforeSec: 0,
+                      });
+                    }
+                  }
+                  blk = ensureMutableBlock(bIdx);
+                  blk.tokens[tIdx] = { ...tok, gapBeforeSec: tailGapSec };
+                  if (inserted.length > 0) {
+                    blk.tokens.splice(tIdx, 0, ...inserted);
+                    tIdx += inserted.length;
+                  }
                 }
               }
             }
-          }
-        } else if (typeof tok.gapBeforeSec === 'number' && tok.gapBeforeSec > 0) {
-          const oldCurr = oldPosById.get(tok.id);
-          if (oldCurr) {
-            const gapWinStart = Math.max(timeline.prefixDurationSec, oldCurr.editedStartSec - tok.gapBeforeSec);
-            const removedBefore = sumRemovedOverlap(gapWinStart, oldCurr.editedStartSec);
-            if (removedBefore > 0.001) {
-              blk.tokens[tIdx] = {
-                ...tok,
-                gapBeforeSec: Number(Math.max(0, tok.gapBeforeSec - removedBefore).toFixed(3)),
-              };
+          } else if (typeof tok.gapBeforeSec === 'number' && tok.gapBeforeSec > 0) {
+            const oldCurr = oldPosById.get(tok.id);
+            if (oldCurr) {
+              const gapWinStart = Math.max(
+                timeline.prefixDurationSec,
+                oldCurr.editedStartSec - tok.gapBeforeSec
+              );
+              const removedBefore = sumRemovedOverlap(gapWinStart, oldCurr.editedStartSec);
+              if (removedBefore > 0.001) {
+                blk = ensureMutableBlock(bIdx);
+                blk.tokens[tIdx] = {
+                  ...tok,
+                  gapBeforeSec: Number(Math.max(0, tok.gapBeforeSec - removedBefore).toFixed(3)),
+                };
+              }
             }
           }
+          prevKept = blk.tokens[tIdx];
+          sawNewlyDeletedBetween = false;
         }
-        prevKept = blk.tokens[tIdx];
-        sawNewlyDeletedBetween = false;
+      }
+
+      // Pass 3: 吸附剪辑切缝邻接保留字智能护边（仅限局部窗口，保护未删字不被 ASR 偏差切半）
+      if (
+        !isFreeMode &&
+        hasAcousticData &&
+        acousticCandidates.length > 0 &&
+        newlyDeletedIds.size > 0 &&
+        firstPass2BlockIdx <= lastPass2BlockIdx
+      ) {
+        let prevKeptRef: { bIdx: number; tIdx: number } | null = null;
+        let sawNewlyDel = false;
+        for (let bIdx = firstPass2BlockIdx; bIdx <= lastPass2BlockIdx; bIdx++) {
+          const blk = nextBlocks[bIdx];
+          for (let tIdx = 0; tIdx < blk.tokens.length; tIdx++) {
+            const tok = blk.tokens[tIdx];
+            if (tok.deleted) {
+              if (newlyDeletedIds.has(tok.id)) sawNewlyDel = true;
+              continue;
+            }
+            if (tok.type === 'silence') {
+              continue;
+            }
+            if (prevKeptRef && sawNewlyDel) {
+              const prevBlk = nextBlocks[prevKeptRef.bIdx];
+              const prevTok = prevBlk.tokens[prevKeptRef.tIdx];
+              if (prevTok.type !== 'silence') {
+                const prevEffEndMs = prevTok.subwordTrimmed
+                  ? Math.min(
+                      prevTok.sourceEndMs,
+                      prevTok.sourceStartMs + Math.round(prevTok.durationSec * 1000)
+                    )
+                  : prevTok.sourceEndMs;
+                const currStartMs = tok.sourceStartMs;
+                const currEffEndMs = tok.subwordTrimmed
+                  ? Math.min(
+                      tok.sourceEndMs,
+                      tok.sourceStartMs + Math.round(tok.durationSec * 1000)
+                    )
+                  : tok.sourceEndMs;
+
+                if (currStartMs - prevEffEndMs >= 40) {
+                  const midMs = Math.round((prevEffEndMs + currStartMs) * 0.5);
+                  let updatedPrevEndMs = prevEffEndMs;
+
+                  // 左保留字尾音护边
+                  const leftCands = getAcousticCandidateTracks(
+                    state.tracks,
+                    prevBlk.speakerId,
+                    hiResEnvelopes
+                  );
+                  const leftEdgeAmp = sampleCombinedAcousticEnvelopeMs(
+                    leftCands.length > 0 ? leftCands : acousticCandidates,
+                    state.recordingMode,
+                    prevEffEndMs,
+                    hiResEnvelopes
+                  );
+                  if (leftEdgeAmp >= globalValleyThresh && prevEffEndMs - prevTok.sourceStartMs >= 70) {
+                    const optLeft = optimizeSnapCutSourceMs({
+                      tracks: state.tracks,
+                      recordingMode: state.recordingMode,
+                      targetSourceMs: prevEffEndMs,
+                      role: 'left_keep_end',
+                      minBoundMs: Math.max(prevTok.sourceStartMs + 55, prevEffEndMs - 30),
+                      maxBoundMs: Math.min(midMs, prevEffEndMs + 90),
+                      speakerId: prevBlk.speakerId,
+                      hiResEnvelopes,
+                    });
+                    if (
+                      optLeft.sourceMs !== prevEffEndMs &&
+                      optLeft.sourceMs - prevTok.sourceStartMs >= 55
+                    ) {
+                      const mutPrevBlk = ensureMutableBlock(prevKeptRef.bIdx);
+                      const newDur = Number(
+                        ((optLeft.sourceMs - prevTok.sourceStartMs) / 1000).toFixed(3)
+                      );
+                      mutPrevBlk.tokens[prevKeptRef.tIdx] = {
+                        ...prevTok,
+                        sourceEndMs: optLeft.sourceMs,
+                        durationSec: newDur,
+                        subwordTrimmed: true,
+                      };
+                      updatedPrevEndMs = optLeft.sourceMs;
+                      seamOptimizedCount++;
+                    }
+                  }
+
+                  // 右保留字起音护边
+                  const rightCands = getAcousticCandidateTracks(
+                    state.tracks,
+                    blk.speakerId,
+                    hiResEnvelopes
+                  );
+                  const rightEdgeAmp = sampleCombinedAcousticEnvelopeMs(
+                    rightCands.length > 0 ? rightCands : acousticCandidates,
+                    state.recordingMode,
+                    currStartMs,
+                    hiResEnvelopes
+                  );
+                  if (rightEdgeAmp >= globalValleyThresh && currEffEndMs - currStartMs >= 70) {
+                    const optRight = optimizeSnapCutSourceMs({
+                      tracks: state.tracks,
+                      recordingMode: state.recordingMode,
+                      targetSourceMs: currStartMs,
+                      role: 'right_keep_start',
+                      minBoundMs: Math.max(updatedPrevEndMs + 10, currStartMs - 90),
+                      maxBoundMs: Math.min(currEffEndMs - 55, currStartMs + 30),
+                      speakerId: blk.speakerId,
+                      hiResEnvelopes,
+                    });
+                    if (
+                      optRight.sourceMs !== currStartMs &&
+                      currEffEndMs - optRight.sourceMs >= 55
+                    ) {
+                      const deltaMs = currStartMs - optRight.sourceMs;
+                      const mutCurrBlk = ensureMutableBlock(bIdx);
+                      const newDur = Number(
+                        ((currEffEndMs - optRight.sourceMs) / 1000).toFixed(3)
+                      );
+                      mutCurrBlk.tokens[tIdx] = {
+                        ...tok,
+                        sourceStartMs: optRight.sourceMs,
+                        durationSec: newDur,
+                        subwordTrimmed: true,
+                        ...(typeof tok.gapBeforeSec === 'number'
+                          ? {
+                              gapBeforeSec: Number(
+                                Math.max(0, tok.gapBeforeSec - deltaMs / 1000).toFixed(3)
+                              ),
+                            }
+                          : {}),
+                      };
+                      seamOptimizedCount++;
+                    }
+                  }
+                }
+              }
+            }
+            prevKeptRef = { bIdx, tIdx };
+            sawNewlyDel = false;
+          }
+        }
       }
     }
   }
@@ -2289,6 +3236,8 @@ export function applyWaveformSelectionToBlocks(
     subwordTrimmedCount,
     affectedText: textParts.join(''),
     sourceRangeMs: minSrcMs < maxSrcMs ? [minSrcMs, maxSrcMs] : null,
+    newlyDeletedIds,
+    seamOptimizedCount,
   };
 }
 
@@ -2396,14 +3345,49 @@ export interface WaveformAutoScrollInput {
   anchorFraction?: number;
   triggerRightFraction?: number;
   mode?: 'page' | 'continuous' | 'off';
+  /** 翻页/跟随后游标左侧最少保留的听觉回看秒数（默认 0 以保持历史直调 100% 兼容） */
+  minLookbackSec?: number;
+  /** 回看安全区最大占比上限，防止丢失前瞻视野（默认 0.45） */
+  maxLandingFraction?: number;
+  /** 刚从播放切换为暂停时为 true：若游标仍在视窗 [0, 1] 内禁止跳页 */
+  justPaused?: boolean;
+}
+
+export type AutoScrollHoldReason = 'none' | 'selection' | 'manual_pan' | 'aiming';
+
+export interface AutoScrollHoldInput {
+  editHoldEnabled: boolean;
+  isPlaying: boolean;
+  scrubbing: boolean;
+  hasSelectionOrEditLock: boolean;
+  manualFollowPaused: boolean;
+  nowMs: number;
+  aimHoldUntilMs: number;
+  hoveringInteractiveHandle?: boolean;
+}
+
+export function shouldHoldAutoScroll(
+  input: AutoScrollHoldInput
+): { held: boolean; reason: AutoScrollHoldReason } {
+  if (input.scrubbing) return { held: false, reason: 'none' };
+  if (input.hasSelectionOrEditLock) return { held: true, reason: 'selection' };
+  if (input.manualFollowPaused) return { held: true, reason: 'manual_pan' };
+  if (
+    input.editHoldEnabled &&
+    input.isPlaying &&
+    (Boolean(input.hoveringInteractiveHandle) || input.nowMs < input.aimHoldUntilMs)
+  ) {
+    return { held: true, reason: 'aiming' };
+  }
+  return { held: false, reason: 'none' };
 }
 
 /**
  * 计算多轨波形自动滚动时的视窗起点比例：
  * 采用“半屏平滑推进”模式，避免随播放每一帧实时滚动导致视觉眼花。
  * 播放过程中，视窗保持静止，仅当游标到达右半屏触发线（>=75%）或跑出左边界（<2%）时，
- * 视窗向前推进半屏，并将游标置于新视窗左侧 25% 位置；
- * 暂停状态下当游标落出可视安全区（<4% 或 >94%）时，同样定位至 25% 位置。
+ * 视窗向前推进半屏，并将游标置于新视窗左侧安全回看位置；
+ * 暂停状态下仅在非刚暂停且游标落出可视安全区（<4% 或 >94%）时定位，刚按暂停瞬间保持静止不跳走。
  */
 export function computeAutoScrollViewStartRatio(input: WaveformAutoScrollInput): number {
   if (!Number.isFinite(input.zoom) || input.zoom <= 1.005 || input.totalSec <= 0) {
@@ -2415,10 +3399,30 @@ export function computeAutoScrollViewStartRatio(input: WaveformAutoScrollInput):
   const curStart = Math.max(0, Math.min(maxStart, input.currentViewStartRatio));
   const playRatio = Math.max(0, Math.min(1, input.playheadSec / input.totalSec));
   const landingAnchor = Math.max(0.05, Math.min(0.5, input.anchorFraction ?? PAGE_SCROLL_LANDING_ANCHOR));
-  const desiredStart = Math.max(0, Math.min(maxStart, playRatio - span * landingAnchor));
+
+  const windowSec = input.totalSec / input.zoom;
+  const lookbackFrac =
+    typeof input.minLookbackSec === 'number' && input.minLookbackSec > 0 && windowSec > 0
+      ? input.minLookbackSec / windowSec
+      : 0;
+  const maxLanding = Math.max(landingAnchor, Math.min(0.5, input.maxLandingFraction ?? 0.45));
+  const effectiveLanding = Math.min(maxLanding, Math.max(landingAnchor, lookbackFrac));
+  const desiredStart = Math.max(0, Math.min(maxStart, playRatio - span * effectiveLanding));
+
+  // 刚从播放按下空格暂停时，只要游标仍在当前可见视窗内就定格不动，防止临近右缘按暂停突然甩走
+  if (
+    !input.isPlaying &&
+    input.justPaused &&
+    playRatio >= curStart - 1e-6 &&
+    playRatio <= curStart + span + 1e-6
+  ) {
+    return curStart;
+  }
 
   if (input.mode === 'continuous') {
-    const anchor = Math.max(0.05, Math.min(0.9, input.anchorFraction ?? PLAYHEAD_AUTO_SCROLL_ANCHOR));
+    const baseAnchor = Math.max(0.05, Math.min(0.9, input.anchorFraction ?? PLAYHEAD_AUTO_SCROLL_ANCHOR));
+    const maxContinuousAnchor = Math.max(baseAnchor, Math.min(0.5, input.maxLandingFraction ?? 0.45));
+    const anchor = Math.min(maxContinuousAnchor, Math.max(baseAnchor, lookbackFrac));
     const continuousDesired = Math.max(0, Math.min(maxStart, playRatio - span * anchor));
     if (input.isPlaying) {
       if (playRatio >= curStart + span * anchor || playRatio < curStart + span * 0.04) {
@@ -2442,6 +3446,8 @@ export function computeAutoScrollViewStartRatio(input: WaveformAutoScrollInput):
     0.5,
     Math.min(0.96, input.triggerRightFraction ?? PAGE_SCROLL_TRIGGER_RIGHT)
   );
+  const effectiveTriggerRight = Math.min(0.96, Math.max(triggerRight, effectiveLanding + 0.15));
+
   if (input.mode === 'off') {
     if (!input.isPlaying && (playRatio < curStart + span * 0.04 || playRatio > curStart + span * 0.94)) {
       return desiredStart;
@@ -2450,7 +3456,10 @@ export function computeAutoScrollViewStartRatio(input: WaveformAutoScrollInput):
   }
 
   if (input.isPlaying) {
-    if (playRatio >= curStart + span * triggerRight || playRatio < curStart + span * PAGE_SCROLL_TRIGGER_LEFT) {
+    if (
+      playRatio >= curStart + span * effectiveTriggerRight ||
+      playRatio < curStart + span * PAGE_SCROLL_TRIGGER_LEFT
+    ) {
       return desiredStart;
     }
     return curStart;
@@ -2589,7 +3598,8 @@ export function findParagraphHintAtSec(
 
   // Scan backwards from hi for any overlapping/containing segment
   let bestMatch: { segment: ParagraphHintSegment; index: number; dist: number } | null = null;
-  for (let i = Math.min(segments.length - 1, lo); i >= 0; i--) {
+  const startIdx = Math.min(segments.length - 1, lo);
+  for (let i = startIdx; i >= 0; i--) {
     const seg = segments[i];
     if (sec >= seg.startSec - 0.15 && sec <= seg.endSec + 0.15) {
       const midSec = (seg.startSec + seg.endSec) * 0.5;
@@ -2598,7 +3608,8 @@ export function findParagraphHintAtSec(
         bestMatch = { segment: seg, index: i, dist };
       }
     }
-    if (seg.endSec < sec - maxGapSec && bestMatch) break;
+    if (seg.endSec < sec - maxGapSec && (bestMatch || startIdx - i >= 8)) break;
+    if (seg.startSec < sec - maxGapSec - 120) break;
   }
   if (bestMatch) {
     return { segment: bestMatch.segment, index: bestMatch.index };
@@ -3030,6 +4041,32 @@ export function projectEditedRangeToSourceRangesMs(
  * 将某条音轨的源码毫秒静音区间投影回当前编辑态全轴百分比 `[startRatio, endRatio]`，
  * 以便后续在全轴波纹剪辑后静音遮罩也能跟随后续音频前移而保持同步。
  */
+interface SourceSortedSpanIndex {
+  spansBySource: PlaybackSpan[];
+  prefixMaxSourceEnd: Float64Array;
+}
+
+const sourceSortedSpanIndexCache = new WeakMap<TimelineComputation, SourceSortedSpanIndex>();
+
+function getSourceSortedSpanIndex(timeline: TimelineComputation): SourceSortedSpanIndex {
+  const cached = sourceSortedSpanIndexCache.get(timeline);
+  if (cached) return cached;
+  const spansBySource = [...timeline.playbackSpans].sort(
+    (a, b) => a.sourceStartSec - b.sourceStartSec
+  );
+  const prefixMaxSourceEnd = new Float64Array(spansBySource.length);
+  let maxEnd = -Infinity;
+  for (let i = 0; i < spansBySource.length; i++) {
+    if (spansBySource[i].sourceEndSec > maxEnd) {
+      maxEnd = spansBySource[i].sourceEndSec;
+    }
+    prefixMaxSourceEnd[i] = maxEnd;
+  }
+  const idx: SourceSortedSpanIndex = { spansBySource, prefixMaxSourceEnd };
+  sourceSortedSpanIndexCache.set(timeline, idx);
+  return idx;
+}
+
 export function projectSourceRangesMsToEditedRatios(
   stateOrTimeline: PodcastProjectState | TimelineComputation,
   ranges: Array<{ sourceStartMs: number; sourceEndMs: number }>,
@@ -3045,7 +4082,7 @@ export function projectSourceRangesMsToEditedRatios(
   if (spans.length === 0) return [];
 
   const ratios: Array<{ startRatio: number; endRatio: number }> = [];
-  if (ranges.length <= 1 || spans.length <= 16) {
+  if (spans.length <= 16) {
     for (const r of ranges) {
       const rStartSec = r.sourceStartMs / 1000;
       const rEndSec = r.sourceEndMs / 1000;
@@ -3064,15 +4101,7 @@ export function projectSourceRangesMsToEditedRatios(
       }
     }
   } else {
-    const spansBySource = [...spans].sort((a, b) => a.sourceStartSec - b.sourceStartSec);
-    const prefixMaxSourceEnd = new Float64Array(spansBySource.length);
-    let maxEnd = -Infinity;
-    for (let i = 0; i < spansBySource.length; i++) {
-      if (spansBySource[i].sourceEndSec > maxEnd) {
-        maxEnd = spansBySource[i].sourceEndSec;
-      }
-      prefixMaxSourceEnd[i] = maxEnd;
-    }
+    const { spansBySource, prefixMaxSourceEnd } = getSourceSortedSpanIndex(timeline);
 
     for (const r of ranges) {
       const rStartSec = r.sourceStartMs / 1000;
@@ -3269,7 +4298,7 @@ export function applyStripSilenceToBlocks(
   return blocks.map((b) => {
     let blockChanged = false;
     const nextTokens = b.tokens.map((t) => {
-      if (t.type !== 'silence') return t;
+      if (t.type !== 'silence' || t.subwordTrimmed) return t;
       const nextDur =
         enabled &&
         profiles &&

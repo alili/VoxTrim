@@ -543,3 +543,128 @@ export function isPlanPastPublishTime(
   return false;
 }
 
+export interface StudioPlanLinkedProjectLike {
+  publishConfig?: {
+    episodeMeta?: { scheduledAt?: string };
+    publishHistory?: Array<{ status?: string; mode?: string; publishedAt?: string }>;
+  };
+}
+
+/**
+ * 判断策划单是否属于「工作台产出的往期节目」（已完成发布或已过发布时间）：
+ * 1. 已过发布时间（isPlanPastPublishTime）；
+ * 2. 关联工程已有 mode='publish' 且 status='success' 的正式发布记录；
+ * 3. 状态为 'published' 且不存在严格晚于当前时间的未来定时/预计发布时间。
+ */
+export function isStudioPastPlan(
+  plan: Pick<EpisodePlan, 'status' | 'plannedPublishDate' | 'lifecycleDates'>,
+  linkedProj?: StudioPlanLinkedProjectLike | null,
+  nowMs: number = Date.now()
+): boolean {
+  if (isPlanPastPublishTime(plan, linkedProj, nowMs)) {
+    return true;
+  }
+  const hasPublishedSuccess = Boolean(
+    linkedProj?.publishConfig?.publishHistory?.some(
+      (h) => h.status === 'success' && h.mode === 'publish'
+    )
+  );
+  if (hasPublishedSuccess) {
+    return true;
+  }
+  if (plan.status === 'published') {
+    const scheduledRaw = linkedProj?.publishConfig?.episodeMeta?.scheduledAt?.trim() || '';
+    if (scheduledRaw) {
+      const scheduledMs = parseLocalDateTimeMs(scheduledRaw);
+      if (scheduledMs !== null && scheduledMs > nowMs) {
+        return false;
+      }
+      const scheduledKey = parseToDateKey(scheduledRaw);
+      if (scheduledKey && scheduledKey > formatLocalDateKey(new Date(nowMs))) {
+        return false;
+      }
+    }
+    const rawPub = (plan.plannedPublishDate || plan.lifecycleDates?.published || '').trim();
+    if (rawPub) {
+      const exactPubMs = parseLocalDateTimeMs(rawPub);
+      if (exactPubMs !== null && exactPubMs > nowMs) {
+        return false;
+      }
+      const pubKey = parseToDateKey(rawPub);
+      if (pubKey && pubKey > formatLocalDateKey(new Date(nowMs))) {
+        return false;
+      }
+    }
+    return true;
+  }
+  return false;
+}
+
+/**
+ * 提取工作台产出的往期节目发布日期键（YYYY-MM-DD），用于展示与倒序排序。
+ */
+export function getStudioPlanPublishDateKey(
+  plan: Pick<
+    EpisodePlan,
+    'plannedPublishDate' | 'plannedRecordDate' | 'lifecycleDates' | 'createdAt' | 'updatedAt'
+  >,
+  linkedProj?: StudioPlanLinkedProjectLike | null
+): string {
+  const successRecord = linkedProj?.publishConfig?.publishHistory?.find(
+    (h) => h.status === 'success'
+  );
+  const candidates = [
+    successRecord?.publishedAt,
+    linkedProj?.publishConfig?.episodeMeta?.scheduledAt,
+    plan.plannedPublishDate,
+    plan.lifecycleDates?.published,
+    plan.plannedRecordDate,
+    plan.lifecycleDates?.recording,
+    plan.updatedAt,
+    plan.createdAt,
+  ];
+  for (const raw of candidates) {
+    const key = parseToDateKey(raw);
+    if (key) return key;
+  }
+  return '';
+}
+
+/**
+ * 将策划单拆分为进行中（activePlans）与工作台产出的往期节目（pastPlans，按发布日期倒序）。
+ */
+export function partitionStudioPlans(
+  plans: EpisodePlan[],
+  getLinkedProj?: (plan: EpisodePlan) => StudioPlanLinkedProjectLike | null | undefined,
+  nowMs: number = Date.now()
+): { activePlans: EpisodePlan[]; pastPlans: EpisodePlan[] } {
+  const activePlans: EpisodePlan[] = [];
+  const pastWithKey: Array<{ plan: EpisodePlan; dateKey: string }> = [];
+
+  for (const pl of plans) {
+    const linkedProj = getLinkedProj ? getLinkedProj(pl) : null;
+    if (isStudioPastPlan(pl, linkedProj, nowMs)) {
+      pastWithKey.push({
+        plan: pl,
+        dateKey: getStudioPlanPublishDateKey(pl, linkedProj),
+      });
+    } else {
+      activePlans.push(pl);
+    }
+  }
+
+  pastWithKey.sort((a, b) => {
+    if (a.dateKey !== b.dateKey) {
+      return b.dateKey.localeCompare(a.dateKey);
+    }
+    return (b.plan.updatedAt || b.plan.createdAt || '').localeCompare(
+      a.plan.updatedAt || a.plan.createdAt || ''
+    );
+  });
+
+  return {
+    activePlans,
+    pastPlans: pastWithKey.map((item) => item.plan),
+  };
+}
+

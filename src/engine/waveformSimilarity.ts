@@ -67,14 +67,15 @@ function sampleEnvelopeVector(
   startMs: number,
   endMs: number,
   sampleCount: number,
-  recordingMode: RecordingMode
+  recordingMode: RecordingMode,
+  preloadedHiRes?: ReturnType<typeof getCachedTrackHiResEnvelope>
 ): number[] | null {
   if (!track) return null;
   const offsetMs = recordingMode === 'same_room_sync' ? 0 : track.syncOffsetMs || 0;
   const localStartMs = startMs - offsetMs;
   const localEndMs = endMs - offsetMs;
 
-  const hiRes = getCachedTrackHiResEnvelope(track);
+  const hiRes = preloadedHiRes !== undefined ? preloadedHiRes : getCachedTrackHiResEnvelope(track);
   if (hiRes && hiRes.numBins >= 16 && hiRes.durationMs > 0) {
     return sampleFromNormalizedBins(
       (idx) => {
@@ -173,6 +174,31 @@ function toFirstDiff(vec: number[]): number[] {
 /**
  * 比较两条音轨在指定源码时间区间内的包络波形相似度，区分「大音量同源串音」与「不同发言人同时说话」。
  */
+const MAX_SIMILARITY_CACHE_ENTRIES_PER_PAIR = 4096;
+const similarityCacheBySources = new WeakMap<
+  object,
+  WeakMap<object, Map<string, WaveformSimilarityResult>>
+>();
+
+function getSimilarityPairCache(
+  sourceA: object,
+  sourceB: object
+): Map<string, WaveformSimilarityResult> {
+  let inner = similarityCacheBySources.get(sourceA);
+  if (!inner) {
+    inner = new WeakMap<object, Map<string, WaveformSimilarityResult>>();
+    similarityCacheBySources.set(sourceA, inner);
+  }
+  let map = inner.get(sourceB);
+  if (!map) {
+    map = new Map<string, WaveformSimilarityResult>();
+    inner.set(sourceB, map);
+  } else if (map.size >= MAX_SIMILARITY_CACHE_ENTRIES_PER_PAIR) {
+    map.clear();
+  }
+  return map;
+}
+
 export function computeTrackWaveformSimilarityInRange(
   trackA: SpeakerTrack | undefined,
   trackB: SpeakerTrack | undefined,
@@ -180,6 +206,24 @@ export function computeTrackWaveformSimilarityInRange(
   endMs: number,
   recordingMode: RecordingMode
 ): WaveformSimilarityResult {
+  const hiResA = trackA ? getCachedTrackHiResEnvelope(trackA) : undefined;
+  const hiResB = trackB ? getCachedTrackHiResEnvelope(trackB) : undefined;
+  const usableHiResA = hiResA && hiResA.numBins >= 16 && hiResA.durationMs > 0 ? hiResA : undefined;
+  const usableHiResB = hiResB && hiResB.numBins >= 16 && hiResB.durationMs > 0 ? hiResB : undefined;
+  const sourceRefA = usableHiResA ?? trackA?.peaks;
+  const sourceRefB = usableHiResB ?? trackB?.peaks;
+
+  let pairCache: Map<string, WaveformSimilarityResult> | null = null;
+  let cacheKey = '';
+  if (trackA && trackB && sourceRefA && sourceRefB) {
+    const offsetA = recordingMode === 'same_room_sync' ? 0 : trackA.syncOffsetMs || 0;
+    const offsetB = recordingMode === 'same_room_sync' ? 0 : trackB.syncOffsetMs || 0;
+    cacheKey = `${recordingMode}|${offsetA}|${offsetB}|${trackA.durationMs ?? 0}|${trackB.durationMs ?? 0}|${Math.round(startMs)}|${Math.round(endMs)}`;
+    pairCache = getSimilarityPairCache(sourceRefA, sourceRefB);
+    const cached = pairCache.get(cacheKey);
+    if (cached) return cached;
+  }
+
   const rawSpanMs = Math.max(0, endMs - startMs);
   let evalStartMs = Math.max(0, startMs);
   let evalEndMs = Math.max(evalStartMs + 1, endMs);
@@ -193,11 +237,25 @@ export function computeTrackWaveformSimilarityInRange(
   const evalSpanMs = evalEndMs - evalStartMs;
   const sampleCount = Math.max(12, Math.min(48, Math.round(evalSpanMs / 16)));
 
-  const vecA = sampleEnvelopeVector(trackA, evalStartMs, evalEndMs, sampleCount, recordingMode);
-  const vecB = sampleEnvelopeVector(trackB, evalStartMs, evalEndMs, sampleCount, recordingMode);
+  const vecA = sampleEnvelopeVector(
+    trackA,
+    evalStartMs,
+    evalEndMs,
+    sampleCount,
+    recordingMode,
+    usableHiResA ?? null
+  );
+  const vecB = sampleEnvelopeVector(
+    trackB,
+    evalStartMs,
+    evalEndMs,
+    sampleCount,
+    recordingMode,
+    usableHiResB ?? null
+  );
 
   if (!vecA || !vecB) {
-    return {
+    const res: WaveformSimilarityResult = {
       similarity: 0,
       sufficientData: false,
       classification: 'distinct_speech',
@@ -209,6 +267,8 @@ export function computeTrackWaveformSimilarityInRange(
       rmsRatio: 0,
       hasEnvelopeData: false,
     };
+    pairCache?.set(cacheKey, res);
+    return res;
   }
 
   const statsA = computeStats(vecA);
@@ -225,7 +285,7 @@ export function computeTrackWaveformSimilarityInRange(
     statsA.maxPeak < 0.02 ||
     statsB.maxPeak < 0.02
   ) {
-    return {
+    const res: WaveformSimilarityResult = {
       similarity: 0,
       sufficientData: false,
       classification: 'distinct_speech',
@@ -237,6 +297,8 @@ export function computeTrackWaveformSimilarityInRange(
       rmsRatio,
       hasEnvelopeData: true,
     };
+    pairCache?.set(cacheKey, res);
+    return res;
   }
 
   const diffA = toFirstDiff(vecA);
@@ -254,7 +316,7 @@ export function computeTrackWaveformSimilarityInRange(
   const rawSim = Math.max(bestPearson, 0.6 * bestPearson + 0.4 * bestDiffCorr);
   const similarity = Math.max(0, Math.min(1, Number(rawSim.toFixed(4))));
 
-  return {
+  const res: WaveformSimilarityResult = {
     similarity,
     sufficientData: true,
     classification:
@@ -267,6 +329,8 @@ export function computeTrackWaveformSimilarityInRange(
     rmsRatio,
     hasEnvelopeData: true,
   };
+  pairCache?.set(cacheKey, res);
+  return res;
 }
 
 /**

@@ -335,10 +335,23 @@ describe('AudioPreviewEngine device change recovery', () => {
     expect(engine.activeWebAudioMainTracks.size).toBe(0);
     expect(engine.webAudioStalledUntilPerfMs).toBeGreaterThan(1450);
 
-    // Next advanceAndSyncPlayback falls back to HTMLAudio and advances playhead
+    // First fallback frame holds playhead while HTMLAudio is still paused/unconfirmed, and triggers audio.play()
+    const resHold = engine.advanceAndSyncPlayback(state, tl, 1.45, 0.016);
+    expect(resHold.nextPlayheadSec).toBe(1.45);
+    expect(resHold.holdingForAudio).toBe(true);
+    const stalledEl = engine.trackElements.get('sp_stall')?.audio as unknown as {
+      paused: boolean;
+      currentTime: number;
+      play: ReturnType<typeof vi.fn>;
+    };
+    expect(stalledEl.play).toHaveBeenCalled();
+
+    // Once HTMLAudio actually leaves paused and advances past baseline, playhead confirms and aligns
+    stalledEl.paused = false;
+    stalledEl.currentTime = 1.48;
     const res = engine.advanceAndSyncPlayback(state, tl, 1.45, 0.016);
-    expect(res.nextPlayheadSec).toBeGreaterThan(1.45);
-    expect(engine.trackElements.get('sp_stall')?.audio.play).toHaveBeenCalled();
+    expect(res.nextPlayheadSec).toBeCloseTo(1.48, 2);
+    expect(res.holdingForAudio).toBe(false);
 
     engine.stopAll();
     engine.decodedAuxBuffers.delete(chunkUrl);

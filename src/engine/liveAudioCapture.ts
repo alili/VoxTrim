@@ -432,6 +432,7 @@ export async function startLiveAudioCapture(opts: {
   deviceId?: string;
   multiDeviceIds?: string[];
   captureMode?: 'mono' | 'multitrack';
+  preferNative?: boolean;
   activeChannels?: number[];
   sessionId?: string;
   audioFormat?: LiveAudioFormat;
@@ -448,7 +449,7 @@ export async function startLiveAudioCapture(opts: {
   const multiIds = (opts.multiDeviceIds ?? []).map((s) => s.trim()).filter(Boolean);
   const isMultiDevice = isMultitrack && multiIds.length >= 2;
 
-  if (isTauriRuntime() && isMultitrack) {
+  if (isTauriRuntime() && (isMultitrack || opts.preferNative)) {
     let stopped = false;
     const unlisten: UnlistenFn = await listen<{ levels: number[]; recordedMs?: number }>(
       'native-audio-levels',
@@ -585,6 +586,7 @@ export async function startLiveAudioCapture(opts: {
   let paused = false;
   let stopped = false;
   let cleanupNode: () => void = () => {};
+  let workletAttached = false;
 
   if (ctx.audioWorklet && isMultitrack) {
     const blob = new Blob([MULTITRACK_WORKLET_CODE], { type: 'application/javascript' });
@@ -642,6 +644,7 @@ export async function startLiveAudioCapture(opts: {
       source.connect(node);
       node.connect(silentGain);
       silentGain.connect(ctx.destination);
+      workletAttached = true;
       cleanupNode = () => {
         node.port.onmessage = null;
         try {
@@ -652,6 +655,8 @@ export async function startLiveAudioCapture(opts: {
           // ignore
         }
       };
+    } catch {
+      workletAttached = false;
     } finally {
       URL.revokeObjectURL(workletUrl);
     }
@@ -675,6 +680,7 @@ export async function startLiveAudioCapture(opts: {
       source.connect(node);
       node.connect(silentGain);
       silentGain.connect(ctx.destination);
+      workletAttached = true;
       cleanupNode = () => {
         node.port.onmessage = null;
         try {
@@ -685,11 +691,15 @@ export async function startLiveAudioCapture(opts: {
           // ignore
         }
       };
+    } catch {
+      workletAttached = false;
     } finally {
       URL.revokeObjectURL(workletUrl);
     }
-  } else {
-    // Fallback for environments without AudioWorklet
+  }
+
+  if (!workletAttached) {
+    // Fallback for environments without AudioWorklet or where blob AudioWorklet is blocked (e.g. WKWebView)
     const chCount = isMultitrack ? actualChannelCount : 1;
     const active = isMultitrack
       ? (opts.activeChannels && opts.activeChannels.length > 0
@@ -763,6 +773,10 @@ export async function startLiveAudioCapture(opts: {
         // ignore
       }
     };
+  }
+
+  if (ctx.state === 'suspended') {
+    await ctx.resume().catch(() => {});
   }
 
   return {

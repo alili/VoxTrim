@@ -1030,6 +1030,8 @@ def _extract_http_error_message(raw_body: str) -> str:
             err = parsed.get("error")
             if isinstance(err, dict) and err.get("message"):
                 return str(err["message"])
+            if isinstance(err, str) and err.strip():
+                return err.strip()
             for k in ("message", "detail", "msg"):
                 if parsed.get(k):
                     return str(parsed[k])

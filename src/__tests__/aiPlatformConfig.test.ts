@@ -1,4 +1,8 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
+import {
+  clearAccountSession,
+  saveAccountSession,
+} from '../engine/accountAuth';
 import {
   AI_PROVIDERS_CATALOG,
   GEMINI_RECOMMENDED_MODELS,
@@ -279,5 +283,84 @@ describe('AI Platform Configuration Engine', () => {
       ],
     };
     expect(isOpenAiEnabledInConfig(withGateway, true)).toBe(true);
+  });
+
+  it('strips authToken when serializing or parsing .podcraft project files', () => {
+    const baseProject = createEmptyProjectState();
+    baseProject.llmConfig = {
+      ...baseProject.llmConfig,
+      authToken: 'stale_jwt_token',
+    };
+    if (baseProject.asrConfig) {
+      baseProject.asrConfig = {
+        ...baseProject.asrConfig,
+        authToken: 'stale_asr_token',
+      };
+    }
+
+    const projectJson = serializeProjectToPodcraftJson(baseProject);
+    expect(projectJson).not.toContain('stale_jwt_token');
+    expect(projectJson).not.toContain('stale_asr_token');
+
+    // Simulate legacy .podcraft JSON that still has embedded authToken
+    const legacyObj = JSON.parse(projectJson) as {
+      project: { llmConfig: Record<string, unknown>; asrConfig: Record<string, unknown> };
+    };
+    legacyObj.project.llmConfig.authToken = 'legacy_stale_token';
+    legacyObj.project.asrConfig.authToken = 'legacy_stale_asr';
+
+    const reloaded = parsePodcraftProjectJson(JSON.stringify(legacyObj));
+    expect(reloaded.llmConfig.authToken).toBeUndefined();
+    expect(reloaded.asrConfig?.authToken).toBeUndefined();
+  });
+
+  it('prefers live account session token over stale fallback/existing authToken', () => {
+    const store = new Map<string, string>();
+    vi.stubGlobal('window', {
+      localStorage: {
+        getItem: (k: string) => store.get(k) ?? null,
+        setItem: (k: string, v: string) => void store.set(k, v),
+        removeItem: (k: string) => void store.delete(k),
+      },
+    });
+    saveAccountSession({
+      token: 'fresh_live_token',
+      provider: 'email',
+      loggedInAt: Date.now(),
+      user: {
+        id: 'u_1',
+        nickname: '测试主播',
+        avatarUrl: '',
+        authProvider: 'email',
+      },
+    });
+
+    const cfg = createDefaultAiPlatformConfig();
+    cfg.routing.shownotesProvider = 'deepseek';
+    cfg.routing.asrProvider = 'volcengine_doubao';
+
+    const llmCfg = buildLlmConfigForFeature(cfg, 'shownotes_generate', {
+      provider: 'deepseek',
+      apiKey: '',
+      baseUrl: '',
+      model: 'deepseek-chat',
+      authToken: 'stale_project_token',
+    });
+    expect(llmCfg.authToken).toBe('fresh_live_token');
+
+    const asrCfg = buildAsrConfigFromPlatform(cfg, {
+      provider: 'volcengine_doubao',
+      apiKey: '',
+      baseUrl: '',
+      model: '',
+      fallbackToLocal: true,
+      volcSsdVersion: '200',
+      enableSingleFileSpeakerSep: true,
+      authToken: 'stale_asr_token',
+    });
+    expect(asrCfg.authToken).toBe('fresh_live_token');
+
+    clearAccountSession();
+    vi.unstubAllGlobals();
   });
 });

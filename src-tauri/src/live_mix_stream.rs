@@ -472,6 +472,8 @@ enum TimelineRegionKind {
         prev_source_end_frame: Option<u64>,
         xfade_frames: u64,
         splice_corr: f32,
+        fade_in_frames: u64,
+        fade_out_frames: u64,
     },
 }
 
@@ -907,6 +909,22 @@ pub fn build_prepared_live_mix(spec: LiveMixSpec, rev: u64) -> Result<PreparedLi
             body_start_frame = Some(es);
         }
         body_end_frame = body_end_frame.max(ee);
+        let has_idle_gap_before = idx > 0 && es > last_span_end_frame + 4;
+        let is_contiguous_cut = idx > 0 && !has_idle_gap_before;
+
+        if has_idle_gap_before {
+            if let Some(prev_reg) = regions
+                .iter_mut()
+                .rev()
+                .find(|r| matches!(r.kind, TimelineRegionKind::BodySpan { .. }))
+            {
+                let prev_len = prev_reg.edit_end_frame.saturating_sub(prev_reg.edit_start_frame);
+                if let TimelineRegionKind::BodySpan { fade_out_frames, .. } = &mut prev_reg.kind {
+                    *fade_out_frames = 576_u64.min(prev_len / 4);
+                }
+            }
+        }
+
         if es > last_span_end_frame {
             regions.push(TimelineRegion {
                 edit_start_frame: last_span_end_frame,
@@ -915,13 +933,18 @@ pub fn build_prepared_live_mix(spec: LiveMixSpec, rev: u64) -> Result<PreparedLi
             });
         }
         let raw_src_s = (sp.source_start_sec.max(0.0) * MIX_SAMPLE_RATE_F64).round() as u64;
-        let prev_src_end = if idx > 0 {
+        let prev_src_end = if is_contiguous_cut {
             Some((spec.playback_spans[idx - 1].source_end_sec.max(0.0) * MIX_SAMPLE_RATE_F64).round() as u64)
         } else {
             None
         };
-        let xfade_frames = if idx > 0 {
+        let xfade_frames = if is_contiguous_cut {
             XFADE_FRAMES.min((ee - es) / 3)
+        } else {
+            0
+        };
+        let fade_in_frames = if has_idle_gap_before {
+            576_u64.min((ee - es) / 4)
         } else {
             0
         };
@@ -938,6 +961,8 @@ pub fn build_prepared_live_mix(spec: LiveMixSpec, rev: u64) -> Result<PreparedLi
                 prev_source_end_frame: prev_src_end,
                 xfade_frames,
                 splice_corr,
+                fade_in_frames,
+                fade_out_frames: 0,
             },
         });
         last_span_end_frame = last_span_end_frame.max(ee);
@@ -1568,7 +1593,10 @@ impl<'a> LiveMixRenderSession<'a> {
                     prev_source_end_frame,
                     xfade_frames,
                     splice_corr,
+                    fade_in_frames,
+                    fade_out_frames,
                 } => {
+                    let span_total_frames = reg.edit_end_frame.saturating_sub(reg.edit_start_frame);
                     let local_start = cursor_frame.saturating_sub(reg.edit_start_frame);
                     let mut done = 0usize;
                     while done < seg_len {
@@ -1628,17 +1656,65 @@ impl<'a> LiveMixRenderSession<'a> {
                                         }
                                     }
                                 }
+
+                                // 瞬态防漏保护：若切缝后半段出现被删重音起音突跃，前 12ms 平滑早滚降避免残音拖入
+                                let mut early_atten = false;
+                                if xf_avail >= 16 {
+                                    let half = xf_avail / 2;
+                                    let early_rms = (out_tail[..half].iter().map(|v| v * v).sum::<f32>()
+                                        / (half.max(1) as f32))
+                                        .sqrt();
+                                    let mut late_sq = 0.0_f32;
+                                    let mut late_peak = 0.0_f32;
+                                    for &v in &out_tail[half..] {
+                                        late_sq += v * v;
+                                        let av = v.abs();
+                                        if av > late_peak {
+                                            late_peak = av;
+                                        }
+                                    }
+                                    let late_rms = (late_sq / ((xf_avail - half).max(1) as f32)).sqrt();
+                                    if late_peak > 0.35 && late_rms > early_rms * 2.2 {
+                                        early_atten = true;
+                                    }
+                                }
+
                                 let alpha = splice_corr.clamp(0.0, 1.0);
+                                let fast_frames = 576_u64.min(xfade_frames.max(1));
                                 for j in 0..xf_avail {
                                     let lf = lf_start + j as u64;
                                     let p = (lf as f32 + 0.5) / (xfade_frames as f32);
                                     let theta = p * FRAC_PI_2;
-                                    let w_out = (1.0 - alpha) * theta.cos() + alpha * (1.0 - p);
+                                    let mut w_out = (1.0 - alpha) * theta.cos() + alpha * (1.0 - p);
+                                    if early_atten {
+                                        let q = ((lf as f32 + 0.5) / (fast_frames as f32)).min(1.0);
+                                        w_out *= (q * FRAC_PI_2).cos();
+                                    }
                                     let w_in = (1.0 - alpha) * theta.sin() + alpha * p;
                                     let in_s = voice_eval[eval_off + done + j];
                                     voice_eval[eval_off + done + j] =
                                         out_tail[j] * w_out + in_s * w_in;
                                 }
+                            }
+                        }
+
+                        // 跨 IdleGap 插入静音边界的平滑淡入/淡出包络
+                        if fade_in_frames > 0 || fade_out_frames > 0 {
+                            for j in 0..chunk {
+                                let lf = lf_start + j as u64;
+                                let mut env = 1.0_f32;
+                                if fade_in_frames > 0 && lf < fade_in_frames {
+                                    let p = (lf as f32 + 0.5) / (fade_in_frames as f32);
+                                    env *= (p * FRAC_PI_2).sin();
+                                }
+                                if fade_out_frames > 0
+                                    && lf >= span_total_frames.saturating_sub(fade_out_frames)
+                                {
+                                    let rem = span_total_frames.saturating_sub(lf);
+                                    let p = (rem as f32) / (fade_out_frames as f32);
+                                    env *= (p * FRAC_PI_2).sin();
+                                }
+                                voice_eval[eval_off + done + j] *= env;
                             }
                         }
 
@@ -1894,6 +1970,105 @@ mod tests {
             expected,
             mix.tracks[0].base_gain
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_idle_gap_separates_body_spans_with_clean_fades_and_no_cross_gap_xfade() {
+        let dir = std::env::temp_dir().join(format!(
+            "podcraft_live_mix_gap_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let wav_path = dir.join("test.wav");
+
+        let spec = hound::WavSpec {
+            channels: 1,
+            sample_rate: 48_000,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        };
+        let mut writer = hound::WavWriter::create(&wav_path, spec).unwrap();
+        for i in 0..96_000 {
+            let t = i as f32 / 48_000.0;
+            let s = (2.0 * PI * 240.0 * t).sin() * 0.2;
+            writer.write_sample((s * 32767.0) as i16).unwrap();
+        }
+        writer.finalize().unwrap();
+
+        let mix = build_prepared_live_mix(
+            LiveMixSpec {
+                client_rev: Some(1),
+                recording_mode: "same_room_sync".into(),
+                loudness_aligned: false,
+                auto_solo_mode: "off".into(),
+                duck_attenuation_db: -16.0,
+                de_click_enabled: false,
+                de_click_strength: "medium".into(),
+                bgm_duck_db: -18.0,
+                highlight_gap_sec: 0.8,
+                cold_open_enabled: false,
+                cold_open_duration_sec: 0.0,
+                intro_voiceover_duration_sec: 0.0,
+                total_edited_duration_sec: 1.5,
+                tracks: vec![LiveMixTrackSpec {
+                    id: "sp_1".into(),
+                    file_path: wav_path.to_string_lossy().to_string(),
+                    sync_offset_ms: 0,
+                    auto_gain_db: 0.0,
+                    muted: false,
+                    solo: false,
+                }],
+                playback_spans: vec![
+                    LiveMixSpanSpec {
+                        edited_start_sec: 0.0,
+                        edited_end_sec: 0.5,
+                        source_start_sec: 0.0,
+                        source_end_sec: 0.5,
+                    },
+                    LiveMixSpanSpec {
+                        edited_start_sec: 0.8,
+                        edited_end_sec: 1.5,
+                        source_start_sec: 0.8,
+                        source_end_sec: 1.5,
+                    },
+                ],
+                highlights: vec![],
+                intro_voiceover: None,
+                intro_bgm: None,
+                outro_bgm: None,
+                active_intervals: vec![],
+                primary_intervals: vec![],
+                laughter_ranges: vec![],
+                track_mutes: vec![],
+                mouth_click_ranges: vec![],
+                bleep_ranges: vec![],
+            },
+            1,
+        )
+        .expect("build_prepared_live_mix should succeed");
+
+        let body_spans: Vec<_> = mix
+            .regions
+            .iter()
+            .filter_map(|r| match r.kind {
+                TimelineRegionKind::BodySpan {
+                    prev_source_end_frame,
+                    xfade_frames,
+                    fade_in_frames,
+                    fade_out_frames,
+                    ..
+                } => Some((prev_source_end_frame, xfade_frames, fade_in_frames, fade_out_frames)),
+                _ => None,
+            })
+            .collect();
+
+        assert_eq!(body_spans.len(), 2);
+        assert_eq!(body_spans[0].3, 576, "first span before IdleGap should fade out");
+        assert!(body_spans[1].0.is_none(), "second span after IdleGap must not crossfade across silence");
+        assert_eq!(body_spans[1].1, 0);
+        assert_eq!(body_spans[1].2, 576, "second span after IdleGap should fade in");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

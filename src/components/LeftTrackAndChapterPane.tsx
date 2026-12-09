@@ -262,6 +262,7 @@ interface LeftTrackAndChapterPaneProps {
   onToggleTrackSolo: (trackId: string) => void;
   onToggleTrackMute: (trackId: string) => void;
   onRenameSpeakerTrack: (trackId: string, newName?: string, newRole?: SpeakerRole) => void;
+  onDeleteTrack?: (trackId: string) => void;
   onSeekToHighlight: (hl: HighlightClip) => void;
   onRemoveHighlight: (highlightId: string) => void;
   onAiAutoFillHighlights: () => void;
@@ -296,6 +297,7 @@ export const LeftTrackAndChapterPane: React.FC<LeftTrackAndChapterPaneProps> = R
   onToggleTrackSolo,
   onToggleTrackMute,
   onRenameSpeakerTrack,
+  onDeleteTrack,
   onSeekToHighlight,
   onRemoveHighlight,
   onAiAutoFillHighlights,
@@ -702,6 +704,19 @@ export const LeftTrackAndChapterPane: React.FC<LeftTrackAndChapterPaneProps> = R
                             }
                           );
                         }
+                        if (onDeleteTrack) {
+                          items.push(
+                            { type: 'separator', id: 'sep-tr-del' },
+                            {
+                              type: 'action',
+                              id: 'tr-delete',
+                              label: '删除该文件与音轨…',
+                              icon: Trash2,
+                              tone: 'danger',
+                              onSelect: () => onDeleteTrack(tr.id),
+                            }
+                          );
+                        }
                         openContextMenuFromEvent(e, items);
                       }}
                       className={`p-2.5 rounded-lg border transition ${
@@ -839,6 +854,21 @@ export const LeftTrackAndChapterPane: React.FC<LeftTrackAndChapterPaneProps> = R
                         >
                           {tr.muted ? <VolumeX className="w-3 h-3 inline" /> : 'M'}
                         </button>
+                        {onDeleteTrack && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              if (editingTrackId === tr.id) {
+                                setEditingTrackId(null);
+                              }
+                              onDeleteTrack(tr.id);
+                            }}
+                            title="删除该文件与音轨（不删磁盘原文件）"
+                            className="p-1 rounded bg-zinc-800/80 text-zinc-400 hover:text-rose-300 hover:bg-rose-500/15 cursor-pointer transition"
+                          >
+                            <Trash2 className="w-3 h-3" />
+                          </button>
+                        )}
                       </div>
                     </div>
 

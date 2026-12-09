@@ -93,6 +93,7 @@ import {
   getPlanEffectiveTemplate,
   loadPlanningStudioState,
   personProfileToShownotesGuest,
+  recordPlanOperation,
   savePlanningStudioState,
 } from '../engine/planningStore';
 import { formatPlanPublishDateToLocalInput } from '../engine/planningCalendar';
@@ -109,6 +110,7 @@ import {
   DEFAULT_FREE_ENTITLEMENTS,
   UserEntitlements,
   canUseModuleFeature,
+  parseBillingError,
 } from '../engine/billingClient';
 import { WeChatArticleStudioPanel } from './WeChatArticleStudioPanel';
 
@@ -130,6 +132,7 @@ interface PublishWorkspaceProps {
   onActivatePlanProjectForPublish?: (planId: string) => Promise<boolean>;
   onResolveLinkedTranscript?: () => Promise<{ srt: string; sourceLabel: string } | null>;
   onRequestUpgrade?: (reason: string, tab?: 'plans' | 'wallet') => void;
+  onRequestLogin?: (reason?: string) => void;
   onUpdateState: (updater: (prev: PodcastProjectState) => PodcastProjectState) => void;
   onSeekToSec: (sec: number) => void;
   onExportProjectAudio?: (format?: 'mp3' | 'wav') => Promise<string | null>;
@@ -163,6 +166,7 @@ export const PublishWorkspace: React.FC<PublishWorkspaceProps> = ({
   onActivatePlanProjectForPublish,
   onResolveLinkedTranscript,
   onRequestUpgrade,
+  onRequestLogin,
   onUpdateState,
   onSeekToSec,
   onExportProjectAudio,
@@ -759,18 +763,55 @@ export const PublishWorkspace: React.FC<PublishWorkspaceProps> = ({
             const mergedLocal = mergeCloudShownotesStep(shownotes, step, null, localStepPatch);
             if (step === 'meta') setHideTitleOptions(false);
             onUpdateState((prev) => ({ ...prev, shownotes: mergedLocal }));
-            onNotify(
-              `⚠️ 云端 AI 调用未生效（${res.fallbackReason}），已回退本地生成「${STEP_DISPLAY_LABELS[step]}」，请核对后确认`
-            );
+            const parsedErr = parseBillingError(res.fallbackReason);
+            if (parsedErr.kind === 'auth') {
+              onNotify(
+                `⚠️ 云端 AI 需要登录（${parsedErr.message}），已回退本地生成「${STEP_DISPLAY_LABELS[step]}」，请先登录后重试`
+              );
+              onRequestLogin?.(parsedErr.message);
+            } else if (parsedErr.kind === 'insufficient_points') {
+              onNotify(
+                `⚠️ 云端声望不足（${parsedErr.message}），已回退本地生成「${STEP_DISPLAY_LABELS[step]}」，请充值后重试`
+              );
+              onRequestUpgrade?.(parsedErr.message, 'wallet');
+            } else if (parsedErr.kind === 'upgrade_required') {
+              onNotify(
+                `⚠️ 当前套餐暂不支持（${parsedErr.message}），已回退本地生成「${STEP_DISPLAY_LABELS[step]}」`
+              );
+              onRequestUpgrade?.(parsedErr.message, 'plans');
+            } else {
+              onNotify(
+                `⚠️ 云端 AI 调用未生效（${parsedErr.message || res.fallbackReason}），已回退本地生成「${STEP_DISPLAY_LABELS[step]}」，请核对后确认`
+              );
+            }
             return;
           }
         } catch (err) {
           const mergedLocal = mergeCloudShownotesStep(shownotes, step, null, localStepPatch);
           if (step === 'meta') setHideTitleOptions(false);
           onUpdateState((prev) => ({ ...prev, shownotes: mergedLocal }));
-          onNotify(
-            `⚠️ 云端生成失败，已回退本地生成「${STEP_DISPLAY_LABELS[step]}」：${String(err)}`
-          );
+          const rawErr = err instanceof Error ? err.message : String(err);
+          const parsedErr = parseBillingError(rawErr);
+          if (parsedErr.kind === 'auth') {
+            onNotify(
+              `⚠️ 云端 AI 需要登录（${parsedErr.message}），已回退本地生成「${STEP_DISPLAY_LABELS[step]}」，请先登录后重试`
+            );
+            onRequestLogin?.(parsedErr.message);
+          } else if (parsedErr.kind === 'insufficient_points') {
+            onNotify(
+              `⚠️ 云端声望不足（${parsedErr.message}），已回退本地生成「${STEP_DISPLAY_LABELS[step]}」，请充值后重试`
+            );
+            onRequestUpgrade?.(parsedErr.message, 'wallet');
+          } else if (parsedErr.kind === 'upgrade_required') {
+            onNotify(
+              `⚠️ 当前套餐暂不支持（${parsedErr.message}），已回退本地生成「${STEP_DISPLAY_LABELS[step]}」`
+            );
+            onRequestUpgrade?.(parsedErr.message, 'plans');
+          } else {
+            onNotify(
+              `⚠️ 云端生成失败，已回退本地生成「${STEP_DISPLAY_LABELS[step]}」：${parsedErr.message || rawErr}`
+            );
+          }
           return;
         }
       }
@@ -957,6 +998,7 @@ export const PublishWorkspace: React.FC<PublishWorkspaceProps> = ({
                 meta.publishMode === 'schedule' && meta.scheduledAt?.trim()
                   ? meta.scheduledAt.trim().slice(0, 10)
                   : new Date().toISOString().slice(0, 10);
+              const nowIso = new Date().toISOString();
               const nextPlans = studio.plans.map((p) => {
                 if (p.id !== targetPlanId) return p;
                 const resolvedDate =
@@ -971,12 +1013,18 @@ export const PublishWorkspace: React.FC<PublishWorkspaceProps> = ({
                     ...(p.lifecycleDates || {}),
                     published: resolvedDate,
                   },
-                  updatedAt: new Date().toISOString(),
+                  lastOperation: {
+                    stage: 'published' as const,
+                    label: meta.publishMode === 'schedule' ? '定时发布' : '发布单集',
+                    at: nowIso,
+                  },
+                  updatedAt: nowIso,
                 };
               });
               savePlanningStudioState({
                 ...studio,
                 plans: nextPlans,
+                updatedAt: nowIso,
               });
             }
           } catch {
@@ -1106,6 +1154,13 @@ export const PublishWorkspace: React.FC<PublishWorkspaceProps> = ({
       const doneAfter = stepOrder.filter((k) => nextSteps[k]).length;
 
       if (nextConfirmed) {
+        recordPlanOperation(
+          {
+            planId: state.linkedPlanId || state.planningSnapshot?.planId,
+            projectFilePath: state.projectFilePath,
+          },
+          { stage: 'review', label: '确认 Shownotes' }
+        );
         onNotify(`✅ 已确认第 ${stepIndex} 步「${STEP_DISPLAY_LABELS[step]}」（${doneAfter}/5）`);
         const nextUnconfirmed = stepOrder.find((k, i) => i >= stepIndex && !nextSteps[k])
           || stepOrder.find((k) => !nextSteps[k]);

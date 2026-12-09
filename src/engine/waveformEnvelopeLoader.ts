@@ -948,3 +948,81 @@ export function sampleEditedIntervalWaveform(
   target.rms = totalMatchedDur > 0 ? Math.sqrt(sumRmsSqDur / totalMatchedDur) : 0;
   return target;
 }
+
+const _seamTmpPos = new Float32Array(32);
+const _seamTmpNeg = new Float32Array(32);
+const _seamTmpRms = new Float32Array(32);
+
+/**
+ * 在剪辑接缝（cutSeams）对应的窄交叉淡化视觉窗口内，对包络幅值施加升余弦平滑核，
+ * 消除放大检视切口时的锯齿断崖感，而不影响窗口外的任何原始采样点。
+ */
+export function applyWaveformSeamSmoothing(params: {
+  sampleCount: number;
+  posAmp: Float32Array;
+  negAmp: Float32Array;
+  rmsAmp: Float32Array;
+  seamIndices: ReadonlyArray<number>;
+  halfRadiusCols: number;
+}): void {
+  const { sampleCount, posAmp, negAmp, rmsAmp, seamIndices, halfRadiusCols } = params;
+  if (sampleCount < 4 || seamIndices.length === 0) return;
+
+  const r = Math.max(1, Math.min(8, Math.round(halfRadiusCols)));
+  const kernelRadius = Math.max(1, Math.min(4, Math.ceil(r * 0.55)));
+
+  for (let s = 0; s < seamIndices.length; s++) {
+    const center = Math.round(seamIndices[s]);
+    if (center < 0 || center >= sampleCount) continue;
+
+    const winStart = Math.max(0, center - r);
+    const winEnd = Math.min(sampleCount - 1, center + r);
+    const copyStart = Math.max(0, winStart - kernelRadius);
+    const copyEnd = Math.min(sampleCount - 1, winEnd + kernelRadius);
+    const copyLen = copyEnd - copyStart + 1;
+    if (copyLen > _seamTmpPos.length || copyLen < 3) continue;
+
+    for (let i = 0; i < copyLen; i++) {
+      _seamTmpPos[i] = posAmp[copyStart + i];
+      _seamTmpNeg[i] = negAmp[copyStart + i];
+      _seamTmpRms[i] = rmsAmp[copyStart + i];
+    }
+
+    for (let col = winStart; col <= winEnd; col++) {
+      const distNorm = Math.abs(col - center) / Math.max(1, r);
+      const blend = 0.5 * (1 + Math.cos(Math.PI * Math.min(1, distNorm)));
+      if (blend <= 0.01) continue;
+
+      let sumW = 0;
+      let accPos = 0;
+      let accNeg = 0;
+      let accRms = 0;
+      for (let d = -kernelRadius; d <= kernelRadius; d++) {
+        const idx = col + d;
+        if (idx < copyStart || idx > copyEnd) continue;
+        const w = 0.5 * (1 + Math.cos((Math.PI * d) / (kernelRadius + 1)));
+        const localIdx = idx - copyStart;
+        sumW += w;
+        accPos += _seamTmpPos[localIdx] * w;
+        accNeg += _seamTmpNeg[localIdx] * w;
+        accRms += _seamTmpRms[localIdx] * w;
+      }
+      if (sumW <= 1e-6) continue;
+
+      const avgPos = accPos / sumW;
+      const avgNeg = accNeg / sumW;
+      const avgRms = accRms / sumW;
+      const origLocal = col - copyStart;
+
+      const nextPos = _seamTmpPos[origLocal] * (1 - blend) + avgPos * blend;
+      const nextNeg = _seamTmpNeg[origLocal] * (1 - blend) + avgNeg * blend;
+      const nextRms = Math.min(
+        _seamTmpRms[origLocal] * (1 - blend) + avgRms * blend,
+        Math.max(nextPos, nextNeg) * 0.92
+      );
+      posAmp[col] = nextPos;
+      negAmp[col] = nextNeg;
+      rmsAmp[col] = nextRms;
+    }
+  }
+}

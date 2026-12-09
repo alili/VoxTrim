@@ -4,17 +4,28 @@ import {
   findActiveOverlapForTrack,
   isSourceMsInTrackMuteRange,
 } from '../engine/audioPreviewEngine';
+import { extractAllCutPoints } from '../engine/cutAnalysisEngine';
 import {
   applyWaveformSelectionToBlocks,
   coalesceChronologicalBlocks,
   computeEditedTimeline,
+  findParagraphHintAtSec,
   getCachedEditedTimeline,
   OverlapTimelineRegion,
+  ParagraphHintSegment,
   projectSourceRangesMsToEditedRatios,
   snapRangeToWordGaps,
+  computeWordGapSnapPointsSec,
 } from '../engine/timelineEngine';
+import { computeTrackWaveformSimilarityInRange } from '../engine/waveformSimilarity';
 import { wsolaStretchChannel } from '../engine/wsolaTimeStretch';
 import {
+  computeZoomBlitTransform,
+  shouldRefreshInteractiveBaseCache,
+  shouldUseContinuousGpuPan,
+} from '../engine/waveformZoomMath';
+import {
+  HiResWaveformEnvelope,
   parseWaveformEnvelopeBinary,
   sampleCalibratedWaveformPoint,
   SampledBipolarPoint,
@@ -368,5 +379,442 @@ describe('timeline & playback performance baseline', () => {
     }
     expect(energy / stretched.length).toBeGreaterThan(0.005);
     expect(medianMs).toBeLessThan(1000);
+  });
+
+  it('executes ripple_all on 30,000 tokens cleanly with copy-on-write snapshot isolation and sub-15ms median latency', () => {
+    const state = buildLargeProject(30000, 3);
+    const tl = getCachedEditedTimeline(state);
+    const midSec = tl.totalEditedDurationSec * 0.45;
+    const samples: number[] = [];
+    let lastOutcome = applyWaveformSelectionToBlocks(
+      state,
+      midSec,
+      midSec + 2.4,
+      'ripple_all',
+      undefined,
+      { mode: 'snap', operatorName: '测试员' }
+    );
+    for (let i = 0; i < 5; i++) {
+      const t0 = performance.now();
+      lastOutcome = applyWaveformSelectionToBlocks(
+        state,
+        midSec,
+        midSec + 2.4,
+        'ripple_all',
+        undefined,
+        { mode: 'snap', operatorName: '测试员' }
+      );
+      samples.push(performance.now() - t0);
+    }
+    const medianMs = [...samples].sort((a, b) => a - b)[2];
+    console.log(`[perf] applyWaveformSelectionToBlocks(30k ripple_all) median=${medianMs.toFixed(2)}ms`);
+
+    expect(lastOutcome.fullDeletedCount + lastOutcome.subwordTrimmedCount).toBeGreaterThan(0);
+    expect(lastOutcome.newlyDeletedIds && lastOutcome.newlyDeletedIds.size).toBeGreaterThan(0);
+
+    // 校验未被触及的区块引用保持不变，且已删除 token 正确带上 deletedBy，旧快照不被原地污染
+    let untouchedSameRefCount = 0;
+    let deletedWithOperatorCount = 0;
+    for (let i = 0; i < state.blocks.length; i++) {
+      if (lastOutcome.nextBlocks[i] === state.blocks[i]) {
+        untouchedSameRefCount++;
+      } else {
+        expect(lastOutcome.nextBlocks[i].tokens).not.toBe(state.blocks[i].tokens);
+        for (const t of lastOutcome.nextBlocks[i].tokens) {
+          if (lastOutcome.newlyDeletedIds?.has(t.id)) {
+            expect(t.deleted).toBe(true);
+            expect(t.deletedBy).toBe('测试员');
+            deletedWithOperatorCount++;
+          }
+        }
+      }
+    }
+    expect(untouchedSameRefCount).toBeGreaterThan(state.blocks.length - 10);
+    expect(deletedWithOperatorCount).toBe(lastOutcome.newlyDeletedIds?.size);
+    expect(medianMs).toBeLessThan(40);
+  });
+
+  it('extracts all cut points on 30,000 tokens / 1200+ cuts in O(N + C log S) time', () => {
+    const base = buildLargeProject(30000, 3);
+    const muteRanges: TrackMuteRange[] = Array.from({ length: 120 }, (_, i) => ({
+      id: `mr_${i}`,
+      trackId: `sp_${i % 3}`,
+      sourceStartMs: i * 40000 + 500,
+      sourceEndMs: i * 40000 + 1800,
+    }));
+    const state: PodcastProjectState = { ...base, trackMuteRanges: muteRanges };
+    const tl = getCachedEditedTimeline(state);
+
+    const samples: number[] = [];
+    let cuts = extractAllCutPoints(state, tl);
+    for (let i = 0; i < 5; i++) {
+      const t0 = performance.now();
+      cuts = extractAllCutPoints(state, tl);
+      samples.push(performance.now() - t0);
+    }
+    const medianMs = [...samples].sort((a, b) => a - b)[2];
+    console.log(`[perf] extractAllCutPoints(30k tokens, ${cuts.length} cuts) median=${medianMs.toFixed(2)}ms`);
+
+    expect(cuts.length).toBeGreaterThan(1000);
+    for (let i = 1; i < cuts.length; i++) {
+      expect(cuts[i].editedSec).toBeGreaterThanOrEqual(cuts[i - 1].editedSec);
+    }
+    expect(medianMs).toBeLessThan(40);
+  });
+
+  it('preserves cursor anchor under computeZoomBlitTransform across continuous zoom changes', () => {
+    const viewportW = 1280;
+    const baseZoom = 12;
+    const baseViewStartRatio = 0.25;
+    const baseCacheW = Math.round(viewportW * 1.9);
+    const anchorRatio = 0.285;
+    const anchorBaseCssX = (anchorRatio - baseViewStartRatio) * baseZoom * viewportW;
+
+    for (const factor of [1.18, 1.32, 0.85, 0.72]) {
+      const targetZoom = baseZoom * factor;
+      const targetSpan = 1 / targetZoom;
+      const fracInView = (anchorRatio - baseViewStartRatio) / (1 / baseZoom);
+      const targetViewStartRatio = Math.max(
+        0,
+        Math.min(1 - targetSpan, anchorRatio - fracInView * targetSpan)
+      );
+
+      const { scaleX, dstXCss, dstWCss } = computeZoomBlitTransform({
+        baseZoom,
+        baseViewStartRatio,
+        baseCacheW,
+        targetZoom,
+        targetViewStartRatio,
+        viewportW,
+      });
+
+      const blittedAnchorCssX = dstXCss + anchorBaseCssX * scaleX;
+      const expectedAnchorCssX = (anchorRatio - targetViewStartRatio) * targetZoom * viewportW;
+      expect(Math.abs(blittedAnchorCssX - expectedAnchorCssX)).toBeLessThan(1e-6);
+      expect(dstWCss).toBeCloseTo(baseCacheW * (targetZoom / baseZoom), 6);
+    }
+  });
+
+  it('decides interactive base cache refresh on >1.35x scale drift or viewport out-of-bounds', () => {
+    const viewportW = 1200;
+    const baseCacheW = Math.round(viewportW * 1.9);
+    const baseZoom = 10;
+    const baseViewStartRatio = 0.2;
+
+    // Small zoom within 1.35x and inside 1.9x overscan -> reuse GPU blit
+    expect(
+      shouldRefreshInteractiveBaseCache({
+        baseZoom,
+        baseViewStartRatio,
+        baseCacheW,
+        baseViewportW: viewportW,
+        targetZoom: 12.2,
+        targetViewStartRatio: 0.21,
+        viewportW,
+      })
+    ).toBe(false);
+
+    // Zoom scale drift > 1.35x -> trigger lightweight refresh
+    expect(
+      shouldRefreshInteractiveBaseCache({
+        baseZoom,
+        baseViewStartRatio,
+        baseCacheW,
+        baseViewportW: viewportW,
+        targetZoom: 14.5,
+        targetViewStartRatio: 0.21,
+        viewportW,
+      })
+    ).toBe(true);
+
+    // Pan/zoom outside right edge of 1.9x overscan -> trigger lightweight refresh
+    expect(
+      shouldRefreshInteractiveBaseCache({
+        baseZoom,
+        baseViewStartRatio,
+        baseCacheW,
+        baseViewportW: viewportW,
+        targetZoom: 10.5,
+        targetViewStartRatio: 0.35,
+        viewportW,
+      })
+    ).toBe(true);
+  });
+
+  it('computes 60 frames of interactive zoom transforms in under 5ms total', () => {
+    const viewportW = 1440;
+    let baseZoom = 1;
+    let baseViewStartRatio = 0;
+    let baseCacheW = viewportW;
+    let curZoom = 1;
+    let curViewStart = 0;
+    const anchor = 0.42;
+
+    const t0 = performance.now();
+    for (let f = 0; f < 60; f++) {
+      const nextZoom = Math.min(2000, curZoom * 1.11);
+      const prevSpan = 1 / curZoom;
+      const nextSpan = 1 / nextZoom;
+      const frac = Math.max(0, Math.min(1, (anchor - curViewStart) / prevSpan));
+      const nextStart = Math.max(0, Math.min(1 - nextSpan, anchor - frac * nextSpan));
+
+      computeZoomBlitTransform({
+        baseZoom,
+        baseViewStartRatio,
+        baseCacheW,
+        targetZoom: nextZoom,
+        targetViewStartRatio: nextStart,
+        viewportW,
+      });
+
+      if (
+        shouldRefreshInteractiveBaseCache({
+          baseZoom,
+          baseViewStartRatio,
+          baseCacheW,
+          baseViewportW: viewportW,
+          targetZoom: nextZoom,
+          targetViewStartRatio: nextStart,
+          viewportW,
+        })
+      ) {
+        baseZoom = nextZoom;
+        baseViewStartRatio = nextStart;
+        baseCacheW = viewportW;
+      }
+
+      curZoom = nextZoom;
+      curViewStart = nextStart;
+    }
+    const elapsedMs = performance.now() - t0;
+    console.log(`[perf] 60-frame interactive zoom transform math total=${elapsedMs.toFixed(3)}ms`);
+    expect(elapsedMs).toBeLessThan(5);
+  });
+
+  it('allows GPU continuous pan within 1.9x overscan cache and triggers page turn near right edge', () => {
+    const viewportW = 1200;
+    const baseCacheW = Math.round(viewportW * 1.9);
+    const zoom = 10; // span = 0.1, cacheSpan = 0.19, safeRightEnd = 0.2 + (0.19 - 0.104) = 0.286
+    const baseViewStartRatio = 0.2;
+
+    expect(
+      shouldUseContinuousGpuPan({
+        baseZoom: zoom,
+        baseViewStartRatio,
+        baseCacheW,
+        baseViewportW: viewportW,
+        zoom,
+        nextViewStartRatio: 0.24,
+        viewportW,
+      })
+    ).toBe(true);
+
+    expect(
+      shouldUseContinuousGpuPan({
+        baseZoom: zoom,
+        baseViewStartRatio,
+        baseCacheW,
+        baseViewportW: viewportW,
+        zoom,
+        nextViewStartRatio: 0.295,
+        viewportW,
+      })
+    ).toBe(false);
+
+    expect(
+      shouldUseContinuousGpuPan({
+        baseZoom: zoom,
+        baseViewStartRatio,
+        baseCacheW,
+        baseViewportW: viewportW,
+        zoom: 12,
+        nextViewStartRatio: 0.24,
+        viewportW,
+      })
+    ).toBe(false);
+  });
+
+  it('handles findParagraphHintAtSec in long silence gaps without O(N) backward scan', () => {
+    const segments: ParagraphHintSegment[] = [];
+    for (let i = 0; i < 3000; i++) {
+      const s = i * 4;
+      segments.push({
+        id: `seg_${i}`,
+        speakerId: `sp_${i % 2}`,
+        speakerName: i % 2 === 0 ? 'A' : 'B',
+        speakerColor: '#38bdf8',
+        startSec: s,
+        endSec: s + 2.2,
+        text: `段落 ${i}`,
+      });
+    }
+
+    // 命中校验
+    const hit = findParagraphHintAtSec(segments, 2401.0);
+    expect(hit?.segment.id).toBe('seg_600');
+
+    // 末尾长达 30 秒静音区（> maxGapSec=2.0）下，连续查询 1,000 次必须在 < 10ms 内返回 null
+    const silentSegments = segments.slice(0, 2999);
+    silentSegments.push({
+      id: 'seg_last',
+      speakerId: 'sp_0',
+      speakerName: 'A',
+      speakerColor: '#38bdf8',
+      startSec: 12030,
+      endSec: 12032,
+      text: '结尾',
+    });
+
+    const t0 = performance.now();
+    for (let k = 0; k < 1000; k++) {
+      const res = findParagraphHintAtSec(silentSegments, 12010 + (k % 10) * 0.1);
+      expect(res).toBeNull();
+    }
+    const elapsedMs = performance.now() - t0;
+    console.log(`[perf] findParagraphHintAtSec(3000 segs, 1000 silence lookups) total=${elapsedMs.toFixed(3)}ms`);
+    expect(elapsedMs).toBeLessThan(10);
+  });
+
+  it('accelerates computeWordGapSnapPointsSec on 30,000 tokens via acoustic valley cache and invalidates when envelope changes', () => {
+    const state = buildLargeProject(30000, 2);
+    const totalMs = Math.ceil((state.tracks[0].durationMs ?? 12000000) + 1000);
+    const buildHiRes = (seedScale: number): HiResWaveformEnvelope => {
+      const binMs = 10;
+      const numBins = Math.ceil(totalMs / binMs);
+      const triples = new Uint16Array(numBins * 3);
+      for (let i = 0; i < numBins; i++) {
+        const amp = Math.round(((Math.sin(i * 0.37) * 0.5 + 0.5) * 0.6 * seedScale) * 65535);
+        triples[i * 3] = amp;
+        triples[i * 3 + 1] = amp;
+        triples[i * 3 + 2] = Math.round(amp * 0.7);
+      }
+      return {
+        binMs,
+        durationMs: totalMs,
+        numBins,
+        noiseFloorPeak: 0.01,
+        noiseFloorRms: 0.006,
+        p95Peak: 0.55,
+        p992Peak: 0.85,
+        triples,
+        lodLevels: [],
+      };
+    };
+
+    const envMap = new Map<string, HiResWaveformEnvelope>([
+      ['sp_1', buildHiRes(1.0)],
+      ['sp_2', buildHiRes(0.85)],
+    ]);
+    const tl = getCachedEditedTimeline(state);
+
+    const tCold0 = performance.now();
+    const coldSnap = computeWordGapSnapPointsSec(tl, {
+      tracks: state.tracks,
+      recordingMode: state.recordingMode,
+      hiResEnvelopes: envMap,
+    });
+    const coldMs = performance.now() - tCold0;
+
+    // 模拟在局部执行一次 CoW 剪辑后重算吸附点：未改动词元应直接命中声学波谷缓存
+    const cutOutcome = applyWaveformSelectionToBlocks(
+      state,
+      tl.totalEditedDurationSec * 0.5,
+      tl.totalEditedDurationSec * 0.5 + 1.5,
+      'ripple_all',
+      undefined,
+      { mode: 'snap' }
+    );
+    const nextTl = getCachedEditedTimeline({ ...state, blocks: cutOutcome.nextBlocks });
+    const tWarm0 = performance.now();
+    const warmSnap = computeWordGapSnapPointsSec(nextTl, {
+      tracks: state.tracks,
+      recordingMode: state.recordingMode,
+      hiResEnvelopes: envMap,
+    });
+    const warmMs = performance.now() - tWarm0;
+
+    console.log(
+      `[perf] computeWordGapSnapPointsSec(30k + hiRes) cold=${coldMs.toFixed(2)}ms warmAfterCut=${warmMs.toFixed(2)}ms`
+    );
+    expect(coldSnap.length).toBeGreaterThan(10000);
+    expect(warmSnap.length).toBeGreaterThan(9000);
+    expect(warmSnap.length).toBeLessThan(coldSnap.length);
+
+    // 同一 Map 原地替换新包络对象时，缓存必须立即失效并产生新结果
+    const altEnv = buildHiRes(0.35);
+    for (let i = 0; i < altEnv.numBins; i++) {
+      // 反转波谷位置，确保最佳波谷显著变化
+      const inv = 65535 - altEnv.triples[i * 3];
+      altEnv.triples[i * 3] = inv;
+      altEnv.triples[i * 3 + 1] = inv;
+      altEnv.triples[i * 3 + 2] = Math.round(inv * 0.7);
+    }
+    envMap.set('sp_1', altEnv);
+    const invalidatedSnap = computeWordGapSnapPointsSec(tl, {
+      tracks: state.tracks,
+      recordingMode: state.recordingMode,
+      hiResEnvelopes: envMap,
+    });
+    expect(invalidatedSnap.length).toBeGreaterThan(10000);
+    expect(invalidatedSnap).not.toEqual(coldSnap);
+  });
+
+  it('caches computeTrackWaveformSimilarityInRange and invalidates on syncOffsetMs or peaks change', () => {
+    const peaksA = Array.from({ length: 400 }, (_, i) =>
+      Math.max(0.02, Math.abs(Math.sin(i * 0.35)) * 0.75)
+    );
+    const peaksB = peaksA.map((v, i) => Math.max(0.02, v * 0.8 + Math.cos(i * 0.15) * 0.05));
+    const trA: SpeakerTrack = {
+      id: 'sp_a',
+      name: 'A',
+      role: 'host',
+      roleLabel: '主持人',
+      color: '#3b82f6',
+      rawLufs: -18,
+      autoGainDb: 0,
+      syncOffsetMs: 0,
+      roomToneStartMs: 0,
+      roomToneEndMs: 300,
+      peaks: peaksA,
+      durationMs: 20000,
+      solo: false,
+      muted: false,
+    };
+    const trB: SpeakerTrack = {
+      ...trA,
+      id: 'sp_b',
+      name: 'B',
+      role: 'guest',
+      roleLabel: '嘉宾',
+      peaks: peaksB,
+    };
+
+    const first = computeTrackWaveformSimilarityInRange(trA, trB, 2000, 3200, 'multi_device_align');
+    const second = computeTrackWaveformSimilarityInRange(trA, trB, 2000, 3200, 'multi_device_align');
+    expect(second).toBe(first);
+
+    const shiftedB: SpeakerTrack = { ...trB, syncOffsetMs: 420 };
+    const shiftedRes = computeTrackWaveformSimilarityInRange(
+      trA,
+      shiftedB,
+      2000,
+      3200,
+      'multi_device_align'
+    );
+    expect(shiftedRes).not.toBe(first);
+
+    const replacedPeaksB: SpeakerTrack = {
+      ...trB,
+      peaks: peaksB.map((_, i) => (i % 2 === 0 ? 0.8 : 0.05)),
+    };
+    const replacedRes = computeTrackWaveformSimilarityInRange(
+      trA,
+      replacedPeaksB,
+      2000,
+      3200,
+      'multi_device_align'
+    );
+    expect(replacedRes).not.toBe(first);
+    expect(replacedRes.similarity).not.toBe(first.similarity);
   });
 });

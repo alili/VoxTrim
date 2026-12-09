@@ -203,6 +203,13 @@ import {
 
 const PREP_STORAGE_KEY = 'tapwave_live_prep_v1';
 
+function rmsToMeterPercent(rms: number): number {
+  if (!Number.isFinite(rms) || rms <= 0.0002) return 0;
+  const db = 20 * Math.log10(rms);
+  const norm = (db + 54) / 51;
+  return Math.min(100, Math.max(4, Math.round(norm * 100)));
+}
+
 interface RecordingWorkspaceProps {
   state: PodcastProjectState;
   entitlements?: UserEntitlements;
@@ -606,7 +613,9 @@ export const RecordingWorkspace: React.FC<RecordingWorkspaceProps> = ({
   const [editingLiveTrackCh, setEditingLiveTrackCh] = useState<number | null>(null);
   const [testingMic, setTestingMic] = useState(false);
   const [testLevel, setTestLevel] = useState(0);
+  const [testSilenceWarning, setTestSilenceWarning] = useState(false);
   const testHandleRef = useRef<{ stop: () => Promise<void> } | null>(null);
+  const testHasSignalRef = useRef(false);
   const maxDurationStoppedSessionRef = useRef<string | null>(null);
 
   const [localModelsReady, setLocalModelsReady] = useState<boolean | null>(null);
@@ -1229,21 +1238,34 @@ export const RecordingWorkspace: React.FC<RecordingWorkspaceProps> = ({
       setTestingMic(false);
       setTestLevel(0);
       setTestChannelLevels([]);
+      setTestSilenceWarning(false);
       return;
     }
     try {
       setTestPeakLevels([]);
+      setTestSilenceWarning(false);
+      testHasSignalRef.current = false;
       const useMultitrack = hardwareProfile.supportsMultitrack;
       const handle = await startLiveAudioCapture({
         deviceId: selectedDeviceId || undefined,
         captureMode: useMultitrack ? 'multitrack' : 'mono',
-        onChunk: () => {},
-        onLevel: (rms) => setTestLevel(rms),
+        preferNative: true,
+        onLevel: (rms) => {
+          setTestLevel(rms);
+          if (rms > 0.0002) {
+            testHasSignalRef.current = true;
+            setTestSilenceWarning(false);
+          }
+        },
         onChannelLevels: (levels) => {
           setTestChannelLevels(levels);
           setTestPeakLevels((prev) =>
             levels.map((v, i) => Math.max(prev[i] ?? 0, v))
           );
+          if (levels.some((v) => v > 0.0002)) {
+            testHasSignalRef.current = true;
+            setTestSilenceWarning(false);
+          }
         },
         onDeviceInfo: (info) => {
           if (info.channelCount > 0 && info.channelCount !== probedChannelCount) {
@@ -1253,7 +1275,16 @@ export const RecordingWorkspace: React.FC<RecordingWorkspaceProps> = ({
       });
       testHandleRef.current = handle;
       setTestingMic(true);
+      setTimeout(() => {
+        if (testHandleRef.current === handle && !testHasSignalRef.current) {
+          setTestSilenceWarning(true);
+        }
+      }, 2200);
     } catch (err) {
+      setTestingMic(false);
+      setTestLevel(0);
+      setTestChannelLevels([]);
+      setTestSilenceWarning(false);
       onNotify(`麦克风测试失败: ${err instanceof Error ? err.message : String(err)}`);
     }
   };
@@ -3085,7 +3116,17 @@ export const RecordingWorkspace: React.FC<RecordingWorkspaceProps> = ({
                     <div className="relative flex-1 min-w-[160px]">
                       <select
                         value={selectedDeviceId}
-                        onChange={(e) => setSelectedDeviceId(e.target.value)}
+                        onChange={(e) => {
+                          const nextId = e.target.value;
+                          setSelectedDeviceId(nextId);
+                          if (testingMic && testHandleRef.current) {
+                            void testHandleRef.current.stop();
+                            testHandleRef.current = null;
+                            setTestingMic(false);
+                            setTestLevel(0);
+                            setTestChannelLevels([]);
+                          }
+                        }}
                         className="w-full h-9 pl-3 pr-7 rounded-lg bg-zinc-900 border border-zinc-800 text-xs text-zinc-200 focus:outline-none focus:border-blue-500 appearance-none cursor-pointer truncate"
                       >
                         {devices.length === 0 ? (
@@ -3113,7 +3154,7 @@ export const RecordingWorkspace: React.FC<RecordingWorkspaceProps> = ({
                     <div className="flex-1 min-w-[96px] h-2 rounded-full bg-zinc-800 overflow-hidden">
                       <div
                         className="h-full bg-emerald-500 transition-all duration-75"
-                        style={{ width: `${Math.min(100, Math.round(testLevel * 450))}%` }}
+                        style={{ width: `${rmsToMeterPercent(testLevel)}%` }}
                       />
                     </div>
                     <span
@@ -3126,6 +3167,12 @@ export const RecordingWorkspace: React.FC<RecordingWorkspaceProps> = ({
                       {hardwareProfile.badgeText}
                     </span>
                   </div>
+
+                  {testingMic && testSilenceWarning && (
+                    <div className="text-[11px] text-amber-300/90 bg-amber-500/10 border border-amber-500/30 rounded-lg px-2.5 py-1.5">
+                      暂未检测到有效输入信号：请确认麦克风未静音，且已在 macOS「系统设置 → 隐私与安全性 → 麦克风」中允许本应用（或运行它的终端/IDE）访问麦克风。
+                    </div>
+                  )}
 
                   {hardwareProfile.note && (
                     <div className="text-[11px] text-zinc-400 px-0.5">{hardwareProfile.note}</div>
@@ -3324,7 +3371,7 @@ export const RecordingWorkspace: React.FC<RecordingWorkspaceProps> = ({
                                     <div className="flex-1 h-1.5 rounded-full bg-zinc-800 overflow-hidden min-w-8">
                                       <div
                                         className="h-full bg-emerald-400 transition-all duration-75"
-                                        style={{ width: `${Math.min(100, Math.round(chRms * 450))}%` }}
+                                        style={{ width: `${rmsToMeterPercent(chRms)}%` }}
                                       />
                                     </div>
                                     <button

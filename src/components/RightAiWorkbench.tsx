@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useDeferredValue, useEffect, useMemo, useState } from 'react';
 import { requestConfirm } from './ConfirmDialog';
 import {
   BarChart3,
@@ -181,6 +181,16 @@ export const RightAiWorkbench: React.FC<RightAiWorkbenchProps> = React.memo(({
       manual_delete: 0,
       track_mute: 0,
     };
+    if (activeTab !== 'cuts') {
+      return {
+        counts,
+        savedByCat,
+        totalSavedSec: 0,
+        totalMutedSec: 0,
+        speakerOptions: [] as Array<[string, string]>,
+        filtered: [] as CutPointItem[],
+      };
+    }
     const speakerSet = new Map<string, string>();
     let totalSavedSec = 0;
     let totalMutedSec = 0;
@@ -215,7 +225,7 @@ export const RightAiWorkbench: React.FC<RightAiWorkbenchProps> = React.memo(({
       speakerOptions: Array.from(speakerSet.entries()),
       filtered,
     };
-  }, [allCuts, activeCutCategoryFilter, cutSpeakerFilter, cutSearchQuery]);
+  }, [activeTab, allCuts, activeCutCategoryFilter, cutSpeakerFilter, cutSearchQuery]);
 
   // 大模型深度诊断状态
   const [aiDiagnosing, setAiDiagnosing] = useState(false);
@@ -255,6 +265,10 @@ export const RightAiWorkbench: React.FC<RightAiWorkbenchProps> = React.memo(({
     }
   };
 
+  const deferredBlocks = useDeferredValue(state.blocks);
+  const deferredTimeline = useDeferredValue(timeline);
+  const deferredGlossary = useDeferredValue(state.glossary);
+
   // Dynamic Host Q&A & Per-Speaker Questioning Analysis
   const qaAnalysis = useMemo(() => {
     if (activeTab !== 'coach') {
@@ -270,11 +284,11 @@ export const RightAiWorkbench: React.FC<RightAiWorkbenchProps> = React.memo(({
     }
 
     return analyzeQaInteractions({
-      blocks: state.blocks,
+      blocks: deferredBlocks,
       speakerTracks,
-      blockEditedStartsSec: timeline.blockEditedStartsSec,
+      blockEditedStartsSec: deferredTimeline.blockEditedStartsSec,
     });
-  }, [activeTab, state.blocks, speakerTracks, timeline.blockEditedStartsSec]);
+  }, [activeTab, deferredBlocks, speakerTracks, deferredTimeline.blockEditedStartsSec]);
 
   // All-Speakers Speaking Duration Proportions & Individual Habit Profiles
   const allSpeakerHabits = useMemo(() => {
@@ -295,7 +309,7 @@ export const RightAiWorkbench: React.FC<RightAiWorkbenchProps> = React.memo(({
     });
 
     let totalSpeechSec = 0;
-    state.blocks.forEach((b) => {
+    deferredBlocks.forEach((b) => {
       let turnWordSec = 0;
       let turnChars = 0;
       let turnFillers = 0;
@@ -391,7 +405,7 @@ export const RightAiWorkbench: React.FC<RightAiWorkbenchProps> = React.memo(({
       totalSpeechSec,
       profiles,
     };
-  }, [activeTab, speakerTracks, state.blocks]);
+  }, [activeTab, speakerTracks, deferredBlocks]);
 
   const activeHabitProfile = useMemo(
     () =>
@@ -410,12 +424,12 @@ export const RightAiWorkbench: React.FC<RightAiWorkbenchProps> = React.memo(({
     }
     const bySpeaker = computeSpeakerRadarProfiles(
       speakerTracks,
-      state.blocks,
-      state.glossary,
+      deferredBlocks,
+      deferredGlossary,
       {
-        blockEditedStartsSec: timeline.blockEditedStartsSec,
-        mappedTokens: timeline.mappedTokens,
-        overlapRegions: timeline.overlapRegions,
+        blockEditedStartsSec: deferredTimeline.blockEditedStartsSec,
+        mappedTokens: deferredTimeline.mappedTokens,
+        overlapRegions: deferredTimeline.overlapRegions,
       }
     );
     const activeProfiles = Array.from(bySpeaker.values()).filter((p) => p.overallScore > 0);
@@ -433,11 +447,11 @@ export const RightAiWorkbench: React.FC<RightAiWorkbenchProps> = React.memo(({
   }, [
     activeTab,
     speakerTracks,
-    state.blocks,
-    state.glossary,
-    timeline.blockEditedStartsSec,
-    timeline.mappedTokens,
-    timeline.overlapRegions,
+    deferredBlocks,
+    deferredGlossary,
+    deferredTimeline.blockEditedStartsSec,
+    deferredTimeline.mappedTokens,
+    deferredTimeline.overlapRegions,
   ]);
 
   const activeRadarProfile = activeHabitProfile

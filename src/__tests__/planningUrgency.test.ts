@@ -4,7 +4,7 @@ import { createEmptyEpisodePlan, createShowFromScratch } from '../engine/plannin
 import {
   assessPlanUrgency,
   comparePlansByUrgency,
-  resolveShowNearestTask,
+  resolveShowRecentTask,
 } from '../engine/planningUrgency';
 import { EpisodePlan } from '../types/planningAndPublish';
 import { PodcastProjectState } from '../types/podcast';
@@ -292,143 +292,123 @@ describe('planningUrgency 智能排序引擎', () => {
   });
 });
 
-describe('resolveShowNearestTask 首页最近任务解析', () => {
+describe('resolveShowRecentTask 首页最近操作任务解析', () => {
   const baseShow = createShowFromScratch({ title: '测试播客' });
   const showWithTpl = {
     ...baseShow,
     episodeTitleTemplate: 'EP{num} {title}',
   };
 
-  it('优先返回排期最紧急的未发布单集并格式化标题、流程与倒计时', () => {
-    const farPlan = createEmptyEpisodePlan({
-      id: 'p-far',
+  it('优先返回最近一次有实际操作的单集，而非排期最紧急的单集', () => {
+    const urgentPlan = createEmptyEpisodePlan({
+      id: 'p-urgent',
       showId: showWithTpl.id,
-      title: '远期选题',
-      episodeNumber: 13,
-      status: 'outline',
-      plannedRecordDate: '2026-12-10',
-    });
-    const nearEditingPlan = createEmptyEpisodePlan({
-      id: 'p-near-edit',
-      showId: showWithTpl.id,
-      title: '音频精剪实战',
+      title: '即将发布紧急单集',
       episodeNumber: 12,
       status: 'editing',
-      plannedPublishDate: '2026-12-03',
-      linkedProjectPath: '/tmp/ep12.podcraft',
+      plannedPublishDate: '2026-12-02',
+      lastOperation: {
+        stage: 'editing',
+        label: '保存剪辑',
+        at: '2026-11-30T10:00:00.000Z',
+      },
     });
-    const editingProj = createEmptyProjectState();
-    editingProj.tracks = [makeTrack('t1', 600_000)];
-    editingProj.savedPlayheadSec = 120;
+    const recentOutlinePlan = createEmptyEpisodePlan({
+      id: 'p-recent-outline',
+      showId: showWithTpl.id,
+      title: '刚保存大纲的远期选题',
+      episodeNumber: 13,
+      status: 'outline',
+      plannedRecordDate: '2026-12-20',
+      lastOperation: {
+        stage: 'outline',
+        label: '保存大纲',
+        at: '2026-12-01T18:30:00.000Z',
+      },
+    });
 
-    const task = resolveShowNearestTask(
+    const task = resolveShowRecentTask(
       showWithTpl,
-      [farPlan, nearEditingPlan],
-      (pl) => (pl.id === 'p-near-edit' ? editingProj : null),
+      [urgentPlan, recentOutlinePlan],
+      undefined,
       NOW
     );
 
     expect(task).not.toBeNull();
-    expect(task?.plan.id).toBe('p-near-edit');
-    expect(task?.episodeTitle).toBe('EP12 音频精剪实战');
+    expect(task?.plan.id).toBe('p-recent-outline');
+    expect(task?.episodeTitle).toBe('EP13 刚保存大纲的远期选题');
+    expect(task?.stage).toBe('outline');
+    expect(task?.stageLabel).toBe('大纲');
+    expect(task?.actionLabel).toBe('保存大纲');
+    expect(task?.operatedAt).toBe('2026-12-01T18:30:00.000Z');
+  });
+
+  it('同一单集按 lastOperation 精确返回对应阶段与操作文案（如已有剪辑工程但刚保存大纲）', () => {
+    const plan = createEmptyEpisodePlan({
+      id: 'p-mixed',
+      showId: showWithTpl.id,
+      title: '补写访谈提纲',
+      episodeNumber: 14,
+      status: 'editing',
+      linkedProjectPath: '/tmp/ep14.podcraft',
+      lastOperation: {
+        stage: 'outline',
+        label: '保存大纲',
+        at: '2026-12-01T19:00:00.000Z',
+      },
+    });
+    const editingProj = createEmptyProjectState();
+    editingProj.tracks = [makeTrack('t1', 600_000)];
+    editingProj.lastSavedAt = '2026-11-29T12:00:00.000Z';
+    editingProj.workspaceLayout = 'multitrack';
+
+    const task = resolveShowRecentTask(
+      showWithTpl,
+      [plan],
+      () => editingProj,
+      NOW
+    );
+
+    expect(task?.stage).toBe('outline');
+    expect(task?.stageLabel).toBe('大纲');
+    expect(task?.actionLabel).toBe('保存大纲');
+    expect(task?.operatedAt).toBe('2026-12-01T19:00:00.000Z');
+  });
+
+  it('当关联工程 lastSavedAt 晚于 lastOperation 时以工程保存时间为准并按工作区推断阶段', () => {
+    const plan = createEmptyEpisodePlan({
+      id: 'p-proj-newer',
+      showId: showWithTpl.id,
+      title: '音频精剪实战',
+      episodeNumber: 15,
+      status: 'outline',
+      linkedProjectPath: '/tmp/ep15.podcraft',
+      lastOperation: {
+        stage: 'outline',
+        label: '保存大纲',
+        at: '2026-12-01T08:00:00.000Z',
+      },
+    });
+    const editingProj = createEmptyProjectState();
+    editingProj.tracks = [makeTrack('t1', 600_000)];
+    editingProj.lastSavedAt = '2026-12-01T21:15:00.000Z';
+    editingProj.workspaceLayout = 'multitrack';
+
+    const task = resolveShowRecentTask(
+      showWithTpl,
+      [plan],
+      () => editingProj,
+      NOW
+    );
+
+    expect(task?.plan.id).toBe('p-proj-newer');
     expect(task?.stage).toBe('editing');
     expect(task?.stageLabel).toBe('剪辑');
-    expect(task?.scheduleHint).toBe('后天');
+    expect(task?.actionLabel).toBe('保存剪辑');
+    expect(task?.operatedAt).toBe('2026-12-01T21:15:00.000Z');
   });
 
-  it('自动排除已过发布时间与已完成发布的单集，保留已定时预订未到发布时间的单集', () => {
-    const pastPlan = createEmptyEpisodePlan({
-      id: 'p-past',
-      showId: showWithTpl.id,
-      title: '已过发布日',
-      status: 'editing',
-      plannedPublishDate: '2026-11-29',
-    });
-    const completedPlan = createEmptyEpisodePlan({
-      id: 'p-completed',
-      showId: showWithTpl.id,
-      title: '已完成发布',
-      status: 'published',
-      plannedPublishDate: '',
-    });
-    const reservedPlan = createEmptyEpisodePlan({
-      id: 'p-reserved',
-      showId: showWithTpl.id,
-      title: '已定时预订',
-      episodeNumber: 15,
-      status: 'published',
-      plannedPublishDate: '2026-12-05',
-      linkedProjectPath: '/tmp/ep15.podcraft',
-    });
-    const reservedProj = createEmptyProjectState();
-    reservedProj.publishConfig = {
-      episodeMeta: {
-        seasonNumber: '',
-        episodeNumber: '15',
-        explicit: false,
-        tags: [],
-        publishMode: 'schedule',
-        scheduledAt: '2026-12-05T07:00',
-        contentFormat: 'html',
-      },
-      publishHistory: [
-        {
-          id: 'h1',
-          publishedAt: '2026-12-01T09:00:00Z',
-          title: '已定时预订',
-          mode: 'schedule',
-          status: 'success',
-          endpoint: 'https://wav.pub',
-          message: 'ok',
-        },
-      ],
-    };
-
-    const task = resolveShowNearestTask(
-      showWithTpl,
-      [pastPlan, completedPlan, reservedPlan],
-      (pl) => (pl.id === 'p-reserved' ? reservedProj : null),
-      NOW
-    );
-    expect(task?.plan.id).toBe('p-reserved');
-    expect(task?.stage).toBe('published');
-    expect(task?.stageLabel).toBe('发布');
-
-    const emptyTask = resolveShowNearestTask(
-      showWithTpl,
-      [pastPlan, completedPlan],
-      undefined,
-      NOW
-    );
-    expect(emptyTask).toBeNull();
-  });
-
-  it('录制阶段仅设文件夹保持 recording，关联录音文件或工程后推进为 transcript', () => {
-    const dirOnlyPlan = createEmptyEpisodePlan({
-      id: 'p-dir-only',
-      showId: showWithTpl.id,
-      title: '仅设录制文件夹',
-      status: 'recording',
-      linkedRecordingDir: '/tmp/rec-dir',
-      linkedRecordingFiles: [],
-      plannedRecordDate: '2026-12-02',
-    });
-    const uDirOnly = assessPlanUrgency(dirOnlyPlan, null, NOW);
-    expect(uDirOnly.stage).toBe('recording');
-
-    const withFilePlan = createEmptyEpisodePlan({
-      id: 'p-with-file',
-      showId: showWithTpl.id,
-      title: '已有录音文件',
-      status: 'recording',
-      linkedRecordingFiles: ['/tmp/rec-dir/mic1.wav'],
-      plannedPublishDate: '2026-12-08',
-    });
-    const uWithFile = assessPlanUrgency(withFilePlan, null, NOW);
-    expect(uWithFile.stage).toBe('transcript');
-  });
-
-  it('所有单集均无排期时按 updatedAt 降序选择最近编辑的任务', () => {
+  it('无 lastOperation 且无工程保存时间时，回退按 updatedAt 降序选择最近编辑的任务', () => {
     const olderPlan: EpisodePlan = {
       ...createEmptyEpisodePlan({
         id: 'p-older',
@@ -448,9 +428,13 @@ describe('resolveShowNearestTask 首页最近任务解析', () => {
       updatedAt: '2026-11-30T18:00:00.000Z',
     };
 
-    const task = resolveShowNearestTask(showWithTpl, [olderPlan, newerPlan], undefined, NOW);
+    const task = resolveShowRecentTask(showWithTpl, [olderPlan, newerPlan], undefined, NOW);
     expect(task?.plan.id).toBe('p-newer');
     expect(task?.stage).toBe('outline');
-    expect(task?.scheduleHint).toBeUndefined();
+    expect(task?.actionLabel).toBe('编辑大纲');
+  });
+
+  it('策划单列表为空时返回 null', () => {
+    expect(resolveShowRecentTask(showWithTpl, [], undefined, NOW)).toBeNull();
   });
 });
