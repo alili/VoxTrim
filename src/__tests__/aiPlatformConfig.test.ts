@@ -33,7 +33,7 @@ describe('AI Platform Configuration Engine', () => {
     expect(maskSecretKey('sk-1234567890abcdef')).toBe('sk-1••••••cdef');
 
     const cfg = createDefaultAiPlatformConfig();
-    expect(countConfiguredProviders(cfg)).toBe(3);
+    expect(countConfiguredProviders(cfg)).toBe(4);
     for (const provider of AI_PROVIDERS_CATALOG) {
       expect(provider.requiresKey).toBe(false);
       expect(hasProviderCredentials(cfg, provider.id)).toBe(true);

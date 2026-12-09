@@ -9,6 +9,7 @@ export type AiUsageFeature =
   | 'wechat_article_generate'
   | 'episode_plan_generate'
   | 'live_correction'
+  | 'transcript_optimize'
   | 'live_insight'
   | 'live_summary'
   | 'live_minutes'
@@ -110,6 +111,7 @@ export const AI_USAGE_FEATURE_LABELS: Record<string, string> = {
   shownotes_generate: 'Shownotes 生成',
   wechat_article_generate: '公众号长文生成',
   live_correction: '实时流式纠错',
+  transcript_optimize: '文稿文字与时间戳精校',
   live_insight: '实时 AI 洞察',
   live_summary: '实时全场总结',
   live_minutes: '录制纪要分析',

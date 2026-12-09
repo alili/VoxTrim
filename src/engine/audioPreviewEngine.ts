@@ -1344,6 +1344,10 @@ class AudioPreviewEngine {
   private ctxClockLastAdvancePerfMs = 0;
   private audibleClockCtx: AudioContext | null = null;
   private audibleClockLastSec = 0;
+  private nativeOutputLatencySec = 0;
+  private nativeOutputLatencyFetchedPerfMs = 0;
+  private nativeOutputLatencyInFlight: Promise<number> | null = null;
+  private nativeOutputListenerBound = false;
   private webAudioStalledUntilPerfMs = 0;
   private suppressDeviceChangeUntilPerfMs = 0;
   private readonly handleDeviceChangeBound = () => {
@@ -2135,6 +2139,8 @@ class AudioPreviewEngine {
           }
         });
         this.ctx = created;
+        this.ensureNativeOutputEventListener();
+        void this.refreshNativeOutputLatency(false);
         if (this.preferredSinkId && !isTauriRuntime()) {
           const sinkCtx = created as AudioContext & { setSinkId?: (sinkId: string) => Promise<void> };
           if (typeof sinkCtx.setSinkId === 'function') {
@@ -2222,10 +2228,40 @@ class AudioPreviewEngine {
     return true;
   }
 
+  private ensureNativeOutputEventListener(): void {
+    if (this.nativeOutputListenerBound || !isTauriRuntime()) {
+      return;
+    }
+    this.nativeOutputListenerBound = true;
+    void import('@tauri-apps/api/event')
+      .then(({ listen }) =>
+        listen<{ latencySec?: number }>('native-audio-output-device-changed', (ev) => {
+          const rawLat = ev?.payload?.latencySec;
+          const lat =
+            typeof rawLat === 'number' && Number.isFinite(rawLat)
+              ? Math.max(0, Math.min(0.8, rawLat))
+              : undefined;
+          const nowPerf = typeof performance !== 'undefined' ? performance.now() : Date.now();
+          if (lat !== undefined) {
+            this.nativeOutputLatencySec = lat;
+            this.nativeOutputLatencyFetchedPerfMs = nowPerf;
+          }
+          if (nowPerf < this.suppressDeviceChangeUntilPerfMs) {
+            return;
+          }
+          this.suppressDeviceChangeUntilPerfMs = nowPerf + 500;
+          this.handleAudioDeviceChange(lat);
+        })
+      )
+      .catch(() => {
+        this.nativeOutputListenerBound = false;
+      });
+  }
+
   private rebindAudioElementForDeviceChange(
     el: HTMLAudioElement,
     holder?: ManagedAudioHolder | null,
-    options?: { isMainTrack?: boolean; hadActiveWebAudioMain?: boolean }
+    options?: { isMainTrack?: boolean; hadActiveWebAudioMain?: boolean; resumeSec?: number }
   ): void {
     const sinkEl = el as HTMLAudioElement & { setSinkId?: (sinkId: string) => Promise<void> };
     if (typeof sinkEl.setSinkId === 'function') {
@@ -2251,7 +2287,12 @@ class AudioPreviewEngine {
     }
 
     const wasActive = !el.paused && !el.ended;
-    const curTime = Number.isFinite(el.currentTime) ? Math.max(0, el.currentTime) : 0;
+    const curTime =
+      typeof options?.resumeSec === 'number' && Number.isFinite(options.resumeSec)
+        ? Math.max(0, options.resumeSec)
+        : Number.isFinite(el.currentTime)
+          ? Math.max(0, el.currentTime)
+          : 0;
 
     if (holder) {
       holder.pendingPlayAfterRebind =
@@ -2298,9 +2339,29 @@ class AudioPreviewEngine {
     }
   }
 
-  public handleAudioDeviceChange(): void {
+  public handleAudioDeviceChange(knownLatencySec?: number): void {
     const hadActiveWebAudioMain = this.activeWebAudioMainTracks.size > 0;
     const nowPerf = typeof performance !== 'undefined' ? performance.now() : Date.now();
+
+    const webAudioResumeSecByTrackId = new Map<string, number>();
+    if (hadActiveWebAudioMain && this.ctx) {
+      const audibleNow = this.getAudibleCtxTime(this.ctx);
+      for (const [trackId, entry] of this.activeWebAudioMainTracks.entries()) {
+        if (entry.fadeOutLocked) continue;
+        const inChunkSec = this.computeWebAudioEntryInChunkSec(entry, audibleNow);
+        const absSec = Math.max(0, entry.chunkIdx * SKIM_CHUNK_DURATION_SEC + inChunkSec);
+        webAudioResumeSecByTrackId.set(trackId, absSec);
+      }
+    }
+
+    if (typeof knownLatencySec === 'number' && Number.isFinite(knownLatencySec)) {
+      this.nativeOutputLatencySec = Math.max(0, Math.min(0.8, knownLatencySec));
+      this.nativeOutputLatencyFetchedPerfMs = nowPerf;
+    } else {
+      this.nativeOutputLatencySec = 0;
+      this.nativeOutputLatencyFetchedPerfMs = 0;
+      void this.refreshNativeOutputLatency(true);
+    }
 
     // 1. Tear down active WebAudio nodes & recreate AudioContext so OS audio unit binds to new output device
     this.stopSkim(true);
@@ -2345,10 +2406,11 @@ class AudioPreviewEngine {
     }
 
     // 2. Rebind native HTMLAudioElements to the new OS default output device
-    for (const holder of this.trackElements.values()) {
+    for (const [trackId, holder] of this.trackElements.entries()) {
       this.rebindAudioElementForDeviceChange(holder.audio, holder, {
         isMainTrack: true,
         hadActiveWebAudioMain,
+        resumeSec: webAudioResumeSecByTrackId.get(trackId),
       });
     }
     for (const clipHolder of this.coldOpenClipElements.values()) {
@@ -2397,6 +2459,40 @@ class AudioPreviewEngine {
         this.unlockContextOnGesture(nextCtx);
       }
     }
+  }
+
+  public refreshNativeOutputLatency(force = false): Promise<number> {
+    if (!isTauriRuntime()) {
+      return Promise.resolve(0);
+    }
+    const nowPerf = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    if (
+      !force &&
+      this.nativeOutputLatencyFetchedPerfMs > 0 &&
+      nowPerf - this.nativeOutputLatencyFetchedPerfMs < 1200
+    ) {
+      return Promise.resolve(this.nativeOutputLatencySec);
+    }
+    if (this.nativeOutputLatencyInFlight) {
+      return this.nativeOutputLatencyInFlight;
+    }
+    this.nativeOutputLatencyInFlight = Promise.resolve(
+      invoke<{ latencySec?: number }>('native_audio_get_output_latency_sec')
+    )
+      .then((res) => {
+        const raw = res && typeof res.latencySec === 'number' ? res.latencySec : 0;
+        if (Number.isFinite(raw)) {
+          this.nativeOutputLatencySec = Math.max(0, Math.min(0.8, raw));
+        }
+        this.nativeOutputLatencyFetchedPerfMs =
+          typeof performance !== 'undefined' ? performance.now() : Date.now();
+        return this.nativeOutputLatencySec;
+      })
+      .catch(() => this.nativeOutputLatencySec)
+      .finally(() => {
+        this.nativeOutputLatencyInFlight = null;
+      });
+    return this.nativeOutputLatencyInFlight;
   }
 
   public getPreferredOutputDevice(): { id: string; name: string } {
@@ -2538,7 +2634,7 @@ class AudioPreviewEngine {
     };
 
     el.addEventListener('loadedmetadata', () => {
-      applyPitchPreservingPlaybackRate(el, playbackRate);
+      applyPitchPreservingPlaybackRate(el, this.lastRequestedPlaybackRate);
       if (holder.pendingSeekSec !== null) {
         const target = holder.pendingSeekSec;
         holder.pendingSeekSec = null;
@@ -2753,6 +2849,7 @@ class AudioPreviewEngine {
     this.mainElementSeekGen += 1;
     this.clearScheduledNextSpanTracks(true);
     this.htmlAudioLockedSpanIndex = null;
+    this.audibleClockLastSec = 0;
     this.playStartPerfMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
     if (this.wasPlaying) {
       this.playStartConfirmed = false;
@@ -2854,6 +2951,8 @@ class AudioPreviewEngine {
     }
 
     const useProxy = state.proxyEditingEnabled !== false;
+    this.ensureNativeOutputEventListener();
+    void this.refreshNativeOutputLatency(false);
     this.warmupTrackBuffersForSkim(
       playable,
       useProxy,
@@ -3085,6 +3184,7 @@ class AudioPreviewEngine {
       }
     }
     const ctx = this.ensureContext();
+    void this.refreshNativeOutputLatency(false);
     if (ctx && ctx.state !== 'running') {
       this.unlockContextOnGesture(ctx);
     }
@@ -3441,6 +3541,10 @@ class AudioPreviewEngine {
     this.clearPrewarmStretchQueue();
     this.stopBgmPreview();
     this.pauseMultiTrackPlayback();
+    if (!isTauriRuntime()) {
+      this.nativeOutputLatencySec = 0;
+      this.nativeOutputLatencyFetchedPerfMs = 0;
+    }
   }
 
   public stopBgmPreview(): void {
@@ -3673,21 +3777,38 @@ class AudioPreviewEngine {
       typeof ctx.outputLatency === 'number' && Number.isFinite(ctx.outputLatency)
         ? ctx.outputLatency
         : 0;
-    const clampedLatency = Math.max(0, Math.min(0.65, baseLat + outLat));
-    let computed = Math.max(0, rawNow - clampedLatency);
+    const reportedLatency = Math.max(0, Math.min(0.8, baseLat + outLat));
+    const nativeTotalLatency =
+      this.nativeOutputLatencySec > 0
+        ? Math.max(0, Math.min(0.8, baseLat + this.nativeOutputLatencySec))
+        : 0;
+    const effectiveLatency = Math.max(reportedLatency, nativeTotalLatency);
+    let computed = Math.max(0, rawNow - effectiveLatency);
 
     if (typeof ctx.getOutputTimestamp === 'function') {
       const ts = ctx.getOutputTimestamp();
       if (ts && typeof ts.contextTime === 'number' && Number.isFinite(ts.contextTime)) {
-        if (
-          ts.contextTime > 0 &&
-          ts.contextTime <= rawNow &&
-          rawNow - ts.contextTime <= 0.65
-        ) {
-          computed = ts.contextTime;
+        if (ts.contextTime > 0) {
+          const perfNow = typeof performance !== 'undefined' ? performance.now() : 0;
+          const perfTime = ts.performanceTime;
+          const hasValidPerfTime =
+            typeof perfTime === 'number' &&
+            Number.isFinite(perfTime) &&
+            perfTime > 0 &&
+            perfNow > 0 &&
+            Math.abs(perfNow - perfTime) <= 1500;
+          const tsAudible = hasValidPerfTime
+            ? Math.min(rawNow, Math.max(0, ts.contextTime + (perfNow - perfTime) / 1000))
+            : ts.contextTime;
+          if (tsAudible >= 0 && tsAudible <= rawNow && rawNow - tsAudible <= 0.8) {
+            computed =
+              nativeTotalLatency > 0
+                ? Math.min(tsAudible, Math.max(0, rawNow - nativeTotalLatency))
+                : tsAudible;
+          }
         } else if (ts.contextTime === 0 && rawNow > 0) {
           // CoreAudio 冷启动或暂停再播初期 DAC 尚未给出非零 contextTime 时，使用显式保底延迟补偿避免游标抢跑
-          const coldLatency = Math.max(0.04, Math.min(0.65, baseLat + outLat));
+          const coldLatency = Math.max(0.04, effectiveLatency);
           computed = Math.max(0, rawNow - coldLatency);
         }
       }
@@ -4077,7 +4198,7 @@ class AudioPreviewEngine {
                   } else if (
                     entry.fadeOutLocked &&
                     this.scheduledNextSpanIndex !== null &&
-                    hwEditedSec <= span.editedEndSec + 0.35
+                    hwEditedSec <= span.editedEndSec + Math.max(0.35, 0.25 * rateScale)
                   ) {
                     nextPlayheadSec = Math.max(currentPlayheadSec, span.editedEndSec + 0.001);
                   }
@@ -6682,6 +6803,7 @@ class AudioPreviewEngine {
   /** Resumes Web AudioContext on user gesture (keydown / pointerdown) so skimming never stays muted */
   public resumeContextForUserGesture(): void {
     const ctx = this.ensureContext();
+    void this.refreshNativeOutputLatency(false);
     if (ctx && ctx.state !== 'running') {
       this.unlockContextOnGesture(ctx);
     }

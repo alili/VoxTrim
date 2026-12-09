@@ -25,6 +25,7 @@ export type AiFeatureId =
   | 'asr_transcribe'
   | 'speaker_separation'
   | 'live_correction'
+  | 'transcript_optimize'
   | 'transcript_analysis'
   | 'shownotes_generate';
 
@@ -106,6 +107,7 @@ export interface AiPlatformConfig {
     analysisProvider: LlmFeatureProvider;
     shownotesProvider: LlmFeatureProvider;
     liveCorrectionProvider: LlmFeatureProvider;
+    transcriptOptimizeProvider: LlmFeatureProvider;
   };
 }
 
@@ -146,6 +148,12 @@ export const AI_FEATURES_CATALOG: AiFeatureDescriptor[] = [
     description: '录制时先用本地模型快速出字，再由云端大模型流式纠正同音错字与专有名词',
   },
   {
+    id: 'transcript_optimize',
+    name: '文稿文字与时间戳精校',
+    shortLabel: '文字与时间精校',
+    description: '结合在线大模型纠错断句与声学包络对齐，优化逐字稿文字与毫秒级时间戳准确性',
+  },
+  {
     id: 'transcript_analysis',
     name: 'AI 节目摘要与控场诊断',
     shortLabel: '节目摘要分析',
@@ -170,6 +178,7 @@ export const AI_PROVIDERS_CATALOG: AiProviderDescriptor[] = [
     supportedFeatures: [
       'asr_transcribe',
       'live_correction',
+      'transcript_optimize',
       'transcript_analysis',
       'shownotes_generate',
     ],
@@ -181,7 +190,12 @@ export const AI_PROVIDERS_CATALOG: AiProviderDescriptor[] = [
     badge: '后端托管 · 长文本 LLM',
     description: '由后端接口统一托管密钥，超大上下文窗口，适合整期长播客文稿摘要与 Shownotes 提炼',
     requiresKey: false,
-    supportedFeatures: ['live_correction', 'transcript_analysis', 'shownotes_generate'],
+    supportedFeatures: [
+      'live_correction',
+      'transcript_optimize',
+      'transcript_analysis',
+      'shownotes_generate',
+    ],
   },
   {
     id: 'openai',
@@ -190,7 +204,12 @@ export const AI_PROVIDERS_CATALOG: AiProviderDescriptor[] = [
     badge: '后端托管 · 通用接口',
     description: '由后端接口统一托管密钥与网关配置，支持 GPT 系列与兼容接口',
     requiresKey: false,
-    supportedFeatures: ['live_correction', 'transcript_analysis', 'shownotes_generate'],
+    supportedFeatures: [
+      'live_correction',
+      'transcript_optimize',
+      'transcript_analysis',
+      'shownotes_generate',
+    ],
   },
   {
     id: 'volcengine_doubao',
@@ -221,6 +240,7 @@ export const AI_PROVIDERS_CATALOG: AiProviderDescriptor[] = [
       'asr_transcribe',
       'speaker_separation',
       'live_correction',
+      'transcript_optimize',
       'transcript_analysis',
       'shownotes_generate',
     ],
@@ -241,7 +261,12 @@ export const CUSTOM_GATEWAY_TYPE_CATALOG: CustomGatewayTypeDescriptor[] = [
     keyPlaceholder: 'sk-...',
     baseUrlPlaceholder: 'https://api.openai.com/v1',
     modelPlaceholder: 'gpt-4o-mini / qwen-plus / deepseek-v3',
-    supportedFeatures: ['live_correction', 'transcript_analysis', 'shownotes_generate'],
+    supportedFeatures: [
+      'live_correction',
+      'transcript_optimize',
+      'transcript_analysis',
+      'shownotes_generate',
+    ],
   },
   {
     type: 'deepseek',
@@ -257,6 +282,7 @@ export const CUSTOM_GATEWAY_TYPE_CATALOG: CustomGatewayTypeDescriptor[] = [
     supportedFeatures: [
       'asr_transcribe',
       'live_correction',
+      'transcript_optimize',
       'transcript_analysis',
       'shownotes_generate',
     ],
@@ -272,7 +298,12 @@ export const CUSTOM_GATEWAY_TYPE_CATALOG: CustomGatewayTypeDescriptor[] = [
     keyPlaceholder: 'AIza...',
     baseUrlPlaceholder: 'https://generativelanguage.googleapis.com/v1beta',
     modelPlaceholder: 'gemini-2.5-flash / gemini-4-carbon',
-    supportedFeatures: ['live_correction', 'transcript_analysis', 'shownotes_generate'],
+    supportedFeatures: [
+      'live_correction',
+      'transcript_optimize',
+      'transcript_analysis',
+      'shownotes_generate',
+    ],
   },
   {
     type: 'anthropic',
@@ -285,7 +316,12 @@ export const CUSTOM_GATEWAY_TYPE_CATALOG: CustomGatewayTypeDescriptor[] = [
     keyPlaceholder: 'sk-ant-...',
     baseUrlPlaceholder: 'https://api.anthropic.com/v1',
     modelPlaceholder: 'claude-3-7-sonnet-latest',
-    supportedFeatures: ['live_correction', 'transcript_analysis', 'shownotes_generate'],
+    supportedFeatures: [
+      'live_correction',
+      'transcript_optimize',
+      'transcript_analysis',
+      'shownotes_generate',
+    ],
   },
   {
     type: 'volcengine_doubao',
@@ -371,6 +407,9 @@ export function removeCustomGateway(
   }
   if (nextRouting.liveCorrectionProvider === gatewayId) {
     nextRouting.liveCorrectionProvider = 'local_only';
+  }
+  if (nextRouting.transcriptOptimizeProvider === gatewayId) {
+    nextRouting.transcriptOptimizeProvider = 'local_only';
   }
   return {
     ...config,
@@ -480,6 +519,7 @@ export function createDefaultAiPlatformConfig(): AiPlatformConfig {
       analysisProvider: 'deepseek',
       shownotesProvider: 'deepseek',
       liveCorrectionProvider: 'deepseek',
+      transcriptOptimizeProvider: 'deepseek',
     },
   };
 }
@@ -678,6 +718,10 @@ export function normalizeAiPlatformConfig(raw: unknown): AiPlatformConfig {
         routing.liveCorrectionProvider,
         def.routing.liveCorrectionProvider
       ),
+      transcriptOptimizeProvider: normalizeLlmProvider(
+        routing.transcriptOptimizeProvider,
+        def.routing.transcriptOptimizeProvider
+      ),
     },
   };
 }
@@ -811,7 +855,8 @@ export function isOpenAiEnabledInConfig(
   if (
     config.routing.analysisProvider === 'openai' ||
     config.routing.shownotesProvider === 'openai' ||
-    config.routing.liveCorrectionProvider === 'openai'
+    config.routing.liveCorrectionProvider === 'openai' ||
+    config.routing.transcriptOptimizeProvider === 'openai'
   ) {
     return true;
   }
@@ -841,6 +886,8 @@ export function isFeatureUsingProvider(
         return config.routing.shownotesProvider === providerId;
       case 'live_correction':
         return config.routing.liveCorrectionProvider === providerId;
+      case 'transcript_optimize':
+        return config.routing.transcriptOptimizeProvider === providerId;
     }
   }
 
@@ -880,6 +927,11 @@ export function isFeatureUsingProvider(
         return config.routing.liveCorrectionProvider === 'local_only';
       }
       return config.routing.liveCorrectionProvider === providerId;
+    case 'transcript_optimize':
+      if (providerId === 'local_sensevoice') {
+        return config.routing.transcriptOptimizeProvider === 'local_only';
+      }
+      return config.routing.transcriptOptimizeProvider === providerId;
   }
 }
 
@@ -922,6 +974,9 @@ export function toggleFeatureForProvider(
         break;
       case 'live_correction':
         next.routing.liveCorrectionProvider = currentlyActive ? 'local_only' : providerId;
+        break;
+      case 'transcript_optimize':
+        next.routing.transcriptOptimizeProvider = currentlyActive ? 'local_only' : providerId;
         break;
     }
     return next;
@@ -972,6 +1027,13 @@ export function toggleFeatureForProvider(
         next.routing.liveCorrectionProvider = 'local_only';
       } else if (providerId === 'deepseek' || providerId === 'gemini' || providerId === 'openai') {
         next.routing.liveCorrectionProvider = currentlyActive ? 'local_only' : providerId;
+      }
+      break;
+    case 'transcript_optimize':
+      if (providerId === 'local_sensevoice') {
+        next.routing.transcriptOptimizeProvider = 'local_only';
+      } else if (providerId === 'deepseek' || providerId === 'gemini' || providerId === 'openai') {
+        next.routing.transcriptOptimizeProvider = currentlyActive ? 'local_only' : providerId;
       }
       break;
   }
@@ -1070,7 +1132,7 @@ export function buildAsrConfigFromPlatform(
 
 export function buildLlmConfigForFeature(
   config: AiPlatformConfig,
-  feature: 'transcript_analysis' | 'shownotes_generate' | 'live_correction',
+  feature: 'transcript_analysis' | 'shownotes_generate' | 'live_correction' | 'transcript_optimize',
   fallback?: LlmConfig,
   options?: { allowByok?: boolean }
 ): LlmConfig & { forceLocalOnly?: boolean } {
@@ -1079,6 +1141,8 @@ export function buildLlmConfigForFeature(
       ? config.routing.analysisProvider
       : feature === 'shownotes_generate'
       ? config.routing.shownotesProvider
+      : feature === 'transcript_optimize'
+      ? config.routing.transcriptOptimizeProvider
       : config.routing.liveCorrectionProvider;
 
   if (chosen === 'local_only') {
@@ -1229,6 +1293,7 @@ export function countConfiguredProviders(config: AiPlatformConfig): number {
   if (config.routing.analysisProvider !== 'local_only') active += 1;
   if (config.routing.shownotesProvider !== 'local_only') active += 1;
   if (config.routing.liveCorrectionProvider !== 'local_only') active += 1;
+  if (config.routing.transcriptOptimizeProvider !== 'local_only') active += 1;
   return active;
 }
 
@@ -1274,6 +1339,9 @@ export function removeProviderCredentials(
   }
   if (nextRouting.liveCorrectionProvider === providerId) {
     nextRouting.liveCorrectionProvider = 'local_only';
+  }
+  if (nextRouting.transcriptOptimizeProvider === providerId) {
+    nextRouting.transcriptOptimizeProvider = 'local_only';
   }
 
   return {

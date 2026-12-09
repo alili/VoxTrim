@@ -20,7 +20,6 @@ import {
   Copy,
   FastForward,
   FileText,
-  Gauge,
   Headphones,
   Magnet,
   Maximize2,
@@ -149,11 +148,18 @@ import {
   WORD_TIMELINE_MIN_ZOOM,
 } from '../engine/timelineEngine';
 import {
+  BleepTokenRun,
   buildEditingRadarItems,
   buildTurnHudEnrichments,
   clampDeckFontSizePx,
+  clearBleepRunFromState,
+  computeCenteredScrollOffset,
+  computePageVisualCenterInContainer,
+  DECK_MARKER_PREFS_STORAGE_KEY,
   DeckFlowMode,
+  DeckMarkerVisibilityPrefs,
   DEFAULT_DECK_FONT_SIZE_PX,
+  DEFAULT_DECK_MARKER_VISIBILITY_PREFS,
   detectRepeatedTokens,
   EditingRadarKind,
   findAdjacentRadarItem,
@@ -168,8 +174,10 @@ import {
   HudDeckTokenProofreadMeta,
   HudDeckTurnCallbacks,
   HudSpeakerDeckTurn,
+  TurnHeaderMarkerChips,
   TurnOverlapRibbon,
 } from './EditingHudDeck';
+import { InspectedTokenMarker, TokenMarkerPopover } from './TokenMarkerPopover';
 
 export interface AnchoredZoomViewportInput {
   targetZoom: number;
@@ -399,7 +407,6 @@ import {
   sampleEditedIntervalWaveform,
   TrackAcousticCalibration,
 } from '../engine/waveformEnvelopeLoader';
-import { PLAYBACK_RATES } from './TopStudioBar';
 import {
   audioPreview,
   resolveEditedPlayheadToSource,
@@ -430,7 +437,7 @@ interface WaveformEditorBarProps {
   onSwitchToTranscriptView?: () => void;
   onTogglePlay: () => void;
   onStepPlayhead: (deltaSec: number) => void;
-  onChangePlaybackRate: (rate: number) => void;
+  onChangePlaybackRate?: (rate: number) => void;
   onToggleAutoCruise?: () => void;
   onChangeAutoCruiseDelaySec?: (sec: number) => void;
   onChangeAutoCruiseTargetRate?: (rate: number) => void;
@@ -1033,8 +1040,18 @@ interface DeckTurnCardProps {
   canEditHint: boolean;
   canToggleOverlapMute: boolean;
   canToggleOverlapKeepFull: boolean;
+  markerPrefs: DeckMarkerVisibilityPrefs;
   callbacks: DeckTurnCallbacks;
-  onInspectCutPoint?: (cut: CutPointItem) => void;
+  onInspectCutPoint?: (cut: CutPointItem, anchorPos?: { x: number; y: number }) => void;
+  onInspectBleepRun?: (run: BleepTokenRun, anchorPos?: { x: number; y: number }) => void;
+  onInspectHighlight?: (
+    highlight: HighlightClip,
+    editedStartSec: number,
+    editedEndSec: number,
+    speakerName: string,
+    speakerColor: string,
+    anchorPos?: { x: number; y: number }
+  ) => void;
 }
 
 const DeckTurnCard: React.FC<DeckTurnCardProps> = React.memo(
@@ -1064,8 +1081,11 @@ const DeckTurnCard: React.FC<DeckTurnCardProps> = React.memo(
     canEditHint,
     canToggleOverlapMute,
     canToggleOverlapKeepFull,
+    markerPrefs,
     callbacks,
     onInspectCutPoint,
+    onInspectBleepRun,
+    onInspectHighlight,
   }) => {
     const isCurrent = relOffset === 0;
     const isNeighbor = relOffset !== null && relOffset !== 0;
@@ -1096,6 +1116,7 @@ const DeckTurnCard: React.FC<DeckTurnCardProps> = React.memo(
     return (
       <div
         ref={cardRef}
+        data-turn-card="1"
         style={cardStyle}
         onMouseEnter={() => callbacks.onHoverTurn(idx)}
         onMouseLeave={() => callbacks.onHoverTurn(null)}
@@ -1155,6 +1176,7 @@ const DeckTurnCard: React.FC<DeckTurnCardProps> = React.memo(
                 : `${formatMmSs(turn.editedStartSec)}–${formatMmSs(turn.editedEndSec)}`}
             </span>
           </div>
+          <TurnHeaderMarkerChips enrichment={enrichment} compact={isNarrowHorizontal} />
         </div>
 
         <TurnOverlapRibbon
@@ -1174,6 +1196,7 @@ const DeckTurnCard: React.FC<DeckTurnCardProps> = React.memo(
             approxLineWidthPx={Math.max(120, turn.horizontalWidthPx - 20)}
             textLengthHint={turn.previewText.length}
             contentKey={`${turn.turnKey}:${turn.previewText.length}`}
+            centerVertically
             className="block tracking-[0.01em] break-words whitespace-normal select-none flex-1 min-h-0 overflow-y-auto pr-0.5"
           >
             {!renderInteractiveTokens ? (
@@ -1191,8 +1214,11 @@ const DeckTurnCard: React.FC<DeckTurnCardProps> = React.memo(
                 draftHintTextInTurn={draftHintTextInTurn}
                 saveHintToGlossaryInTurn={saveHintToGlossaryInTurn}
                 canEditHint={canEditHint}
+                markerPrefs={markerPrefs}
                 callbacks={callbacks}
                 onInspectCutPoint={onInspectCutPoint}
+                onInspectBleepRun={onInspectBleepRun}
+                onInspectHighlight={onInspectHighlight}
               />
             )}
           </AutoFitTokenStream>
@@ -1217,8 +1243,11 @@ const DeckTurnCard: React.FC<DeckTurnCardProps> = React.memo(
                 draftHintTextInTurn={draftHintTextInTurn}
                 saveHintToGlossaryInTurn={saveHintToGlossaryInTurn}
                 canEditHint={canEditHint}
+                markerPrefs={markerPrefs}
                 callbacks={callbacks}
                 onInspectCutPoint={onInspectCutPoint}
+                onInspectBleepRun={onInspectBleepRun}
+                onInspectHighlight={onInspectHighlight}
               />
             )}
           </div>
@@ -1272,8 +1301,11 @@ const DeckTurnCard: React.FC<DeckTurnCardProps> = React.memo(
       prev.canEditHint === next.canEditHint &&
       prev.canToggleOverlapMute === next.canToggleOverlapMute &&
       prev.canToggleOverlapKeepFull === next.canToggleOverlapKeepFull &&
+      prev.markerPrefs === next.markerPrefs &&
       prev.callbacks === next.callbacks &&
-      prev.onInspectCutPoint === next.onInspectCutPoint
+      prev.onInspectCutPoint === next.onInspectCutPoint &&
+      prev.onInspectBleepRun === next.onInspectBleepRun &&
+      prev.onInspectHighlight === next.onInspectHighlight
     );
   }
 );
@@ -1296,7 +1328,7 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
   onSwitchToTranscriptView,
   onTogglePlay,
   onStepPlayhead,
-  onChangePlaybackRate,
+  onChangePlaybackRate: _onChangePlaybackRate,
   onToggleAutoCruise,
   onChangeAutoCruiseDelaySec,
   onChangeAutoCruiseTargetRate,
@@ -1374,6 +1406,106 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
   const hoverScrubBtnLabelRef = useRef<HTMLSpanElement | null>(null);
   const hoverScrubSampleRef = useRef<TimelineScrubSample | null>(null);
   const hoverScrubIdleTimerRef = useRef<number | null>(null);
+
+  const [markerPrefs, setMarkerPrefs] = useState<DeckMarkerVisibilityPrefs>(() => {
+    try {
+      const raw = window.localStorage.getItem(DECK_MARKER_PREFS_STORAGE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw) as Partial<DeckMarkerVisibilityPrefs>;
+        return {
+          showCuts: parsed.showCuts ?? true,
+          showSilences: parsed.showSilences ?? true,
+          showAssistHints: parsed.showAssistHints ?? true,
+        };
+      }
+    } catch {
+      // ignore
+    }
+    return DEFAULT_DECK_MARKER_VISIBILITY_PREFS;
+  });
+
+  const handleChangeMarkerPrefs = useCallback((next: DeckMarkerVisibilityPrefs) => {
+    setMarkerPrefs(next);
+    try {
+      window.localStorage.setItem(DECK_MARKER_PREFS_STORAGE_KEY, JSON.stringify(next));
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  const [inspectedMarker, setInspectedMarker] = useState<InspectedTokenMarker | null>(null);
+
+  const handleInspectBleepRun = useCallback(
+    (run: BleepTokenRun, anchorPos?: { x: number; y: number }) => {
+      setInspectedMarker({ kind: 'bleep', run, anchorPos });
+    },
+    []
+  );
+
+  const handleInspectHighlight = useCallback(
+    (
+      highlight: HighlightClip,
+      editedStartSec: number,
+      editedEndSec: number,
+      speakerName: string,
+      speakerColor: string,
+      anchorPos?: { x: number; y: number }
+    ) => {
+      setInspectedMarker({
+        kind: 'highlight',
+        highlight,
+        editedStartSec,
+        editedEndSec,
+        speakerName,
+        speakerColor,
+        anchorPos,
+      });
+    },
+    []
+  );
+
+  const handleCancelBleepRun = useCallback(
+    (run: BleepTokenRun) => {
+      if (!onUpdateState) return;
+      onUpdateState((prev) => clearBleepRunFromState(prev, run));
+      onNotify?.('🔊 已取消该段「哔」消音并恢复原声');
+    },
+    [onUpdateState, onNotify]
+  );
+
+  const handleRemoveInspectedHighlight = useCallback(
+    (highlightId: string) => {
+      if (!onUpdateState) return;
+      onUpdateState((prev) => ({
+        ...prev,
+        highlights: prev.highlights.filter((h) => h.id !== highlightId),
+      }));
+      onNotify?.('已从片头金句中移除');
+    },
+    [onUpdateState, onNotify]
+  );
+
+  const handleAuditionMarkerRange = useCallback(
+    (startSec: number) => {
+      onSeekToSec(Math.max(0, startSec));
+      if (!isPlayingRef.current) {
+        onTogglePlay();
+      }
+    },
+    [onSeekToSec, onTogglePlay]
+  );
+
+  const handleFocusMarkerRange = useCallback(
+    (startSec: number, endSec: number) => {
+      onSeekToSec(Math.max(0, startSec));
+      if (isPlayingRef.current) {
+        onTogglePlay();
+      }
+      const centerSec = (startSec + endSec) * 0.5;
+      onNotify?.(`已定位至 ${formatMmSs(centerSec)}`);
+    },
+    [onSeekToSec, onTogglePlay, onNotify]
+  );
 
   // 音频输出设备切换状态
   const [outputMenuOpen, setOutputMenuOpen] = useState(false);
@@ -1716,7 +1848,9 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
   const waveformHoverHandleRef = useRef<boolean>(false);
   const manualFollowPausedRef = useRef<boolean>(false);
   const deckAimHoldUntilRef = useRef<number>(0);
+  const deckAimResumeTimerRef = useRef<number | null>(null);
   const lastDeckPointerPosRef = useRef<{ x: number; y: number } | null>(null);
+  const lastHorizontalScrollTargetRef = useRef<{ left: number; perfMs: number } | null>(null);
   const deckManualPausedRef = useRef<boolean>(false);
   const isPlayingLiveRef = useRef<boolean>(isPlaying);
   isPlayingLiveRef.current = isPlaying;
@@ -6342,6 +6476,7 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
       turns: speakerDeckTurns,
       cutPoints,
       highlights: state.highlights,
+      bleepRanges: state.bleepRanges,
       repeatedTokenIds: repeatedResult.repeatedTokenIds,
       pendingProofreadByTurn,
     });
@@ -6350,6 +6485,7 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
     speakerDeckTurns,
     cutPoints,
     state.highlights,
+    state.bleepRanges,
     repeatedResult.repeatedTokenIds,
     pendingProofreadByTurn,
   ]);
@@ -7979,14 +8115,17 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
   const isDeckAutoScrollHeld = useCallback((): boolean => {
     if (playheadDragging || scrubbing) return false;
     if (
-      hasValidRangeRef.current ||
-      hasSelectedTokensRef.current ||
+      (!isPlayingLiveRef.current &&
+        (hasValidRangeRef.current || hasSelectedTokensRef.current)) ||
       deckDragSelectRef.current.active ||
       editingTurnIdx >= 0
     ) {
       return true;
     }
-    if (deckManualPausedRef.current || Date.now() < manualScrollLockUntilRef.current) {
+    if (deckManualPausedRef.current || (!isPlayingLiveRef.current && Date.now() < manualScrollLockUntilRef.current)) {
+      return true;
+    }
+    if (Date.now() < manualScrollLockUntilRef.current && deckManualPausedRef.current) {
       return true;
     }
     if (
@@ -7999,6 +8138,136 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
     return false;
   }, [playheadDragging, scrubbing, editingTurnIdx]);
 
+  const scrollActiveTokenToCenter = useCallback(
+    (activeTokenEl: HTMLElement | null, behavior: ScrollBehavior, force = false): boolean => {
+      if (!activeTokenEl || !activeTokenEl.isConnected) return false;
+      if (deckFlowModeRef.current === 'vertical') {
+        const container = deckScrollRef.current;
+        if (!container || container.scrollHeight <= container.clientHeight + 2) return false;
+        const containerRect = container.getBoundingClientRect();
+        const tokenRect = activeTokenEl.getBoundingClientRect();
+        const desiredTop = computeCenteredScrollOffset({
+          itemStartPx: tokenRect.top,
+          itemSizePx: tokenRect.height,
+          viewportStartPx: containerRect.top,
+          viewportSizePx: container.clientHeight,
+          currentScrollPx: container.scrollTop,
+          maxScrollPx: container.scrollHeight - container.clientHeight,
+          deadzonePx: 10,
+          force,
+        });
+        if (desiredTop === null) return true;
+        if (typeof container.scrollTo === 'function') {
+          container.scrollTo({ top: desiredTop, behavior });
+        } else {
+          container.scrollTop = desiredTop;
+        }
+        return true;
+      }
+
+      const tokenStream = activeTokenEl.closest<HTMLElement>('[data-token-stream="1"]');
+      if (!tokenStream || tokenStream.scrollHeight <= tokenStream.clientHeight + 2) return false;
+      const streamRect = tokenStream.getBoundingClientRect();
+      const tokenRect = activeTokenEl.getBoundingClientRect();
+      const desiredTop = computeCenteredScrollOffset({
+        itemStartPx: tokenRect.top,
+        itemSizePx: tokenRect.height,
+        viewportStartPx: streamRect.top,
+        viewportSizePx: tokenStream.clientHeight,
+        currentScrollPx: tokenStream.scrollTop,
+        maxScrollPx: tokenStream.scrollHeight - tokenStream.clientHeight,
+        deadzonePx: 8,
+        force,
+      });
+      if (desiredTop === null) return true;
+      if (typeof tokenStream.scrollTo === 'function') {
+        tokenStream.scrollTo({ top: desiredTop, behavior });
+      } else {
+        tokenStream.scrollTop = desiredTop;
+      }
+      return true;
+    },
+    []
+  );
+
+  const computeHorizontalDeckTargetLeft = useCallback(
+    (
+      container: HTMLElement,
+      cardEl: HTMLElement | null | undefined,
+      fallbackCardLeft: number,
+      fallbackCardWidth: number,
+      deadzonePx = 12,
+      force = false
+    ): number | null => {
+      const containerW = container.clientWidth;
+      const maxScroll = Math.max(0, container.scrollWidth - containerW);
+      if (containerW <= 0) return null;
+      const containerRect = container.getBoundingClientRect();
+      const cardRect = cardEl?.getBoundingClientRect();
+      const cardW = cardRect && cardRect.width > 0 ? cardRect.width : fallbackCardWidth;
+      const windowWidthPx = typeof window !== 'undefined' ? window.innerWidth : containerW;
+      const targetCenterX = computePageVisualCenterInContainer({
+        containerLeftPx: containerRect.left,
+        containerWidthPx: containerW,
+        windowWidthPx,
+        cardWidthPx: cardW,
+        edgePaddingPx: 12,
+      });
+
+      if (cardRect && cardRect.width > 0) {
+        return computeCenteredScrollOffset({
+          itemStartPx: cardRect.left,
+          itemSizePx: cardRect.width,
+          viewportStartPx: containerRect.left,
+          viewportSizePx: containerW,
+          currentScrollPx: container.scrollLeft,
+          maxScrollPx: maxScroll,
+          targetViewportOffsetPx: targetCenterX,
+          deadzonePx,
+          force,
+        });
+      }
+
+      const desired = Math.max(
+        0,
+        Math.min(maxScroll, fallbackCardLeft + fallbackCardWidth * 0.5 - targetCenterX)
+      );
+      if (!force && Math.abs(desired - container.scrollLeft) < deadzonePx) {
+        return null;
+      }
+      return desired;
+    },
+    []
+  );
+
+  const applyHorizontalDeckScroll = useCallback(
+    (
+      container: HTMLElement,
+      targetLeft: number,
+      behavior: ScrollBehavior,
+      force = false
+    ) => {
+      const nowPerf = typeof performance !== 'undefined' ? performance.now() : Date.now();
+      const prev = lastHorizontalScrollTargetRef.current;
+      if (
+        behavior === 'smooth' &&
+        !force &&
+        prev &&
+        Math.abs(prev.left - targetLeft) <= 4 &&
+        nowPerf - prev.perfMs < 420
+      ) {
+        return;
+      }
+      lastHorizontalScrollTargetRef.current = { left: targetLeft, perfMs: nowPerf };
+      if (typeof container.scrollTo === 'function') {
+        container.scrollTo({ left: targetLeft, behavior });
+      } else {
+        container.scrollLeft = targetLeft;
+      }
+    },
+    []
+  );
+
   const centerFocusedTurnInDeck = (behavior: ScrollBehavior = 'smooth', force = false) => {
     if (!isMainStage || deckCollapsed || focusTurnIdx < 0) return;
     if (!force && isDeckAutoScrollHeld()) return;
@@ -8008,67 +8277,69 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
 
     const turnChanged = prevFocusedTurnIdxRef.current !== focusTurnIdx;
     prevFocusedTurnIdxRef.current = focusTurnIdx;
+    const card = turnItemRefs.current.get(focused.turnKey);
 
     if (deckFlowMode === 'horizontal') {
-      const headPadPx = Math.round(container.clientWidth * 0.42);
+      const headPadPx = Math.round(container.clientWidth * 0.55);
       const cardLeft =
-        turnItemRefs.current.get(focused.turnKey)?.offsetLeft ??
+        card?.offsetLeft ??
         (focusTurnIdx < turnPrefixLeftPx.length
           ? headPadPx + turnPrefixLeftPx[focusTurnIdx]
           : headPadPx);
       const cardWidth = focused.horizontalWidthPx;
-      if (turnChanged || playheadDragging || scrubbing || force) {
-        // 始终将当前发言卡片水平居中显示在视窗正中间
-        const targetLeft = Math.max(0, cardLeft + cardWidth / 2 - container.clientWidth / 2);
-        if (typeof container.scrollTo === 'function') {
-          container.scrollTo({ left: targetLeft, behavior });
-        } else {
-          container.scrollLeft = targetLeft;
-        }
+      const targetLeft = computeHorizontalDeckTargetLeft(
+        container,
+        card,
+        cardLeft,
+        cardWidth,
+        12,
+        turnChanged || playheadDragging || scrubbing || force
+      );
+      if (targetLeft !== null) {
+        applyHorizontalDeckScroll(
+          container,
+          targetLeft,
+          behavior,
+          turnChanged || playheadDragging || scrubbing || force
+        );
       }
     }
 
-    const card = turnItemRefs.current.get(focused.turnKey);
     if (!card) return;
 
-    // 仅在竖排模式下调整外层卡片纵向滚动位置，focus 模式由外层 overflow-hidden 固定，播放时不随单字频繁抖动滚动
-    if (deckFlowMode === 'vertical' && (turnChanged || playheadDragging || scrubbing || force)) {
-      const targetTop = Math.max(
-        0,
-        card.offsetTop + card.offsetHeight / 2 - container.clientHeight / 2
-      );
-      if (typeof container.scrollTo === 'function') {
-        container.scrollTo({ top: targetTop, behavior });
-      } else {
-        container.scrollTop = targetTop;
-      }
-    }
-
-    const tokenStream = card.querySelector<HTMLElement>('[data-token-stream="1"]');
     const activeTokenEl = card.querySelector<HTMLElement>('[data-active-token="1"]');
-    if (tokenStream && activeTokenEl && tokenStream.scrollHeight > tokenStream.clientHeight + 2) {
-      const streamRect = tokenStream.getBoundingClientRect();
-      const tokenRect = activeTokenEl.getBoundingClientRect();
-      // 一段一段跳过：词在可见舒适区间内保持静止，超出边界时保留上方 38% 刚听过的上下文
-      const isComfortablyVisible =
-        tokenRect.top >= streamRect.top + 8 &&
-        tokenRect.bottom <= streamRect.bottom - 20;
-
-      if (!isComfortablyVisible || turnChanged || force) {
-        const tokenOffsetInStream = tokenRect.top - streamRect.top + tokenStream.scrollTop;
-        const desiredTop = Math.max(
+    if (deckFlowMode === 'vertical') {
+      const centeredByToken = scrollActiveTokenToCenter(activeTokenEl, behavior, turnChanged || force);
+      if (!centeredByToken && (turnChanged || playheadDragging || scrubbing || force)) {
+        const targetTop = Math.max(
           0,
-          tokenOffsetInStream - tokenStream.clientHeight * 0.38
+          card.offsetTop + card.offsetHeight / 2 - container.clientHeight / 2
         );
-        if (typeof tokenStream.scrollTo === 'function') {
-          tokenStream.scrollTo({ top: desiredTop, behavior });
+        if (typeof container.scrollTo === 'function') {
+          container.scrollTo({ top: targetTop, behavior });
         } else {
-          tokenStream.scrollTop = desiredTop;
+          container.scrollTop = targetTop;
         }
       }
+      return;
     }
+
+    scrollActiveTokenToCenter(activeTokenEl, behavior, turnChanged || force);
   };
   centerFocusedTurnInDeckRef.current = centerFocusedTurnInDeck;
+
+  const prevIsPlayingForDeckRef = useRef<boolean>(isPlaying);
+  useEffect(() => {
+    const wasPlaying = prevIsPlayingForDeckRef.current;
+    prevIsPlayingForDeckRef.current = isPlaying;
+    if (isPlaying && !wasPlaying) {
+      deckManualPausedRef.current = false;
+      manualScrollLockUntilRef.current = 0;
+      deckAimHoldUntilRef.current = 0;
+      setDeckFollowPausedBadge(false);
+      centerFocusedTurnInDeckRef.current?.('smooth', true);
+    }
+  }, [isPlaying]);
 
   useEffect(() => {
     if (!isMainStage || deckCollapsed || focusTurnIdx < 0) return;
@@ -8076,7 +8347,16 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
     centerFocusedTurnInDeck(playheadDragging || scrubbing ? 'auto' : 'smooth');
   }, [isMainStage, deckCollapsed, deckFlowMode, focusTurnIdx, playheadDragging, scrubbing, isDeckAutoScrollHeld]);
 
-  // O(1) DOM 属性同步当前正在播放的词高亮及卡内舒适区间滚动，避免每秒 3~6 次 React 全组件重渲染及同帧强制回流
+  useEffect(() => {
+    if (!isMainStage || deckCollapsed || focusTurnIdx < 0) return;
+    if (isDeckAutoScrollHeld()) return;
+    const rafId = window.requestAnimationFrame(() => {
+      centerFocusedTurnInDeckRef.current?.('auto', false);
+    });
+    return () => window.cancelAnimationFrame(rafId);
+  }, [isMainStage, deckCollapsed, deckFlowMode, speakerDeckTurns, turnPrefixLeftPx, isDeckAutoScrollHeld, focusTurnIdx]);
+
+  // O(1) DOM 属性同步当前正在播放的词高亮及实时居中滚动，避免每秒 3~6 次 React 全组件重渲染及同帧强制回流
   const prevActiveDeckTokenElRef = useRef<HTMLElement | null>(null);
   const deckTokenScrollRafRef = useRef<number | null>(null);
   useEffect(() => {
@@ -8112,24 +8392,24 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
       deckTokenScrollRafRef.current = window.requestAnimationFrame(() => {
         deckTokenScrollRafRef.current = null;
         if (!nextEl.isConnected) return;
-        const tokenStream = nextEl.closest<HTMLElement>('[data-token-stream="1"]');
-        if (tokenStream && tokenStream.scrollHeight > tokenStream.clientHeight + 2) {
-          const streamRect = tokenStream.getBoundingClientRect();
-          const tokenRect = nextEl.getBoundingClientRect();
-          const isComfortablyVisible =
-            tokenRect.top >= streamRect.top + 8 &&
-            tokenRect.bottom <= streamRect.bottom - 20;
-          if (!isComfortablyVisible) {
-            const tokenOffsetInStream = tokenRect.top - streamRect.top + tokenStream.scrollTop;
-            const desiredTop = Math.max(0, tokenOffsetInStream - tokenStream.clientHeight * 0.38);
-            const behavior: ScrollBehavior = playheadDragging || scrubbing ? 'auto' : 'smooth';
-            if (typeof tokenStream.scrollTo === 'function') {
-              tokenStream.scrollTo({ top: desiredTop, behavior });
-            } else {
-              tokenStream.scrollTop = desiredTop;
+        const scrollBehavior: ScrollBehavior = playheadDragging || scrubbing ? 'auto' : 'smooth';
+        if (deckFlowModeRef.current === 'horizontal') {
+          const cardEl = nextEl.closest<HTMLElement>('[data-turn-card="1"]') ?? nextEl.parentElement?.closest<HTMLElement>('div.rounded-lg');
+          if (cardEl && container.scrollWidth > container.clientWidth + 2) {
+            const targetLeft = computeHorizontalDeckTargetLeft(
+              container,
+              cardEl,
+              cardEl.offsetLeft,
+              cardEl.offsetWidth,
+              16,
+              false
+            );
+            if (targetLeft !== null) {
+              applyHorizontalDeckScroll(container, targetLeft, scrollBehavior, false);
             }
           }
         }
+        scrollActiveTokenToCenter(nextEl, scrollBehavior, false);
       });
     };
 
@@ -8192,7 +8472,7 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
     if (deckFlowModeRef.current === 'horizontal') {
       margin = 3;
       const width = Math.max(136, container.clientWidth > 0 ? container.clientWidth : 400);
-      const headPadPx = Math.round(width * 0.42);
+      const headPadPx = Math.round(width * 0.55);
       const left = Math.max(0, container.scrollLeft - headPadPx);
       const right = Math.max(0, container.scrollLeft + width - headPadPx);
       const prefix = turnPrefixLeftPxRef.current;
@@ -8321,10 +8601,31 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
   }, [isMainStage, deckCollapsed, deckFlowMode, deckFontSizePx, focusTurnIdx, turnPrefixLeftPx, syncDeckVisibleRangeNow]);
 
   useEffect(() => {
+    const container = deckScrollRef.current;
+    if (!container || !isMainStage || deckCollapsed || deckFlowMode !== 'horizontal') return;
+    const recenter = () => {
+      if (!isDeckAutoScrollHeld()) {
+        centerFocusedTurnInDeckRef.current?.('auto', true);
+      }
+    };
+    const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(recenter) : null;
+    ro?.observe(container);
+    window.addEventListener('resize', recenter);
+    return () => {
+      ro?.disconnect();
+      window.removeEventListener('resize', recenter);
+    };
+  }, [isMainStage, deckCollapsed, deckFlowMode, isDeckAutoScrollHeld]);
+
+  useEffect(() => {
     return () => {
       if (deckScrollRafRef.current !== null) {
         window.cancelAnimationFrame(deckScrollRafRef.current);
         deckScrollRafRef.current = null;
+      }
+      if (deckAimResumeTimerRef.current !== null) {
+        window.clearTimeout(deckAimResumeTimerRef.current);
+        deckAimResumeTimerRef.current = null;
       }
     };
   }, []);
@@ -8346,7 +8647,10 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
 
   deckActionHandlersRef.current = {
     seekTurn: (turn) => {
+      deckManualPausedRef.current = false;
       manualScrollLockUntilRef.current = 0;
+      deckAimHoldUntilRef.current = 0;
+      setDeckFollowPausedBadge(false);
       seekPlayheadWithoutZoom(turn.editedStartSec, {
         startSec: turn.editedStartSec,
         endSec: turn.editedEndSec,
@@ -8354,7 +8658,10 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
       });
     },
     focusTurnWaveform: (turn) => {
+      deckManualPausedRef.current = false;
       manualScrollLockUntilRef.current = 0;
+      deckAimHoldUntilRef.current = 0;
+      setDeckFollowPausedBadge(false);
       focusWaveformBlockRange(
         turn.editedStartSec,
         turn.editedEndSec,
@@ -8365,7 +8672,10 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
       );
     },
     seekToken: (turn, sec) => {
+      deckManualPausedRef.current = false;
       manualScrollLockUntilRef.current = 0;
+      deckAimHoldUntilRef.current = 0;
+      setDeckFollowPausedBadge(false);
       seekPlayheadWithoutZoom(sec, {
         startSec: turn.editedStartSec,
         endSec: turn.editedEndSec,
@@ -8386,8 +8696,21 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
   const deckCallbacks = useMemo<DeckTurnCallbacks>(
     () => ({
       registerTurnRef: (turnKey, el) => {
-        if (el) turnItemRefs.current.set(turnKey, el);
-        else turnItemRefs.current.delete(turnKey);
+        if (el) {
+          turnItemRefs.current.set(turnKey, el);
+          const curFocusTurn = speakerDeckTurnsRef.current[focusTurnIdxRef.current];
+          if (
+            deckFlowModeRef.current === 'horizontal' &&
+            curFocusTurn?.turnKey === turnKey &&
+            !isDeckAutoScrollHeld()
+          ) {
+            window.requestAnimationFrame(() => {
+              centerFocusedTurnInDeckRef.current?.('auto', false);
+            });
+          }
+        } else {
+          turnItemRefs.current.delete(turnKey);
+        }
       },
       onHoverTurn: (idx) => {
         setHoveredTurnIdx((prev) => (prev === idx ? prev : idx));
@@ -8464,6 +8787,11 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
             : editedStartSec;
         if (!e.metaKey && !e.ctrlKey) {
           deckActionHandlersRef.current.seekToken(turn, jumpAnchorSec);
+          if (!e.shiftKey && deckFlowModeRef.current === 'horizontal') {
+            window.requestAnimationFrame(() => {
+              centerFocusedTurnInDeckRef.current?.('smooth', true);
+            });
+          }
         }
         deckLastClickedIdxRef.current = flatIndex;
         deckActionHandlersRef.current.onSelectToken?.(
@@ -8918,17 +9246,35 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
             });
           }}
           onDeckWheel={(e) => {
+            if (Math.abs(e.deltaX) < 3 && Math.abs(e.deltaY) < 3) {
+              return;
+            }
+            if (
+              deckFlowMode === 'horizontal' &&
+              Math.abs(e.deltaY) > Math.abs(e.deltaX)
+            ) {
+              const targetEl = e.target as HTMLElement | null;
+              const tokenStream = targetEl?.closest<HTMLElement>('[data-token-stream="1"]');
+              if (tokenStream && tokenStream.scrollHeight > tokenStream.clientHeight + 2) {
+                const canScrollDown =
+                  e.deltaY > 0 &&
+                  tokenStream.scrollTop + tokenStream.clientHeight < tokenStream.scrollHeight - 2;
+                const canScrollUp = e.deltaY < 0 && tokenStream.scrollTop > 2;
+                if (canScrollDown || canScrollUp) {
+                  return;
+                }
+              }
+              if (e.currentTarget.scrollWidth > e.currentTarget.clientWidth) {
+                lastHorizontalScrollTargetRef.current = null;
+                e.currentTarget.scrollLeft += e.deltaY;
+              }
+            } else {
+              lastHorizontalScrollTargetRef.current = null;
+            }
             manualScrollLockUntilRef.current = Date.now() + 3500;
             if (isPlayingLiveRef.current) {
               deckManualPausedRef.current = true;
               setDeckFollowPausedBadge(true);
-            }
-            if (
-              deckFlowMode === 'horizontal' &&
-              Math.abs(e.deltaY) > Math.abs(e.deltaX) &&
-              e.currentTarget.scrollWidth > e.currentTarget.clientWidth
-            ) {
-              e.currentTarget.scrollLeft += e.deltaY;
             }
           }}
           onDeckPointerMove={(e) => {
@@ -8937,11 +9283,27 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
             lastDeckPointerPosRef.current = { x: e.clientX, y: e.clientY };
             if (!prev || Math.hypot(e.clientX - prev.x, e.clientY - prev.y) >= 4) {
               deckAimHoldUntilRef.current = Date.now() + 2200;
+              if (deckAimResumeTimerRef.current !== null) {
+                window.clearTimeout(deckAimResumeTimerRef.current);
+              }
+              deckAimResumeTimerRef.current = window.setTimeout(() => {
+                deckAimResumeTimerRef.current = null;
+                if (isPlayingLiveRef.current && Date.now() >= deckAimHoldUntilRef.current) {
+                  centerFocusedTurnInDeckRef.current?.('smooth', false);
+                }
+              }, 2250);
             }
           }}
           onDeckPointerLeave={() => {
             deckAimHoldUntilRef.current = 0;
             lastDeckPointerPosRef.current = null;
+            if (deckAimResumeTimerRef.current !== null) {
+              window.clearTimeout(deckAimResumeTimerRef.current);
+              deckAimResumeTimerRef.current = null;
+            }
+            if (isPlayingLiveRef.current) {
+              centerFocusedTurnInDeckRef.current?.('smooth', false);
+            }
           }}
           showReturnToCurrentBtn={isPlaying && deckFollowPausedBadge}
           onReturnToCurrentTurn={() => {
@@ -8964,8 +9326,12 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
           canEditHint={Boolean(onApplyManualCorrection)}
           canToggleOverlapMute={Boolean(onToggleOverlapMute)}
           canToggleOverlapKeepFull={Boolean(onToggleOverlapKeepFull)}
+          markerPrefs={markerPrefs}
+          onChangeMarkerPrefs={handleChangeMarkerPrefs}
           callbacks={deckCallbacks}
           onInspectCutPoint={onInspectCutPoint}
+          onInspectBleepRun={handleInspectBleepRun}
+          onInspectHighlight={handleInspectHighlight}
         >
           {speakerDeckTurns.length === 0 ? (
             <div className="h-full w-full flex items-center justify-center text-[11px] text-zinc-500">
@@ -9025,7 +9391,15 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
                   <div
                     key="__deck_head_center_pad"
                     aria-hidden="true"
-                    className="shrink-0 w-[42%]"
+                    className="shrink-0 w-[55%]"
+                  />
+                );
+              } else if (deckFlowMode === 'vertical') {
+                renderedCards.push(
+                  <div
+                    key="__deck_head_center_pad_v"
+                    aria-hidden="true"
+                    className="shrink-0 h-[38%] pointer-events-none"
                   />
                 );
               }
@@ -9100,8 +9474,11 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
                     canEditHint={Boolean(onApplyManualCorrection)}
                     canToggleOverlapMute={Boolean(onToggleOverlapMute)}
                     canToggleOverlapKeepFull={Boolean(onToggleOverlapKeepFull)}
+                    markerPrefs={markerPrefs}
                     callbacks={deckCallbacks}
                     onInspectCutPoint={onInspectCutPoint}
+                    onInspectBleepRun={handleInspectBleepRun}
+                    onInspectHighlight={handleInspectHighlight}
                   />
                 );
               }
@@ -9120,7 +9497,15 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
                   <div
                     key="__deck_tail_center_pad"
                     aria-hidden="true"
-                    className="shrink-0 w-[42%]"
+                    className="shrink-0 w-[55%]"
+                  />
+                );
+              } else if (deckFlowMode === 'vertical') {
+                renderedCards.push(
+                  <div
+                    key="__deck_tail_center_pad_v"
+                    aria-hidden="true"
+                    className="shrink-0 h-[38%] pointer-events-none"
                   />
                 );
               }
@@ -9387,31 +9772,14 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
               <span>5s</span>
               <FastForward className="w-3 h-3" />
             </button>
-            <div
-              title="倍速播放且锁定不变调（快捷键: [ / ]）"
-              className="inline-flex items-center gap-1 pl-1.5 pr-1 py-0.5 ml-0.5 rounded bg-zinc-900 border border-zinc-700/80 text-[11px] text-zinc-200"
-            >
-              <Gauge className="w-3 h-3 text-blue-400 shrink-0" />
-              <select
-                value={state.playbackRate || 1.0}
-                disabled={!hasLoadedTimeline}
-                onChange={(e) => onChangePlaybackRate(Number(e.target.value))}
-                className="bg-transparent font-mono font-semibold text-[11px] text-zinc-100 focus:outline-none cursor-pointer disabled:opacity-40"
-              >
-                {PLAYBACK_RATES.map((r) => (
-                  <option key={r} value={r} className="bg-zinc-900 text-zinc-100">
-                    {r}x
-                  </option>
-                ))}
-              </select>
-            </div>
 
             {onToggleAutoCruise && (
               <div ref={autoCruiseMenuRef} className="relative inline-flex items-center ml-0.5">
                 <div
                   className={`inline-flex items-center rounded border text-[11px] transition ${
                     state.autoCruiseEnabled
-                      ? isPlaying && (state.playbackRate || 1.0) > 1.01
+                      ? (state.autoCruiseDelaySec ?? DEFAULT_AUTO_CRUISE_DELAY_SEC) <= 0 ||
+                        (isPlaying && (state.playbackRate || 1.0) > 1.01)
                         ? 'bg-amber-500/20 border-amber-400/60 text-amber-200'
                         : 'bg-emerald-600/20 border-emerald-500/45 text-emerald-200'
                       : 'bg-zinc-900 border-zinc-700/80 text-zinc-300 hover:border-zinc-600'
@@ -9422,32 +9790,46 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
                     disabled={!hasLoadedTimeline}
                     onClick={onToggleAutoCruise}
                     title={
-                      state.autoCruiseEnabled
-                        ? `自动挡扫听已开启：原速起步与剪辑回听，连续播放 ${state.autoCruiseDelaySec ?? DEFAULT_AUTO_CRUISE_DELAY_SEC}s 后自动加速至 ${state.autoCruiseTargetRate ?? DEFAULT_AUTO_CRUISE_TARGET_RATE}x（点击或按 \\ 关闭）`
-                        : `开启自动挡扫听：原速起步与剪辑回听，连续播放 ${state.autoCruiseDelaySec ?? DEFAULT_AUTO_CRUISE_DELAY_SEC}s 后自动加速至 ${state.autoCruiseTargetRate ?? DEFAULT_AUTO_CRUISE_TARGET_RATE}x（快捷键 \\）`
+                      (() => {
+                        const d = state.autoCruiseDelaySec ?? DEFAULT_AUTO_CRUISE_DELAY_SEC;
+                        const r = state.autoCruiseTargetRate ?? DEFAULT_AUTO_CRUISE_TARGET_RATE;
+                        if (state.autoCruiseEnabled) {
+                          return d <= 0
+                            ? `倍速扫听已开启：0s 不延迟，全程 ${r}x 倍速扫听（点击或按 \\ 关闭）`
+                            : `倍速扫听已开启：原速起步与剪辑回听，连续播放 ${d}s 后自动加速至 ${r}x（点击或按 \\ 关闭）`;
+                        }
+                        return d <= 0
+                          ? `开启倍速扫听：0s 不延迟，全程 ${r}x 倍速扫听（快捷键 \\）`
+                          : `开启倍速扫听：原速起步与剪辑回听，连续播放 ${d}s 后自动加速至 ${r}x（快捷键 \\）`;
+                      })()
                     }
                     className="inline-flex items-center gap-1 pl-1.5 pr-1 py-0.5 font-medium cursor-pointer disabled:opacity-40"
                   >
                     <Zap
                       className={`w-3 h-3 shrink-0 ${
                         state.autoCruiseEnabled
-                          ? isPlaying && (state.playbackRate || 1.0) > 1.01
+                          ? (state.autoCruiseDelaySec ?? DEFAULT_AUTO_CRUISE_DELAY_SEC) <= 0 ||
+                            (isPlaying && (state.playbackRate || 1.0) > 1.01)
                             ? 'text-amber-300'
                             : 'text-emerald-400'
                           : 'text-zinc-400'
                       }`}
                     />
                     <span>
-                      {state.autoCruiseEnabled && isPlaying && (state.playbackRate || 1.0) > 1.01
-                        ? `自动 ${state.playbackRate}x`
-                        : '自动挡'}
+                      {state.autoCruiseEnabled
+                        ? (state.autoCruiseDelaySec ?? DEFAULT_AUTO_CRUISE_DELAY_SEC) <= 0
+                          ? `全程 ${state.autoCruiseTargetRate ?? DEFAULT_AUTO_CRUISE_TARGET_RATE}x`
+                          : isPlaying && (state.playbackRate || 1.0) > 1.01
+                          ? `扫听 ${state.playbackRate}x`
+                          : '倍速扫听'
+                        : '倍速扫听'}
                     </span>
                   </button>
                   <button
                     type="button"
                     disabled={!hasLoadedTimeline}
                     onClick={() => setAutoCruiseMenuOpen((v) => !v)}
-                    title="配置自动挡触发时长与目标加速倍速"
+                    title="配置倍速扫听触发时长与目标倍速"
                     className="px-1 py-0.5 border-l border-current/20 hover:bg-white/10 rounded-r cursor-pointer disabled:opacity-40"
                   >
                     <ChevronDown className="w-2.5 h-2.5" />
@@ -9472,7 +9854,7 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
                       <div className="flex items-center justify-between border-b border-zinc-800 pb-1.5">
                         <span className="font-semibold text-zinc-100 flex items-center gap-1.5">
                           <Zap className="w-3.5 h-3.5 text-emerald-400" />
-                          <span>自动挡扫听设置</span>
+                          <span>倍速扫听设置</span>
                           <kbd className="px-1 py-0.2 rounded bg-zinc-800 border border-zinc-700 text-[10px] font-mono text-zinc-400">
                             \
                           </kbd>
@@ -9491,8 +9873,10 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
                       </div>
 
                       <div className="space-y-1">
-                        <div className="text-[11px] text-zinc-400">连续播放多久后自动加速</div>
-                        <div className="grid grid-cols-4 gap-1">
+                        <div className="text-[11px] text-zinc-400">
+                          连续播放多久后自动加速（0s = 全程倍速）
+                        </div>
+                        <div className="grid grid-cols-5 gap-1">
                           {AUTO_CRUISE_DELAY_OPTIONS.map((sec) => {
                             const active =
                               Math.abs(
@@ -9503,6 +9887,7 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
                                 key={sec}
                                 type="button"
                                 onClick={() => onChangeAutoCruiseDelaySec?.(sec)}
+                                title={sec === 0 ? '0s 不延迟，全程按目标倍速播放' : `连续播放 ${sec}s 后自动加速`}
                                 className={`py-1 rounded text-[11px] font-mono cursor-pointer transition ${
                                   active
                                     ? 'bg-emerald-600/30 border border-emerald-500/60 text-emerald-200 font-semibold'
@@ -12243,6 +12628,15 @@ export const WaveformEditorBar: React.FC<WaveformEditorBarProps> = React.memo(({
           </div>
         </div>
       )}
+      <TokenMarkerPopover
+        marker={inspectedMarker}
+        onClose={() => setInspectedMarker(null)}
+        onCancelBleep={handleCancelBleepRun}
+        onRemoveHighlight={handleRemoveInspectedHighlight}
+        onSeekToSec={onSeekToSec}
+        onAuditionRange={handleAuditionMarkerRange}
+        onFocusRange={handleFocusMarkerRange}
+      />
     </OuterTag>
   );
 });

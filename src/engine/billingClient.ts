@@ -346,6 +346,7 @@ export const FEATURE_COMPLEXITY_PRICING: Record<
   shownotes_generate: { tierTag: 'S', featureMultiplier: 1.2, minPoints: 4, maxPointsCap: 180 },
   episode_plan_generate: { tierTag: 'S', featureMultiplier: 1.15, minPoints: 3, maxPointsCap: 120 },
   transcript_analysis: { tierTag: 'A', featureMultiplier: 1.15, minPoints: 3, maxPointsCap: 150 },
+  transcript_optimize: { tierTag: 'A', featureMultiplier: 1.1, minPoints: 2, maxPointsCap: 120 },
   live_minutes: { tierTag: 'A', featureMultiplier: 1.15, minPoints: 3, maxPointsCap: 120 },
   live_summary: { tierTag: 'A', featureMultiplier: 1.1, minPoints: 2, maxPointsCap: 80 },
   live_insight: { tierTag: 'B', featureMultiplier: 1.05, minPoints: 1, maxPointsCap: 25 },

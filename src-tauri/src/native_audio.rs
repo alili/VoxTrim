@@ -45,6 +45,19 @@ pub struct NativeAudioDeviceDto {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct NativeOutputLatencyDto {
+    pub latency_sec: f64,
+    pub sample_rate: f64,
+    pub device_frames: u32,
+    pub safety_frames: u32,
+    pub buffer_frames: u32,
+    pub stream_frames: u32,
+    pub is_wireless: bool,
+    pub device_name: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct NativeCaptureInfo {
     pub device_name: String,
     pub channel_count: usize,
@@ -623,6 +636,10 @@ mod macos_output_switch {
     use std::ffi::c_void;
     use std::mem;
     use std::ptr;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Mutex, OnceLock};
+    use std::time::Duration;
+    use tauri::{AppHandle, Emitter};
 
     #[repr(C)]
     struct AudioObjectPropertyAddress {
@@ -653,7 +670,30 @@ mod macos_output_switch {
     const K_AUDIO_HARDWARE_PROPERTY_DEFAULT_SYSTEM_OUTPUT_DEVICE: u32 = 0x734f7574; // 'sOut'
     const K_AUDIO_OBJECT_PROPERTY_NAME: u32 = 0x6c6e616d; // 'lnam'
     const K_AUDIO_DEVICE_PROPERTY_STREAM_CONFIGURATION: u32 = 0x736c6179; // 'slay'
+    const K_AUDIO_DEVICE_PROPERTY_NOMINAL_SAMPLE_RATE: u32 = 0x6e737274; // 'nsrt'
+    const K_AUDIO_DEVICE_PROPERTY_LATENCY: u32 = 0x6c746e63; // 'ltnc'
+    const K_AUDIO_DEVICE_PROPERTY_SAFETY_OFFSET: u32 = 0x73616674; // 'saft'
+    const K_AUDIO_DEVICE_PROPERTY_BUFFER_FRAME_SIZE: u32 = 0x6673697a; // 'fsiz'
+    const K_AUDIO_DEVICE_PROPERTY_STREAMS: u32 = 0x73746d23; // 'stm#'
+    const K_AUDIO_STREAM_PROPERTY_LATENCY: u32 = 0x6c746e63; // 'ltnc'
+    const K_AUDIO_DEVICE_PROPERTY_TRANSPORT_TYPE: u32 = 0x7472616e; // 'tran'
+    const K_AUDIO_DEVICE_TRANSPORT_TYPE_BLUETOOTH: u32 = 0x626c7565; // 'blue'
+    const K_AUDIO_DEVICE_TRANSPORT_TYPE_BLUETOOTH_LE: u32 = 0x626c6561; // 'blea'
+    const K_AUDIO_DEVICE_TRANSPORT_TYPE_AIRPLAY: u32 = 0x61697270; // 'airp'
+    const K_AUDIO_DEVICE_PROPERTY_DATA_SOURCE: u32 = 0x73737263; // 'ssrc'
     const K_CF_STRING_ENCODING_UTF8: u32 = 0x08000100;
+
+    type AudioObjectPropertyListenerProc = unsafe extern "C" fn(
+        in_object_id: u32,
+        in_number_addresses: u32,
+        in_addresses: *const AudioObjectPropertyAddress,
+        in_client_data: *mut c_void,
+    ) -> i32;
+
+    static MONITOR_APP: OnceLock<AppHandle> = OnceLock::new();
+    static MONITOR_SEQ: AtomicU64 = AtomicU64::new(0);
+    static LAST_EMITTED_SIG: Mutex<Option<(u32, u32, u32)>> = Mutex::new(None);
+    static WATCHED_DATA_SOURCE_DEV: Mutex<Option<u32>> = Mutex::new(None);
 
     #[link(name = "CoreAudio", kind = "framework")]
     extern "C" {
@@ -681,6 +721,20 @@ mod macos_output_switch {
             in_qualifier_data: *const c_void,
             in_data_size: u32,
             in_data: *const c_void,
+        ) -> i32;
+
+        fn AudioObjectAddPropertyListener(
+            in_object_id: u32,
+            in_address: *const AudioObjectPropertyAddress,
+            in_listener: AudioObjectPropertyListenerProc,
+            in_client_data: *mut c_void,
+        ) -> i32;
+
+        fn AudioObjectRemovePropertyListener(
+            in_object_id: u32,
+            in_address: *const AudioObjectPropertyAddress,
+            in_listener: AudioObjectPropertyListenerProc,
+            in_client_data: *mut c_void,
         ) -> i32;
     }
 
@@ -850,6 +904,320 @@ mod macos_output_switch {
             Ok(())
         }
     }
+
+    unsafe fn get_u32_property(object_id: u32, selector: u32, scope: u32) -> Option<u32> {
+        let addr = AudioObjectPropertyAddress {
+            m_selector: selector,
+            m_scope: scope,
+            m_element: K_AUDIO_OBJECT_PROPERTY_ELEMENT_MAIN,
+        };
+        let mut val: u32 = 0;
+        let mut size = mem::size_of::<u32>() as u32;
+        let status = AudioObjectGetPropertyData(
+            object_id,
+            &addr,
+            0,
+            ptr::null(),
+            &mut size,
+            (&mut val as *mut u32).cast::<c_void>(),
+        );
+        if status == 0 {
+            Some(val)
+        } else {
+            None
+        }
+    }
+
+    unsafe fn get_f64_property(object_id: u32, selector: u32, scope: u32) -> Option<f64> {
+        let addr = AudioObjectPropertyAddress {
+            m_selector: selector,
+            m_scope: scope,
+            m_element: K_AUDIO_OBJECT_PROPERTY_ELEMENT_MAIN,
+        };
+        let mut val: f64 = 0.0;
+        let mut size = mem::size_of::<f64>() as u32;
+        let status = AudioObjectGetPropertyData(
+            object_id,
+            &addr,
+            0,
+            ptr::null(),
+            &mut size,
+            (&mut val as *mut f64).cast::<c_void>(),
+        );
+        if status == 0 && val.is_finite() {
+            Some(val)
+        } else {
+            None
+        }
+    }
+
+    pub fn get_default_output_latency() -> Result<super::NativeOutputLatencyDto, String> {
+        unsafe {
+            let device_id = get_u32_property(
+                K_AUDIO_OBJECT_SYSTEM_OBJECT,
+                K_AUDIO_HARDWARE_PROPERTY_DEFAULT_OUTPUT_DEVICE,
+                K_AUDIO_OBJECT_PROPERTY_SCOPE_GLOBAL,
+            )
+            .ok_or_else(|| "无法获取默认音频输出设备".to_string())?;
+
+            let sample_rate = get_f64_property(
+                device_id,
+                K_AUDIO_DEVICE_PROPERTY_NOMINAL_SAMPLE_RATE,
+                K_AUDIO_OBJECT_PROPERTY_SCOPE_GLOBAL,
+            )
+            .filter(|&sr| sr > 0.0)
+            .unwrap_or(48000.0);
+
+            let device_frames = get_u32_property(
+                device_id,
+                K_AUDIO_DEVICE_PROPERTY_LATENCY,
+                K_AUDIO_DEVICE_PROPERTY_SCOPE_OUTPUT,
+            )
+            .unwrap_or(0);
+            let safety_frames = get_u32_property(
+                device_id,
+                K_AUDIO_DEVICE_PROPERTY_SAFETY_OFFSET,
+                K_AUDIO_DEVICE_PROPERTY_SCOPE_OUTPUT,
+            )
+            .unwrap_or(0);
+            let buffer_frames = get_u32_property(
+                device_id,
+                K_AUDIO_DEVICE_PROPERTY_BUFFER_FRAME_SIZE,
+                K_AUDIO_DEVICE_PROPERTY_SCOPE_OUTPUT,
+            )
+            .unwrap_or(0);
+
+            let mut stream_frames: u32 = 0;
+            let streams_addr = AudioObjectPropertyAddress {
+                m_selector: K_AUDIO_DEVICE_PROPERTY_STREAMS,
+                m_scope: K_AUDIO_DEVICE_PROPERTY_SCOPE_OUTPUT,
+                m_element: K_AUDIO_OBJECT_PROPERTY_ELEMENT_MAIN,
+            };
+            let mut streams_size = 0u32;
+            if AudioObjectGetPropertyDataSize(
+                device_id,
+                &streams_addr,
+                0,
+                ptr::null(),
+                &mut streams_size,
+            ) == 0
+                && streams_size >= mem::size_of::<u32>() as u32
+            {
+                let count = streams_size as usize / mem::size_of::<u32>();
+                let mut stream_ids = vec![0u32; count];
+                if AudioObjectGetPropertyData(
+                    device_id,
+                    &streams_addr,
+                    0,
+                    ptr::null(),
+                    &mut streams_size,
+                    stream_ids.as_mut_ptr().cast::<c_void>(),
+                ) == 0
+                {
+                    for sid in stream_ids {
+                        if let Some(sl) = get_u32_property(
+                            sid,
+                            K_AUDIO_STREAM_PROPERTY_LATENCY,
+                            K_AUDIO_OBJECT_PROPERTY_SCOPE_GLOBAL,
+                        ) {
+                            if sl > stream_frames {
+                                stream_frames = sl;
+                            }
+                        }
+                    }
+                }
+            }
+
+            let transport_type = get_u32_property(
+                device_id,
+                K_AUDIO_DEVICE_PROPERTY_TRANSPORT_TYPE,
+                K_AUDIO_OBJECT_PROPERTY_SCOPE_GLOBAL,
+            )
+            .unwrap_or(0);
+            let is_wireless = matches!(
+                transport_type,
+                K_AUDIO_DEVICE_TRANSPORT_TYPE_BLUETOOTH
+                    | K_AUDIO_DEVICE_TRANSPORT_TYPE_BLUETOOTH_LE
+                    | K_AUDIO_DEVICE_TRANSPORT_TYPE_AIRPLAY
+            );
+            let device_name = get_device_name(device_id).unwrap_or_default();
+
+            let total_frames = device_frames as u64
+                + safety_frames as u64
+                + buffer_frames as u64
+                + stream_frames as u64;
+            let raw_latency_sec = ((total_frames as f64) / sample_rate).clamp(0.0, 0.8);
+            let latency_sec = if is_wireless && raw_latency_sec < 0.08 {
+                0.12
+            } else {
+                raw_latency_sec
+            };
+
+            Ok(super::NativeOutputLatencyDto {
+                latency_sec,
+                sample_rate,
+                device_frames,
+                safety_frames,
+                buffer_frames,
+                stream_frames,
+                is_wireless,
+                device_name,
+            })
+        }
+    }
+
+    unsafe fn rebind_data_source_listener(new_device_id: u32) {
+        let mut guard = WATCHED_DATA_SOURCE_DEV.lock().unwrap_or_else(|e| e.into_inner());
+        if *guard == Some(new_device_id) {
+            return;
+        }
+        let addr = AudioObjectPropertyAddress {
+            m_selector: K_AUDIO_DEVICE_PROPERTY_DATA_SOURCE,
+            m_scope: K_AUDIO_DEVICE_PROPERTY_SCOPE_OUTPUT,
+            m_element: K_AUDIO_OBJECT_PROPERTY_ELEMENT_MAIN,
+        };
+        if let Some(old_id) = *guard {
+            let _ = AudioObjectRemovePropertyListener(
+                old_id,
+                &addr,
+                on_coreaudio_output_changed,
+                ptr::null_mut(),
+            );
+        }
+        let _ = AudioObjectAddPropertyListener(
+            new_device_id,
+            &addr,
+            on_coreaudio_output_changed,
+            ptr::null_mut(),
+        );
+        *guard = Some(new_device_id);
+    }
+
+    unsafe extern "C" fn on_coreaudio_output_changed(
+        _in_object_id: u32,
+        _in_number_addresses: u32,
+        _in_addresses: *const AudioObjectPropertyAddress,
+        _in_client_data: *mut c_void,
+    ) -> i32 {
+        let seq = MONITOR_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(150));
+            if MONITOR_SEQ.load(Ordering::Relaxed) != seq {
+                return;
+            }
+            let Some(app) = MONITOR_APP.get() else {
+                return;
+            };
+            unsafe {
+                let Some(device_id) = get_u32_property(
+                    K_AUDIO_OBJECT_SYSTEM_OBJECT,
+                    K_AUDIO_HARDWARE_PROPERTY_DEFAULT_OUTPUT_DEVICE,
+                    K_AUDIO_OBJECT_PROPERTY_SCOPE_GLOBAL,
+                ) else {
+                    return;
+                };
+                rebind_data_source_listener(device_id);
+                let data_source = get_u32_property(
+                    device_id,
+                    K_AUDIO_DEVICE_PROPERTY_DATA_SOURCE,
+                    K_AUDIO_DEVICE_PROPERTY_SCOPE_OUTPUT,
+                )
+                .unwrap_or(0);
+                if let Ok(dto) = get_default_output_latency() {
+                    let sig = (
+                        device_id,
+                        data_source,
+                        (dto.latency_sec * 1000.0).round() as u32,
+                    );
+                    let mut last_guard =
+                        LAST_EMITTED_SIG.lock().unwrap_or_else(|e| e.into_inner());
+                    if *last_guard != Some(sig) {
+                        *last_guard = Some(sig);
+                        drop(last_guard);
+                        let _ = app.emit("native-audio-output-device-changed", &dto);
+                    }
+                }
+            }
+        });
+        0
+    }
+
+    pub fn start_output_device_monitor(app: AppHandle) {
+        if MONITOR_APP.set(app).is_err() {
+            return;
+        }
+        unsafe {
+            let addr = AudioObjectPropertyAddress {
+                m_selector: K_AUDIO_HARDWARE_PROPERTY_DEFAULT_OUTPUT_DEVICE,
+                m_scope: K_AUDIO_OBJECT_PROPERTY_SCOPE_GLOBAL,
+                m_element: K_AUDIO_OBJECT_PROPERTY_ELEMENT_MAIN,
+            };
+            let _ = AudioObjectAddPropertyListener(
+                K_AUDIO_OBJECT_SYSTEM_OBJECT,
+                &addr,
+                on_coreaudio_output_changed,
+                ptr::null_mut(),
+            );
+            if let Some(device_id) = get_u32_property(
+                K_AUDIO_OBJECT_SYSTEM_OBJECT,
+                K_AUDIO_HARDWARE_PROPERTY_DEFAULT_OUTPUT_DEVICE,
+                K_AUDIO_OBJECT_PROPERTY_SCOPE_GLOBAL,
+            ) {
+                rebind_data_source_listener(device_id);
+                let data_source = get_u32_property(
+                    device_id,
+                    K_AUDIO_DEVICE_PROPERTY_DATA_SOURCE,
+                    K_AUDIO_DEVICE_PROPERTY_SCOPE_OUTPUT,
+                )
+                .unwrap_or(0);
+                if let Ok(dto) = get_default_output_latency() {
+                    let mut last_guard =
+                        LAST_EMITTED_SIG.lock().unwrap_or_else(|e| e.into_inner());
+                    *last_guard = Some((
+                        device_id,
+                        data_source,
+                        (dto.latency_sec * 1000.0).round() as u32,
+                    ));
+                }
+            }
+        }
+    }
+}
+
+pub fn start_output_device_monitor(app: AppHandle) {
+    #[cfg(target_os = "macos")]
+    {
+        macos_output_switch::start_output_device_monitor(app);
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = app;
+    }
+}
+
+#[tauri::command]
+pub async fn native_audio_get_output_latency_sec() -> Result<NativeOutputLatencyDto, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        #[cfg(target_os = "macos")]
+        {
+            macos_output_switch::get_default_output_latency()
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            Ok(NativeOutputLatencyDto {
+                latency_sec: 0.0,
+                sample_rate: 48000.0,
+                device_frames: 0,
+                safety_frames: 0,
+                buffer_frames: 0,
+                stream_frames: 0,
+                is_wireless: false,
+                device_name: String::new(),
+            })
+        }
+    })
+    .await
+    .map_err(|e| format!("查询音频输出延迟失败: {}", e))?
 }
 
 #[tauri::command]

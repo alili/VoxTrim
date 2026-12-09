@@ -53,7 +53,7 @@ export interface AppUpdateProgress {
 }
 
 const SKIPPED_VERSION_STORAGE_KEY = 'voxtrim_skipped_update_version';
-export const FALLBACK_CLIENT_VERSION = '0.11.0';
+export const FALLBACK_CLIENT_VERSION = '0.11.2';
 
 export function compareSemver(a: string, b: string): number {
   const normalize = (v: string) => {

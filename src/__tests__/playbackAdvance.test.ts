@@ -4160,4 +4160,164 @@ describe('Multi-Track Playback Continuity & Splice Resilience', () => {
       audioPreview.stopAll();
     }
   });
+
+  it('compensates future getOutputTimestamp().performanceTime (WebKit CoreAudio Bluetooth/DAC latency) at 1.0x and 2.0x without double counting', () => {
+    // @ts-expect-error test mock
+    globalThis.window = globalThis;
+    try {
+      audioPreview.stopAll();
+      const base = createEmptyProjectState();
+      const makeState = (rate: number) => ({
+        ...base,
+        proxyEditingEnabled: true,
+        playbackRate: rate,
+        tracks: [
+          {
+            id: 't_perf',
+            name: 'Host',
+            role: 'host' as const,
+            roleLabel: '主持人 Host',
+            color: '#3b82f6',
+            audioUrl: '/api/audio-stream?path=%2Ftmp%2Fperf_lat.wav',
+            filePath: '/tmp/perf_lat.wav',
+            durationMs: 20000,
+            rawLufs: -16,
+            autoGainDb: 0,
+            syncOffsetMs: 0,
+            roomToneStartMs: 0,
+            roomToneEndMs: 200,
+            peaks: [0.3, 0.3],
+            solo: false,
+            muted: false,
+          },
+        ],
+        blocks: [
+          {
+            blockId: 'b_perf',
+            speakerId: 't_perf',
+            chapterTitle: '段1',
+            tokens: [
+              {
+                id: 'wp1',
+                type: 'word' as const,
+                text: '蓝牙延迟校准',
+                sourceStartMs: 0,
+                sourceEndMs: 12000,
+                durationSec: 12,
+                origDurationSec: 12,
+              },
+            ],
+          },
+        ],
+      });
+
+      const state1x = makeState(1.0);
+      const state2x = makeState(2.0);
+      const timeline1x = computeEditedTimeline(state1x);
+      const timeline2x = computeEditedTimeline(state2x);
+
+      const priv = audioPreview as unknown as {
+        ctx: {
+          state: string;
+          currentTime: number;
+          baseLatency: number;
+          outputLatency: number;
+          getOutputTimestamp: () => { contextTime: number; performanceTime: number };
+        };
+        wasPlaying: boolean;
+        playStartConfirmed: boolean;
+        lastSpanIndex: number | null;
+        forceSeekPending: boolean;
+        audibleClockCtx: unknown;
+        audibleClockLastSec: number;
+        nativeOutputLatencySec: number;
+        activeWebAudioMainTracks: Map<string, unknown>;
+      };
+
+      const perfNowSpy = vi.spyOn(performance, 'now').mockReturnValue(10_000);
+      const syncSpy = vi.spyOn(audioPreview, 'syncMultiTrackPlayback').mockReturnValue(null);
+
+      let ctxTime = 1.05;
+      let tsPerfTime = 10_180; // 180ms in the future (WebKit CoreAudio mHostTime)
+      const mockCtx = {
+        state: 'running',
+        get currentTime() {
+          return ctxTime;
+        },
+        baseLatency: 0.005,
+        outputLatency: 0,
+        getOutputTimestamp: () => ({ contextTime: ctxTime, performanceTime: tsPerfTime }),
+      };
+
+      priv.ctx = mockCtx;
+      priv.wasPlaying = true;
+      priv.playStartConfirmed = false;
+      priv.lastSpanIndex = 0;
+      priv.forceSeekPending = false;
+      priv.audibleClockCtx = mockCtx;
+      priv.audibleClockLastSec = 0;
+      priv.nativeOutputLatencySec = 0;
+      priv.activeWebAudioMainTracks.set('t_perf', {
+        trackId: 't_perf',
+        chunkIdx: 0,
+        chunkUrl: '/api/audio-stream?path=%2Ftmp%2Fperf_lat.wav&proxy=1&chunk=0',
+        spanIndex: 0,
+        startedCtxTime: 1.0,
+        startedInChunkSec: 0,
+        playbackRate: 1.0,
+        fadeOutLocked: false,
+      });
+
+      // Audio frame 1.05 was rendered, but won't hit speakers for 180ms -> audible = 1.05 - 0.18 = 0.87 <= startedCtxTime (1.0): must hold!
+      const rHold = audioPreview.advanceAndSyncPlayback(state1x, timeline1x, 0, 0.016);
+      expect(rHold.holdingForAudio).toBe(true);
+      expect(rHold.nextPlayheadSec).toBe(0);
+
+      // Once ctxTime reaches 1.40 -> audible = 1.40 - 0.18 = 1.22 -> 0.22s at 1.0x
+      ctxTime = 1.40;
+      const r1x = audioPreview.advanceAndSyncPlayback(state1x, timeline1x, 0, 0.016);
+      expect(r1x.holdingForAudio).toBe(false);
+      expect(r1x.nextPlayheadSec).toBeCloseTo(0.22, 3);
+
+      // At 2.0x with ctxTime = 1.60 -> audible = 1.60 - 0.18 = 1.42 -> (1.42 - 1.0) * 2.0 = 0.84s
+      priv.audibleClockLastSec = 0;
+      priv.activeWebAudioMainTracks.set('t_perf', {
+        trackId: 't_perf',
+        chunkIdx: 0,
+        chunkUrl: '/api/audio-stream?path=%2Ftmp%2Fperf_lat.wav&proxy=1&chunk=0',
+        spanIndex: 0,
+        startedCtxTime: 1.0,
+        startedInChunkSec: 0,
+        playbackRate: 2.0,
+        fadeOutLocked: false,
+      });
+      ctxTime = 1.60;
+      const r2x = audioPreview.advanceAndSyncPlayback(state2x, timeline2x, 0.5, 0.016);
+      expect(r2x.holdingForAudio).toBe(false);
+      expect(r2x.nextPlayheadSec).toBeCloseTo(0.84, 3);
+
+      // Scenario B: nativeOutputLatencySec (0.20) + WebKit already reporting 210ms via performanceTime -> take min (210ms), NOT 410ms
+      priv.audibleClockLastSec = 0;
+      priv.nativeOutputLatencySec = 0.20;
+      tsPerfTime = 10_210; // 210ms future
+      ctxTime = 1.60; // 1.60 - 0.21 = 1.39 (vs native 1.60 - 0.20 = 1.40) -> min is 1.39 -> (1.39 - 1.0)*2.0 = 0.78s
+      const rNoDouble = audioPreview.advanceAndSyncPlayback(state2x, timeline2x, 0.5, 0.016);
+      expect(rNoDouble.holdingForAudio).toBe(false);
+      expect(rNoDouble.nextPlayheadSec).toBeCloseTo(0.78, 3);
+
+      // Scenario A: WebKit under-reports latency (outputLatency=0, perfTime lag only 5ms), nativeOutputLatencySec=0.20 (+ baseLatency 0.005 = 0.205s)
+      priv.audibleClockLastSec = 0;
+      priv.nativeOutputLatencySec = 0.20;
+      tsPerfTime = 10_005;
+      ctxTime = 1.60; // rawNow - (0.005 + 0.20) = 1.395 -> (1.395 - 1.0) * 2.0 = 0.79s
+      const rNativeFallback = audioPreview.advanceAndSyncPlayback(state2x, timeline2x, 0.95, 0.016);
+      expect(rNativeFallback.holdingForAudio).toBe(false);
+      expect(rNativeFallback.nextPlayheadSec).toBeCloseTo(0.79, 3);
+
+      syncSpy.mockRestore();
+      perfNowSpy.mockRestore();
+    } finally {
+      audioPreview.stopAll();
+    }
+  });
 });

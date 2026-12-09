@@ -259,5 +259,23 @@ describe('documentEditorHelpers', () => {
     expect(parsed.documentAnnotations).toHaveLength(2);
     expect(parsed.highlights[0]?.proposedBy).toBe('王五');
     expect(parsed.blocks[0]?.tokens[0]?.deletedBy).toBe('李四');
+
+    // 6. 波形框选 state.bleepRanges 在文稿模式视觉映射中也标记为 confirmedBleeped
+    const targetTok = confirmedHlRes.nextState.blocks[0].tokens[1];
+    const bleepState = {
+      ...confirmedHlRes.nextState,
+      highlights: [],
+      documentAnnotations: [],
+      bleepRanges: [
+        {
+          id: 'br_doc_1',
+          sourceStartMs: targetTok.sourceStartMs,
+          sourceEndMs: targetTok.sourceEndMs,
+        },
+      ],
+    };
+    const visualAfterBleep = buildDocumentTokenVisualMap(bleepState);
+    expect(visualAfterBleep.get(targetTok.id)?.confirmedBleeped).toBe(true);
+    expect(visualAfterBleep.get(targetTok.id)?.primaryTagVariant).toBe('confirmed_bleep');
   });
 });

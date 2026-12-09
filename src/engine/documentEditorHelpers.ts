@@ -403,6 +403,7 @@ export function buildDocumentTokenVisualMap(
   const lookup = buildTokenLookup(state.blocks);
   const annotations = state.documentAnnotations ?? [];
   const highlights = state.highlights ?? [];
+  const bleepRanges = state.bleepRanges ?? [];
 
   const annotationsByToken = new Map<string, DocumentProofreadAnnotation[]>();
   const effectiveStatusById = new Map<string, ProofreadAnnotationStatus>();
@@ -434,12 +435,30 @@ export function buildDocumentTokenVisualMap(
     return null;
   };
 
+  const isTokenInBleepRanges = (tok: TranscriptToken): boolean => {
+    if (bleepRanges.length === 0) return false;
+    const mid = (tok.sourceStartMs + tok.sourceEndMs) * 0.5;
+    const dur = tok.sourceEndMs - tok.sourceStartMs;
+    for (const br of bleepRanges) {
+      const overlap =
+        Math.min(tok.sourceEndMs, br.sourceEndMs) -
+        Math.max(tok.sourceStartMs, br.sourceStartMs);
+      if (
+        (mid >= br.sourceStartMs && mid <= br.sourceEndMs) ||
+        (overlap > 0 && overlap >= Math.max(15, dur * 0.35))
+      ) {
+        return true;
+      }
+    }
+    return false;
+  };
+
   for (const b of state.blocks) {
     for (const tok of b.tokens) {
       if (tok.type !== 'word') continue;
       const covering = annotationsByToken.get(tok.id) ?? [];
       const confirmedDeleted = Boolean(tok.deleted);
-      const confirmedBleeped = Boolean(tok.bleeped);
+      const confirmedBleeped = Boolean(tok.bleeped || isTokenInBleepRanges(tok));
       const confirmedTrackMuted = Boolean(tok.trackMuted);
       const confirmedHighlight = confirmedDeleted ? null : findConfirmedHighlightForToken(tok);
 

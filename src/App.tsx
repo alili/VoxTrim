@@ -317,6 +317,11 @@ const LazySubtitleCorrectionModal = React.lazy(() =>
     default: m.SubtitleCorrectionModal,
   }))
 );
+const LazyTranscriptOptimizeModal = React.lazy(() =>
+  import('./components/TranscriptOptimizeModal').then((m) => ({
+    default: m.TranscriptOptimizeModal,
+  }))
+);
 
 const DEFAULT_LEFT_PANE_WIDTH = 300;
 const MIN_LEFT_PANE_WIDTH = 220;
@@ -585,6 +590,7 @@ export const App: React.FC = () => {
   const [introEditorOpen, setIntroEditorOpen] = useState(false);
   const [shortcutsModalOpen, setShortcutsModalOpen] = useState(false);
   const [subtitleModalOpen, setSubtitleModalOpen] = useState(false);
+  const [transcriptOptimizeModalOpen, setTranscriptOptimizeModalOpen] = useState(false);
   const [droppedSubtitle, setDroppedSubtitle] = useState<{
     fileName: string;
     content: string;
@@ -1102,21 +1108,30 @@ function attachLatestLifecycleSnapshots(baseState: PodcastProjectState): Podcast
 
   const resetAutoCruiseTimerAndRestoreBaseRate = useCallback(
     (options?: { liveAudio?: boolean }) => {
-      autoCruiseElapsedRealSecRef.current = 0;
-      autoCruiseBoostedRef.current = false;
       const curState = stateRef.current;
-      if (curState.autoCruiseEnabled && Math.abs((curState.playbackRate || 1.0) - 1.0) > 0.01) {
-        stateRef.current = { ...curState, playbackRate: 1.0 };
-        if (options?.liveAudio && isPlayingRef.current) {
-          audioPreview.setLivePlaybackRate(1.0);
+      const delaySec = clampAutoCruiseDelaySec(
+        curState.autoCruiseDelaySec ?? DEFAULT_AUTO_CRUISE_DELAY_SEC
+      );
+      const isImmediateBoost = Boolean(curState.autoCruiseEnabled) && delaySec <= 0;
+      autoCruiseElapsedRealSecRef.current = 0;
+      autoCruiseBoostedRef.current = isImmediateBoost;
+      if (curState.autoCruiseEnabled) {
+        const baseRate = resolveEffectivePlaybackRateOnPlayStart(curState);
+        if (Math.abs((curState.playbackRate || 1.0) - baseRate) > 0.01) {
+          stateRef.current = { ...curState, playbackRate: baseRate };
+          if (options?.liveAudio && isPlayingRef.current) {
+            audioPreview.setLivePlaybackRate(baseRate);
+          }
+          React.startTransition(() => {
+            setState((prev) => {
+              if (!prev.autoCruiseEnabled) return prev;
+              const nextBaseRate = resolveEffectivePlaybackRateOnPlayStart(prev);
+              return Math.abs((prev.playbackRate || 1.0) - nextBaseRate) > 0.01
+                ? { ...prev, playbackRate: nextBaseRate }
+                : prev;
+            });
+          });
         }
-        React.startTransition(() => {
-          setState((prev) =>
-            prev.autoCruiseEnabled && Math.abs((prev.playbackRate || 1.0) - 1.0) > 0.01
-              ? { ...prev, playbackRate: 1.0 }
-              : prev
-          );
-        });
       }
     },
     []
@@ -1344,7 +1359,7 @@ function attachLatestLifecycleSnapshots(baseState: PodcastProjectState): Podcast
       });
       notify(
         wasAutoCruise
-          ? `⏩ 已切换为固定 ${clamped}x 倍速（已关闭自动挡）`
+          ? `⏩ 已切换为固定 ${clamped}x 倍速（已关闭倍速扫听）`
           : `⏩ 播放倍速已切换为 ${clamped}x（保持原声声调不变）`
       );
     },
@@ -1360,15 +1375,17 @@ function attachLatestLifecycleSnapshots(baseState: PodcastProjectState): Podcast
     const targetRate = clampAutoCruiseTargetRate(
       cur.autoCruiseTargetRate ?? DEFAULT_AUTO_CRUISE_TARGET_RATE
     );
+    const immediateBoost = nextEnabled && delaySec <= 0;
+    const nextRate = immediateBoost ? targetRate : 1.0;
     autoCruiseElapsedRealSecRef.current = 0;
-    autoCruiseBoostedRef.current = false;
+    autoCruiseBoostedRef.current = immediateBoost;
     stateRef.current = {
       ...cur,
       autoCruiseEnabled: nextEnabled,
-      playbackRate: 1.0,
+      playbackRate: nextRate,
     };
     if (isPlayingRef.current) {
-      audioPreview.setLivePlaybackRate(1.0);
+      audioPreview.setLivePlaybackRate(nextRate);
     }
     React.startTransition(() => {
       setState((prev) => ({
@@ -1376,21 +1393,53 @@ function attachLatestLifecycleSnapshots(baseState: PodcastProjectState): Podcast
         autoCruiseEnabled: nextEnabled,
         autoCruiseDelaySec: prev.autoCruiseDelaySec ?? DEFAULT_AUTO_CRUISE_DELAY_SEC,
         autoCruiseTargetRate: prev.autoCruiseTargetRate ?? DEFAULT_AUTO_CRUISE_TARGET_RATE,
-        playbackRate: 1.0,
+        playbackRate: nextRate,
       }));
     });
     notify(
       nextEnabled
-        ? `🚗 已开启自动挡扫听（原速起步与回听，连续播放 ${delaySec}s 后自动加速至 ${targetRate}x）`
-        : '⏹️ 已关闭自动挡扫听（已恢复 1.0x 原速）'
+        ? delaySec <= 0
+          ? `🚗 已开启倍速扫听（不延迟，全程 ${targetRate}x 倍速扫听）`
+          : `🚗 已开启倍速扫听（原速起步与回听，连续播放 ${delaySec}s 后自动加速至 ${targetRate}x）`
+        : '⏹️ 已关闭倍速扫听（已恢复 1.0x 原速）'
     );
   }, [notify]);
 
   const handleChangeAutoCruiseDelaySec = useCallback(
     (sec: number) => {
       const clamped = clampAutoCruiseDelaySec(sec);
-      setState((prev) => ({ ...prev, autoCruiseDelaySec: clamped }));
-      notify(`⏱️ 自动挡触发时长已设为连续播放 ${clamped}s`);
+      const cur = stateRef.current;
+      const prevDelay = clampAutoCruiseDelaySec(
+        cur.autoCruiseDelaySec ?? DEFAULT_AUTO_CRUISE_DELAY_SEC
+      );
+      if (cur.autoCruiseEnabled && clamped <= 0) {
+        const targetRate = clampAutoCruiseTargetRate(
+          cur.autoCruiseTargetRate ?? DEFAULT_AUTO_CRUISE_TARGET_RATE
+        );
+        autoCruiseElapsedRealSecRef.current = 0;
+        autoCruiseBoostedRef.current = true;
+        stateRef.current = { ...cur, autoCruiseDelaySec: clamped, playbackRate: targetRate };
+        if (isPlayingRef.current) {
+          audioPreview.setLivePlaybackRate(targetRate);
+        }
+        setState((prev) => ({ ...prev, autoCruiseDelaySec: clamped, playbackRate: targetRate }));
+      } else if (cur.autoCruiseEnabled && prevDelay <= 0 && clamped > 0) {
+        autoCruiseElapsedRealSecRef.current = 0;
+        autoCruiseBoostedRef.current = false;
+        stateRef.current = { ...cur, autoCruiseDelaySec: clamped, playbackRate: 1.0 };
+        if (isPlayingRef.current) {
+          audioPreview.setLivePlaybackRate(1.0);
+        }
+        setState((prev) => ({ ...prev, autoCruiseDelaySec: clamped, playbackRate: 1.0 }));
+      } else {
+        stateRef.current = { ...cur, autoCruiseDelaySec: clamped };
+        setState((prev) => ({ ...prev, autoCruiseDelaySec: clamped }));
+      }
+      notify(
+        clamped <= 0
+          ? '⏱️ 倍速扫听延迟已设为 0s（不延迟，全程倍速扫听）'
+          : `⏱️ 倍速扫听延迟已设为连续播放 ${clamped}s`
+      );
     },
     [notify]
   );
@@ -1398,18 +1447,24 @@ function attachLatestLifecycleSnapshots(baseState: PodcastProjectState): Podcast
   const handleChangeAutoCruiseTargetRate = useCallback(
     (rate: number) => {
       const clamped = clampAutoCruiseTargetRate(rate);
-      if (stateRef.current.autoCruiseEnabled && autoCruiseBoostedRef.current && isPlayingRef.current) {
-        stateRef.current = { ...stateRef.current, autoCruiseTargetRate: clamped, playbackRate: clamped };
-        audioPreview.setLivePlaybackRate(clamped);
+      const cur = stateRef.current;
+      const isImmediateMode =
+        clampAutoCruiseDelaySec(cur.autoCruiseDelaySec ?? DEFAULT_AUTO_CRUISE_DELAY_SEC) <= 0;
+      if (cur.autoCruiseEnabled && (autoCruiseBoostedRef.current || isImmediateMode)) {
+        stateRef.current = { ...cur, autoCruiseTargetRate: clamped, playbackRate: clamped };
+        if (isPlayingRef.current) {
+          audioPreview.setLivePlaybackRate(clamped);
+        }
         setState((prev) => ({
           ...prev,
           autoCruiseTargetRate: clamped,
           playbackRate: clamped,
         }));
       } else {
+        stateRef.current = { ...cur, autoCruiseTargetRate: clamped };
         setState((prev) => ({ ...prev, autoCruiseTargetRate: clamped }));
       }
-      notify(`⚡ 自动挡加速倍速已设为 ${clamped}x`);
+      notify(`⚡ 倍速扫听目标倍速已设为 ${clamped}x`);
     },
     [notify]
   );
@@ -1562,7 +1617,11 @@ function attachLatestLifecycleSnapshots(baseState: PodcastProjectState): Podcast
         }
         isPlayingRef.current = true;
         autoCruiseElapsedRealSecRef.current = 0;
-        autoCruiseBoostedRef.current = false;
+        autoCruiseBoostedRef.current =
+          Boolean(nextState.autoCruiseEnabled) &&
+          clampAutoCruiseDelaySec(
+            nextState.autoCruiseDelaySec ?? DEFAULT_AUTO_CRUISE_DELAY_SEC
+          ) <= 0;
         const reviewRate = resolveEffectivePlaybackRateOnPlayStart(nextState);
         const reviewState =
           Math.abs((nextState.playbackRate || 1.0) - reviewRate) > 0.01
@@ -1623,7 +1682,11 @@ function attachLatestLifecycleSnapshots(baseState: PodcastProjectState): Podcast
         return;
       }
       autoCruiseElapsedRealSecRef.current = 0;
-      autoCruiseBoostedRef.current = false;
+      autoCruiseBoostedRef.current =
+        Boolean(nextState.autoCruiseEnabled) &&
+        clampAutoCruiseDelaySec(
+          nextState.autoCruiseDelaySec ?? DEFAULT_AUTO_CRUISE_DELAY_SEC
+        ) <= 0;
       const reviewRate = resolveEffectivePlaybackRateOnPlayStart(nextState);
       const reviewState =
         Math.abs((nextState.playbackRate || 1.0) - reviewRate) > 0.01
@@ -1690,6 +1753,23 @@ function attachLatestLifecycleSnapshots(baseState: PodcastProjectState): Podcast
     hoverScrubActiveRef.current = false;
     wasPlayingBeforeHoverScrubRef.current = false;
     audioPreview.stopSkim();
+    if (stateRef.current.autoCruiseEnabled) {
+      const startRate = resolveEffectivePlaybackRateOnPlayStart(stateRef.current);
+      const isImmediate =
+        clampAutoCruiseDelaySec(
+          stateRef.current.autoCruiseDelaySec ?? DEFAULT_AUTO_CRUISE_DELAY_SEC
+        ) <= 0;
+      autoCruiseElapsedRealSecRef.current = 0;
+      autoCruiseBoostedRef.current = isImmediate;
+      if (Math.abs((stateRef.current.playbackRate || 1.0) - startRate) > 0.01) {
+        stateRef.current = { ...stateRef.current, playbackRate: startRate };
+        React.startTransition(() => {
+          setState((prev) =>
+            prev.autoCruiseEnabled ? { ...prev, playbackRate: startRate } : prev
+          );
+        });
+      }
+    }
     isPlayingRef.current = true;
     lastLiveSyncedStateRef.current = stateRef.current;
     audioPreview.startFromUserGesture(stateRef.current, timelineRef.current, startSec, notify);
@@ -2129,6 +2209,7 @@ function attachLatestLifecycleSnapshots(baseState: PodcastProjectState): Podcast
       updateModalOpen ||
       aiPlatformModalOpen ||
       subtitleModalOpen ||
+      transcriptOptimizeModalOpen ||
       auxLibraryModal.open ||
       loadingProgress.active ||
       globalEditingHighlight !== null
@@ -6570,6 +6651,9 @@ function attachLatestLifecycleSnapshots(baseState: PodcastProjectState): Podcast
     setDroppedSubtitle(null);
     setSubtitleModalOpen(true);
   });
+  const stableOpenTranscriptOptimize = useLatestCallback(() => {
+    setTranscriptOptimizeModalOpen(true);
+  });
   const stableDropSubtitleFile = useLatestCallback((file: File) => {
     void readSubtitleBrowserFile(file)
       .then((loadedSub) => {
@@ -8272,6 +8356,7 @@ function attachLatestLifecycleSnapshots(baseState: PodcastProjectState): Podcast
             onResetAllEdits={stableResetAllEdits}
             onRetranscribe={stableRetranscribe}
             onOpenSubtitleCorrection={stableOpenSubtitleCorrection}
+            onOpenTranscriptOptimize={stableOpenTranscriptOptimize}
             onDropSubtitleFile={stableDropSubtitleFile}
             onRenameSpeakerTrack={stableRenameSpeakerTrack}
             onReorderBlocks={stableReorderBlocks}
@@ -8521,6 +8606,26 @@ function attachLatestLifecycleSnapshots(baseState: PodcastProjectState): Podcast
               setVoiceprintModalOpen(true);
               void handleRefreshVoiceprintLibrary();
             }}
+          />
+        </Suspense>
+      )}
+
+      {transcriptOptimizeModalOpen && (
+        <Suspense fallback={null}>
+          <LazyTranscriptOptimizeModal
+            open={transcriptOptimizeModalOpen}
+            state={state}
+            onClose={() => setTranscriptOptimizeModalOpen(false)}
+            onOpenAiConfig={() => {
+              setTranscriptOptimizeModalOpen(false);
+              setAiPlatformModalOpen(true);
+            }}
+            onApplyOptimization={(updater, summaryMsg) => {
+              audioPreview.requestSeek();
+              mutateProject((prev) => updater(prev), true);
+              notify(summaryMsg);
+            }}
+            onNotify={notify}
           />
         </Suspense>
       )}

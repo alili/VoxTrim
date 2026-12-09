@@ -4873,6 +4873,552 @@ def handle_generate_live_logic_map(payload: Dict[str, Any]) -> Dict[str, Any]:
     )
 
 
+_OPT_PUNCT_RE = re.compile(r"^[，。！？、；：,\.!?\;\:\-\—…\"\'“”‘’（）()【】《》\[\]\s]+$")
+
+
+def _unit_weight_for_timing(unit: str) -> float:
+    s = (unit or "").strip()
+    if not s:
+        return 0.12
+    if _OPT_PUNCT_RE.match(s):
+        return 0.12
+    if re.match(r"^[A-Za-z0-9'\-]+$", s):
+        return max(0.85, min(3.8, len(s) * 0.36))
+    return max(0.85, float(len(s)) * 0.9)
+
+
+def _normalize_token_timings(tokens: List[Dict[str, Any]], block_start_ms: int, block_end_ms: int) -> List[Dict[str, Any]]:
+    """保证同一 block 内 token 时间戳单调不重叠且落在有效区间内。"""
+    if not tokens:
+        return []
+    out = [dict(t) for t in tokens]
+    cursor = max(0, int(block_start_ms))
+    hard_end = max(cursor + 60 * len(out), int(block_end_ms))
+    for i, tok in enumerate(out):
+        s = max(cursor, int(tok.get("startMs", tok.get("sourceStartMs", cursor))))
+        e = max(s + (30 if _OPT_PUNCT_RE.match(str(tok.get("text") or "")) else 50), int(tok.get("endMs", tok.get("sourceEndMs", s + 60))))
+        if i == len(out) - 1 and e > hard_end + 400:
+            e = max(s + 50, hard_end)
+        tok["startMs"] = s
+        tok["endMs"] = e
+        tok["sourceStartMs"] = s
+        tok["sourceEndMs"] = e
+        dur = round(max(0.03, (e - s) / 1000.0), 3)
+        tok["durationSec"] = dur
+        if "origDurationSec" not in tok:
+            tok["origDurationSec"] = dur
+        cursor = e
+    return out
+
+
+def align_corrected_text_to_tokens(
+    orig_tokens: List[Dict[str, Any]],
+    corrected_text: str,
+    block_id: str,
+    suggested_start_ms: Optional[int] = None,
+    suggested_end_ms: Optional[int] = None,
+) -> List[Dict[str, Any]]:
+    """
+    将大模型修正后的文本对齐回原 token 时间轴：
+    - 未修改词段保留原始精确时间戳与元数据；
+    - 新增或替换词段在相邻锚点区间内按音节/字符权重平滑插值。
+    """
+    import difflib
+
+    active_orig = [t for t in orig_tokens if not t.get("deleted") and t.get("type", "word") == "word"]
+    preserved_non_word = [t for t in orig_tokens if t.get("deleted") or t.get("type", "word") != "word"]
+
+    if not active_orig:
+        return [dict(t) for t in orig_tokens]
+
+    orig_start_ms = int(active_orig[0].get("startMs", active_orig[0].get("sourceStartMs", 0)))
+    orig_end_ms = int(active_orig[-1].get("endMs", active_orig[-1].get("sourceEndMs", orig_start_ms + 200)))
+    target_start_ms = int(suggested_start_ms) if suggested_start_ms is not None else orig_start_ms
+    target_end_ms = int(suggested_end_ms) if suggested_end_ms is not None else orig_end_ms
+    if target_end_ms <= target_start_ms:
+        target_end_ms = target_start_ms + max(120, orig_end_ms - orig_start_ms)
+
+    orig_text = "".join(str(t.get("text") or "") for t in active_orig)
+    clean_corrected = (corrected_text or "").strip()
+    if not clean_corrected:
+        clean_corrected = orig_text
+
+    # 如果文本完全一致，仅根据需要按比例微调边界
+    if clean_corrected == orig_text:
+        out_tokens = [dict(t) for t in active_orig]
+        if target_start_ms != orig_start_ms or target_end_ms != orig_end_ms:
+            orig_span = max(1, orig_end_ms - orig_start_ms)
+            new_span = max(1, target_end_ms - target_start_ms)
+            for tok in out_tokens:
+                ts = int(tok.get("startMs", tok.get("sourceStartMs", orig_start_ms)))
+                te = int(tok.get("endMs", tok.get("sourceEndMs", ts + 60)))
+                rs = target_start_ms + int(round(((ts - orig_start_ms) / orig_span) * new_span))
+                re_ms = target_start_ms + int(round(((te - orig_start_ms) / orig_span) * new_span))
+                tok["startMs"] = rs
+                tok["endMs"] = max(rs + 40, re_ms)
+                tok["sourceStartMs"] = tok["startMs"]
+                tok["sourceEndMs"] = tok["endMs"]
+        merged = _normalize_token_timings(out_tokens, target_start_ms, target_end_ms) + [dict(t) for t in preserved_non_word]
+        merged.sort(key=lambda x: int(x.get("sourceStartMs", x.get("startMs", 0))))
+        return merged
+
+    new_units, _ = tokenize_asr_text_into_units(clean_corrected)
+    if not new_units:
+        new_units = list(clean_corrected)
+
+    orig_units = [str(t.get("text") or "") for t in active_orig]
+    matcher = difflib.SequenceMatcher(None, orig_units, new_units, autojunk=False)
+    opcodes = matcher.get_opcodes()
+
+    aligned: List[Dict[str, Any]] = []
+    gen_idx = 0
+
+    for tag, i1, i2, j1, j2 in opcodes:
+        if tag == "equal":
+            for offset in range(i2 - i1):
+                src_tok = dict(active_orig[i1 + offset])
+                s_ms = int(src_tok.get("startMs", src_tok.get("sourceStartMs", target_start_ms)))
+                e_ms = int(src_tok.get("endMs", src_tok.get("sourceEndMs", s_ms + 60)))
+                src_tok["startMs"] = s_ms
+                src_tok["endMs"] = e_ms
+                src_tok["sourceStartMs"] = s_ms
+                src_tok["sourceEndMs"] = e_ms
+                aligned.append(src_tok)
+        elif tag in ("replace", "insert"):
+            sub_units = new_units[j1:j2]
+            if not sub_units:
+                continue
+            if i1 < i2:
+                seg_start = int(active_orig[i1].get("startMs", active_orig[i1].get("sourceStartMs", target_start_ms)))
+                seg_end = int(active_orig[i2 - 1].get("endMs", active_orig[i2 - 1].get("sourceEndMs", seg_start + 120)))
+                orig_slice_text = "".join(orig_units[i1:i2])
+            else:
+                prev_end = int(aligned[-1]["endMs"]) if aligned else target_start_ms
+                next_start = (
+                    int(active_orig[i2].get("startMs", active_orig[i2].get("sourceStartMs", prev_end + 80)))
+                    if i2 < len(active_orig)
+                    else target_end_ms
+                )
+                seg_start = prev_end
+                seg_end = max(prev_end + 40 * len(sub_units), next_start)
+                orig_slice_text = ""
+
+            seg_span = max(40 * len(sub_units), seg_end - seg_start)
+            weights = [_unit_weight_for_timing(u) for u in sub_units]
+            total_w = max(0.1, sum(weights))
+            cur_ms = float(seg_start)
+            for u_idx, unit in enumerate(sub_units):
+                w_dur = (weights[u_idx] / total_w) * seg_span
+                u_start = int(round(cur_ms))
+                u_end = int(round(cur_ms + w_dur))
+                if u_end <= u_start:
+                    u_end = u_start + (30 if _OPT_PUNCT_RE.match(unit) else 50)
+                cur_ms += w_dur
+                gen_idx += 1
+                aligned.append(
+                    {
+                        "id": f"{block_id}_opt_{gen_idx}",
+                        "type": "word",
+                        "text": unit,
+                        "origAsrText": orig_slice_text if (u_idx == 0 and orig_slice_text) else None,
+                        "correctedStatus": "ai_applied",
+                        "startMs": u_start,
+                        "endMs": u_end,
+                        "sourceStartMs": u_start,
+                        "sourceEndMs": u_end,
+                        "durationSec": round((u_end - u_start) / 1000.0, 3),
+                        "origDurationSec": round((u_end - u_start) / 1000.0, 3),
+                    }
+                )
+        # tag == "delete": 原多余误识词被移除
+
+    if aligned and (target_start_ms != orig_start_ms or target_end_ms != orig_end_ms):
+        cur_s = int(aligned[0]["startMs"])
+        cur_e = int(aligned[-1]["endMs"])
+        if cur_s != target_start_ms or cur_e != target_end_ms:
+            span_old = max(1, cur_e - cur_s)
+            span_new = max(1, target_end_ms - target_start_ms)
+            for tok in aligned:
+                ns = target_start_ms + int(round(((int(tok["startMs"]) - cur_s) / span_old) * span_new))
+                ne = target_start_ms + int(round(((int(tok["endMs"]) - cur_s) / span_old) * span_new))
+                tok["startMs"] = ns
+                tok["endMs"] = max(ns + 35, ne)
+                tok["sourceStartMs"] = tok["startMs"]
+                tok["sourceEndMs"] = tok["endMs"]
+
+    merged = _normalize_token_timings(aligned, target_start_ms, target_end_ms) + [dict(t) for t in preserved_non_word]
+    merged.sort(key=lambda x: int(x.get("sourceStartMs", x.get("startMs", 0))))
+    return merged
+
+
+def _refine_block_tokens_with_audio(
+    tokens: List[Dict[str, Any]],
+    norm_samples,
+    prev_block_end_ms: int = 0,
+    next_block_start_ms: Optional[int] = None,
+) -> Tuple[List[Dict[str, Any]], bool]:
+    """
+    使用 16kHz 归一化声学包络对单个 block 内的非删除 word tokens 做 10ms 级起止时间精校。
+    返回 (精校后的 tokens, 是否成功执行了声学精校)。
+    """
+    if norm_samples is None or not tokens:
+        return tokens, False
+
+    total_samples = int(norm_samples.shape[0])
+    if total_samples < 1600:
+        return tokens, False
+
+    active_indices = [i for i, t in enumerate(tokens) if not t.get("deleted") and t.get("type", "word") == "word"]
+    if not active_indices:
+        return tokens, False
+
+    first_tok = tokens[active_indices[0]]
+    last_tok = tokens[active_indices[-1]]
+    raw_start_ms = int(first_tok.get("sourceStartMs", first_tok.get("startMs", 0)))
+    raw_end_ms = int(last_tok.get("sourceEndMs", last_tok.get("endMs", raw_start_ms + 200)))
+
+    pad_before_ms = 320
+    pad_after_ms = 320
+    win_start_ms = max(prev_block_end_ms, raw_start_ms - pad_before_ms)
+    total_audio_ms = int((total_samples / 16000.0) * 1000.0)
+    win_end_ms = min(
+        total_audio_ms,
+        next_block_start_ms if next_block_start_ms is not None else total_audio_ms,
+        raw_end_ms + pad_after_ms,
+    )
+    if win_end_ms - win_start_ms < 120:
+        return tokens, False
+
+    s_sample = max(0, int((win_start_ms / 1000.0) * 16000))
+    e_sample = min(total_samples, int((win_end_ms / 1000.0) * 16000))
+    if e_sample - s_sample < 1600:
+        return tokens, False
+
+    local_samples = norm_samples[s_sample:e_sample]
+    local_tokens: List[Dict[str, Any]] = []
+    for idx in active_indices:
+        t = tokens[idx]
+        ts = max(0, int(t.get("sourceStartMs", t.get("startMs", win_start_ms))) - win_start_ms)
+        te = max(ts + 40, int(t.get("sourceEndMs", t.get("endMs", win_start_ms + 80))) - win_start_ms)
+        local_tokens.append(
+            {
+                "id": t.get("id"),
+                "type": "word",
+                "text": t.get("text", ""),
+                "startMs": ts,
+                "endMs": te,
+            }
+        )
+
+    refined_local = refine_tokens_with_16k_envelope(local_tokens, local_samples)
+    # 保护文本完整性：若 refine_tokens_with_16k_envelope 过滤了低能量虚词/标点，按原相对位置回退
+    if len(refined_local) != len(local_tokens):
+        return tokens, False
+
+    out = [dict(t) for t in tokens]
+    for pos, orig_idx in enumerate(active_indices):
+        rt = refined_local[pos]
+        abs_s = max(prev_block_end_ms, win_start_ms + int(rt["startMs"]))
+        abs_e = max(abs_s + 40, win_start_ms + int(rt["endMs"]))
+        if next_block_start_ms is not None:
+            abs_e = min(next_block_start_ms, abs_e)
+            abs_s = min(abs_s, max(prev_block_end_ms, abs_e - 40))
+        out[orig_idx]["startMs"] = abs_s
+        out[orig_idx]["endMs"] = abs_e
+        out[orig_idx]["sourceStartMs"] = abs_s
+        out[orig_idx]["sourceEndMs"] = abs_e
+        dur = round(max(0.03, (abs_e - abs_s) / 1000.0), 3)
+        out[orig_idx]["durationSec"] = dur
+
+    return out, True
+
+
+def _optimize_transcript_batch_with_llm(
+    batch_items: List[Dict[str, Any]],
+    context_items: List[Dict[str, Any]],
+    glossary: List[str],
+    mode: str,
+    llm_cfg: Dict[str, Any],
+) -> Dict[int, Dict[str, Any]]:
+    """
+    调用在线大模型对一批播客文稿块进行文字准确性（纠错、专有名词、标点断句）与句级时间边界建议优化。
+    返回 {local_batch_index: {"correctedText": str, "startMs": Optional[int], "endMs": Optional[int], "reason": str}}
+    """
+    glossary_hint = "、".join([str(g).strip() for g in glossary if str(g).strip()][:50]) or "（无预设词库）"
+    ctx_lines = [
+        f"[前文参考] {c['speakerName']} ({c['startMs']}-{c['endMs']}ms): {c['text']}"
+        for c in context_items
+    ]
+    batch_lines = [
+        f"[{idx}] {item['speakerName']} ({item['startMs']}-{item['endMs']}ms): {item['text']}"
+        for idx, item in enumerate(batch_items)
+    ]
+
+    system_prompt = (
+        "你是专业的中文/双语播客逐字稿精校专家。你的核心任务是提升逐字稿的【文字准确性】和【时间戳边界合理性】。\n"
+        "请严格遵守以下规则：\n"
+        "1. 【文字纠错与标点】：修正同音错别字、ASR 误识别、英文术语/人名拼写错误（优先参考词库），优化缺失或误断的标点符号。\n"
+        "2. 【严格忠于口语原意】：绝对禁止做书面化改写、润色扩写、总结压缩或删减口语虚词，必须保证文字与原始音频发音一一对应。\n"
+        "3. 【时间边界建议】：仅当某句起止毫秒边界明显不合理（如明显吞字或拖尾）时给出 startMs/endMs 微调建议（变动一般不超过 ±500ms），否则保持原值或省略。\n"
+        "4. 【输出格式】：仅输出合法 JSON 对象，格式为：\n"
+        '{"items": [{"index": 0, "correctedText": "修正后完整文本", "startMs": 1200, "endMs": 4500, "reason": "同音词纠错：生财->声裁"}]}\n'
+        "对于无需任何修改的段落，无需放入 items 中。"
+    )
+
+    user_prompt = (
+        f"优化模式：{mode}\n"
+        f"专有名词词库：{glossary_hint}\n\n"
+        + ("前文语境：\n" + "\n".join(ctx_lines) + "\n\n" if ctx_lines else "")
+        + "待精校段落列表：\n"
+        + "\n".join(batch_lines)
+    )
+
+    raw_resp = call_cloud_llm(
+        prompt=user_prompt,
+        llm_config=llm_cfg,
+        system_prompt=system_prompt,
+        timeout=60,
+        temperature=0.15,
+        feature="transcript_optimize",
+        response_format="json_object",
+    )
+    parsed = _extract_json_object(raw_resp)
+    items = parsed.get("items") if isinstance(parsed, dict) else None
+    result_map: Dict[int, Dict[str, Any]] = {}
+    if isinstance(items, list):
+        for entry in items:
+            if not isinstance(entry, dict):
+                continue
+            try:
+                idx = int(entry.get("index"))
+            except (TypeError, ValueError):
+                continue
+            if 0 <= idx < len(batch_items):
+                result_map[idx] = {
+                    "correctedText": str(entry.get("correctedText") or "").strip(),
+                    "startMs": entry.get("startMs"),
+                    "endMs": entry.get("endMs"),
+                    "reason": str(entry.get("reason") or "").strip(),
+                }
+    return result_map
+
+
+def handle_optimize_transcript(payload: Dict[str, Any]) -> Dict[str, Any]:
+    """
+    使用在线大模型 + 16kHz 声学包络对齐，联合优化文稿文字准确性与时间戳准确性。
+    """
+    load_dotenv_local()
+    mode = str(payload.get("mode") or "both").strip()
+    if mode not in ("both", "text_only", "timestamp_only"):
+        mode = "both"
+
+    blocks = payload.get("blocks") or []
+    tracks = payload.get("tracks") or []
+    glossary = payload.get("glossary") or []
+    llm_cfg = resolve_effective_llm_config(payload)
+    cloud_enabled = _is_cloud_llm_enabled(llm_cfg)
+    used_provider = "local_only" if not cloud_enabled else str(llm_cfg.get("provider") or "deepseek")
+    used_model = str(llm_cfg.get("model") or used_provider)
+
+    fallback_reason = ""
+    if mode in ("both", "text_only") and not cloud_enabled:
+        fallback_reason = "当前未启用在线大模型（local_only），已跳过大模型文字纠错，仅执行时间戳精度校准；请在「AI 配置」中启用 DeepSeek / Gemini / OpenAI。"
+
+    # 1. 准备待优化的 block 摘要
+    prepared: List[Dict[str, Any]] = []
+    for blk in blocks:
+        tokens = blk.get("tokens") or []
+        active = [t for t in tokens if not t.get("deleted") and t.get("type", "word") == "word"]
+        if not active:
+            continue
+        orig_text = "".join(str(t.get("text") or "") for t in active)
+        orig_s = int(active[0].get("startMs", active[0].get("sourceStartMs", 0)))
+        orig_e = int(active[-1].get("endMs", active[-1].get("sourceEndMs", orig_s + 100)))
+        prepared.append(
+            {
+                "blockId": str(blk.get("blockId") or ""),
+                "speakerId": str(blk.get("speakerId") or ""),
+                "speakerName": str(blk.get("speakerName") or blk.get("speakerId") or "说话人"),
+                "text": orig_text,
+                "startMs": orig_s,
+                "endMs": orig_e,
+                "tokens": tokens,
+            }
+        )
+
+    # 2. 在线大模型分批文字与断句边界优化
+    llm_suggestions: Dict[int, Dict[str, Any]] = {}
+    if mode in ("both", "text_only") and cloud_enabled and prepared:
+        batch_size = 18
+        total_batches = max(1, (len(prepared) + batch_size - 1) // batch_size)
+        for b_idx in range(total_batches):
+            s_i = b_idx * batch_size
+            e_i = min(len(prepared), s_i + batch_size)
+            pct = 15 + int(((b_idx + 1) / total_batches) * 55)
+            emit_progress(pct, f"在线大模型精校文稿第 {b_idx + 1}/{total_batches} 批...")
+            ctx = prepared[max(0, s_i - 2) : s_i]
+            try:
+                batch_res = _optimize_transcript_batch_with_llm(
+                    prepared[s_i:e_i], ctx, glossary, mode, llm_cfg
+                )
+                for local_k, val in batch_res.items():
+                    llm_suggestions[s_i + local_k] = val
+            except Exception as exc:
+                if not fallback_reason:
+                    fallback_reason = f"部分批次在线大模型调用异常（已保留原文）：{exc}"
+
+    # 3. 如有时间戳优化需求，按需加载并缓存音轨 16kHz 归一化波形
+    track_audio_cache: Dict[str, Any] = {}
+    if mode in ("both", "timestamp_only") and prepared:
+        emit_progress(75, "正在加载音轨声学包络以校准毫秒级时间戳...")
+        for tr in tracks:
+            tid = str(tr.get("id") or "")
+            fpath = str(tr.get("filePath") or "").strip()
+            if not tid or not fpath or not os.path.isfile(fpath):
+                continue
+            try:
+                samples_16k = decode_audio_16khz_mono_f32(fpath)
+                if samples_16k is not None and int(samples_16k.shape[0]) >= 1600:
+                    track_audio_cache[tid] = normalize_for_asr(samples_16k)
+            except Exception:
+                pass
+
+    # 同轨邻接边界索引，防止精校后跨 block 重叠
+    by_track_indices: Dict[str, List[int]] = {}
+    for idx, item in enumerate(prepared):
+        by_track_indices.setdefault(item["speakerId"], []).append(idx)
+
+    track_pos_map: Dict[int, Tuple[int, Optional[int]]] = {}
+    for tid, idx_list in by_track_indices.items():
+        for pos, g_idx in enumerate(idx_list):
+            prev_end = prepared[idx_list[pos - 1]]["endMs"] if pos > 0 else 0
+            next_start = prepared[idx_list[pos + 1]]["startMs"] if pos + 1 < len(idx_list) else None
+            track_pos_map[g_idx] = (prev_end, next_start)
+
+    # 4. 对齐词级时间戳 + 声学包络精校 + 生成 Diff
+    emit_progress(88, "正在执行词级时间轴重对齐与差异比对...")
+    diffs: List[Dict[str, Any]] = []
+    text_opt_count = 0
+    ts_opt_count = 0
+    shift_samples: List[int] = []
+    any_acoustic = False
+
+    for idx, item in enumerate(prepared):
+        orig_tokens = item["tokens"]
+        orig_text = item["text"]
+        orig_s = item["startMs"]
+        orig_e = item["endMs"]
+        prev_bound_ms, next_bound_ms = track_pos_map.get(idx, (0, None))
+
+        sug = llm_suggestions.get(idx, {})
+        corrected_text = sug.get("correctedText") or orig_text
+        reason = sug.get("reason") or ""
+
+        sug_s: Optional[int] = None
+        sug_e: Optional[int] = None
+        if mode in ("both", "text_only") and sug:
+            try:
+                if sug.get("startMs") is not None:
+                    cand_s = int(sug["startMs"])
+                    if abs(cand_s - orig_s) <= 800:
+                        sug_s = max(prev_bound_ms, cand_s)
+                if sug.get("endMs") is not None:
+                    cand_e = int(sug["endMs"])
+                    if abs(cand_e - orig_e) <= 800:
+                        sug_e = min(next_bound_ms, cand_e) if next_bound_ms is not None else cand_e
+            except (TypeError, ValueError):
+                sug_s = None
+                sug_e = None
+
+        if mode == "timestamp_only":
+            corrected_text = orig_text
+
+        aligned_tokens = align_corrected_text_to_tokens(
+            orig_tokens=orig_tokens,
+            corrected_text=corrected_text,
+            block_id=item["blockId"],
+            suggested_start_ms=sug_s,
+            suggested_end_ms=sug_e,
+        )
+
+        acoustic_done = False
+        if mode in ("both", "timestamp_only"):
+            norm_samples = track_audio_cache.get(item["speakerId"])
+            if norm_samples is not None:
+                aligned_tokens, acoustic_done = _refine_block_tokens_with_audio(
+                    aligned_tokens,
+                    norm_samples,
+                    prev_block_end_ms=prev_bound_ms,
+                    next_block_start_ms=next_bound_ms,
+                )
+                if acoustic_done:
+                    any_acoustic = True
+
+        active_after = [t for t in aligned_tokens if not t.get("deleted") and t.get("type", "word") == "word"]
+        opt_text = "".join(str(t.get("text") or "") for t in active_after)
+        opt_s = int(active_after[0]["sourceStartMs"]) if active_after else orig_s
+        opt_e = int(active_after[-1]["sourceEndMs"]) if active_after else orig_e
+
+        text_changed = opt_text != orig_text
+        # 统计词级时间戳平均偏移
+        active_before = [t for t in orig_tokens if not t.get("deleted") and t.get("type", "word") == "word"]
+        if len(active_before) == len(active_after) and len(active_before) > 0:
+            deltas = [
+                abs(int(active_after[k]["sourceStartMs"]) - int(active_before[k].get("sourceStartMs", active_before[k].get("startMs", 0))))
+                + abs(int(active_after[k]["sourceEndMs"]) - int(active_before[k].get("sourceEndMs", active_before[k].get("endMs", 0))))
+                for k in range(len(active_before))
+            ]
+            avg_shift = int(round(sum(deltas) / (2.0 * len(active_before))))
+        else:
+            avg_shift = int(round((abs(opt_s - orig_s) + abs(opt_e - orig_e)) / 2.0))
+
+        timestamp_changed = avg_shift >= 15 or abs(opt_s - orig_s) >= 15 or abs(opt_e - orig_e) >= 15
+        if text_changed:
+            text_opt_count += 1
+        if timestamp_changed:
+            ts_opt_count += 1
+            shift_samples.append(avg_shift)
+
+        if text_changed or timestamp_changed:
+            if not reason and timestamp_changed and acoustic_done:
+                reason = "声学包络毫秒级时间轴精校"
+            diffs.append(
+                {
+                    "blockId": item["blockId"],
+                    "speakerId": item["speakerId"],
+                    "speakerName": item["speakerName"],
+                    "originalText": orig_text,
+                    "optimizedText": opt_text,
+                    "originalStartMs": orig_s,
+                    "originalEndMs": orig_e,
+                    "optimizedStartMs": opt_s,
+                    "optimizedEndMs": opt_e,
+                    "avgShiftMs": avg_shift,
+                    "textChanged": text_changed,
+                    "timestampChanged": timestamp_changed,
+                    "acousticRefined": acoustic_done,
+                    "reason": reason,
+                    "optimizedTokens": aligned_tokens,
+                }
+            )
+
+    emit_progress(100, "文稿文字与时间戳精校完成！")
+    avg_total_shift = int(round(sum(shift_samples) / len(shift_samples))) if shift_samples else 0
+    return {
+        "engine": "cloud_llm_and_acoustic" if cloud_enabled else "acoustic_envelope_only",
+        "mode": mode,
+        "usedProvider": used_provider,
+        "usedModel": used_model,
+        "acousticRefined": any_acoustic,
+        "totalBlocks": len(prepared),
+        "textOptimizedCount": text_opt_count,
+        "timestampOptimizedCount": ts_opt_count,
+        "avgTimestampShiftMs": avg_total_shift,
+        **({"fallbackReason": fallback_reason} if fallback_reason else {}),
+        "diffs": diffs,
+    }
+
+
 def _strip_html_to_text(raw_html: str) -> str:
     if not raw_html:
         return ""
@@ -5731,6 +6277,8 @@ def main() -> None:
             out = handle_transcribe_stems(req)
         elif command == "analyze_transcript":
             out = handle_analyze_transcript(req)
+        elif command == "optimize_transcript":
+            out = handle_optimize_transcript(req)
         elif command == "generate_shownotes":
             out = handle_generate_shownotes(req)
         elif command == "analyze_live_speakers":

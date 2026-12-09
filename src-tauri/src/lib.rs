@@ -2057,6 +2057,7 @@ pub fn run() {
                 let menu = Menu::with_items(app, &[&app_menu, &file_menu, &edit_menu, &window_menu])?;
                 app.set_menu(menu)?;
             }
+            native_audio::start_output_device_monitor(app.handle().clone());
             Ok(())
         })
         .on_menu_event(|app, event| {
@@ -2201,6 +2202,7 @@ pub fn run() {
             native_audio::native_audio_list_devices,
             native_audio::native_audio_list_output_devices,
             native_audio::native_audio_set_default_output_device,
+            native_audio::native_audio_get_output_latency_sec,
             native_audio::native_audio_start_capture,
             native_audio::native_audio_start_multi_device_capture,
             native_audio::native_audio_pause_capture,

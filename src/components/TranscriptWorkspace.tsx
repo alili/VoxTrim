@@ -118,6 +118,7 @@ interface TranscriptWorkspaceProps {
   onUndo?: () => void;
   onResetAllEdits: () => void;
   onRetranscribe?: () => void;
+  onOpenTranscriptOptimize?: () => void;
   onOpenSubtitleCorrection?: () => void;
   onDropSubtitleFile?: (file: File) => void;
   onRenameSpeakerTrack?: (trackId: string, newName?: string, newRole?: SpeakerRole) => void;
@@ -589,6 +590,7 @@ export const TranscriptWorkspace: React.FC<TranscriptWorkspaceProps> = React.mem
     onUndo,
     onResetAllEdits,
     onRetranscribe,
+    onOpenTranscriptOptimize,
     onOpenSubtitleCorrection,
     onDropSubtitleFile,
     onRenameSpeakerTrack,
@@ -661,6 +663,7 @@ export const TranscriptWorkspace: React.FC<TranscriptWorkspaceProps> = React.mem
           onRestoreTokens={onRestoreTokens}
           onToggleHideDeleted={onToggleHideDeleted}
           onRetranscribe={onRetranscribe}
+          onOpenTranscriptOptimize={onOpenTranscriptOptimize}
           onOpenAiTimeline={stableOpenAiTimeline}
           onSeekToHighlight={onSeekToHighlight}
           onRemoveHighlight={onRemoveHighlight}

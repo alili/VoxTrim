@@ -631,7 +631,7 @@ export async function runPythonSidecarTranscribe(
 }
 
 function resolveSidecarLlmConfig(
-  feature: 'transcript_analysis' | 'shownotes_generate' | 'live_correction',
+  feature: 'transcript_analysis' | 'shownotes_generate' | 'live_correction' | 'transcript_optimize',
   fallbackLlm: LlmConfig
 ): LlmConfig & { forceLocalOnly?: boolean } {
   const platformCfg = getCachedAiPlatformConfig();
@@ -740,6 +740,174 @@ export async function runPythonSidecarAnalysis(
     reportAiTelemetry({
       projectName: state.projectTitle,
       feature: 'transcript_analysis',
+      provider,
+      model,
+      inputTokens,
+      outputTokens: 0,
+      latencyMs: Date.now() - startedAt,
+      status: 'error',
+      errorMessage: err instanceof Error ? err.message : String(err),
+    });
+    throw err;
+  }
+}
+
+export type TranscriptOptimizeMode = 'both' | 'text_only' | 'timestamp_only';
+
+export interface OptimizedTokenDto {
+  id: string;
+  type: 'word' | 'silence' | 'laughter';
+  text: string;
+  origAsrText?: string;
+  sourceStartMs: number;
+  sourceEndMs: number;
+  durationSec: number;
+  origDurationSec: number;
+  deleted?: boolean;
+  bleeped?: boolean;
+  fillerTag?: 'pure' | 'semantic_keep';
+  correctedStatus?: 'ai_applied' | 'manual' | null;
+  aiSuggestedText?: string;
+}
+
+export interface OptimizedBlockDiff {
+  blockId: string;
+  speakerId: string;
+  speakerName: string;
+  originalText: string;
+  optimizedText: string;
+  originalStartMs: number;
+  originalEndMs: number;
+  optimizedStartMs: number;
+  optimizedEndMs: number;
+  avgShiftMs: number;
+  textChanged: boolean;
+  timestampChanged: boolean;
+  acousticRefined: boolean;
+  reason?: string;
+  optimizedTokens: OptimizedTokenDto[];
+}
+
+export interface TranscriptOptimizeResponse {
+  engine: string;
+  mode: TranscriptOptimizeMode;
+  usedProvider: string;
+  usedModel: string;
+  acousticRefined: boolean;
+  totalBlocks: number;
+  textOptimizedCount: number;
+  timestampOptimizedCount: number;
+  avgTimestampShiftMs: number;
+  fallbackReason?: string;
+  diffs: OptimizedBlockDiff[];
+}
+
+export async function runPythonSidecarOptimizeTranscript(
+  state: PodcastProjectState,
+  options?: {
+    mode?: TranscriptOptimizeMode;
+    targetTrackId?: string;
+    skipManualCorrected?: boolean;
+    llmOverride?: LlmConfig & { forceLocalOnly?: boolean };
+  }
+): Promise<TranscriptOptimizeResponse> {
+  const mode: TranscriptOptimizeMode = options?.mode ?? 'both';
+  const targetTrackId = options?.targetTrackId ?? 'all';
+  const skipManualCorrected = Boolean(options?.skipManualCorrected);
+  const effectiveLlm =
+    options?.llmOverride ?? resolveSidecarLlmConfig('transcript_optimize', state.llmConfig);
+
+  const trackNameMap = new Map(state.tracks.map((t) => [t.id, t.name || t.roleLabel || t.id]));
+  const candidateBlocks = state.blocks.filter((b) => {
+    if (targetTrackId !== 'all' && b.speakerId !== targetTrackId) return false;
+    if (b.tokens.length === 0) return false;
+    if (
+      skipManualCorrected &&
+      b.tokens.every((t) => t.correctedStatus === 'manual' || t.deleted)
+    ) {
+      return false;
+    }
+    return true;
+  });
+
+  const payload = {
+    command: 'optimize_transcript',
+    mode,
+    projectTitle: state.projectTitle,
+    glossary: state.glossary,
+    tracks: state.tracks
+      .filter((t) => !t.isRef)
+      .map((t) => ({
+        id: t.id,
+        name: t.name,
+        filePath: t.filePath || t.sourceFilePath || '',
+      })),
+    llmConfig: effectiveLlm,
+    blocks: candidateBlocks.map((b) => ({
+      blockId: b.blockId,
+      speakerId: b.speakerId,
+      speakerName: trackNameMap.get(b.speakerId) || b.speakerId,
+      tokens: b.tokens.map((t) => ({
+        id: t.id,
+        type: t.type,
+        text: t.text,
+        origAsrText: t.origAsrText,
+        startMs: t.sourceStartMs,
+        endMs: t.sourceEndMs,
+        deleted: Boolean(t.deleted),
+        bleeped: Boolean(t.bleeped),
+        fillerTag: t.fillerTag,
+        correctedStatus: t.correctedStatus ?? null,
+      })),
+    })),
+  };
+
+  const payloadJson = JSON.stringify(payload);
+  const startedAt = Date.now();
+  const provider =
+    'forceLocalOnly' in effectiveLlm && effectiveLlm.forceLocalOnly
+      ? 'local_sensevoice'
+      : effectiveLlm.provider || 'deepseek';
+  const model = effectiveLlm.model || provider;
+  const inputTokens = estimateTokensFromText(payloadJson);
+
+  try {
+    let result: TranscriptOptimizeResponse;
+    if (isTauriRuntime()) {
+      const rawJson = await invoke<string>('run_ai_sidecar', { payloadJson });
+      result = JSON.parse(rawJson) as TranscriptOptimizeResponse;
+    } else {
+      const resp = await fetch('/api/sidecar', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: payloadJson,
+      });
+      if (!resp.ok) {
+        const errBody = await resp.text().catch(() => '');
+        throw new Error(errBody || `HTTP_${resp.status}`);
+      }
+      result = (await resp.json()) as TranscriptOptimizeResponse;
+    }
+
+    if (provider !== 'local_sensevoice') {
+      notifyWalletBalanceChanged();
+      notifyAiUsageUpdated();
+    }
+    reportAiTelemetry({
+      projectName: state.projectTitle,
+      feature: 'transcript_optimize',
+      provider,
+      model,
+      inputTokens,
+      outputTokens: estimateTokensFromText(JSON.stringify(result || {})),
+      latencyMs: Date.now() - startedAt,
+      status: 'success',
+    });
+    return result;
+  } catch (err) {
+    reportAiTelemetry({
+      projectName: state.projectTitle,
+      feature: 'transcript_optimize',
       provider,
       model,
       inputTokens,

@@ -1,8 +1,9 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowDown,
   ArrowUp,
+  Check,
   ChevronLeft,
   ChevronRight,
   Columns3,
@@ -12,20 +13,28 @@ import {
   PanelTop,
   Rows3,
   Scissors,
+  SlidersHorizontal,
   Sparkles,
   Volume2,
   VolumeX,
 } from 'lucide-react';
 import {
   DocumentProofreadAnnotation,
+  HighlightClip,
   WaveformSelectionMode,
 } from '../types/podcast';
 import { CutPointItem } from '../engine/cutAnalysisEngine';
 import {
+  BleepTokenRun,
+  classifyCutMarkerVisual,
   computeCutSplicePreview,
+  computePageVisualCenterInContainer,
+  computeTokenRunPosition,
   DECK_FONT_SIZE_STEP_PX,
   DeckFlowMode,
+  DeckMarkerVisibilityPrefs,
   DEFAULT_DECK_FONT_SIZE_PX,
+  DEFAULT_DECK_MARKER_VISIBILITY_PREFS,
   EditingRadarKind,
   findHoverTokenSnapshot,
   HoverTokenSnapshot,
@@ -33,6 +42,7 @@ import {
   MIN_DECK_FONT_SIZE_PX,
   RADAR_LONG_SILENCE_SEC,
   resolveDeckTypography,
+  TokenRunPosition,
   TurnHudEnrichment,
 } from '../engine/editingHudEngine';
 import { getPlayheadSec, subscribePlayhead } from '../engine/playheadStore';
@@ -188,22 +198,142 @@ const FocusProgressBar: React.FC<{
 
 const CutMarkerButton: React.FC<{
   cut: CutPointItem;
-  onInspectCutPoint?: (cut: CutPointItem) => void;
+  onInspectCutPoint?: (cut: CutPointItem, anchorPos?: { x: number; y: number }) => void;
 }> = React.memo(({ cut, onInspectCutPoint }) => {
+  const { tier, durationLabel } = classifyCutMarkerVisual(cut);
   const tip = `已剪除 ${cut.removedDurationSec.toFixed(2)}s（${cut.removedText || cut.categoryLabel}）· 点击查看详情/撤销`;
+  const openPopover = (e: React.MouseEvent<HTMLButtonElement>) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const rect = e.currentTarget.getBoundingClientRect();
+    onInspectCutPoint?.(cut, { x: rect.left + rect.width / 2, y: rect.bottom });
+  };
+  const tierCls =
+    tier === 'subtle'
+      ? 'px-0.5 bg-zinc-800/85 hover:bg-zinc-700/90 border-zinc-600/55 hover:border-cyan-400/60 text-zinc-400 hover:text-cyan-200'
+      : tier === 'major'
+        ? 'px-1 gap-0.5 bg-rose-500/18 hover:bg-rose-500/35 border-rose-400/50 text-rose-200'
+        : 'px-1 bg-rose-500/15 hover:bg-rose-500/35 border-rose-400/40 text-rose-300';
   return (
     <button
       type="button"
       onMouseDown={(e) => e.stopPropagation()}
-      onClick={(e) => {
-        e.stopPropagation();
-        onInspectCutPoint?.(cut);
-      }}
+      onClick={openPopover}
+      onContextMenu={openPopover}
       title={tip}
-      className="inline-flex items-center justify-center mx-0.5 px-1 py-0 rounded bg-rose-500/15 hover:bg-rose-500/35 border border-rose-400/35 text-rose-300 text-[0.65em] font-mono leading-tight align-middle cursor-pointer transition-colors select-none"
+      className={`inline-flex items-center justify-center mx-0.5 py-0 rounded border text-[0.65em] font-mono leading-tight align-middle cursor-pointer transition-colors select-none ${tierCls}`}
     >
       <Scissors className="w-[0.85em] h-[0.85em]" />
+      {durationLabel && <span>{durationLabel}</span>}
     </button>
+  );
+});
+
+const HighlightMarkerBadge: React.FC<{
+  highlight: HighlightClip;
+  editedStartSec: number;
+  editedEndSec: number;
+  speakerName: string;
+  speakerColor: string;
+  onInspectHighlight?: (
+    highlight: HighlightClip,
+    editedStartSec: number,
+    editedEndSec: number,
+    speakerName: string,
+    speakerColor: string,
+    anchorPos?: { x: number; y: number }
+  ) => void;
+}> = React.memo(
+  ({ highlight, editedStartSec, editedEndSec, speakerName, speakerColor, onInspectHighlight }) => {
+    const openPopover = (e: React.MouseEvent<HTMLButtonElement>) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const rect = e.currentTarget.getBoundingClientRect();
+      onInspectHighlight?.(
+        highlight,
+        editedStartSec,
+        editedEndSec,
+        speakerName,
+        speakerColor,
+        { x: rect.left + rect.width / 2, y: rect.bottom }
+      );
+    };
+    return (
+      <button
+        type="button"
+        onMouseDown={(e) => e.stopPropagation()}
+        onClick={openPopover}
+        onContextMenu={openPopover}
+        title="片头金句 · 点击查看详情或取消"
+        className="inline-flex items-center justify-center mr-0.5 px-0.5 py-0 rounded bg-amber-400/20 hover:bg-amber-400/40 border border-amber-400/55 text-amber-300 text-[0.65em] leading-tight align-middle cursor-pointer transition-colors select-none"
+      >
+        <Sparkles className="w-[0.88em] h-[0.88em]" />
+      </button>
+    );
+  }
+);
+
+const BleepMarkerBadge: React.FC<{
+  run: BleepTokenRun;
+  onInspectBleepRun?: (run: BleepTokenRun, anchorPos?: { x: number; y: number }) => void;
+}> = React.memo(({ run, onInspectBleepRun }) => {
+  const openPopover = (e: React.MouseEvent<HTMLButtonElement>) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const rect = e.currentTarget.getBoundingClientRect();
+    onInspectBleepRun?.(run, { x: rect.left + rect.width / 2, y: rect.bottom });
+  };
+  return (
+    <button
+      type="button"
+      onMouseDown={(e) => e.stopPropagation()}
+      onClick={openPopover}
+      onContextMenu={openPopover}
+      title={`已施加哔声消音 ${run.durationSec.toFixed(2)}s · 点击查看或取消哔声`}
+      className="inline-flex items-center justify-center mr-0.5 px-0.5 py-0 rounded bg-red-500/22 hover:bg-red-500/40 border border-red-400/55 text-red-300 text-[0.65em] leading-tight align-middle cursor-pointer transition-colors select-none"
+    >
+      <VolumeX className="w-[0.88em] h-[0.88em]" />
+    </button>
+  );
+});
+
+export const TurnHeaderMarkerChips: React.FC<{
+  enrichment?: TurnHudEnrichment;
+  compact?: boolean;
+}> = React.memo(({ enrichment, compact = false }) => {
+  if (!enrichment) return null;
+  const { highlightCount, bleepRunCount, cutCount } = enrichment;
+  if (highlightCount === 0 && bleepRunCount === 0 && cutCount === 0) return null;
+  return (
+    <div className="inline-flex items-center gap-1 shrink-0 select-none">
+      {highlightCount > 0 && (
+        <span
+          title={`本段包含 ${highlightCount} 处片头金句`}
+          className="inline-flex items-center gap-0.5 px-1 py-0 rounded bg-amber-400/15 border border-amber-400/40 text-amber-300 text-[10px] font-mono leading-tight"
+        >
+          <Sparkles className="w-2.5 h-2.5" />
+          {!compact && <span>{highlightCount}</span>}
+        </span>
+      )}
+      {bleepRunCount > 0 && (
+        <span
+          title={`本段包含 ${bleepRunCount} 处哔声消音`}
+          className="inline-flex items-center gap-0.5 px-1 py-0 rounded bg-red-500/15 border border-red-400/40 text-red-300 text-[10px] font-mono leading-tight"
+        >
+          <VolumeX className="w-2.5 h-2.5" />
+          {!compact && <span>{bleepRunCount}</span>}
+        </span>
+      )}
+      {cutCount > 0 && (
+        <span
+          title={`本段包含 ${cutCount} 处剪辑切点`}
+          className="inline-flex items-center gap-0.5 px-1 py-0 rounded bg-rose-500/12 border border-rose-400/30 text-rose-300/90 text-[10px] font-mono leading-tight"
+        >
+          <Scissors className="w-2.5 h-2.5" />
+          {!compact && <span>{cutCount}</span>}
+        </span>
+      )}
+    </div>
   );
 });
 
@@ -312,6 +442,14 @@ export const TurnOverlapRibbon: React.FC<{
   }
 );
 
+const RUN_ROUNDED_CLS: Record<TokenRunPosition, string> = {
+  none: '',
+  single: 'rounded-[4px]',
+  start: 'rounded-l-[4px] rounded-r-none',
+  middle: 'rounded-none',
+  end: 'rounded-r-[4px] rounded-l-none',
+};
+
 export const DeckTokenStreamRenderer: React.FC<{
   turn: HudSpeakerDeckTurn;
   enrichment?: TurnHudEnrichment;
@@ -324,8 +462,18 @@ export const DeckTokenStreamRenderer: React.FC<{
   draftHintTextInTurn: string;
   saveHintToGlossaryInTurn: boolean;
   canEditHint: boolean;
+  markerPrefs?: DeckMarkerVisibilityPrefs;
   callbacks: HudDeckTurnCallbacks;
-  onInspectCutPoint?: (cut: CutPointItem) => void;
+  onInspectCutPoint?: (cut: CutPointItem, anchorPos?: { x: number; y: number }) => void;
+  onInspectBleepRun?: (run: BleepTokenRun, anchorPos?: { x: number; y: number }) => void;
+  onInspectHighlight?: (
+    highlight: HighlightClip,
+    editedStartSec: number,
+    editedEndSec: number,
+    speakerName: string,
+    speakerColor: string,
+    anchorPos?: { x: number; y: number }
+  ) => void;
 }> = ({
   turn,
   enrichment,
@@ -338,30 +486,65 @@ export const DeckTokenStreamRenderer: React.FC<{
   draftHintTextInTurn,
   saveHintToGlossaryInTurn,
   canEditHint,
+  markerPrefs = DEFAULT_DECK_MARKER_VISIBILITY_PREFS,
   callbacks,
   onInspectCutPoint,
+  onInspectBleepRun,
+  onInspectHighlight,
 }) => {
+  const showCuts = markerPrefs.showCuts;
+  const showSilences = markerPrefs.showSilences;
+  const showAssistHints = markerPrefs.showAssistHints;
   let prevEndedAsciiAlnum = false;
-  let renderedHighlightStar = false;
+
+  const isVisibleTokenAt = (idx: number): boolean => {
+    const t = turn.tokens[idx]?.mapped.token;
+    if (!t) return false;
+    return t.type !== 'silence' || (showSilences && t.durationSec >= 0.6);
+  };
+
+  const findAdjWordIndex = (idx: number, step: -1 | 1): number => {
+    let j = idx + step;
+    while (j >= 0 && j < turn.tokens.length) {
+      const m = turn.tokens[j].mapped;
+      if (m.token.type !== 'silence') {
+        return j;
+      }
+      if (showSilences && m.token.durationSec >= 0.6) {
+        return -1;
+      }
+      j += step;
+    }
+    return -1;
+  };
+
+  const checkWaveRange = (m: MappedTokenTimeline) =>
+    waveRangeStartSec !== null &&
+    waveRangeEndSec !== null &&
+    m.editedEndSec > waveRangeStartSec + 0.01 &&
+    m.editedStartSec < waveRangeEndSec - 0.01;
+
+  const checkBleeped = (m: MappedTokenTimeline) =>
+    Boolean(m.token.bleeped || enrichment?.bleepedTokenIds?.has(m.token.id));
+
+  const checkHighlight = (m: MappedTokenTimeline) =>
+    enrichment?.highlightTokenIds.has(m.token.id) ?? false;
 
   return (
     <>
-      {enrichment?.leadingCuts.map((cut) => (
-        <CutMarkerButton
-          key={`lead_${cut.id}`}
-          cut={cut}
-          onInspectCutPoint={onInspectCutPoint}
-        />
-      ))}
-      {turn.tokens.map(({ mapped: m, flatIndex }) => {
+      {showCuts &&
+        enrichment?.leadingCuts.map((cut) => (
+          <CutMarkerButton
+            key={`lead_${cut.id}`}
+            cut={cut}
+            onInspectCutPoint={onInspectCutPoint}
+          />
+        ))}
+      {turn.tokens.map(({ mapped: m, flatIndex }, tokIdx) => {
         const isSelected = selectedTokenIdsInTurn.has(m.token.id);
-        const isWaveRangeToken =
-          waveRangeStartSec !== null &&
-          waveRangeEndSec !== null &&
-          m.editedEndSec > waveRangeStartSec + 0.01 &&
-          m.editedStartSec < waveRangeEndSec - 0.01;
+        const isWaveRangeToken = checkWaveRange(m);
         const isEditing = editingTokenIdInTurn === m.token.id;
-        const cutsAfter = enrichment?.cutsAfterTokenId.get(m.token.id);
+        const cutsAfter = showCuts ? enrichment?.cutsAfterTokenId.get(m.token.id) : undefined;
 
         if (isEditing) {
           prevEndedAsciiAlnum = false;
@@ -411,7 +594,7 @@ export const DeckTokenStreamRenderer: React.FC<{
 
         if (m.token.type === 'silence') {
           prevEndedAsciiAlnum = false;
-          if (m.token.durationSec < 0.6) {
+          if (!isVisibleTokenAt(tokIdx)) {
             return cutsAfter ? (
               <React.Fragment key={m.token.id}>
                 {cutsAfter.map((cut) => (
@@ -429,12 +612,12 @@ export const DeckTokenStreamRenderer: React.FC<{
           const silCls = [
             'token-silence-pill border transition-colors',
             isWaveRangeToken
-              ? 'bg-rose-500/80 border-rose-300 text-white'
+              ? 'bg-violet-500/80 border-violet-300 text-white'
               : isSelected
                 ? 'bg-blue-500 border-sky-300 text-white'
                 : isLongSil
-                  ? 'bg-amber-500/15 border-amber-400/45 text-amber-200 hover:bg-amber-500/25'
-                  : 'bg-zinc-800/80 border-zinc-600/60 text-zinc-300 hover:bg-zinc-700/80',
+                  ? 'bg-sky-500/15 border-sky-400/45 text-sky-300 hover:bg-sky-500/25'
+                  : 'bg-zinc-800/75 border-zinc-600/50 text-zinc-400 hover:bg-zinc-700/80',
           ].join(' ');
 
           return (
@@ -477,35 +660,82 @@ export const DeckTokenStreamRenderer: React.FC<{
           prevEndedAsciiAlnum && /^[A-Za-z0-9]/.test(m.token.text);
         prevEndedAsciiAlnum = /[A-Za-z0-9]$/.test(m.token.text);
 
-        const isRepeated = repeatedTokenIds.has(m.token.id);
-        const isHighlight = enrichment?.highlightTokenIds.has(m.token.id) ?? false;
-        const showHlStar = isHighlight && !renderedHighlightStar;
-        if (isHighlight) renderedHighlightStar = true;
+        const isRepeated = showAssistHints && repeatedTokenIds.has(m.token.id);
+        const isFiller = showAssistHints && m.token.fillerTag === 'pure';
+        const isHighlight = checkHighlight(m);
+        const isBleeped = checkBleeped(m);
+        const hlClip = enrichment?.highlightByTokenId?.get(m.token.id);
+        const bleepRun = enrichment?.bleepRunByTokenId?.get(m.token.id);
+
+        const prevWordIdx = findAdjWordIndex(tokIdx, -1);
+        const nextWordIdx = findAdjWordIndex(tokIdx, 1);
+        const prevM = prevWordIdx >= 0 ? turn.tokens[prevWordIdx].mapped : null;
+        const nextM = nextWordIdx >= 0 ? turn.tokens[nextWordIdx].mapped : null;
+
+        const prevHlClip = prevM ? enrichment?.highlightByTokenId?.get(prevM.token.id) : undefined;
+        const prevBleepRun = prevM ? enrichment?.bleepRunByTokenId?.get(prevM.token.id) : undefined;
+        const isHighlightRunStart = Boolean(hlClip && prevHlClip?.id !== hlClip.id);
+        const isBleepRunStart = Boolean(bleepRun && prevBleepRun?.id !== bleepRun.id);
+
+        const runPos: TokenRunPosition = isWaveRangeToken
+          ? computeTokenRunPosition(
+              true,
+              Boolean(prevM && checkWaveRange(prevM)),
+              Boolean(nextM && checkWaveRange(nextM))
+            )
+          : isSelected
+            ? computeTokenRunPosition(
+                true,
+                Boolean(prevM && selectedTokenIdsInTurn.has(prevM.token.id)),
+                Boolean(nextM && selectedTokenIdsInTurn.has(nextM.token.id))
+              )
+            : isBleeped
+              ? computeTokenRunPosition(
+                  true,
+                  Boolean(prevM && checkBleeped(prevM)),
+                  Boolean(nextM && checkBleeped(nextM))
+                )
+              : isHighlight
+                ? computeTokenRunPosition(
+                    true,
+                    Boolean(prevM && checkHighlight(prevM)),
+                    Boolean(nextM && checkHighlight(nextM))
+                  )
+                : isRepeated
+                  ? computeTokenRunPosition(
+                      true,
+                      Boolean(prevM && repeatedTokenIds.has(prevM.token.id)),
+                      Boolean(nextM && repeatedTokenIds.has(nextM.token.id))
+                    )
+                  : 'none';
 
         const prMeta = proofreadMapInTurn.get(m.token.id);
         const prClass = prMeta
           ? prMeta.kind === 'suggest_delete'
             ? 'bg-rose-500/20 text-rose-100 line-through decoration-rose-400/90 decoration-dashed rounded-[3px]'
             : prMeta.kind === 'suggest_highlight'
-              ? 'bg-amber-400/15 underline decoration-amber-400/85 decoration-dashed decoration-2 underline-offset-4 rounded-[3px]'
+              ? 'bg-amber-400/12 underline decoration-amber-400/80 decoration-dashed decoration-2 underline-offset-4 rounded-[3px]'
               : 'bg-sky-500/15 underline decoration-sky-400/80 underline-offset-4 rounded-[3px]'
           : '';
 
         const tokenCls = [
           'inline p-0 m-0 cursor-pointer select-none transition-colors duration-75',
+          RUN_ROUNDED_CLS[runPos],
           isWaveRangeToken
-            ? 'bg-rose-500/85 text-white rounded-[3px] shadow-[0_0_0_1.5px_rgba(253,164,175,0.85)]'
+            ? 'bg-violet-500/80 text-white shadow-[0_0_0_1.5px_rgba(196,181,253,0.85)]'
             : isSelected
-              ? 'bg-blue-500 text-white rounded-[3px] shadow-[0_0_0_1.5px_rgba(125,211,252,0.85)]'
-              : prClass ||
-                (isRepeated
-                  ? 'token-repeat-dashed text-fuchsia-100 hover:bg-fuchsia-500/25'
-                  : m.token.fillerTag === 'pure'
-                    ? 'token-filler-pill text-amber-200/95 hover:bg-amber-500/25'
-                    : isHighlight
-                      ? 'text-zinc-50 border-b-2 border-purple-400/75 hover:bg-purple-500/20'
-                      : 'text-zinc-100 hover:bg-zinc-800/75'),
-          m.token.trackMuted || m.token.bleeped ? 'opacity-45 line-through' : '',
+              ? 'bg-blue-500 text-white shadow-[0_0_0_1.5px_rgba(125,211,252,0.85)]'
+              : isBleeped
+                ? 'bg-red-500/22 text-red-200 border-b-2 border-red-500/90 line-through decoration-red-400/95 hover:bg-red-500/32'
+                : isHighlight
+                  ? 'bg-amber-400/18 text-amber-100 border-b-2 border-amber-400/90 hover:bg-amber-400/30'
+                  : prClass ||
+                    (isRepeated
+                      ? 'token-repeat-dashed text-fuchsia-100 hover:bg-fuchsia-500/22'
+                      : isFiller
+                        ? 'token-filler-pill text-zinc-200 hover:bg-orange-500/20'
+                        : 'text-zinc-100 hover:bg-zinc-800/75'),
+          m.token.trackMuted && !isBleeped ? 'opacity-45 line-through' : '',
         ]
           .filter(Boolean)
           .join(' ');
@@ -522,20 +752,29 @@ export const DeckTokenStreamRenderer: React.FC<{
             }（${prMeta.authorName}${prMeta.note ? `：${prMeta.note}` : ''}）`
           );
         }
+        if (isBleeped) tooltipParts.push('已施加哔声消音（点击 🔇 徽章或右键可取消）');
         if (isRepeated) tooltipParts.push('连续重复/重说片段（建议试听切除）');
-        if (m.token.fillerTag === 'pure') tooltipParts.push('口癖/垫词');
-        if (isHighlight) tooltipParts.push('已选入片头金句');
+        if (isFiller) tooltipParts.push('口癖/垫词');
+        if (isHighlight) tooltipParts.push('已选入片头金句（点击 ✨ 徽章可查看或取消）');
         tooltipParts.push(`单击跳至 ${formatMmSs(m.editedStartSec)} · 划词/Shift选字按 Delete · 双击改字`);
 
         return (
           <React.Fragment key={m.token.id}>
-            {showHlStar && (
-              <span
-                title="金句起点"
-                className="inline-flex items-center text-purple-300 text-[0.72em] mr-0.5 align-middle select-none"
-              >
-                <Sparkles className="w-[0.95em] h-[0.95em]" />
-              </span>
+            {isHighlightRunStart && hlClip && (
+              <HighlightMarkerBadge
+                highlight={hlClip}
+                editedStartSec={m.editedStartSec}
+                editedEndSec={Math.max(m.editedEndSec, m.editedStartSec + (hlClip.sourceEndMs - hlClip.sourceStartMs) / 1000)}
+                speakerName={turn.speakerName}
+                speakerColor={turn.speakerColor}
+                onInspectHighlight={onInspectHighlight}
+              />
+            )}
+            {isBleepRunStart && bleepRun && (
+              <BleepMarkerBadge
+                run={bleepRun}
+                onInspectBleepRun={onInspectBleepRun}
+              />
             )}
             <span
               data-deck-token="1"
@@ -543,6 +782,8 @@ export const DeckTokenStreamRenderer: React.FC<{
               data-token-flat-idx={flatIndex}
               data-deck-selected={isSelected ? '1' : undefined}
               data-deck-waverange={isWaveRangeToken ? '1' : undefined}
+              data-deck-highlight={isHighlight ? '1' : undefined}
+              data-deck-bleep={isBleeped ? '1' : undefined}
               onMouseDown={(e) =>
                 callbacks.onTokenMouseDown(e, turn, flatIndex, m.editedStartSec)
               }
@@ -550,6 +791,13 @@ export const DeckTokenStreamRenderer: React.FC<{
               onClick={(e) =>
                 callbacks.onTokenClick(e, turn, m.token.id, flatIndex, m.editedStartSec)
               }
+              onContextMenu={(e) => {
+                if (isBleeped && bleepRun && onInspectBleepRun) {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  onInspectBleepRun(bleepRun, { x: e.clientX, y: e.clientY });
+                }
+              }}
               onDoubleClick={(e) => {
                 e.stopPropagation();
                 if (canEditHint) {
@@ -891,6 +1139,7 @@ export const AutoFitTokenStream: React.FC<{
   approxLineWidthPx?: number;
   textLengthHint?: number;
   contentKey: string;
+  centerVertically?: boolean;
   className: string;
   children: React.ReactNode;
 }> = ({
@@ -900,6 +1149,7 @@ export const AutoFitTokenStream: React.FC<{
   targetMaxHeightPx,
   approxLineWidthPx = 360,
   textLengthHint = 0,
+  centerVertically = false,
   className,
   children,
 }) => {
@@ -917,18 +1167,46 @@ export const AutoFitTokenStream: React.FC<{
 
   return (
     <div data-token-stream={dataTokenStream} style={style} className={className}>
-      {children}
+      {centerVertically ? (
+        <div className="min-h-full flex flex-col justify-center">
+          <div>{children}</div>
+        </div>
+      ) : (
+        children
+      )}
     </div>
   );
 };
 
-function collectTurnSignalLabels(enrichment?: TurnHudEnrichment): string[] {
+function collectTurnSignalLabels(
+  enrichment?: TurnHudEnrichment
+): Array<{ label: string; cls: string }> {
   if (!enrichment) return [];
-  const labels: string[] = [];
-  if (enrichment.signalCounts.repetition > 0) labels.push('重复');
-  if (enrichment.signalCounts.overlapPending > 0) labels.push('重叠待决');
-  if (enrichment.signalCounts.longSilence > 0) labels.push('长气口');
-  if (enrichment.signalCounts.proofread > 0) labels.push('校对');
+  const labels: Array<{ label: string; cls: string }> = [];
+  if (enrichment.signalCounts.repetition > 0) {
+    labels.push({
+      label: '重复',
+      cls: 'bg-fuchsia-500/15 border-fuchsia-400/40 text-fuchsia-200',
+    });
+  }
+  if (enrichment.signalCounts.overlapPending > 0) {
+    labels.push({
+      label: '重叠待决',
+      cls: 'bg-orange-500/15 border-orange-400/40 text-orange-200',
+    });
+  }
+  if (enrichment.signalCounts.longSilence > 0) {
+    labels.push({
+      label: '长气口',
+      cls: 'bg-sky-500/15 border-sky-400/40 text-sky-200',
+    });
+  }
+  if (enrichment.signalCounts.proofread > 0) {
+    labels.push({
+      label: '校对',
+      cls: 'bg-rose-500/15 border-rose-400/40 text-rose-200',
+    });
+  }
   return labels;
 }
 
@@ -952,8 +1230,18 @@ const FocusTeleprompterView: React.FC<{
   canEditHint: boolean;
   canToggleOverlapMute: boolean;
   canToggleOverlapKeepFull: boolean;
+  markerPrefs?: DeckMarkerVisibilityPrefs;
   callbacks: HudDeckTurnCallbacks;
-  onInspectCutPoint?: (cut: CutPointItem) => void;
+  onInspectCutPoint?: (cut: CutPointItem, anchorPos?: { x: number; y: number }) => void;
+  onInspectBleepRun?: (run: BleepTokenRun, anchorPos?: { x: number; y: number }) => void;
+  onInspectHighlight?: (
+    highlight: HighlightClip,
+    editedStartSec: number,
+    editedEndSec: number,
+    speakerName: string,
+    speakerColor: string,
+    anchorPos?: { x: number; y: number }
+  ) => void;
 }> = React.memo(
   ({
     turns,
@@ -975,12 +1263,45 @@ const FocusTeleprompterView: React.FC<{
     canEditHint,
     canToggleOverlapMute,
     canToggleOverlapKeepFull,
+    markerPrefs,
     callbacks,
     onInspectCutPoint,
+    onInspectBleepRun,
+    onInspectHighlight,
   }) => {
+    const rootRef = useRef<HTMLDivElement | null>(null);
+    const [containerGeo, setContainerGeo] = useState<{ left: number; width: number }>({
+      left: 0,
+      width: 0,
+    });
+
+    useLayoutEffect(() => {
+      const el = rootRef.current;
+      if (!el || typeof window === 'undefined') return;
+      const measure = () => {
+        const rect = el.getBoundingClientRect();
+        setContainerGeo((prev) =>
+          Math.abs(prev.left - rect.left) < 1 && Math.abs(prev.width - rect.width) < 1
+            ? prev
+            : { left: rect.left, width: rect.width }
+        );
+      };
+      measure();
+      const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(measure) : null;
+      ro?.observe(el);
+      window.addEventListener('resize', measure);
+      return () => {
+        ro?.disconnect();
+        window.removeEventListener('resize', measure);
+      };
+    }, [turns.length]);
+
     if (turns.length === 0) {
       return (
-        <div className="h-full w-full flex items-center justify-center text-xs text-zinc-500 px-4 text-center">
+        <div
+          ref={rootRef}
+          className="h-full w-full flex items-center justify-center text-xs text-zinc-500 px-4 text-center"
+        >
           暂无字幕或语音文字（可直接在下方多轨波形自由精剪，或导入音频/字幕后开启大字提词与雷达辅助）
         </div>
       );
@@ -1012,10 +1333,10 @@ const FocusTeleprompterView: React.FC<{
       const signals = role === 'next1' ? collectTurnSignalLabels(enrichment) : [];
       const containerCls =
         role === 'current'
-          ? 'relative flex-[1.35] min-w-[260px] max-w-[460px] rounded-xl border border-emerald-500/70 bg-emerald-950/20 ring-1 ring-emerald-400/25 px-3 py-1.5 flex flex-col overflow-hidden cursor-pointer'
+          ? 'relative w-full h-full rounded-xl border border-emerald-500/70 bg-emerald-950/20 ring-1 ring-emerald-400/25 px-3 py-1.5 flex flex-col overflow-hidden cursor-pointer'
           : role === 'prev1'
-            ? 'relative hidden sm:flex flex-1 min-w-[175px] max-w-[300px] rounded-lg border border-zinc-800/80 bg-zinc-900/55 hover:bg-zinc-900/85 px-2.5 py-1.5 flex-col overflow-hidden cursor-pointer opacity-75 hover:opacity-100 transition-opacity'
-            : 'relative hidden sm:flex flex-1 min-w-[175px] max-w-[300px] rounded-lg border border-zinc-800/85 bg-zinc-900/65 hover:bg-zinc-900/90 px-2.5 py-1.5 flex-col overflow-hidden cursor-pointer opacity-85 hover:opacity-100 transition-opacity';
+            ? 'relative hidden sm:flex flex-1 min-w-0 max-w-[300px] rounded-lg border border-zinc-800/80 bg-zinc-900/55 hover:bg-zinc-900/85 px-2.5 py-1.5 flex-col overflow-hidden cursor-pointer opacity-75 hover:opacity-100 transition-opacity'
+            : 'relative hidden sm:flex flex-1 min-w-0 max-w-[300px] rounded-lg border border-zinc-800/85 bg-zinc-900/65 hover:bg-zinc-900/90 px-2.5 py-1.5 flex-col overflow-hidden cursor-pointer opacity-85 hover:opacity-100 transition-opacity';
 
       return (
         <div
@@ -1062,25 +1383,29 @@ const FocusTeleprompterView: React.FC<{
             </div>
 
             {isCurrent ? (
-              <button
-                type="button"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  callbacks.onFocusTurnWaveform(turn);
-                }}
-                title="将下方多轨波形平滑缩放并居中聚焦到这一段"
-                className="px-1.5 py-0.5 rounded border border-zinc-700/80 bg-zinc-900/90 hover:bg-zinc-800 text-zinc-300 text-[10px] shrink-0 cursor-pointer"
-              >
-                波形聚焦
-              </button>
+              <div className="flex items-center gap-1.5 shrink-0">
+                <TurnHeaderMarkerChips enrichment={enrichment} />
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    callbacks.onFocusTurnWaveform(turn);
+                  }}
+                  title="将下方多轨波形平滑缩放并居中聚焦到这一段"
+                  className="px-1.5 py-0.5 rounded border border-zinc-700/80 bg-zinc-900/90 hover:bg-zinc-800 text-zinc-300 text-[10px] shrink-0 cursor-pointer"
+                >
+                  波形聚焦
+                </button>
+              </div>
             ) : (
               <div className="flex items-center gap-1 shrink-0">
+                <TurnHeaderMarkerChips enrichment={enrichment} compact />
                 {signals.slice(0, 2).map((sig) => (
                   <span
-                    key={sig}
-                    className="px-1 py-0 rounded bg-amber-500/15 border border-amber-400/40 text-amber-200 text-[9px]"
+                    key={sig.label}
+                    className={`px-1 py-0 rounded border text-[9px] ${sig.cls}`}
                   >
-                    {sig}
+                    {sig.label}
                   </span>
                 ))}
                 <span className="text-[10px] text-zinc-500">
@@ -1106,6 +1431,7 @@ const FocusTeleprompterView: React.FC<{
             approxLineWidthPx={isCurrent ? 360 : 230}
             textLengthHint={turn.previewText.length}
             contentKey={`${turn.turnKey}:${turn.previewText.length}:${turn.tokens.length}`}
+            centerVertically
             className="flex-1 min-h-0 overflow-y-auto pr-0.5 tracking-[0.012em] break-words whitespace-normal select-none"
           >
             <DeckTokenStreamRenderer
@@ -1120,8 +1446,11 @@ const FocusTeleprompterView: React.FC<{
               draftHintTextInTurn={turnIdx === editingTurnIdx ? draftHintText : ''}
               saveHintToGlossaryInTurn={turnIdx === editingTurnIdx ? saveHintToGlossary : true}
               canEditHint={canEditHint}
+              markerPrefs={markerPrefs}
               callbacks={callbacks}
               onInspectCutPoint={onInspectCutPoint}
+              onInspectBleepRun={onInspectBleepRun}
+              onInspectHighlight={onInspectHighlight}
             />
           </AutoFitTokenStream>
         </div>
@@ -1130,107 +1459,290 @@ const FocusTeleprompterView: React.FC<{
 
     const next2Signals = next2Turn ? collectTurnSignalLabels(turnEnrichments.get(next2Turn.turnKey)) : [];
 
+    const padX = 8;
+    const hasMeasuredGeo = containerGeo.width > 0;
+    const innerW = Math.max(0, containerGeo.width - padX * 2);
+    const currentWidthPx = hasMeasuredGeo
+      ? Math.max(220, Math.min(460, Math.round(innerW * 0.42), Math.max(220, innerW - 16)))
+      : 360;
+    const targetCenterInContainer = hasMeasuredGeo
+      ? computePageVisualCenterInContainer({
+          containerLeftPx: containerGeo.left,
+          containerWidthPx: containerGeo.width,
+          windowWidthPx: typeof window !== 'undefined' ? window.innerWidth : containerGeo.width,
+          cardWidthPx: currentWidthPx,
+          edgePaddingPx: padX,
+        })
+      : 0;
+    const leftTrackPx = hasMeasuredGeo
+      ? Math.max(0, Math.round(targetCenterInContainer - currentWidthPx * 0.5 - padX))
+      : 0;
+    const rightTrackPx = hasMeasuredGeo
+      ? Math.max(0, Math.round(containerGeo.width - padX - (targetCenterInContainer + currentWidthPx * 0.5)))
+      : 0;
+    const showPrev1 = !hasMeasuredGeo || leftTrackPx >= 110;
+    const showPrev2 = !hasMeasuredGeo || leftTrackPx >= 310;
+    const showNext1 = !hasMeasuredGeo || rightTrackPx >= 110;
+    const showNext2 = !hasMeasuredGeo || rightTrackPx >= 310;
+
     return (
-      <div className="h-full w-full flex items-stretch justify-center gap-2 px-2 py-1.5 bg-zinc-950/85 overflow-hidden">
-        {prev2Turn ? (
-          <button
-            type="button"
-            onClick={() => callbacks.onSeekTurn(prev2Turn)}
-            title={`跳转至前第 2 段：${prev2Turn.speakerName}`}
-            className="hidden 2xl:flex w-[13%] min-w-[130px] max-w-[190px] shrink-0 flex-col justify-between rounded-lg border border-zinc-800/65 bg-zinc-900/35 hover:bg-zinc-900/75 px-2.5 py-1.5 text-left opacity-50 hover:opacity-85 transition cursor-pointer overflow-hidden"
-          >
-            <div className="flex items-center gap-1.5 text-[11px] text-zinc-400 shrink-0 w-full">
-              <span
-                className="w-1.5 h-2.5 rounded-full shrink-0"
-                style={{ backgroundColor: prev2Turn.speakerColor }}
-              />
-              <span className="truncate font-medium">{prev2Turn.speakerName}</span>
-              <span className="text-[10px] font-mono text-zinc-500 ml-auto shrink-0">
-                {formatMmSs(prev2Turn.editedStartSec)}
-              </span>
-            </div>
-            <p
-              style={{ fontSize: `${typo.farNeighborPx}px`, lineHeight: 1.52 }}
-              className="text-zinc-300 line-clamp-4 break-words whitespace-normal"
+      <div
+        ref={rootRef}
+        style={
+          hasMeasuredGeo
+            ? { gridTemplateColumns: `${leftTrackPx}px ${currentWidthPx}px ${rightTrackPx}px` }
+            : undefined
+        }
+        className={`h-full w-full grid items-stretch px-2 py-1.5 bg-zinc-950/85 overflow-hidden ${
+          hasMeasuredGeo ? '' : 'grid-cols-[minmax(0,1fr)_minmax(260px,460px)_minmax(0,1fr)]'
+        }`}
+      >
+        <div className="flex items-stretch justify-end gap-2 pr-2 min-w-0 overflow-hidden">
+          {showPrev2 && prev2Turn && (
+            <button
+              type="button"
+              onClick={() => callbacks.onSeekTurn(prev2Turn)}
+              title={`跳转至前第 2 段：${prev2Turn.speakerName}`}
+              className="hidden 2xl:flex w-[140px] max-w-[180px] shrink-0 flex-col justify-between rounded-lg border border-zinc-800/65 bg-zinc-900/35 hover:bg-zinc-900/75 px-2.5 py-1.5 text-left opacity-50 hover:opacity-85 transition cursor-pointer overflow-hidden"
             >
-              {prev2Turn.previewText.length > 36
-                ? `…${prev2Turn.previewText.slice(-36)}`
-                : prev2Turn.previewText || '（静音段）'}
-            </p>
-          </button>
-        ) : (
-          <div
-            aria-hidden="true"
-            className="hidden 2xl:flex w-[13%] min-w-[130px] max-w-[190px] shrink-0 pointer-events-none"
-          />
-        )}
-
-        {prev1Turn ? (
-          renderInteractiveTurnCard(prev1Turn, safeIdx - 1, 'prev1')
-        ) : (
-          <div
-            aria-hidden="true"
-            className="hidden sm:flex flex-1 min-w-[175px] max-w-[300px] pointer-events-none"
-          />
-        )}
-        {renderInteractiveTurnCard(currentTurn, safeIdx, 'current')}
-        {next1Turn ? (
-          renderInteractiveTurnCard(next1Turn, safeIdx + 1, 'next1')
-        ) : (
-          <div
-            aria-hidden="true"
-            className="hidden sm:flex flex-1 min-w-[175px] max-w-[300px] pointer-events-none"
-          />
-        )}
-
-        {next2Turn ? (
-          <button
-            type="button"
-            onClick={() => callbacks.onSeekTurn(next2Turn)}
-            title={`前瞻后第 2 段：${next2Turn.speakerName}`}
-            className="hidden 2xl:flex w-[13%] min-w-[130px] max-w-[190px] shrink-0 flex-col justify-between rounded-lg border border-zinc-800/70 bg-zinc-900/45 hover:bg-zinc-900/80 px-2.5 py-1.5 text-left opacity-60 hover:opacity-95 transition cursor-pointer overflow-hidden"
-          >
-            <div className="flex items-center gap-1.5 text-[11px] text-zinc-300 shrink-0 w-full">
-              <span
-                className="w-1.5 h-2.5 rounded-full shrink-0"
-                style={{ backgroundColor: next2Turn.speakerColor }}
-              />
-              <span className="truncate font-medium">{next2Turn.speakerName}</span>
-              <span className="text-[10px] font-mono text-zinc-500 ml-auto shrink-0">
-                {formatMmSs(next2Turn.editedStartSec)}
-              </span>
-            </div>
-            <p
-              style={{ fontSize: `${typo.farNeighborPx}px`, lineHeight: 1.52 }}
-              className="text-zinc-200 line-clamp-3 break-words whitespace-normal my-0.5"
-            >
-              {next2Turn.previewText.length > 42
-                ? `${next2Turn.previewText.slice(0, 42)}…`
-                : next2Turn.previewText || '（静音段）'}
-            </p>
-            {next2Signals.length > 0 && (
-              <div className="flex items-center gap-1 flex-wrap shrink-0">
-                {next2Signals.slice(0, 2).map((sig) => (
-                  <span
-                    key={sig}
-                    className="px-1 py-0 rounded bg-amber-500/15 border border-amber-400/40 text-amber-200 text-[9px]"
-                  >
-                    {sig}
-                  </span>
-                ))}
+              <div className="flex items-center gap-1.5 text-[11px] text-zinc-400 shrink-0 w-full">
+                <span
+                  className="w-1.5 h-2.5 rounded-full shrink-0"
+                  style={{ backgroundColor: prev2Turn.speakerColor }}
+                />
+                <span className="truncate font-medium">{prev2Turn.speakerName}</span>
+                <span className="text-[10px] font-mono text-zinc-500 ml-auto shrink-0">
+                  {formatMmSs(prev2Turn.editedStartSec)}
+                </span>
               </div>
-            )}
-          </button>
-        ) : (
-          <div
-            aria-hidden="true"
-            className="hidden 2xl:flex w-[13%] min-w-[130px] max-w-[190px] shrink-0 pointer-events-none"
-          />
-        )}
+              <p
+                style={{ fontSize: `${typo.farNeighborPx}px`, lineHeight: 1.52 }}
+                className="text-zinc-300 line-clamp-4 break-words whitespace-normal"
+              >
+                {prev2Turn.previewText.length > 36
+                  ? `…${prev2Turn.previewText.slice(-36)}`
+                  : prev2Turn.previewText || '（静音段）'}
+              </p>
+            </button>
+          )}
+
+          {showPrev1 && prev1Turn && renderInteractiveTurnCard(prev1Turn, safeIdx - 1, 'prev1')}
+        </div>
+
+        <div className="min-w-0 h-full overflow-hidden">
+          {renderInteractiveTurnCard(currentTurn, safeIdx, 'current')}
+        </div>
+
+        <div className="flex items-stretch justify-start gap-2 pl-2 min-w-0 overflow-hidden">
+          {showNext1 && next1Turn && renderInteractiveTurnCard(next1Turn, safeIdx + 1, 'next1')}
+
+          {showNext2 && next2Turn && (
+            <button
+              type="button"
+              onClick={() => callbacks.onSeekTurn(next2Turn)}
+              title={`前瞻后第 2 段：${next2Turn.speakerName}`}
+              className="hidden 2xl:flex w-[140px] max-w-[180px] shrink-0 flex-col justify-between rounded-lg border border-zinc-800/70 bg-zinc-900/45 hover:bg-zinc-900/80 px-2.5 py-1.5 text-left opacity-60 hover:opacity-95 transition cursor-pointer overflow-hidden"
+            >
+              <div className="flex items-center gap-1.5 text-[11px] text-zinc-300 shrink-0 w-full">
+                <span
+                  className="w-1.5 h-2.5 rounded-full shrink-0"
+                  style={{ backgroundColor: next2Turn.speakerColor }}
+                />
+                <span className="truncate font-medium">{next2Turn.speakerName}</span>
+                <span className="text-[10px] font-mono text-zinc-500 ml-auto shrink-0">
+                  {formatMmSs(next2Turn.editedStartSec)}
+                </span>
+              </div>
+              <p
+                style={{ fontSize: `${typo.farNeighborPx}px`, lineHeight: 1.52 }}
+                className="text-zinc-200 line-clamp-3 break-words whitespace-normal my-0.5"
+              >
+                {next2Turn.previewText.length > 42
+                  ? `${next2Turn.previewText.slice(0, 42)}…`
+                  : next2Turn.previewText || '（静音段）'}
+              </p>
+              {next2Signals.length > 0 && (
+                <div className="flex items-center gap-1 flex-wrap shrink-0">
+                  {next2Signals.slice(0, 2).map((sig) => (
+                    <span
+                      key={sig.label}
+                      className={`px-1 py-0 rounded border text-[9px] ${sig.cls}`}
+                    >
+                      {sig.label}
+                    </span>
+                  ))}
+                </div>
+              )}
+            </button>
+          )}
+        </div>
       </div>
     );
   }
 );
+
+const MarkerLegendControl: React.FC<{
+  prefs: DeckMarkerVisibilityPrefs;
+  onChangePrefs: (next: DeckMarkerVisibilityPrefs) => void;
+}> = React.memo(({ prefs, onChangePrefs }) => {
+  const [open, setOpen] = useState(false);
+  const [anchorRect, setAnchorRect] = useState<{ right: number; bottom: number } | null>(null);
+  const btnRef = useRef<HTMLButtonElement | null>(null);
+  const hasHidden = !prefs.showCuts || !prefs.showSilences || !prefs.showAssistHints;
+
+  useEffect(() => {
+    if (!open) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setOpen(false);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [open]);
+
+  const toggleOpen = () => {
+    if (open) {
+      setOpen(false);
+      return;
+    }
+    const rect = btnRef.current?.getBoundingClientRect();
+    if (rect) {
+      setAnchorRect({ right: rect.right, bottom: rect.bottom });
+    }
+    setOpen(true);
+  };
+
+  const panelW = 288;
+  const vw = typeof window !== 'undefined' ? window.innerWidth : 1200;
+  const left = anchorRect
+    ? Math.max(12, Math.min(vw - panelW - 12, anchorRect.right - panelW))
+    : 12;
+  const top = anchorRect ? anchorRect.bottom + 6 : 64;
+
+  const toggleItem = (key: keyof DeckMarkerVisibilityPrefs) => {
+    onChangePrefs({ ...prefs, [key]: !prefs[key] });
+  };
+
+  return (
+    <>
+      <button
+        ref={btnRef}
+        type="button"
+        onClick={toggleOpen}
+        title="控制文本块内切点/气口/口癖重复标记显隐，并查看色彩图例"
+        className={`relative px-2 py-0.5 rounded-md border text-[11px] font-medium inline-flex items-center gap-1 cursor-pointer transition shrink-0 ${
+          open
+            ? 'bg-zinc-800 border-zinc-500 text-zinc-100'
+            : 'bg-zinc-950 border-zinc-700/80 text-zinc-300 hover:text-zinc-100 hover:border-zinc-600'
+        }`}
+      >
+        <SlidersHorizontal className="w-3 h-3" />
+        <span>标记</span>
+        {hasHidden && (
+          <span className="w-1.5 h-1.5 rounded-full bg-sky-400" title="部分标记已隐藏" />
+        )}
+      </button>
+
+      {open && (
+        <div
+          className="fixed inset-0 z-50"
+          onPointerDown={(e) => {
+            if (e.target === e.currentTarget) setOpen(false);
+          }}
+        >
+          <div
+            style={{ left, top, width: panelW }}
+            onClick={(e) => e.stopPropagation()}
+            className="fixed rounded-xl border border-zinc-700/90 bg-zinc-900/95 backdrop-blur-md shadow-2xl p-3 text-xs space-y-2.5"
+          >
+            <div className="flex items-center justify-between">
+              <span className="text-[11px] font-semibold text-zinc-200">文本块标记显示</span>
+              {hasHidden && (
+                <button
+                  type="button"
+                  onClick={() => onChangePrefs(DEFAULT_DECK_MARKER_VISIBILITY_PREFS)}
+                  className="text-[10px] text-sky-400 hover:text-sky-300 cursor-pointer"
+                >
+                  全部显示
+                </button>
+              )}
+            </div>
+
+            <div className="space-y-1">
+              {[
+                { key: 'showCuts' as const, label: '显示剪辑切点 (✂️)' },
+                { key: 'showSilences' as const, label: '显示停顿气口 (⎵)' },
+                { key: 'showAssistHints' as const, label: '显示口癖与重复提示' },
+              ].map((item) => {
+                const checked = prefs[item.key];
+                return (
+                  <button
+                    key={item.key}
+                    type="button"
+                    onClick={() => toggleItem(item.key)}
+                    className="w-full flex items-center justify-between px-2 py-1 rounded-lg hover:bg-zinc-800/80 text-zinc-200 cursor-pointer transition"
+                  >
+                    <span className="text-[11px]">{item.label}</span>
+                    <span
+                      className={`w-4 h-4 rounded border flex items-center justify-center transition ${
+                        checked
+                          ? 'bg-emerald-500/25 border-emerald-400 text-emerald-300'
+                          : 'bg-zinc-950 border-zinc-700 text-transparent'
+                      }`}
+                    >
+                      <Check className="w-2.5 h-2.5" />
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+
+            <div className="border-t border-zinc-800 pt-2 space-y-1.5">
+              <div className="text-[10px] font-medium text-zinc-400">色彩语义图例</div>
+              <div className="grid grid-cols-2 gap-1.5 text-[10px]">
+                <div className="flex items-center gap-1.5 text-zinc-200">
+                  <span className="px-1 rounded bg-[#34d399] text-[#022c22] font-semibold">词</span>
+                  <span>当前播放</span>
+                </div>
+                <div className="flex items-center gap-1.5 text-zinc-200">
+                  <span className="px-1 rounded bg-amber-400/20 text-amber-100 border-b border-amber-400">✨ 词</span>
+                  <span>已选金句</span>
+                </div>
+                <div className="flex items-center gap-1.5 text-zinc-200">
+                  <span className="px-1 rounded bg-red-500/22 text-red-200 line-through border-b border-red-500">🔇 词</span>
+                  <span>哔声消音</span>
+                </div>
+                <div className="flex items-center gap-1.5 text-zinc-200">
+                  <span className="px-1 rounded bg-rose-500/20 text-rose-200 border border-rose-400/45 font-mono">✂</span>
+                  <span>已剪切点</span>
+                </div>
+                <div className="flex items-center gap-1.5 text-zinc-200">
+                  <span className="px-1 rounded bg-sky-500/15 text-sky-300 border border-sky-400/45 font-mono">⎵</span>
+                  <span>长停顿气口</span>
+                </div>
+                <div className="flex items-center gap-1.5 text-zinc-200">
+                  <span className="px-1 rounded bg-orange-500/10 text-zinc-200 underline decoration-dotted decoration-orange-400">嗯</span>
+                  <span>口癖 /</span>
+                  <span className="px-1 rounded bg-fuchsia-500/15 text-fuchsia-100 underline decoration-dashed decoration-fuchsia-400">重</span>
+                  <span>重复</span>
+                </div>
+                <div className="col-span-2 flex items-center gap-2 text-zinc-300">
+                  <span className="inline-flex items-center gap-1">
+                    <span className="px-1 rounded bg-blue-500 text-white">词</span>
+                    <span>划词选中</span>
+                  </span>
+                  <span className="inline-flex items-center gap-1">
+                    <span className="px-1 rounded bg-violet-500/80 text-white">词</span>
+                    <span>波形框选</span>
+                  </span>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+    </>
+  );
+});
 
 export interface EditingHudDeckProps {
   turns: HudSpeakerDeckTurn[];
@@ -1290,8 +1802,19 @@ export interface EditingHudDeckProps {
   canEditHint: boolean;
   canToggleOverlapMute: boolean;
   canToggleOverlapKeepFull: boolean;
+  markerPrefs?: DeckMarkerVisibilityPrefs;
+  onChangeMarkerPrefs?: (next: DeckMarkerVisibilityPrefs) => void;
   callbacks: HudDeckTurnCallbacks;
-  onInspectCutPoint?: (cut: CutPointItem) => void;
+  onInspectCutPoint?: (cut: CutPointItem, anchorPos?: { x: number; y: number }) => void;
+  onInspectBleepRun?: (run: BleepTokenRun, anchorPos?: { x: number; y: number }) => void;
+  onInspectHighlight?: (
+    highlight: HighlightClip,
+    editedStartSec: number,
+    editedEndSec: number,
+    speakerName: string,
+    speakerColor: string,
+    anchorPos?: { x: number; y: number }
+  ) => void;
   children?: React.ReactNode;
 }
 
@@ -1351,8 +1874,12 @@ export const EditingHudDeck: React.FC<EditingHudDeckProps> = ({
   canEditHint,
   canToggleOverlapMute,
   canToggleOverlapKeepFull,
+  markerPrefs = DEFAULT_DECK_MARKER_VISIBILITY_PREFS,
+  onChangeMarkerPrefs,
   callbacks,
   onInspectCutPoint,
+  onInspectBleepRun,
+  onInspectHighlight,
   children,
 }) => {
   const effectiveDeckHeight = deckHeight ?? measuredDeckHeight;
@@ -1447,6 +1974,10 @@ export const EditingHudDeck: React.FC<EditingHudDeckProps> = ({
                 </button>
               )}
 
+              {onChangeMarkerPrefs && (
+                <MarkerLegendControl prefs={markerPrefs} onChangePrefs={onChangeMarkerPrefs} />
+              )}
+
               <div
                 className="inline-flex items-center rounded-md border border-zinc-700/90 bg-zinc-950 p-0.5 shrink-0"
                 title={`提词字号调节（当前 ${fontSizePx}px，范围 ${MIN_DECK_FONT_SIZE_PX}–${MAX_DECK_FONT_SIZE_PX}px · 点击中间数值恢复默认 ${DEFAULT_DECK_FONT_SIZE_PX}px）`}
@@ -1536,8 +2067,11 @@ export const EditingHudDeck: React.FC<EditingHudDeckProps> = ({
                   canEditHint={canEditHint}
                   canToggleOverlapMute={canToggleOverlapMute}
                   canToggleOverlapKeepFull={canToggleOverlapKeepFull}
+                  markerPrefs={markerPrefs}
                   callbacks={callbacks}
                   onInspectCutPoint={onInspectCutPoint}
+                  onInspectBleepRun={onInspectBleepRun}
+                  onInspectHighlight={onInspectHighlight}
                 />
               ) : (
                 children

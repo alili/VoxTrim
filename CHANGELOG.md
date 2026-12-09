@@ -4,6 +4,18 @@
 
 ---
 
+### [v0.11.2] - 2026-12-09
+- **新增**：提供在线大模型联合优化文稿文字准确性与时间戳准确性能力（`aiPlatformConfig`、`aiUsageStore`、`billingClient`、`cloudSyncClient`、`tauriBridge`、`podcraft_ai.py`、`TranscriptOptimizeModal`、`TextEditorModeWorkspace`、`TranscriptWorkspace`、`App`）：在 AI 路由与用量计费中新增 `transcript_optimize` 槽位（支持 DeepSeek / Gemini / OpenAI / 自定义网关），Sidecar 新增 `optimize_transcript` 引擎协同词库纠错、序列对齐插值与 16kHz 声学包络 10ms 级时间戳精校，文稿工具栏新增「AI 精校」入口与预览 Diff 弹窗且支持 `Cmd+Z` 撤销
+- **优化**：全面升级剪辑台文本块（提词聚焦、横排与竖排）与文稿模式的着色和标记体系（`editingHudEngine`、`EditingHudDeck`、`TokenMarkerPopover`、`WaveformEditorBar`、`documentEditorHelpers`、`TextEditorModeWorkspace`、`index.css`）：重构全局无撞色色彩矩阵（当前播放词改用翡翠绿高亮并保留金句/哔声外环提示、波形框选改紫罗兰、长气口改天蓝、口癖降噪为极淡暖橙点虚线）；实现连续高亮无缝圆角成带、同段多处金句/哔声独立起点徽章及剪辑切点（✂️）轻重分级（≥1.0s 内联标示时长）；补齐点击/右键哔声（🔇）与金句（✨）徽章弹出 `TokenMarkerPopover` 试听与一键取消（同步差集裁剪 `bleepRanges` 且支持 `Cmd+Z` 撤销）；新增卡片状态微标与顶栏「标记」显隐控制及色彩图例浮层，并同步统一文稿模式金句（暖金实线）/哔声（警示红删除线）配色与 `bleepRanges` 识别
+- **优化**：将界面中的「自动挡」/「自动挡扫听」统一更名为「倍速扫听」，触发时长新增 `0s`（不延迟即全程按目标倍速播放）并升级为 `0s / 1s / 2s / 3s / 5s`，同时移除波形栏左侧冗余的常规倍速下拉框（`autoCruise`、`WaveformEditorBar`、`TopStudioBar`、`ShortcutsModal`、`App`、`emptyProject`）
+
+### [v0.11.1] - 2026-12-09
+- **修复**：彻底解决 macOS WKWebView / CoreAudio 在蓝牙耳机、外置声卡及有线耳机（USB / 3.5mm）监听或热插拔时的声音与游标不同步问题（`native_audio.rs`、`lib.rs`、`audioPreviewEngine`）：修复 `getAudibleCtxTime` 忽略 `getOutputTimestamp().performanceTime` 未来输出时间戳的问题；在 Rust CoreAudio 层新增 `native_audio_get_output_latency_sec` 原生硬件/流延迟查询与 `start_output_device_monitor` 默认输出设备及 3.5mm 数据源热插拔监听（推送 `native-audio-output-device-changed`）；切设备时即时同步延迟、从 WebAudio 可听位置无缝接力 `<audio>` 定位并修复 `loadedmetadata` 覆盖当前倍速及高倍速切点交接容差
+- **优化**：全面升级剪辑台顶部文字块居中呈现与横排自动跟随稳定性（`editingHudEngine`、`EditingHudDeck`、`WaveformEditorBar`）：新增 `computePageVisualCenterInContainer` 与 `computeCenteredScrollOffset`，将提词聚焦重构为对齐页面视觉水平中心（`window.innerWidth / 2`）的三列 Grid 布局，横排模式扩充首尾垫片至 `55%` 并接入 `ResizeObserver` 重排归中、420ms 平滑滚动防打断去重及虚拟化挂载二次精调；解除播放态选词误锁与触控板微抖/卡内纵滚误触发，同时为 `AutoFitTokenStream` 增加短句垂直居中与长段/竖排实时居中
+- **优化**：剪辑台顶部文字块（提词聚焦、横排与竖排发言卡片）支持将已选金句以金色高亮与金色星标展示，并将哔声消音词元（同时覆盖划词 `token.bleeped` 与波形框选 `bleepRanges`）以红色高亮与红色删除线展示（`editingHudEngine`、`EditingHudDeck`、`WaveformEditorBar`）
+- **优化**：将自动挡扫听触发时长选项调整为 `1s / 2s / 3s / 5s`（`autoCruise`、`WaveformEditorBar`、`TopStudioBar`）
+- **修复**：点击文本块中的剪辑标记（✂️）时传入锚点坐标弹出 `CutDetailPopover` 详情浮窗，支持左键或右键点击直接查看剪除内容、试听衔接并一键「撤销该剪辑」（`EditingHudDeck`、`WaveformEditorBar`）
+
 ### [v0.11.0] - 2026-12-09
 - **新增**：支持从当前工程或待导入列表删除指定文件与音轨（`emptyProject`、`audioPreviewEngine`、`LeftTrackAndChapterPane`、`ImportTracksModal`、`WaveformEditorBar`、`RetranscribeConfirmModal`、`App`），同步清理关联文稿、金句、静音区间与预览缓存且支持撤销恢复；节目工作台新增「往期节目（工作台产出）」分组与 RSS 置顶展示（`planningCalendar`、`PlanningWorkspace`），并将首页「我的节目 · 最近任务」重构为按用户最近实际操作记录排序展示（`planningStore`、`planningUrgency`、`WelcomeScreen`）
 - **优化**：将剪辑主舞台顶部文字块全面升级为「波形优先 · 剪辑提词驾驶舱」（`editingHudEngine`、`EditingHudDeck`、`WaveformEditorBar`、`timelineEngine`、`ShortcutsModal`、`index.css`）：提供默认 1:1 等高「提词聚焦」大字视图与居中展示、零回流纯数学自适应字号与容器高度撑开（最低 `11.5px`）、零碎语气词过滤与精简顶栏；内置字号调节与金句标定、波形悬停零跳动透视、框选切后衔接预演及剪辑雷达导航，并统一划选/整段/校对删除与缩短停顿触发自动回听审听

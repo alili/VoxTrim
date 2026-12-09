@@ -1005,7 +1005,7 @@ export function parsePodcraftProjectJson(
     autoCruiseDelaySec:
       typeof rawProject.autoCruiseDelaySec === 'number' &&
       Number.isFinite(rawProject.autoCruiseDelaySec)
-        ? Math.max(1, Math.min(30, rawProject.autoCruiseDelaySec))
+        ? Math.max(0, Math.min(30, rawProject.autoCruiseDelaySec))
         : base.autoCruiseDelaySec ?? 5,
     autoCruiseTargetRate:
       typeof rawProject.autoCruiseTargetRate === 'number' &&

@@ -49,12 +49,14 @@ export interface AiTelemetryEvent {
     | 'speaker_separation'
     | 'live_asr'
     | 'live_correction'
+    | 'transcript_optimize'
     | 'live_insight'
     | 'live_summary'
     | 'live_minutes'
     | 'transcript_analysis'
     | 'shownotes_generate'
-    | 'live_speaker_analysis';
+    | 'live_speaker_analysis'
+    | 'transcript_optimize';
   provider: string;
   model: string;
   inputTokens?: number;

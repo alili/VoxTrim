@@ -816,7 +816,7 @@ export const TopStudioBar: React.FC<TopStudioBarProps> = React.memo(({
                                   enabled ? 'text-emerald-400' : 'text-zinc-500'
                                 }`}
                               />
-                              <span>自动挡扫听</span>
+                              <span>倍速扫听</span>
                               <kbd className="px-1 py-0.2 rounded bg-zinc-800 border border-zinc-700 text-[10px] font-mono text-zinc-400">
                                 \
                               </kbd>
@@ -830,7 +830,9 @@ export const TopStudioBar: React.FC<TopStudioBarProps> = React.memo(({
                                   : 'border-zinc-700 bg-zinc-800 text-zinc-400'
                               }`}
                             >
-                              {enabled ? `${delaySec}s→${targetRate}x` : '已关闭'}
+                              {enabled
+                                ? `${delaySec <= 0 ? '全程 ' : `${delaySec}s→`}${targetRate}x`
+                                : '已关闭'}
                             </button>
                           </div>
                           {onChangeAutoCruiseDelaySec && (
@@ -841,6 +843,7 @@ export const TopStudioBar: React.FC<TopStudioBarProps> = React.memo(({
                                   <button
                                     key={sec}
                                     type="button"
+                                    title={sec === 0 ? '0s 不延迟，全程按目标倍速播放' : `连续播放 ${sec}s 后自动加速`}
                                     onClick={() => onChangeAutoCruiseDelaySec(sec)}
                                     className={`px-1.5 py-0.5 rounded cursor-pointer transition ${
                                       Math.abs(delaySec - sec) < 0.05

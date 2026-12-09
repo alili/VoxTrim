@@ -587,4 +587,124 @@ describe('AudioPreviewEngine device change recovery', () => {
     engine.decodedAuxBuffers.delete('blob:http://localhost/mock_unlock');
     engine.ctx = null;
   });
+
+  it('uses latest playbackRate on loadedmetadata after rebind and hands off WebAudio position + wired latency without stale 0s seek', () => {
+    const metadataHandlers: Array<() => void> = [];
+    const playMock = vi.fn().mockResolvedValue(undefined);
+    const pauseMock = vi.fn();
+    const loadMock = vi.fn();
+
+    class WiredHandoffAudio {
+      src = 'http://127.0.0.1:19847/audio?path=wired.wav';
+      readyState = 4;
+      paused = true;
+      ended = false;
+      currentTime = 0; // <audio> remained paused at 0s while WebAudio drove playback
+      duration = 60;
+      volume = 0;
+      playbackRate = 1.0;
+      preservesPitch = true;
+      play = playMock;
+      pause = pauseMock;
+      load = loadMock;
+      getAttribute = vi.fn(() => this.src);
+      addEventListener = vi.fn((ev: string, cb: () => void) => {
+        if (ev === 'loadedmetadata') metadataHandlers.push(cb);
+      });
+      removeEventListener = vi.fn();
+      removeAttribute = vi.fn();
+    }
+
+    const fakeCtx = {
+      state: 'running',
+      sampleRate: 48000,
+      currentTime: 5.2,
+      baseLatency: 0,
+      outputLatency: 0,
+      getOutputTimestamp: () => ({ contextTime: 5.0, performanceTime: 0 }),
+      destination: {},
+      close: vi.fn().mockResolvedValue(undefined),
+      resume: vi.fn().mockResolvedValue(undefined),
+      addEventListener: vi.fn(),
+      createBuffer: vi.fn(() => ({})),
+      createBufferSource: vi.fn(() => ({ buffer: null, connect: vi.fn(), start: vi.fn() })),
+    };
+
+    (globalThis as Record<string, unknown>).window = {
+      __TAURI_INTERNALS__: {},
+      AudioContext: class {
+        state = 'running';
+        sampleRate = 48000;
+        currentTime = 0;
+        destination = {};
+        close = vi.fn().mockResolvedValue(undefined);
+        resume = vi.fn().mockResolvedValue(undefined);
+        addEventListener = vi.fn();
+      },
+    };
+    (globalThis as Record<string, unknown>).Audio = WiredHandoffAudio;
+
+    const engine = audioPreview as unknown as {
+      ctx: unknown;
+      wasPlaying: boolean;
+      lastRequestedPlaybackRate: number;
+      nativeOutputLatencySec: number;
+      trackElements: Map<string, Record<string, unknown>>;
+      activeWebAudioMainTracks: Map<string, Record<string, unknown>>;
+      createManagedHolder: (
+        rawUrl: string | undefined,
+        filePath: string | undefined,
+        label: string,
+        playbackRate: number,
+        loop?: boolean,
+        fallbackFilePath?: string,
+        isMainTrack?: boolean
+      ) => Record<string, unknown> | null;
+      handleAudioDeviceChange: (knownLatencySec?: number) => void;
+      stopAll: typeof audioPreview.stopAll;
+    };
+
+    engine.stopAll();
+    const holder = engine.createManagedHolder(
+      'http://127.0.0.1:19847/audio?path=wired.wav',
+      '/tmp/wired.wav',
+      'Host',
+      1.0,
+      false,
+      undefined,
+      true
+    )!;
+    engine.trackElements.set('sp_wired', holder);
+    engine.ctx = fakeCtx;
+    engine.wasPlaying = true;
+    engine.lastRequestedPlaybackRate = 2.0;
+    engine.nativeOutputLatencySec = 0.20; // old Bluetooth latency before plugging wired headphones
+
+    // WebAudio started at ctx=3.0 (inChunk=8.5s) at 2.0x -> at audibleNow=5.0s, position is 8.5 + (5.0-3.0)*2.0 = 12.5s
+    engine.activeWebAudioMainTracks.set('sp_wired', {
+      chunkIdx: 0,
+      chunkUrl: 'http://127.0.0.1:19847/audio?path=wired.wav&proxy=1&chunk=0',
+      playbackRate: 2.0,
+      startedCtxTime: 3.0,
+      startedInChunkSec: 8.5,
+      fadeOutLocked: false,
+    });
+
+    engine.handleAudioDeviceChange(0.011);
+
+    // 1. Old 0.20s Bluetooth latency immediately replaced by wired 0.011s
+    expect(engine.nativeOutputLatencySec).toBeCloseTo(0.011, 3);
+    // 2. <audio> pendingSeekSec handed off to WebAudio's 12.5s instead of stale 0s
+    expect(holder.pendingSeekSec).toBeCloseTo(12.5, 3);
+
+    // 3. On loadedmetadata after rebind, <audio>.playbackRate adopts latest 2.0x (not creation-time 1.0x)
+    for (const cb of metadataHandlers) cb();
+    const audioObj = holder.audio as WiredHandoffAudio;
+    expect(audioObj.playbackRate).toBe(2.0);
+    expect(audioObj.currentTime).toBeCloseTo(12.5, 3);
+
+    engine.stopAll();
+    engine.trackElements.delete('sp_wired');
+    engine.ctx = null;
+  });
 });

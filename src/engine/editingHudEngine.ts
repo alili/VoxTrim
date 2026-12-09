@@ -1,6 +1,8 @@
 import {
+  BleepRange,
   DocumentProofreadAnnotation,
   HighlightClip,
+  PodcastProjectState,
   SpeakerTrack,
   TranscriptBlock,
 } from '../types/podcast';
@@ -152,10 +154,145 @@ export interface TurnSignalCounts {
   proofread: number;
 }
 
+export interface BleepTokenRun {
+  id: string;
+  tokenIds: string[];
+  bleepRangeIds: string[];
+  sourceStartMs: number;
+  sourceEndMs: number;
+  editedStartSec: number;
+  editedEndSec: number;
+  durationSec: number;
+  text: string;
+  speakerName: string;
+  speakerColor: string;
+}
+
+export interface DeckMarkerVisibilityPrefs {
+  showCuts: boolean;
+  showSilences: boolean;
+  showAssistHints: boolean;
+}
+
+export const DEFAULT_DECK_MARKER_VISIBILITY_PREFS: DeckMarkerVisibilityPrefs = {
+  showCuts: true,
+  showSilences: true,
+  showAssistHints: true,
+};
+
+export const DECK_MARKER_PREFS_STORAGE_KEY = 'voxtrim_deck_marker_prefs_v1';
+
+export type TokenRunPosition = 'none' | 'single' | 'start' | 'middle' | 'end';
+
+export type CutMarkerVisualTier = 'subtle' | 'standard' | 'major';
+
+export function computeTokenRunPosition(
+  isActive: boolean,
+  prevSame: boolean,
+  nextSame: boolean
+): TokenRunPosition {
+  if (!isActive) return 'none';
+  if (!prevSame && !nextSame) return 'single';
+  if (!prevSame && nextSame) return 'start';
+  if (prevSame && nextSame) return 'middle';
+  return 'end';
+}
+
+export function classifyCutMarkerVisual(cut: CutPointItem): {
+  tier: CutMarkerVisualTier;
+  durationLabel: string | null;
+} {
+  if (
+    cut.category === 'pause_tighten' ||
+    (cut.removedWordCount === 0 && cut.removedDurationSec < 1.0)
+  ) {
+    return { tier: 'subtle', durationLabel: null };
+  }
+  if (cut.removedDurationSec >= 1.0) {
+    return { tier: 'major', durationLabel: `-${cut.removedDurationSec.toFixed(1)}s` };
+  }
+  return { tier: 'standard', durationLabel: null };
+}
+
+/**
+ * 取消指定连续哔声片段的消音：同步清理命中的 token.bleeped 与 state.bleepRanges（支持局部差集裁剪）。
+ */
+export function clearBleepRunFromState(
+  state: PodcastProjectState,
+  run: Pick<BleepTokenRun, 'tokenIds' | 'sourceStartMs' | 'sourceEndMs'>
+): PodcastProjectState {
+  const targetIdSet = new Set(run.tokenIds);
+  const winStart = run.sourceStartMs - 15;
+  const winEnd = run.sourceEndMs + 15;
+
+  let blocksChanged = false;
+  const nextBlocks = state.blocks.map((block) => {
+    let tokChanged = false;
+    const nextTokens = block.tokens.map((tok) => {
+      if (!tok.bleeped) return tok;
+      const midMs = (tok.sourceStartMs + tok.sourceEndMs) * 0.5;
+      const hitById = targetIdSet.has(tok.id);
+      const hitByRange = tok.type !== 'silence' && midMs >= winStart && midMs <= winEnd;
+      if (!hitById && !hitByRange) return tok;
+      tokChanged = true;
+      return {
+        ...tok,
+        bleeped: false,
+        bleepStyle: undefined,
+      };
+    });
+    if (!tokChanged) return block;
+    blocksChanged = true;
+    return { ...block, tokens: nextTokens };
+  });
+
+  const existingRanges = state.bleepRanges ?? [];
+  let rangesChanged = false;
+  const nextRanges: BleepRange[] = [];
+  for (let i = 0; i < existingRanges.length; i++) {
+    const br = existingRanges[i];
+    if (br.sourceEndMs <= winStart || br.sourceStartMs >= winEnd) {
+      nextRanges.push(br);
+      continue;
+    }
+    rangesChanged = true;
+    if (br.sourceStartMs >= winStart && br.sourceEndMs <= winEnd) {
+      continue;
+    }
+    if (winStart - br.sourceStartMs >= 30) {
+      nextRanges.push({
+        ...br,
+        id: `${br.id}_l`,
+        sourceEndMs: Math.round(winStart),
+      });
+    }
+    if (br.sourceEndMs - winEnd >= 30) {
+      nextRanges.push({
+        ...br,
+        id: `${br.id}_r`,
+        sourceStartMs: Math.round(winEnd),
+      });
+    }
+  }
+
+  if (!blocksChanged && !rangesChanged) return state;
+  return {
+    ...state,
+    ...(blocksChanged ? { blocks: nextBlocks } : {}),
+    ...(rangesChanged ? { bleepRanges: nextRanges } : {}),
+  };
+}
+
 export interface TurnHudEnrichment {
   cutsAfterTokenId: Map<string, CutPointItem[]>;
   leadingCuts: CutPointItem[];
   highlightTokenIds: Set<string>;
+  highlightByTokenId: Map<string, HighlightClip>;
+  bleepedTokenIds: Set<string>;
+  bleepRunByTokenId: Map<string, BleepTokenRun>;
+  cutCount: number;
+  highlightCount: number;
+  bleepRunCount: number;
   cpm: number | null;
   signalCounts: TurnSignalCounts;
 }
@@ -163,6 +300,8 @@ export interface TurnHudEnrichment {
 export interface DeckTurnHudInput {
   turnKey: string;
   speakerId: string;
+  speakerName?: string;
+  speakerColor?: string;
   editedStartSec: number;
   editedEndSec: number;
   tokens: Array<{ mapped: MappedTokenTimeline; flatIndex: number }>;
@@ -829,10 +968,11 @@ export function buildTurnHudEnrichments(params: {
   turns: DeckTurnHudInput[];
   cutPoints: CutPointItem[];
   highlights: HighlightClip[];
+  bleepRanges?: BleepRange[];
   repeatedTokenIds: ReadonlySet<string>;
   pendingProofreadByTurn: ReadonlyMap<number, ReadonlyMap<string, unknown>>;
 }): Map<string, TurnHudEnrichment> {
-  const { turns, cutPoints, highlights, repeatedTokenIds, pendingProofreadByTurn } = params;
+  const { turns, cutPoints, highlights, bleepRanges, repeatedTokenIds, pendingProofreadByTurn } = params;
   const result = new Map<string, TurnHudEnrichment>();
   if (turns.length === 0) return result;
 
@@ -849,6 +989,12 @@ export function buildTurnHudEnrichments(params: {
     const cutsAfterTokenId = new Map<string, CutPointItem[]>();
     const leadingCuts: CutPointItem[] = [];
     const highlightTokenIds = new Set<string>();
+    const highlightByTokenId = new Map<string, HighlightClip>();
+    const turnHighlightIds = new Set<string>();
+    const bleepedTokenIds = new Set<string>();
+    const bleepMatchedRangeIdsByTokenId = new Map<string, string[]>();
+    const bleepRunByTokenId = new Map<string, BleepTokenRun>();
+    let cutCount = 0;
     const signalCounts: TurnSignalCounts = {
       repetition: 0,
       filler: 0,
@@ -884,6 +1030,7 @@ export function buildTurnHudEnrichments(params: {
       } else {
         leadingCuts.push(cut);
       }
+      cutCount++;
       scanCut++;
     }
 
@@ -921,11 +1068,117 @@ export function buildTurnHudEnrichments(params: {
           const hl = highlights[hi];
           if (tokMidMs >= hl.sourceStartMs - 20 && tokMidMs <= hl.sourceEndMs + 20) {
             highlightTokenIds.add(tok.id);
+            highlightByTokenId.set(tok.id, hl);
+            turnHighlightIds.add(hl.id);
             break;
           }
         }
       }
+
+      let isTokBleeped = Boolean(tok.bleeped);
+      if (bleepRanges && bleepRanges.length > 0) {
+        const tokMidMs = (tok.sourceStartMs + tok.sourceEndMs) * 0.5;
+        const tokDurMs = tok.sourceEndMs - tok.sourceStartMs;
+        const matchedRangeIds: string[] = [];
+        for (let bi = 0; bi < bleepRanges.length; bi++) {
+          const br = bleepRanges[bi];
+          const overlap =
+            Math.min(tok.sourceEndMs, br.sourceEndMs) -
+            Math.max(tok.sourceStartMs, br.sourceStartMs);
+          if (
+            (tokMidMs >= br.sourceStartMs && tokMidMs <= br.sourceEndMs) ||
+            (overlap > 0 && overlap >= Math.max(15, tokDurMs * 0.35))
+          ) {
+            isTokBleeped = true;
+            matchedRangeIds.push(br.id);
+          }
+        }
+        if (matchedRangeIds.length > 0) {
+          bleepMatchedRangeIdsByTokenId.set(tok.id, matchedRangeIds);
+        }
+      }
+      if (isTokBleeped) {
+        bleepedTokenIds.add(tok.id);
+      }
     }
+
+    // 3. 将段内连续哔声词归组为可交互的 BleepTokenRun
+    let bleepRunCount = 0;
+    let activeRun: {
+      tokenIds: string[];
+      rangeIdSet: Set<string>;
+      sourceStartMs: number;
+      sourceEndMs: number;
+      editedStartSec: number;
+      editedEndSec: number;
+      textParts: string[];
+    } | null = null;
+
+    const flushBleepRun = () => {
+      if (!activeRun || activeRun.tokenIds.length === 0) {
+        activeRun = null;
+        return;
+      }
+      bleepRunCount++;
+      const run: BleepTokenRun = {
+        id: `bleep_${turn.turnKey}_${activeRun.tokenIds[0]}`,
+        tokenIds: activeRun.tokenIds,
+        bleepRangeIds: Array.from(activeRun.rangeIdSet),
+        sourceStartMs: activeRun.sourceStartMs,
+        sourceEndMs: activeRun.sourceEndMs,
+        editedStartSec: activeRun.editedStartSec,
+        editedEndSec: activeRun.editedEndSec,
+        durationSec: Math.max(0.05, activeRun.editedEndSec - activeRun.editedStartSec),
+        text: activeRun.textParts.join(''),
+        speakerName: turn.speakerName ?? turn.speakerId,
+        speakerColor: turn.speakerColor ?? '#ef4444',
+      };
+      for (let ri = 0; ri < activeRun.tokenIds.length; ri++) {
+        bleepRunByTokenId.set(activeRun.tokenIds[ri], run);
+      }
+      activeRun = null;
+    };
+
+    for (let ti = 0; ti < turn.tokens.length; ti++) {
+      const m = turn.tokens[ti].mapped;
+      const tok = m.token;
+      if (tok.deleted) continue;
+      if (tok.type === 'silence') {
+        if (tok.durationSec >= 0.6) {
+          flushBleepRun();
+        }
+        continue;
+      }
+      if (bleepedTokenIds.has(tok.id)) {
+        const matchedRangeIds = bleepMatchedRangeIdsByTokenId.get(tok.id);
+        if (!activeRun) {
+          activeRun = {
+            tokenIds: [tok.id],
+            rangeIdSet: new Set(matchedRangeIds ?? []),
+            sourceStartMs: tok.sourceStartMs,
+            sourceEndMs: tok.sourceEndMs,
+            editedStartSec: m.editedStartSec,
+            editedEndSec: m.editedEndSec,
+            textParts: [tok.text],
+          };
+        } else {
+          activeRun.tokenIds.push(tok.id);
+          if (matchedRangeIds) {
+            for (let mi = 0; mi < matchedRangeIds.length; mi++) {
+              activeRun.rangeIdSet.add(matchedRangeIds[mi]);
+            }
+          }
+          activeRun.sourceStartMs = Math.min(activeRun.sourceStartMs, tok.sourceStartMs);
+          activeRun.sourceEndMs = Math.max(activeRun.sourceEndMs, tok.sourceEndMs);
+          activeRun.editedStartSec = Math.min(activeRun.editedStartSec, m.editedStartSec);
+          activeRun.editedEndSec = Math.max(activeRun.editedEndSec, m.editedEndSec);
+          activeRun.textParts.push(tok.text);
+        }
+      } else {
+        flushBleepRun();
+      }
+    }
+    flushBleepRun();
 
     const cpm =
       speechDurSec >= 3.0 && charCount >= 8 ? Math.round((charCount / speechDurSec) * 60) : null;
@@ -934,10 +1187,79 @@ export function buildTurnHudEnrichments(params: {
       cutsAfterTokenId,
       leadingCuts,
       highlightTokenIds,
+      highlightByTokenId,
+      bleepedTokenIds,
+      bleepRunByTokenId,
+      cutCount,
+      highlightCount: turnHighlightIds.size,
+      bleepRunCount,
       cpm,
       signalCounts,
     });
   }
 
   return result;
+}
+
+/**
+ * 计算将指定元素中心对齐到滚动视窗正中央的目标滚动偏移量。
+ * 若已在死区范围内且未开启 force，返回 null 以避免同句微调抖动。
+ */
+export function computeCenteredScrollOffset(params: {
+  itemStartPx: number;
+  itemSizePx: number;
+  viewportStartPx: number;
+  viewportSizePx: number;
+  currentScrollPx: number;
+  maxScrollPx: number;
+  targetViewportOffsetPx?: number;
+  deadzonePx?: number;
+  force?: boolean;
+}): number | null {
+  const {
+    itemStartPx,
+    itemSizePx,
+    viewportStartPx,
+    viewportSizePx,
+    currentScrollPx,
+    maxScrollPx,
+    targetViewportOffsetPx,
+    deadzonePx = 8,
+    force = false,
+  } = params;
+  const safeMax = Math.max(0, maxScrollPx);
+  const itemCenterInContent = itemStartPx + itemSizePx * 0.5 - viewportStartPx + currentScrollPx;
+  const anchorOffset = targetViewportOffsetPx ?? viewportSizePx * 0.5;
+  const desired = Math.max(0, Math.min(safeMax, itemCenterInContent - anchorOffset));
+  if (!force && Math.abs(desired - currentScrollPx) < deadzonePx) {
+    return null;
+  }
+  return desired;
+}
+
+/**
+ * 计算页面视觉水平中心（window.innerWidth / 2）在当前文字块容器内的局部坐标，
+ * 并按绿色卡片半宽与安全边距夹紧在容器范围内，避免被左右侧边栏挤压裁切。
+ */
+export function computePageVisualCenterInContainer(params: {
+  containerLeftPx: number;
+  containerWidthPx: number;
+  windowWidthPx: number;
+  cardWidthPx: number;
+  edgePaddingPx?: number;
+}): number {
+  const {
+    containerLeftPx,
+    containerWidthPx,
+    windowWidthPx,
+    cardWidthPx,
+    edgePaddingPx = 12,
+  } = params;
+  if (containerWidthPx <= 0) return 0;
+  const rawLocalCenter =
+    windowWidthPx > 0 ? windowWidthPx * 0.5 - containerLeftPx : containerWidthPx * 0.5;
+  const halfCard = Math.min(cardWidthPx * 0.5, containerWidthPx * 0.5);
+  const minCenter = Math.min(containerWidthPx * 0.5, halfCard + edgePaddingPx);
+  const maxCenter = Math.max(containerWidthPx * 0.5, containerWidthPx - halfCard - edgePaddingPx);
+  return Math.max(minCenter, Math.min(maxCenter, rawLocalCenter));
 }
